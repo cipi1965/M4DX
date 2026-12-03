@@ -113,8 +113,8 @@ coordinate operands back to shader inputs (`tools/tile_fusion/classify_ps.py`; t
 | NEIGHBOURHOOD | 14 | 243 | 49 | 49 | 43 | 53 | 49 |
 
 - **Most pairs are not fusable.** The two biggest groups are blur/downsample kernels: `888bf834` (100 pairs, a 4-tap loop with
-  cbuffer offsets) and `46438af9` (50 pairs, 7 taps with clamped UV math). `ed2eaa96` and `a9149e61` (44 pairs) also write the
-  resource they sample (a different subresource/region), with UV math and offsets.
+  cbuffer offsets) and `46438af9` (50 pairs, 7 taps with clamped UV math). `ed2eaa96` and `a9149e61` (44 pairs) also render into
+  the resource they sample (another subresource; not checked which), with UV math and offsets.
 - OWN_PIXEL: `acfdcfda` (Load at SV_Position) is certain. `e0fcd9a3` (sample at the unmodified TEXCOORD) and `6478f05e` (Load at
   `ftoi(TEXCOORD)`) are fullscreen copy/modulate shaders whose VS (`111eacb0`) passes the vertex-buffer UV through. They are 1:1 if
   the VB UVs span the target exactly, which the same-size full-screen draw suggests, but the VB contents weren't checked.
