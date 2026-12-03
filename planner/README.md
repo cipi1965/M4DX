@@ -71,3 +71,29 @@ The estimate (µs per frame) covers encoder fixed costs, tile load/store bytes a
 - The cost model is fitted on microbenchmarks (PR #2): the absolute µs are rough and the ratios between modes are
   more reliable.
 - Reorder is greedy and passes no producer, so it is always legal but misses some merges.
+
+## Where the remaining render encoders come from (2026-12-04)
+After reorder there are still ~130 render encoders per frame. Adjacent render pairs in canyonnat, by why they stay apart:
+
+| reason | pairs |
+|---|---|
+| the next pass samples (SRV, pixel shader) a target the previous pass rendered | 80 |
+| disjoint attachment sets | 55 |
+| same attachments (merged when legal) | 26 |
+| partly overlapping attachments | 4 |
+| a queue op in between | 2 |
+
+The frames use 91–100 distinct attachment sets for 164–180 render nodes. So even unlimited reordering can't go below
+~95 render encoders. The plan is within ~35–40 of that bound.
+
+**The bigger remaining lever is tile fusion.** In 53–63 pairs per frame, the next pass has 1–2 draws, its targets have
+the same size, and it samples what the previous pass just rendered. If its pixel shader reads that texture only at its
+own pixel (typical for tonemap, compositing, upsampling at 1:1, colour grading), both passes can run in one render pass:
+the second reads the first's output from tile memory (framebuffer fetch, `[[color(n)]]`). That saves a store and a load
+of the target (30–110 µs per split on the M2 Pro). If it samples neighbours (blur, SSAO, temporal reprojection), the
+split is required.
+
+The pairs come from only **22 distinct pixel shaders**, listed in `research/data/tile_fusion_candidates.csv`
+(scene, passes, sampled resource, format, size, shader keys, PSO). The next step is to classify those 22 shaders from
+their DXIL: own-pixel `Load`/`Sample` vs neighbourhood or offset sampling. That tells the planner which pairs may fuse,
+and the shader converter what it must rewrite (texture read → `[[color(n)]]` input).
