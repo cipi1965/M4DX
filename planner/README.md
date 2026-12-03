@@ -40,13 +40,13 @@ per-node accesses with stage and mip range, and D3D12 barriers.
 The estimate (µs per frame) covers encoder fixed costs, tile load/store bytes and sync only. Shader work is excluded.
 "straight" means one D3D12 node = one encoder, every attachment Load/Store, and a linear wait chain.
 
-| scene | nodes | encoders straight / plan / reorder | waits straight / plan / reorder | tile MB straight / plan / reorder | est. µs M2 Pro straight / plan / reorder | est. µs M5 Max straight / plan / reorder |
+| scene | nodes | encoders straight / plan / reorder | waits straight / plan / reorder | tile MB straight / plan / reorder | est. µs M2 Pro straight / plan / reorder | est. µs M5 Max (hot model) straight / plan / reorder |
 |---|---|---|---|---|---|---|
-| canyonnat | 342 | 305 / 184 / 170 | 304 / 214 / 200 | 5503 / 2282 / 1688 | 8965 / 4990 / 4295 | 7167 / 4172 / 3697 |
-| canyonfsr | 359 | 327 / 189 / 172 | 326 / 222 / 205 | 3718 / 1714 / 1118 | 7922 / 4661 / 3914 | 6737 / 4037 / 3515 |
-| menufsr   | 343 | 304 / 185 / 168 | 303 / 213 / 196 | 3737 / 1701 / 1106 | 7618 / 4537 / 3790 | 6380 / 3912 / 3390 |
-| nightfsr  | 364 | 332 / 185 / 178 | 331 / 220 / 213 | 3541 / 1470 / 1327 | 7815 / 4403 / 4175 | 6745 / 3882 / 3711 |
-| oasisfsr  | 371 | 339 / 200 / 180 | 338 / 231 / 211 | 3574 / 1922 / 1234 | 7999 / 4984 / 4115 | 6863 / 4271 / 3662 |
+| canyonnat | 342 | 305 / 184 / 170 | 304 / 214 / 200 | 5503 / 2282 / 1688 | 8965 / 4990 / 4295 | 3530 / 1786 / 1560 |
+| canyonfsr | 359 | 327 / 189 / 172 | 326 / 222 / 205 | 3718 / 1714 / 1118 | 7922 / 4661 / 3914 | 3225 / 1683 / 1441 |
+| menufsr   | 343 | 304 / 185 / 168 | 303 / 213 / 196 | 3737 / 1701 / 1106 | 7618 / 4537 / 3790 | 3025 / 1632 / 1390 |
+| nightfsr  | 364 | 332 / 185 / 178 | 331 / 220 / 213 | 3541 / 1470 / 1327 | 7815 / 4403 / 4175 | 3274 / 1617 / 1544 |
+| oasisfsr  | 371 | 339 / 200 / 180 | 338 / 231 / 211 | 3574 / 1922 / 1234 | 7999 / 4984 / 4115 | 3267 / 1784 / 1503 |
 
 ### Reading the results
 - **Fewer encoders than D3DMetal.** The plan uses ~185 encoders and reorder ~170. D3DMetal's captured chain is
@@ -61,7 +61,7 @@ The estimate (µs per frame) covers encoder fixed costs, tile load/store bytes a
   on compressible content.
 - **Waits.** Straight mode needs a full chain of ~305 waits. The plan needs ~215, and most of them (~175) are
   fragment-stage waits, which let vertex work overlap the producer's tail.
-- **Overall**: an estimated 3–4.7 ms per frame saved over the straight layer on the M2 Pro, and ~3 ms on the M5 Max.
+- **Overall**: an estimated 3–4.7 ms per frame saved over the straight layer on the M2 Pro, and ~1.7 ms on the M5 Max with its hot numbers (cheaper encoders and twice the bandwidth).
   The saving over D3DMetal is smaller, because it already merges some passes; PR #3 puts the HZD merge payoff at about
   0.5–1 ms.
 

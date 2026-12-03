@@ -118,11 +118,11 @@ static vector<Edge> dependencies(const Frame &f, const vector<int> &order) {
 struct Model {
     const char *name; double renderFixed, computeFixed, tileTBs, wait, vvBarrier, csBarrier;
 };
-// M2 Pro hot and M5 Max (cold) from research/cost_model.md; tileTBs = effective load+store bandwidth fitted from B2 splits
+// M2 Pro hot and M5 Max hot (compute cold) from research/cost_model.md; tileTBs = effective load+store bandwidth fitted from B2 splits
 // (compressible content: real frames are slower, so tile costs are lower bounds).
 static const Model kModels[] = {
     {"m2pro", 12.0, 8.0, 1.3, 5.0, 3.3, 1.2},
-    {"m5max", 6.5, 7.0, 2.3, 9.0, 3.6, 0.7},
+    {"m5max", 2.0, 7.0, 3.8, 3.0, 2.7, 0.7},  // hot re-run (--heat 2) except compute (cold)
 };
 
 // ------------------------------------------------------------------------------------------------ planning
