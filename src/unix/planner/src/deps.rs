@@ -48,7 +48,11 @@ pub fn dependencies(f: &Frame, order: &[usize]) -> Vec<Edge> {
             for m in f.mips_of(a) {
                 let key = (a.res, m);
                 if let Some(w) = last_writer.get(&key) {
-                    let kind = if a.via.is_tile_read() { EdgeKind::Load } else { EdgeKind::Raw };
+                    let kind = if a.via.is_tile_read() {
+                        EdgeKind::Load
+                    } else {
+                        EdgeKind::Raw
+                    };
                     if w.node != i && seen.insert((w.node, i, kind, a.res)) {
                         edges.push(Edge {
                             from: w.node,
@@ -69,18 +73,20 @@ pub fn dependencies(f: &Frame, order: &[usize]) -> Vec<Edge> {
             for m in f.mips_of(a) {
                 let key = (a.res, m);
                 if let Some(w) = last_writer.get(&key)
-                    && w.node != i && seen.insert((w.node, i, EdgeKind::Waw, a.res)) {
-                        edges.push(Edge {
-                            from: w.node,
-                            to: i,
-                            kind: EdgeKind::Waw,
-                            producer_stage: w.stage,
-                            consumer_stage: a.stage,
-                            producer_via: w.via,
-                            consumer_via: a.via,
-                            res: a.res,
-                        });
-                    }
+                    && w.node != i
+                    && seen.insert((w.node, i, EdgeKind::Waw, a.res))
+                {
+                    edges.push(Edge {
+                        from: w.node,
+                        to: i,
+                        kind: EdgeKind::Waw,
+                        producer_stage: w.stage,
+                        consumer_stage: a.stage,
+                        producer_via: w.via,
+                        consumer_via: a.via,
+                        res: a.res,
+                    });
+                }
                 for &(r, rstage, rvia) in readers.get(&key).map(|v| v.as_slice()).unwrap_or(&[]) {
                     if r != i && seen.insert((r, i, EdgeKind::War, a.res)) {
                         edges.push(Edge {
@@ -95,7 +101,14 @@ pub fn dependencies(f: &Frame, order: &[usize]) -> Vec<Edge> {
                         });
                     }
                 }
-                last_writer.insert(key, Writer { node: i, stage: a.stage, via: a.via });
+                last_writer.insert(
+                    key,
+                    Writer {
+                        node: i,
+                        stage: a.stage,
+                        via: a.via,
+                    },
+                );
                 readers.remove(&key);
             }
         }

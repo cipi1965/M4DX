@@ -15,7 +15,10 @@ R 5 1920 1200 1 1 8 TEXTURE2D RGBA16F
 ";
 
 fn frame(body: &str) -> m4dx_planner::Frame {
-    parse(&format!("# M4DX planner IR v1, scene test, from test\n{RES}{body}")).expect("parse")
+    parse(&format!(
+        "# M4DX planner IR v1, scene test, from test\n{RES}{body}"
+    ))
+    .expect("parse")
 }
 
 #[test]
@@ -46,7 +49,10 @@ fn fragment_output_read_through_memory_splits_the_pass() {
     );
     let c = plan_frame(&f);
     assert_eq!(c.planned.encoders.len(), 2);
-    assert_eq!(c.planned.encoders[1].waits, vec![(0, m4dx_planner::ir::Stage::Fragment)]);
+    assert_eq!(
+        c.planned.encoders[1].waits,
+        vec![(0, m4dx_planner::ir::Stage::Fragment)]
+    );
     assert!(c.planned.violations.is_empty());
 }
 
@@ -86,7 +92,10 @@ fn store_is_dont_care_when_the_next_frame_clears_first() {
     let pass = &c.planned.encoders[0];
     let depth = pass.attachments.iter().find(|a| a.depth).unwrap();
     assert_eq!(depth.load, LoadAction::Clear);
-    assert!(!depth.store, "depth is cleared at the start of the next frame");
+    assert!(
+        !depth.store,
+        "depth is cleared at the start of the next frame"
+    );
     let colour = pass.attachments.iter().find(|a| !a.depth).unwrap();
     assert!(colour.store, "colour is sampled by pass 3");
 }
@@ -140,14 +149,33 @@ fn hzd_frames_when_available() {
         }
         let f = parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let c = plan_frame(&f);
-        let (s0, s1, s2) =
-            (summarize(&c.straight, &M2_PRO), summarize(&c.planned, &M2_PRO), summarize(&c.reordered, &M2_PRO));
+        let (s0, s1, s2) = (
+            summarize(&c.straight, &M2_PRO),
+            summarize(&c.planned, &M2_PRO),
+            summarize(&c.reordered, &M2_PRO),
+        );
         eprintln!(
             "{}: encoders {} / {} / {}, est µs {:.0} / {:.0} / {:.0}",
-            f.scene, s0.encoders(), s1.encoders(), s2.encoders(), s0.total_us, s1.total_us, s2.total_us
+            f.scene,
+            s0.encoders(),
+            s1.encoders(),
+            s2.encoders(),
+            s0.total_us,
+            s1.total_us,
+            s2.total_us
         );
-        assert!(c.planned.violations.is_empty(), "{}: {:?}", f.scene, &c.planned.violations[..3.min(c.planned.violations.len())]);
-        assert!(c.reordered.violations.is_empty(), "{}: {:?}", f.scene, &c.reordered.violations[..3.min(c.reordered.violations.len())]);
+        assert!(
+            c.planned.violations.is_empty(),
+            "{}: {:?}",
+            f.scene,
+            &c.planned.violations[..3.min(c.planned.violations.len())]
+        );
+        assert!(
+            c.reordered.violations.is_empty(),
+            "{}: {:?}",
+            f.scene,
+            &c.reordered.violations[..3.min(c.reordered.violations.len())]
+        );
         assert!(s2.encoders() <= s1.encoders() && s1.encoders() < s0.encoders());
         assert!(s2.total_us < s0.total_us);
         n += 1;

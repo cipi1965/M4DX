@@ -89,11 +89,17 @@ impl Via {
     }
     /// Read through tile memory by the render pass that has it attached (load, blend, depth test).
     pub fn is_tile_read(self) -> bool {
-        matches!(self, Via::RtvLoad | Via::DsvLoad | Via::RtvBlend | Via::DsvTest)
+        matches!(
+            self,
+            Via::RtvLoad | Via::DsvLoad | Via::RtvBlend | Via::DsvTest
+        )
     }
     /// Overwrites the whole subresource without reading it.
     pub fn is_full_overwrite(self) -> bool {
-        matches!(self, Via::ClearRt | Via::ClearDs | Via::Discard | Via::CopyDst | Via::ClearUav)
+        matches!(
+            self,
+            Via::ClearRt | Via::ClearDs | Via::Discard | Via::CopyDst | Via::ClearUav
+        )
     }
 }
 
@@ -162,7 +168,10 @@ pub struct Frame {
 impl Frame {
     /// Mips covered by an access (capped at 16).
     pub fn mips_of(&self, a: &Access) -> std::ops::RangeInclusive<u32> {
-        let n = self.resources.get(&a.res).map_or(1, |r| r.mips.clamp(1, 16));
+        let n = self
+            .resources
+            .get(&a.res)
+            .map_or(1, |r| r.mips.clamp(1, 16));
         match a.mips {
             None => 0..=n - 1,
             Some((lo, hi)) => lo..=hi.min(15),
@@ -170,7 +179,11 @@ impl Frame {
     }
 }
 
-fn field<'a, T: std::str::FromStr>(it: &mut impl Iterator<Item = &'a str>, line: usize, what: &str) -> Result<T, String> {
+fn field<'a, T: std::str::FromStr>(
+    it: &mut impl Iterator<Item = &'a str>,
+    line: usize,
+    what: &str,
+) -> Result<T, String> {
     it.next()
         .ok_or_else(|| format!("line {line}: missing {what}"))?
         .parse()
@@ -190,9 +203,10 @@ pub fn parse(text: &str) -> Result<Frame, String> {
             "#" => {
                 let words: Vec<&str> = it.collect();
                 if let Some(p) = words.iter().position(|w| *w == "scene")
-                    && let Some(s) = words.get(p + 1) {
-                        f.scene = s.trim_end_matches(',').to_string();
-                    }
+                    && let Some(s) = words.get(p + 1)
+                {
+                    f.scene = s.trim_end_matches(',').to_string();
+                }
             }
             "R" => {
                 let id: u32 = field(&mut it, ln, "resource id")?;
@@ -247,15 +261,29 @@ pub fn parse(text: &str) -> Result<Frame, String> {
                 let stage = Stage::parse(it.next().unwrap_or(""));
                 let lo: i64 = field(&mut it, ln, "mip_lo")?;
                 let hi: i64 = field(&mut it, ln, "mip_hi")?;
-                let mips = if lo < 0 { None } else { Some((lo as u32, hi.max(lo) as u32)) };
-                let n = *index.get(&id).ok_or_else(|| format!("line {ln}: access for unknown node {id}"))?;
-                f.nodes[n].accesses.push(Access { write, res, via, stage, mips });
+                let mips = if lo < 0 {
+                    None
+                } else {
+                    Some((lo as u32, hi.max(lo) as u32))
+                };
+                let n = *index
+                    .get(&id)
+                    .ok_or_else(|| format!("line {ln}: access for unknown node {id}"))?;
+                f.nodes[n].accesses.push(Access {
+                    write,
+                    res,
+                    via,
+                    stage,
+                    mips,
+                });
             }
             "B" => {
                 let id: u32 = field(&mut it, ln, "node id")?;
                 let ty = it.next().unwrap_or("");
                 let res: u32 = field(&mut it, ln, "resource")?;
-                let n = *index.get(&id).ok_or_else(|| format!("line {ln}: barrier for unknown node {id}"))?;
+                let n = *index
+                    .get(&id)
+                    .ok_or_else(|| format!("line {ln}: barrier for unknown node {id}"))?;
                 if ty == "aliasing" {
                     f.nodes[n].aliasing.push(res);
                 }

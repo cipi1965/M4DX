@@ -76,8 +76,18 @@ pub struct Options {
 
 impl Options {
     /// One D3D12 node = one encoder, Load/Store everywhere, linear chain: the naive baseline.
-    pub const STRAIGHT: Options = Options { merge: false, fold_clears: false, infer_load_store: false, chain: true };
-    pub const FULL: Options = Options { merge: true, fold_clears: true, infer_load_store: true, chain: false };
+    pub const STRAIGHT: Options = Options {
+        merge: false,
+        fold_clears: false,
+        infer_load_store: false,
+        chain: true,
+    };
+    pub const FULL: Options = Options {
+        merge: true,
+        fold_clears: true,
+        infer_load_store: true,
+        chain: false,
+    };
 }
 
 /// (resource, mip, is_depth) of every attachment a node writes, sorted.
@@ -103,13 +113,17 @@ fn can_merge(in_edges: &[&Edge], members: &HashSet<usize>) -> Option<u32> {
     for e in in_edges.iter().filter(|e| members.contains(&e.from)) {
         match e.kind {
             EdgeKind::Load => continue,
-            EdgeKind::Waw if e.producer_via.is_attachment_write() && e.consumer_via.is_attachment_write() => continue,
+            EdgeKind::Waw
+                if e.producer_via.is_attachment_write() && e.consumer_via.is_attachment_write() =>
+            {
+                continue;
+            }
             EdgeKind::War
                 if e.consumer_via.is_attachment_write()
                     && e.consumer_stage == Stage::Fragment
                     && e.producer_via.is_tile_read() =>
             {
-                continue
+                continue;
             }
             _ => {}
         }
@@ -135,7 +149,10 @@ pub fn build(f: &Frame, order: &[usize], edges: &[Edge], opt: Options) -> Plan {
     for e in edges {
         in_edges[e.to].push(e);
     }
-    let mut p = Plan { encoder_of: vec![None; n], ..Default::default() };
+    let mut p = Plan {
+        encoder_of: vec![None; n],
+        ..Default::default()
+    };
     let mut open: HashMap<u32, usize> = HashMap::new();
     let mut members: HashMap<usize, HashSet<usize>> = HashMap::new();
     let mut since_barrier: HashMap<usize, HashSet<usize>> = HashMap::new();
@@ -145,14 +162,18 @@ pub fn build(f: &Frame, order: &[usize], edges: &[Edge], opt: Options) -> Plan {
         let node = &f.nodes[i];
         let q = node.queue;
         if let Some(&e) = open.get(&q)
-            && p.encoders[e].window != node.window {
-                open.remove(&q);
-            }
+            && p.encoders[e].window != node.window
+        {
+            open.remove(&q);
+        }
         if node.kind == NodeKind::Discard {
             if let Some(&e) = open.get(&q) {
                 let enc = &p.encoders[e];
                 if enc.ty == EncoderType::Render
-                    && node.accesses.iter().any(|a| enc.attachments.iter().any(|t| t.res == a.res))
+                    && node
+                        .accesses
+                        .iter()
+                        .any(|a| enc.attachments.iter().any(|t| t.res == a.res))
                 {
                     open.remove(&q);
                 }
@@ -160,27 +181,31 @@ pub fn build(f: &Frame, order: &[usize], edges: &[Edge], opt: Options) -> Plan {
             continue;
         }
         let is_clear = matches!(node.kind, NodeKind::ClearRt | NodeKind::ClearDs);
-        if opt.fold_clears && is_clear
-            && let Some(ca) = node.accesses.iter().find(|a| a.write) {
-                let mut fold = false;
-                for &j in &order[k + 1..] {
-                    let m = &f.nodes[j];
-                    if m.window != node.window || m.queue != q {
-                        break;
-                    }
-                    if !m.accesses.iter().any(|a| a.res == ca.res) {
-                        continue;
-                    }
-                    fold = m.kind == NodeKind::Render
-                        && m.accesses.iter().any(|a| a.res == ca.res && a.write && a.via.is_attachment_write());
+        if opt.fold_clears
+            && is_clear
+            && let Some(ca) = node.accesses.iter().find(|a| a.write)
+        {
+            let mut fold = false;
+            for &j in &order[k + 1..] {
+                let m = &f.nodes[j];
+                if m.window != node.window || m.queue != q {
                     break;
                 }
-                if fold {
-                    pending_clear.insert((ca.res, ca.first_mip()));
-                    folded.push(k);
+                if !m.accesses.iter().any(|a| a.res == ca.res) {
                     continue;
                 }
+                fold = m.kind == NodeKind::Render
+                    && m.accesses
+                        .iter()
+                        .any(|a| a.res == ca.res && a.write && a.via.is_attachment_write());
+                break;
             }
+            if fold {
+                pending_clear.insert((ca.res, ca.first_mip()));
+                folded.push(k);
+                continue;
+            }
+        }
         let ty = match node.kind {
             NodeKind::Render => EncoderType::Render,
             NodeKind::ClearRt | NodeKind::ClearDs => EncoderType::Clear,
@@ -190,30 +215,36 @@ pub fn build(f: &Frame, order: &[usize], edges: &[Edge], opt: Options) -> Plan {
         let mut join = None;
         if opt.merge
             && let Some(&e) = open.get(&q)
-                && p.encoders[e].ty == ty {
-                    match ty {
-                        EncoderType::Render => {
-                            let mine: Vec<(u32, u32)> = attachments_of(f, i).iter().map(|a| (a.0, a.1)).collect();
-                            let mut theirs: Vec<(u32, u32)> =
-                                p.encoders[e].attachments.iter().map(|a| (a.res, a.mip)).collect();
-                            theirs.sort();
-                            if mine == theirs
-                                && let Some(vb) = can_merge(&in_edges[i], &members[&e]) {
-                                    p.encoders[e].vertex_barriers += vb;
-                                    join = Some(e);
-                                }
-                        }
-                        EncoderType::Compute | EncoderType::OtherQueue => {
-                            let since = since_barrier.entry(e).or_default();
-                            if in_edges[i].iter().any(|ed| since.contains(&ed.from)) {
-                                p.encoders[e].compute_barriers += 1;
-                                since.clear();
-                            }
-                            join = Some(e);
-                        }
-                        EncoderType::Clear => {}
+            && p.encoders[e].ty == ty
+        {
+            match ty {
+                EncoderType::Render => {
+                    let mine: Vec<(u32, u32)> =
+                        attachments_of(f, i).iter().map(|a| (a.0, a.1)).collect();
+                    let mut theirs: Vec<(u32, u32)> = p.encoders[e]
+                        .attachments
+                        .iter()
+                        .map(|a| (a.res, a.mip))
+                        .collect();
+                    theirs.sort();
+                    if mine == theirs
+                        && let Some(vb) = can_merge(&in_edges[i], &members[&e])
+                    {
+                        p.encoders[e].vertex_barriers += vb;
+                        join = Some(e);
                     }
                 }
+                EncoderType::Compute | EncoderType::OtherQueue => {
+                    let since = since_barrier.entry(e).or_default();
+                    if in_edges[i].iter().any(|ed| since.contains(&ed.from)) {
+                        p.encoders[e].compute_barriers += 1;
+                        since.clear();
+                    }
+                    join = Some(e);
+                }
+                EncoderType::Clear => {}
+            }
+        }
         let e = match join {
             Some(e) => e,
             None => {
@@ -231,11 +262,22 @@ pub fn build(f: &Frame, order: &[usize], edges: &[Edge], opt: Options) -> Plan {
                     Vec::new()
                 };
                 for (res, mip, depth) in list {
-                    let mut load = if is_clear { LoadAction::Clear } else { LoadAction::Load };
+                    let mut load = if is_clear {
+                        LoadAction::Clear
+                    } else {
+                        LoadAction::Load
+                    };
                     if pending_clear.remove(&(res, mip)) {
                         load = LoadAction::Clear;
                     }
-                    atts.push(Attachment { res, mip, depth, load, store: true, bytes: attachment_bytes(f, res, mip) });
+                    atts.push(Attachment {
+                        res,
+                        mip,
+                        depth,
+                        load,
+                        store: true,
+                        bytes: attachment_bytes(f, res, mip),
+                    });
                 }
                 p.encoders.push(Encoder {
                     ty,
@@ -267,8 +309,13 @@ pub fn build(f: &Frame, order: &[usize], edges: &[Edge], opt: Options) -> Plan {
     // a folded clear belongs to the encoder of the next node that touches its target
     for k in folded {
         let i = order[k];
-        let Some(ca) = f.nodes[i].accesses.iter().find(|a| a.write) else { continue };
-        if let Some(&m) = order[k + 1..].iter().find(|&&m| f.nodes[m].accesses.iter().any(|a| a.res == ca.res)) {
+        let Some(ca) = f.nodes[i].accesses.iter().find(|a| a.write) else {
+            continue;
+        };
+        if let Some(&m) = order[k + 1..]
+            .iter()
+            .find(|&&m| f.nodes[m].accesses.iter().any(|a| a.res == ca.res))
+        {
             p.encoder_of[i] = p.encoder_of[m];
         }
     }
@@ -296,7 +343,11 @@ fn infer_load_store(f: &Frame, order: &[usize], p: &mut Plan) {
             accesses.entry(a.res).or_default().push((k, a.via, a.write));
         }
     }
-    for enc in p.encoders.iter_mut().filter(|e| matches!(e.ty, EncoderType::Render | EncoderType::Clear)) {
+    for enc in p
+        .encoders
+        .iter_mut()
+        .filter(|e| matches!(e.ty, EncoderType::Render | EncoderType::Clear))
+    {
         let first = enc.nodes.iter().map(|&i| pos[i]).min().unwrap_or(0);
         let last = enc.nodes.iter().map(|&i| pos[i]).max().unwrap_or(0);
         for at in &mut enc.attachments {
@@ -310,7 +361,10 @@ fn infer_load_store(f: &Frame, order: &[usize], p: &mut Plan) {
                     at.load = LoadAction::DontCare;
                 }
             }
-            let next = acc.iter().find(|x| x.0 > last).or_else(|| acc.iter().find(|x| x.0 < first));
+            let next = acc
+                .iter()
+                .find(|x| x.0 > last)
+                .or_else(|| acc.iter().find(|x| x.0 < first));
             let overwritten = next.is_some_and(|x| x.2 && x.1.is_full_overwrite());
             let aliased_after = alias.iter().any(|&p| p > last);
             at.store = !overwritten && !aliased_after;
@@ -326,7 +380,9 @@ pub fn synchronize(f: &Frame, edges: &[Edge], p: &mut Plan, chain: bool) {
     let words = n.div_ceil(64);
     let mut producers: Vec<HashMap<usize, Stage>> = vec![HashMap::new(); n];
     for e in edges {
-        let (Some(a), Some(b)) = (p.encoder_of[e.from], p.encoder_of[e.to]) else { continue };
+        let (Some(a), Some(b)) = (p.encoder_of[e.from], p.encoder_of[e.to]) else {
+            continue;
+        };
         if a == b {
             continue;
         }
@@ -334,7 +390,10 @@ pub fn synchronize(f: &Frame, edges: &[Edge], p: &mut Plan, chain: bool) {
             Stage::None => Stage::Fragment,
             s => s,
         };
-        producers[b].entry(a).and_modify(|s| *s = (*s).min(st)).or_insert(st);
+        producers[b]
+            .entry(a)
+            .and_modify(|s| *s = (*s).min(st))
+            .or_insert(st);
     }
     let mut reach = vec![vec![0u64; words]; n];
     let set = |r: &mut Vec<u64>, i: usize| r[i / 64] |= 1 << (i % 64);
@@ -365,15 +424,19 @@ pub fn synchronize(f: &Frame, edges: &[Edge], p: &mut Plan, chain: bool) {
     }
     p.violations.clear();
     for e in edges {
-        let (Some(a), Some(b)) = (p.encoder_of[e.from], p.encoder_of[e.to]) else { continue };
+        let (Some(a), Some(b)) = (p.encoder_of[e.from], p.encoder_of[e.to]) else {
+            continue;
+        };
         if a == b {
             continue; // legal by construction (can_merge / compute barriers)
         }
         let (from, to) = (f.nodes[e.from].id, f.nodes[e.to].id);
         if a > b && p.encoders[a].queue == p.encoders[b].queue {
-            p.violations.push(format!("order {from}->{to} {:?}", e.kind));
+            p.violations
+                .push(format!("order {from}->{to} {:?}", e.kind));
         } else if !get(&reach[b], a) {
-            p.violations.push(format!("unsynced {from}->{to} {:?}", e.kind));
+            p.violations
+                .push(format!("unsynced {from}->{to} {:?}", e.kind));
         }
     }
 }
@@ -383,7 +446,8 @@ pub fn synchronize(f: &Frame, edges: &[Edge], p: &mut Plan, chain: bool) {
 pub fn reorder(f: &Frame, edges: &[Edge]) -> (Vec<usize>, usize) {
     let mut order: Vec<usize> = (0..f.nodes.len()).collect();
     let dep: HashSet<(usize, usize)> = edges.iter().map(|e| (e.from, e.to)).collect();
-    let atts: Vec<Vec<(u32, u32, bool)>> = (0..f.nodes.len()).map(|i| attachments_of(f, i)).collect();
+    let atts: Vec<Vec<(u32, u32, bool)>> =
+        (0..f.nodes.len()).map(|i| attachments_of(f, i)).collect();
     let mut moves = 0;
     for k in 1..order.len() {
         let v = order[k];
@@ -413,11 +477,12 @@ pub fn reorder(f: &Frame, edges: &[Edge]) -> (Vec<usize>, usize) {
             }
         }
         if let Some(t) = target
-            && t + 1 != k {
-                order.remove(k);
-                order.insert(t + 1, v);
-                moves += 1;
-            }
+            && t + 1 != k
+        {
+            order.remove(k);
+            order.insert(t + 1, v);
+            moves += 1;
+        }
     }
     (order, moves)
 }

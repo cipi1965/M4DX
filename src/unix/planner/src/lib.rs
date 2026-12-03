@@ -38,5 +38,11 @@ pub fn plan_frame(f: &Frame) -> Comparison {
     plan::synchronize(f, &edges, &mut planned, false);
     let mut reordered = plan::build(f, &reordered_order, &edges, Options::FULL);
     plan::synchronize(f, &edges, &mut reordered, false);
-    Comparison { straight, planned, reordered, edges, moves }
+    Comparison {
+        straight,
+        planned,
+        reordered,
+        edges,
+        moves,
+    }
 }

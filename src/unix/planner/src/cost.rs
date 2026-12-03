@@ -74,7 +74,10 @@ impl Summary {
 }
 
 pub fn summarize(p: &Plan, m: &Model) -> Summary {
-    let mut s = Summary { violations: p.violations.len(), ..Default::default() };
+    let mut s = Summary {
+        violations: p.violations.len(),
+        ..Default::default()
+    };
     for e in &p.encoders {
         match e.ty {
             EncoderType::Render => s.render += 1,
@@ -93,7 +96,11 @@ pub fn summarize(p: &Plan, m: &Model) -> Summary {
             }
         }
         let render = matches!(e.ty, EncoderType::Render | EncoderType::Clear);
-        s.fixed_us += if render { m.render_fixed_us } else { m.compute_fixed_us };
+        s.fixed_us += if render {
+            m.render_fixed_us
+        } else {
+            m.compute_fixed_us
+        };
         for a in &e.attachments {
             match a.load {
                 LoadAction::Load => {
