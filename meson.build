@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# PE side of M4DX (Windows DLLs), cross-built with llvm-mingw.
+# The unix side is the Rust crate in src/unix; tools/build.sh builds both and stages them.
+project('m4dx', ['c', 'cpp'],
+  version : '0.0.1',
+  license : 'LGPL-2.1-or-later',
+  meson_version : '>= 1.4',
+  default_options : ['c_std=c17', 'cpp_std=c++20', 'warning_level=2', 'buildtype=debugoptimized'],
+)
+
+cc = meson.get_compiler('c')
+cpu_family = host_machine.cpu_family()
+if cpu_family == 'x86_64'
+  windows_dir = 'x86_64-windows'
+elif cpu_family == 'aarch64'
+  windows_dir = 'aarch64-windows'   # ARM64EC builds also use the x86_64-windows dir in Wine; revisit at the ARM64 move
+else
+  error('unsupported cpu family: ' + cpu_family)
+endif
+
+compiler_args = ['-DNOMINMAX', '-D_WIN32_WINNT=0xa00', '-DWINE_NO_TRACE_MSGS']
+if get_option('debug')
+  compiler_args += ['-gdwarf-4']   # Wine's backtraces only understand DWARF 4
+endif
+link_args = [
+  '-static',
+  '-Wl,--file-alignment=4096',   # section alignment the Wine loader can map without copying
+]
+add_project_arguments(compiler_args, language : ['c', 'cpp'])
+add_project_link_arguments(link_args, language : ['c', 'cpp'])
+
+# Wine build tree (see tools/build.sh): winecrt0 and ntdll import libs plus winebuild.
+wine_build = get_option('wine_build_path')
+if wine_build == ''
+  error('-Dwine_build_path=<Wine build tree> is required')
+endif
+lib_winecrt0 = cc.find_library('winecrt0', dirs : [wine_build / 'dlls/winecrt0' / windows_dir])
+lib_ntdll = cc.find_library('ntdll', dirs : [wine_build / 'dlls/ntdll' / windows_dir], static : true)
+winebuild = find_program(wine_build / 'tools/winebuild/winebuild')
+
+m4dx_inc = include_directories('include', 'src/bridge')
+
+subdir('src/bridge')
+subdir('tests/bridge')

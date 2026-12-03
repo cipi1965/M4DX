@@ -13,6 +13,12 @@ This is *not* the machine PLAN.md was written on (M2 Pro, with `~/Developer/HZD-
 - References cloned read-only: `~/Developer/_ref/dxmt`, `~/Developer/_ref/vkd3d-proton`.
 - **CrossOver 26.3's Wine is x86_64-only**: the layer's unix side runs under Rosetta (see decisions.md).
 
+### P1 progress (2026-12-03)
+- Toolchain: llvm-mingw 20261202, meson, Rust 1.100 (aarch64 + x86_64-apple-darwin), MSC 4.0b3 (+3.0 fallback) in `~/Developer/toolchains/`. Wine 11.0 (CrossOver 26.3's base) partially built in `~/Developer/toolchains/wine-11.0-build` for winebuild, winecrt0 and the ntdll import lib.
+- **Bridge works:** `bridgeprobe.exe` → builtin `m4dxbridge.dll` → Wine unix call → Rust `m4dxbridge.so` (x86_64 under Rosetta) → Metal 4 device, in test bottle `m4dx-test`.
+- Build: `tools/build.sh`. Install into the test bottle: `tools/install-bottle.sh`. Run: `tools/run-in-bottle.sh out/tests/bridgeprobe.exe`.
+- How loading works under CrossOver: `research/decisions.md` Q6.
+
 ### Key finding so far
 On the M5 Max, the per-render-encoder fixed cost is **5–8 µs**, not the 0.5–1.4 ms measured for "empty" encoders in HZD on the M2 Pro. Splitting a full-screen pass costs 16–47 µs at 1920x1200; a fence chain adds 7–12 µs per boundary; suspend/resume is free. For a ~216-encoder frame that is 3.5–10 ms of boundary cost: worth attacking, but it doesn't explain HZD's 17.3 ms all-null frame. See `research/cost_model.md`, "Open questions".
 

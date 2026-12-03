@@ -40,6 +40,15 @@ Key = hash(DXIL) + root-signature layout hash + MSC version + converter flags + 
 - Producing MSC output ahead of time from a game's shader blobs is possible but not planned for v1.
 
 ## Q6. Loading into CrossOver without modifying CrossOver.app
+
+**Answered by experiment (2026-12-03, CrossOver 26.3 = Wine 11.0, bottle `m4dx-test`):**
+- CrossOver's `wine` script **overwrites `WINEDLLPATH`**, so option 1 doesn't work through it.
+- Since Wine 9, `find_builtin_without_file` only searches the DLL path while a prefix is being created. In normal runs **a builtin must also exist as a file in the bottle's system32**. ntdll then loads the real builtin and its unix library from `WINEDLLPATH`.
+- **Working method:** copy our builtin DLLs into the test bottle's system32 (`tools/install-bottle.sh`) and launch with CrossOver's own `wineloader` under the environment its script would set, plus our `out/` dir on `WINEDLLPATH` (`tools/run-in-bottle.sh`). Nothing inside CrossOver.app changes.
+- Verified: `bridgeprobe.exe` → `m4dxbridge.dll` → Wine unix call → Rust `m4dxbridge.so` (x86_64 under Rosetta) → `Apple M5 Max, metal4=1`.
+- Open: launching games from the CrossOver UI (its script resets `WINEDLLPATH`). Options: install the .so next to CrossOver's own unix libs in a *cloned* CrossOver app, or a bottle-level hook. Decide at P4.
+
+Original options considered:
 In order of preference, testing each in a **throwaway bottle** first:
 1. A per-bottle `WINEDLLPATH` pointing at our builtin DLLs, with a uniquely named bridge so it can't collide with CrossOver's DXMT. Whether CrossOver keeps a user-set `WINEDLLPATH` is **unverified**.
 2. Native PE DLLs in the bottle plus per-exe registry DllOverrides.
