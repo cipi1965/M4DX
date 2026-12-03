@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+//! Opaque object handles handed to the PE side.
+//!
+//! A handle is the address of a leaked `Box<Object>`. Objects are reference-counted
+//! internally (`Arc`) where other objects keep them alive; releasing a handle drops only
+//! the PE side's reference.
+use std::sync::Arc;
+
+use crate::device::{Device, Fence, Texture};
+use crate::queue::Queue;
+use crate::swapchain::Swapchain;
+
+pub enum Object {
+    Device(Arc<Device>),
+    Queue(Arc<Queue>),
+    Texture(Arc<Texture>),
+    Fence(Arc<Fence>),
+    Swapchain(Arc<Swapchain>),
+}
+
+pub fn into_handle(obj: Object) -> u64 {
+    Box::into_raw(Box::new(obj)) as u64
+}
+
+/// # Safety
+/// `h` must be a live handle returned by `into_handle` and not yet released.
+pub unsafe fn get<'a>(h: u64) -> Option<&'a Object> {
+    if h == 0 {
+        return None;
+    }
+    unsafe { (h as *const Object).as_ref() }
+}
+
+/// # Safety
+/// Same as `get`; the handle is invalid afterwards.
+pub unsafe fn release(h: u64) {
+    if h != 0 {
+        drop(unsafe { Box::from_raw(h as *mut Object) });
+    }
+}
+
+macro_rules! getter {
+    ($name:ident, $variant:ident, $ty:ty) => {
+        /// # Safety
+        /// `h` must be a live handle.
+        pub unsafe fn $name(h: u64) -> Option<Arc<$ty>> {
+            match unsafe { get(h) }? {
+                Object::$variant(o) => Some(o.clone()),
+                _ => None,
+            }
+        }
+    };
+}
+getter!(device, Device, Device);
+getter!(queue, Queue, Queue);
+getter!(texture, Texture, Texture);
+getter!(fence, Fence, Fence);
+getter!(swapchain, Swapchain, Swapchain);

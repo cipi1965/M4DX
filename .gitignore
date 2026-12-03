@@ -5,4 +5,7 @@ bench/fvbarrier
 *.trace
 PRIVATE-NOTES.md
 CLAUDE.local.md
+build/
+out/
+src/unix/target/
 planner/planner
