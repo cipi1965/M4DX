@@ -1,0 +1,23 @@
+key,verdict,reason,reads,notes,pairs
+888bf83453cc9a66,NEIGHBOURHOOD,"DXBC: 4-tap loop, sample at TEXCOORD + per-tap offset from cbuffer (weighted kernel)",4,1 SRV; no discard/depth,100
+46438af998ee6c2a,NEIGHBOURHOOD,"sampleLevel coords: inputs=['in:TEXCOORD0.c0', 'in:TEXCOORD0.c1'] ops=['binary'] other=['texture_result'] lod=%9",7,1 SRVs,50
+ed2eaa9611e72f78,NEIGHBOURHOOD,"sampleLevel coords: inputs=['in:TEXCOORD0.c0', 'in:TEXCOORD0.c1'] ops=['fdiv', 'fsub', 'sitofp'] other=['texture_result'] lod=%7",4,1 SRVs,24
+a9149e61beb9e18e,NEIGHBOURHOOD,"sampleLevel coords: inputs=['in:TEXCOORD0.c0', 'in:TEXCOORD0.c1'] ops=['binary'] other=['texture_result'] lod=%7",4,1 SRVs,20
+e0fcd9a3f0e559ac,OWN_PIXEL,"DXBC: one sample at the unmodified interpolated TEXCOORD, times vertex colour (copy/modulate). VS 111eacb0 passes the VB UV through, so 1:1 holds if the VB UVs span the target exactly (same-size full-screen draw)",1,1 SRV; no discard/depth,15
+f12a28587e78961f,NEIGHBOURHOOD,"every SRV read uses UV math/offsets/gather; e.g. load coords: inputs=['in:SV_Position0.c0', 'in:SV_Position0.c1'] ops=['add'] other=[] mip=0",n/a,2 SRVs,10
+384f091086e05eef,NEIGHBOURHOOD,"sample coords: inputs=['in:TEXCOORD0.c0', 'in:TEXCOORD0.c1'] ops=['?', 'add', 'binary', 'fadd', 'fdiv', 'fmul', 'fsub', 'phi', 'sitofp'] other=['texture_result'",2,1 SRVs,6
+057b4d44917ddb83,NEIGHBOURHOOD,"load coords: inputs=['in:SV_Position0.c0', 'in:SV_Position0.c1'] ops=['fadd', 'fmul'] other=['texture_result'] mip=%9",9,1 SRVs,5
+8ea647906b674607,UNSURE,"own-pixel reads only for T3 (sampleLevel at unmodified ['in:TEXCOORD0.c0', 'in:TEXCOORD0.); other SRVs neighbourhood. Fusable only if sampled_res is bound to T3",T3:1,4 SRVs,5
+081c18ecb31c1001,NEIGHBOURHOOD,"sample coords: inputs=['in:TEXCOORD0.c0', 'in:TEXCOORD0.c1'] ops=['?', 'add', 'fadd', 'fdiv', 'fmul', 'fsub', 'phi', 'sitofp', 'unary'] other=['texture_result']",4,1 SRVs,5
+f7448fa743238f06,NEIGHBOURHOOD,"sample coords: inputs=['in:TEXCOORD0.c0', 'in:TEXCOORD0.c1'] ops=['fdiv', 'fsub', 'sitofp'] other=['texture_result'] lod=None",5,1 SRVs,5
+d81cb62a2f29e14a,NEIGHBOURHOOD,"every SRV read uses UV math/offsets/gather; e.g. load coords: inputs=['in:TEXCOORD0.c0', 'in:TEXCOORD0.c1'] ops=['fmul', 'or', 'shl'] other=['texture_result'] mip=0",n/a,4 SRVs,5
+49ecf11b7187407d,UNSURE,"own-pixel reads only for T1,T0,T9 (sample at unmodified ['in:TEXCOORD0.c0', 'in:TEXCOORD0.c1'] ); other SRVs neighbourhood. Fusable only if sampled_res is bound to T1/T0/T9",T1:1; T0:1; T9:1,27 SRVs,5
+6478f05e0a4b7f21,OWN_PIXEL,"DXBC: one ld at ftoi(TEXCOORD), mip 0, no offset, times vertex colour. TEXCOORD is a pass-through VB value (VS 111eacb0) in pixel units: 1:1 if the VB carries pixel coordinates",1,1 SRV; no discard/depth,5
+e662637a7038edff,UNSURE,"own-pixel reads only for T1,T0 (sample at unmodified ['in:TEXCOORD0.c0', 'in:TEXCOORD0.c1'] ); other SRVs neighbourhood. Fusable only if sampled_res is bound to T1/T0",T1:1; T0:1,3 SRVs,5
+648d7a758dbdbf7e,UNSURE,"own-pixel reads only for T2 (sampleLevel at unmodified ['in:TEXCOORD0.c0', 'in:TEXCOORD0.); other SRVs neighbourhood. Fusable only if sampled_res is bound to T2",T2:1,3 SRVs,5
+048555f90dac9500,UNSURE,"DXBC, 4 SRVs: T3 (t19) one sample_l at unmodified TEXCOORD; T0 (t16) 9 taps at computed coords; T1/T2 computed coords; plus a typed UAV read. Fusable only if sampled_res is bound at t19",1 if t19 / 9 if t16,4 SRVs + UAV; point+bilinear samplers,5
+acfdcfda9428ce9b,OWN_PIXEL,"textureLoad at (int)SV_Position.xy, mip 0, no offset",1,1 SRV; no discard/depth,4
+4e0a78e761a24c14,NEIGHBOURHOOD,"every SRV read uses UV math/offsets/gather; e.g. sample coords: inputs=['in:STAGE_IO3.c0', 'in:STAGE_IO3.c1'] ops=['fadd', 'tertiary'] other=['const:-1.000000e+00'] lod=None",n/a,11 SRVs,4
+c0167d4d21411fe2,NEIGHBOURHOOD,"every SRV read uses UV math/offsets/gather; e.g. sample coords: inputs=['in:SV_Position0.c0', 'in:SV_Position0.c1', 'in:SV_Position0.c2'] ops=['fadd', 'fdiv', 'fmul', 'fsub', 'tertiary', 'unary'] other=['textu",n/a,36 SRVs; discard,3
+fa07fe0580a94327,NEIGHBOURHOOD,"every SRV read uses UV math/offsets/gather; e.g. sample coords: inputs=['in:STAGE_IO3.c0', 'in:STAGE_IO3.c1'] ops=['fadd', 'tertiary'] other=['const:-1.000000e+00'] lod=None",n/a,30 SRVs,3
+0845de3a859f9e31,NEIGHBOURHOOD,"every SRV read uses UV math/offsets/gather; e.g. sample coords: inputs=['in:STAGE_IO5.c0', 'in:STAGE_IO5.c1'] ops=['fadd', 'fmul', 'tertiary'] other=['const:-1.000000e+00', 'texture_result'] lod=None",n/a,10 SRVs,3

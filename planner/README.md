@@ -97,3 +97,31 @@ The pairs come from only **22 distinct pixel shaders**, listed in `research/data
 (scene, passes, sampled resource, format, size, shader keys, PSO). The next step is to classify those 22 shaders from
 their DXIL: own-pixel `Load`/`Sample` vs neighbourhood or offset sampling. That tells the planner which pairs may fuse,
 and the shader converter what it must rewrite (texture read → `[[color(n)]]` input).
+
+## Tile fusion: shader classification (2026-12-04, Windows PC, static analysis)
+
+The 292 candidate pairs in `research/data/tile_fusion_candidates.csv` (pass B draws 1–2 full-screen triangles at pass A's size
+and samples pass A's target; the SRV mip equals the mip A rendered in every pair) come from 22 pass-B pixel shaders. Each was
+disassembled (`dxc -dumpbin` for 18 DXIL, `fxc -dumpbin` for 4 DXBC). Its texture reads were classified by tracing the
+coordinate operands back to shader inputs (`tools/tile_fusion/classify_ps.py`; the 4 DXBC shaders by hand). Per shader:
+`research/data/tile_fusion_shaders.csv`.
+
+| verdict | shaders | pairs | canyonfsr | canyonnat | menufsr | nightfsr | oasisfsr |
+|---|---|---|---|---|---|---|---|
+| OWN_PIXEL (fusable) | 3 | **24** | 5 | 5 | 5 | 5 | 4 |
+| UNSURE (depends on which register sampled_res is bound to) | 5 | 25 | 5 | 5 | 5 | 5 | 5 |
+| NEIGHBOURHOOD | 14 | 243 | 49 | 49 | 43 | 53 | 49 |
+
+- **Most pairs are not fusable.** The two biggest groups are blur/downsample kernels: `888bf834` (100 pairs, a 4-tap loop with
+  cbuffer offsets) and `46438af9` (50 pairs, 7 taps with clamped UV math). `ed2eaa96` and `a9149e61` (44 pairs) also write the
+  resource they sample (a different subresource/region), with UV math and offsets.
+- OWN_PIXEL: `acfdcfda` (Load at SV_Position) is certain. `e0fcd9a3` (sample at the unmodified TEXCOORD) and `6478f05e` (Load at
+  `ftoi(TEXCOORD)`) are fullscreen copy/modulate shaders whose VS (`111eacb0`) passes the vertex-buffer UV through. They are 1:1 if
+  the VB UVs span the target exactly, which the same-size full-screen draw suggests, but the VB contents weren't checked.
+- UNSURE: `49ecf11b`, `e662637a`, `8ea64790`, `648d7a75`, `048555f9` read some SRVs at their own pixel and others with UV math.
+  deps.json doesn't record which register pass A's target is bound to, so they can't be resolved statically. At run time the
+  layer knows the bindings, so classify per (shader, SRV register) when the pipeline is created and decide fusion per draw.
+- Conservative: any arithmetic on the UV counts as NEIGHBOURHOOD, even a scale and bias that could be 1:1. No shader in
+  the set writes depth. `c0167d4d` (3 pairs) uses discard.
+- Upper bound for the gain: 24 to 49 pairs per 5 frames (≈5–10 per frame), at 30–110 µs each on the M2 Pro. That's ~0.15–1 ms per
+  frame, not the 53–63 pairs per frame the candidate list suggested.
