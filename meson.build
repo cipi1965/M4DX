@@ -26,7 +26,10 @@ link_args = [
   '-static',
   '-Wl,--file-alignment=4096',   # section alignment the Wine loader can map without copying
 ]
+# Struct-returning COM methods must use the MSVC ABI (hidden return pointer), see tools/gen_stubs.py.
+compiler_args += ['-DWIDL_EXPLICIT_AGGREGATE_RETURNS']
 add_project_arguments(compiler_args, language : ['c', 'cpp'])
+add_project_arguments(['-Wno-unused-parameter', '-Wno-missing-field-initializers'], language : ['c', 'cpp'])
 add_project_link_arguments(link_args, language : ['c', 'cpp'])
 
 # Wine build tree (see tools/build.sh): winecrt0 and ntdll import libs plus winebuild.
@@ -38,7 +41,10 @@ lib_winecrt0 = cc.find_library('winecrt0', dirs : [wine_build / 'dlls/winecrt0' 
 lib_ntdll = cc.find_library('ntdll', dirs : [wine_build / 'dlls/ntdll' / windows_dir], static : true)
 winebuild = find_program(wine_build / 'tools/winebuild/winebuild')
 
-m4dx_inc = include_directories('include', 'src/bridge')
+m4dx_inc = include_directories('include', 'src/bridge', 'src/common')
 
 subdir('src/bridge')
+subdir('src/d3d12')
+subdir('src/dxgi')
 subdir('tests/bridge')
+subdir('tests/clear')

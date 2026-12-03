@@ -19,6 +19,13 @@ This is *not* the machine PLAN.md was written on (M2 Pro, with `~/Developer/HZD-
 - Build: `tools/build.sh`. Install into the test bottle: `tools/install-bottle.sh`. Run: `tools/run-in-bottle.sh out/tests/bridgeprobe.exe`.
 - How loading works under CrossOver: `research/decisions.md` Q6.
 
+- **P1 exit test PASSED (2026-12-04):** see MILESTONES.md. d3d12.dll/dxgi.dll are *native* DLLs selected with `WINEDLLOVERRIDES=d3d12,dxgi=n,b`: Wine searches its own DLL dir before WINEDLLPATH, so builtins of the same name as CrossOver's can't win. Only `m4dxbridge.dll` is a builtin.
+- COM: `tools/gen_stubs.py` generates stub base classes from the mingw headers (every unimplemented method logs `m4dx: stub ...` once). Struct returns use `WIDL_EXPLICIT_AGGREGATE_RETURNS` (MSVC ABI).
+
+### Next (P2)
+- Root signatures + `D3D12SerializeRootSignature`, PSOs via Metal Shader Converter, shader-visible descriptor heaps, buffers/upload heaps (Map), draws: DirectX-Graphics-Samples HelloTriangle first.
+- Swapchain `ResizeBuffers`; `ID3D12Device1+` interfaces as samples need them.
+
 ### Key finding so far
 On the M5 Max, the per-render-encoder fixed cost is **5–8 µs**, not the 0.5–1.4 ms measured for "empty" encoders in HZD on the M2 Pro. Splitting a full-screen pass costs 16–47 µs at 1920x1200; a fence chain adds 7–12 µs per boundary; suspend/resume is free. For a ~216-encoder frame that is 3.5–10 ms of boundary cost: worth attacking, but it doesn't explain HZD's 17.3 ms all-null frame. See `research/cost_model.md`, "Open questions".
 

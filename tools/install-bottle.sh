@@ -1,6 +1,7 @@
 #!/bin/sh
-# Copies M4DX's builtin PE DLLs into a CrossOver bottle's system32. Since Wine 9, a builtin DLL
-# must exist as a file there; at load time ntdll then takes the real builtin and its unix library
+# Copies M4DX's PE DLLs into a CrossOver bottle's system32. d3d12.dll and dxgi.dll are native DLLs
+# (selected with WINEDLLOVERRIDES by run-in-bottle.sh). m4dxbridge.dll is a builtin: since Wine 9 a
+# builtin must exist as a file there; at load time ntdll then takes the real builtin and its unix library
 # (out/x86_64-unix/*.so) from WINEDLLPATH, which tools/run-in-bottle.sh sets.
 # Only for test bottles: never run it on a bottle you play in.
 # Usage: tools/install-bottle.sh [BOTTLE]   (default m4dx-test)
