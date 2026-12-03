@@ -68,3 +68,63 @@ Note on the "split cost" bandwidth: ~2.3 TB/s is above the M5 Max's DRAM bandwid
 - ~~Q-B3~~ **Answered (bench/fvbarrier.m, 200 trials per case): a Fragment→Vertex barrier inside one render encoder is NOT honoured.** Draw 0's fragment write was never visible to draw 1's vertex shader (0/200), with or without the barrier, and with any stage combination. Vertex→Vertex writes were visible in 200/200 trials even without a barrier (not a guarantee). The compiler also warns about "writable resources in non-void vertex function" (vertex shaders may run more than once per vertex on TBDR).
   **Planner rule:** a PS-written UAV read by a later draw's VS in the same pass **forces an encoder split**. VS→VS can stay in one encoder with a `barrierAfterEncoderStages:Vertex beforeEncoderStages:Vertex` (3–5 µs). PS→PS within an encoder (raster-ordered or not) still needs its own test.
 - Real-content compression: repeat B2 "vs_full" with noisy, incompressible output to get a realistic bandwidth number.
+
+## M2 Pro (2026-12-04, Gioele's machine)
+
+Machine: **Apple M2 Pro (16-core GPU), 32 GB, macOS 27.0.1 (26A434)**. Same binary as above, plus a new `--heat MS` option.
+Raw data: `bench/results/m2pro-2026-12-03.csv` (cold, same method as the M5 Max run) and `bench/results/m2pro-2026-12-04-heat2.csv` (`--heat 2`).
+
+### Method note: run the samples "hot"
+Each sample is one short commit (often < 0.2 ms) followed by an idle CPU wait, so the GPU is mostly idle and
+**DVFS lowers its clock**. On the M2 Pro this inflates small costs by 2–3×, and noisily: the cold run put the empty-encoder
+fixed cost at 27–40 µs and B7's single-encoder ideal case at 0.48 ms in one config but 0.16 ms in the next.
+`--heat MS` commits ~MS ms of ALU work right before every sample, on the same queue and gated by an `MTLSharedEvent`, so it
+never overlaps the timed commit. With `--heat 2`, min ≈ median in almost every row. Games keep the GPU busy, so **the hot numbers
+are the relevant ones.** The M5 Max table above was measured cold: re-run it with `--heat 2` before comparing small costs
+(it may move less: newer GPUs ramp faster, unverified).
+
+### Results (hot), per extra encoder or barrier, µs; M5 Max (cold) for reference
+
+| Case (1920x1200 unless noted) | M2 Pro no sync | M2 Pro fence chain | M5 Max no sync |
+|---|---|---|---|
+| Empty or 1 tiny draw, Load/Store or DontCare, 1–4 RTs ± depth | **11–14** | 12–14 | 5–8 |
+| Clear/Store, 0 draws, 1×RGBA16F+D32 / 4×RGBA16F+D32 | 11 / 19 | 11 / 18 | 21 / 28 |
+| **Pass split, full-screen draws**, 1×RGBA8+D32 | **30** | 36 | 16 |
+| same, 4×RGBA16F+D32 (G-buffer-like) | **109–113** | 116 | 36 |
+| same, D32 2048² (shadow-map-like) | **25–27** | 32 | 3–6 |
+| Pass split, tiny draws (any targets) | 7–14 | 10–15 | 3–7 |
+| Full-screen draw inside one merged encoder | 2–3 (1 RT), 3–8 (4 RT) | — | 2.5–4 |
+| VS→VS barrier inside a render encoder | 3.3 | — | 3.6 |
+| F→V / F→F barrier inside a render encoder | ~0 (not honoured, see fvbarrier) | — | ~0 |
+| Compute: barrier inside one encoder / new encoder per dispatch | 1.2 / 7.9 | 14 (fence or queue barrier) | 0.7 / 6–8 |
+
+B7 (512 draws, 4×RGBA16F+D32, split over P command buffers), ms per pass:
+
+| P | 1 encoder | suspend/resume | P encoders, Load/Store | + fence chain |
+|---|---|---|---|---|
+| 4 | 0.157 | 0.158 | 0.460 | 0.528 |
+| 8 | 0.157 | 0.156 | 0.893 | 1.019 |
+| 22 (HZD G-buffer) | 0.156 | **0.156** | 1.058 | 1.209 |
+
+### What changes on the M2 Pro
+
+1. **The fixed cost per encoder is ~2× the M5 Max's (11–14 µs), but still small.** It doesn't explain 0.2–1.4 ms "empty" encoders either.
+2. **Splitting a pass that covers the screen costs ~3× more on the M2 Pro**: ~110 µs per split for a G-buffer-sized
+   4×RGBA16F+D32 target, ~30 µs for 1 RT + depth, ~25 µs for a 2048² shadow map. The cost tracks touched area × attachment
+   bytes, i.e. tile load + store, consistent with lower memory bandwidth (M2 Pro 200 GB/s vs M5 Max). Merging matters more on older GPUs.
+3. **HZD's G-buffer (22 parallel lists) as 1 suspended/resumed pass instead of 22 encoders saves ~0.9 ms per frame on the M2 Pro**
+   (synthetic case; ~0.4 ms on the M5 Max).
+4. **The fence chain itself is cheap on the M2 Pro (+2–7 µs per boundary; 14 µs between compute encoders).** On this GPU,
+   P6 merging (splits ~30–110 µs) is worth more per boundary than P5's sync relaxation, the opposite of the M5 Max ordering. Both stay;
+   the planner's cost model must be per GPU family (or measured at startup).
+5. Same correctness facts as the M5 Max: F→V barriers inside a render encoder are no-ops (cost ~0); VS→VS costs ~3 µs, cheaper than any split.
+
+Fitted (M2 Pro, hot):
+```
+render encoder   = 12 µs fixed
+                 + split cost ≈ touched area × Σ attachment bytes × 2 / ~0.8 TB/s   (4×RGBA16F+D32 full screen: 110 µs)
+                 + 2–7 µs if it starts with a fence wait or queue barrier
+compute encoder  = 8 µs fixed (14 µs with a fence/queue barrier); in-encoder barrier 1.2 µs
+suspend/resume   = 0
+VS→VS barrier    = 3.3 µs
+```

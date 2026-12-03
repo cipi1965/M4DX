@@ -1,6 +1,8 @@
 // encbench: Phase 0 microbenchmarks B1, B2, B3, B7 (see PLAN.md 2.3) on Metal 4.
 // Build:  clang -O2 -fobjc-arc -framework Metal -framework Foundation bench/encbench.m -o bench/encbench
-// Run:    bench/encbench [b1|b2|b3|b7|all] [--reps N]      (CSV on stdout, progress on stderr)
+// Run:    bench/encbench [b1|b2|b3|b7|all] [--reps N] [--heat MS]      (CSV on stdout, progress on stderr)
+//         --heat MS: before every sample, run ~MS ms of ALU work on the same queue (gated by a shared event, so it never
+//         overlaps the sample). Keeps GPU clocks at a game-like level instead of letting DVFS drop between short samples.
 //
 // Timing: every sample is ONE commit, executed alone (we wait for completion before the next),
 // timed with MTL4CommitFeedback GPUStartTime/GPUEndTime. We report the median and min over reps.
@@ -10,6 +12,7 @@
 #include <stdlib.h>
 
 static int gReps = 40, gWarm = 8;
+static double gHeatMs = 0; static uint32_t gHeatIters = 0; static uint64_t gHeatVal = 0;
 
 // ---------------------------------------------------------------- shaders
 static NSString *kShaders = @R"MSL(
@@ -36,6 +39,12 @@ vertex VOut vs_rw(uint vid [[vertex_id]], uint iid [[instance_id]], device atomi
     uint v = atomic_load_explicit(&buf[iid & 255], memory_order_relaxed);
     if (vid == 0) atomic_store_explicit(&buf[(iid + 1) & 255], v + 1, memory_order_relaxed);
     return gridQuad(vid, iid, 256.0);
+}
+// Heater: pure ALU, one result per thread so it isn't optimised away.
+kernel void cs_heat(device float *out [[buffer(0)]], constant uint &iters [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
+    float x = float(tid & 1023) * 1e-3f, y = 1.0f;
+    for (uint i = 0; i < iters; i++) { x = fma(x, 1.000001f, 0.5f); y = fma(y, x, -0.25f); x = fract(x + y); }
+    if (x == 12345.0f) out[tid & 1023] = y;
 }
 kernel void cs_tiny(device atomic_uint *buf [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
     atomic_fetch_add_explicit(&buf[tid & 255], 1u, memory_order_relaxed);
@@ -74,7 +83,11 @@ static NSString *cfgName(TargetCfg c) {
 @property NSMutableDictionary *pipes, *targets, *fragLibs;
 @property id<MTLBuffer> scratch;
 @property id<MTL4ArgumentTable> table;
-@property id<MTLComputePipelineState> csTiny;
+@property id<MTLComputePipelineState> csTiny, csHeat;
+@property id<MTLSharedEvent> heatEv;
+@property id<MTL4CommandAllocator> heatAlloc;
+@property id<MTL4ArgumentTable> heatTable;
+@property id<MTLBuffer> heatArgs;
 @end
 @implementation Ctx @end
 
@@ -104,6 +117,66 @@ static void ctxInit(void) {
     [C.table setAddress:C.scratch.gpuAddress atIndex:0];
     C.csTiny = [C.dev newComputePipelineStateWithFunction:[C.lib newFunctionWithName:@"cs_tiny"] error:&e];
     if (!C.csTiny) die(@"cs pipeline", e);
+    C.csHeat = [C.dev newComputePipelineStateWithFunction:[C.lib newFunctionWithName:@"cs_heat"] error:&e];
+    if (!C.csHeat) die(@"heat pipeline", e);
+    C.heatEv = [C.dev newSharedEvent];
+    C.heatAlloc = [C.dev newCommandAllocator];
+    C.heatArgs = [C.dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    [C.rs addAllocation:C.heatArgs]; [C.rs commit];
+    MTL4ArgumentTableDescriptor *hd = [MTL4ArgumentTableDescriptor new];
+    hd.maxBufferBindCount = 2;
+    C.heatTable = [C.dev newArgumentTableWithDescriptor:hd error:&e]; if (!C.heatTable) die(@"heat table", e);
+    [C.heatTable setAddress:C.scratch.gpuAddress atIndex:0];
+    [C.heatTable setAddress:C.heatArgs.gpuAddress atIndex:1];
+}
+
+// Commits the heater (iters loop count) and makes the queue wait for it before anything committed afterwards.
+static void commitHeater(uint32_t iters, dispatch_semaphore_t done) {
+    *(uint32_t *)C.heatArgs.contents = iters;
+    [C.heatAlloc reset];
+    id<MTL4CommandBuffer> cb = [C.dev newCommandBuffer];
+    [cb beginCommandBufferWithAllocator:C.heatAlloc];
+    [cb useResidencySet:C.rs];
+    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce setComputePipelineState:C.csHeat];
+    [ce setArgumentTable:C.heatTable];
+    [ce dispatchThreads:MTLSizeMake(64 * 1024, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [ce endEncoding];
+    [cb endCommandBuffer];
+    MTL4CommitOptions *o = [MTL4CommitOptions new];
+    if (done) [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { dispatch_semaphore_signal(done); }];
+    id<MTL4CommandBuffer> arr[1] = { cb };
+    [C.q commit:arr count:1 options:o];
+    [C.q signalEvent:C.heatEv value:++gHeatVal];
+    [C.q waitForEvent:C.heatEv value:gHeatVal];
+}
+
+// Finds the loop count that makes the heater take about gHeatMs.
+static void calibrateHeater(void) {
+    uint32_t iters = 256;
+    for (int round = 0; round < 12; round++) {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block double ms = 0;
+        *(uint32_t *)C.heatArgs.contents = iters;
+        [C.heatAlloc reset];
+        id<MTL4CommandBuffer> cb = [C.dev newCommandBuffer];
+        [cb beginCommandBufferWithAllocator:C.heatAlloc]; [cb useResidencySet:C.rs];
+        id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:C.csHeat]; [ce setArgumentTable:C.heatTable];
+        [ce dispatchThreads:MTLSizeMake(64 * 1024, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [ce endEncoding]; [cb endCommandBuffer];
+        MTL4CommitOptions *o = [MTL4CommitOptions new];
+        [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { ms = (fb.GPUEndTime - fb.GPUStartTime) * 1000.0; dispatch_semaphore_signal(sem); }];
+        id<MTL4CommandBuffer> arr[1] = { cb };
+        [C.q commit:arr count:1 options:o];
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        if (ms <= 0) ms = 0.001;
+        double scale = gHeatMs / ms; if (scale > 8) scale = 8; if (scale < 0.125) scale = 0.125;
+        iters = (uint32_t)(iters * scale); if (iters < 1) iters = 1;
+        if (round >= 6 && ms > gHeatMs * 0.8 && ms < gHeatMs * 1.25) break;
+    }
+    gHeatIters = iters;
+    fprintf(stderr, "heater: %u iterations for ~%.2f ms\n", gHeatIters, gHeatMs);
 }
 
 static id<MTLRenderPipelineState> pipeFor(TargetCfg c, NSString *vs) {
@@ -190,6 +263,7 @@ static double timeCase(EncodeBlock enc, double *outMin) {
         @autoreleasepool {
             for (id<MTL4CommandAllocator> a in C.allocs) [a reset];
             NSArray<id<MTL4CommandBuffer>> *cbs = enc();
+            if (gHeatIters) commitHeater(gHeatIters, nil);
             __block double ms = 0; __block NSError *err = nil;
             MTL4CommitOptions *o = [MTL4CommitOptions new];
             [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
@@ -410,10 +484,13 @@ static void gpuWarmup(void) {
 int main(int argc, const char **argv) {
     @autoreleasepool {
         const char *which = argc > 1 ? argv[1] : "all";
-        for (int i = 2; i < argc; i++) if (!strcmp(argv[i], "--reps") && i + 1 < argc) gReps = atoi(argv[++i]);
+        for (int i = 2; i < argc; i++) { if (!strcmp(argv[i], "--reps") && i + 1 < argc) gReps = atoi(argv[++i]);
+                                           else if (!strcmp(argv[i], "--heat") && i + 1 < argc) gHeatMs = atof(argv[++i]); }
         ctxInit();
         fprintf(stderr, "device: %s, reps=%d\n", C.dev.name.UTF8String, gReps);
         gpuWarmup();
+        if (gHeatMs > 0) calibrateHeater();
+        fprintf(stderr, "heat: %.2f ms per sample\n", gHeatMs);
         printf("bench,config,variant,n,median_ms,min_ms,per_unit_ms\n");
         BOOL all = !strcmp(which, "all");
         if (all || !strcmp(which, "b1")) benchB1();
