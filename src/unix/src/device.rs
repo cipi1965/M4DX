@@ -128,12 +128,20 @@ pub struct Texture {
     pub dxgi_format: u32,
     pub width: u32,
     pub height: u32,
+    pub mips: u32,
+    pub array: u32,
 }
 
 impl Texture {
-    pub fn create(device: &std::sync::Arc<Device>, w: u32, h: u32, dxgi_format: u32, flags: u32) -> Option<Texture> {
+    pub fn create(device: &std::sync::Arc<Device>, w: u32, h: u32, dxgi_format: u32, flags: u32, mips: u32, array: u32) -> Option<Texture> {
         let fmt = mtl_format(dxgi_format)?;
+        let (mips, array) = (mips.max(1), array.max(1));
         let desc = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(fmt, w as _, h as _, false) };
+        unsafe { desc.setMipmapLevelCount(mips as _) };
+        if array > 1 {
+            desc.setTextureType(MTLTextureType::Type2DArray);
+            unsafe { desc.setArrayLength(array as _) };
+        }
         desc.setStorageMode(MTLStorageMode::Private);
         let mut usage = MTLTextureUsage::ShaderRead;
         if flags & (wire::M4DX_TEXTURE_RENDER_TARGET | wire::M4DX_TEXTURE_DEPTH_STENCIL) != 0 {
@@ -142,10 +150,12 @@ impl Texture {
         if flags & wire::M4DX_TEXTURE_UNORDERED != 0 {
             usage |= MTLTextureUsage::ShaderWrite;
         }
+        // Views with another format of the same size class (D3D12 typeless families) need this.
+        usage |= MTLTextureUsage::PixelFormatView;
         desc.setUsage(usage);
         let tex = device.mtl.newTextureWithDescriptor(&desc)?;
         device.add_resident(ProtocolObject::from_ref(&*tex));
-        Some(Texture { device: device.clone(), mtl: Mtl(tex), dxgi_format, width: w, height: h })
+        Some(Texture { device: device.clone(), mtl: Mtl(tex), dxgi_format, width: w, height: h, mips, array })
     }
 }
 
@@ -194,5 +204,70 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         self.device.remove_resident(ProtocolObject::from_ref(&*self.mtl.0));
+    }
+}
+
+/// A texture view (SRV/UAV with another format or a mip/array subrange).
+pub struct View {
+    pub texture: std::sync::Arc<Texture>,
+    pub mtl: Mtl<ProtocolObject<dyn MTLTexture>>,
+}
+
+impl View {
+    pub fn create(tex: &std::sync::Arc<Texture>, dxgi_format: u32, first_mip: u32, mip_count: u32, first_slice: u32, slice_count: u32, is_array: bool) -> Option<View> {
+        let fmt = mtl_format(dxgi_format)?;
+        let mips = if mip_count == 0 { tex.mips.saturating_sub(first_mip) } else { mip_count };
+        let slices = if slice_count == 0 { tex.array.saturating_sub(first_slice) } else { slice_count };
+        let ty = if is_array { MTLTextureType::Type2DArray } else { MTLTextureType::Type2D };
+        let v = unsafe {
+            tex.mtl.newTextureViewWithPixelFormat_textureType_levels_slices(
+                fmt,
+                ty,
+                objc2_foundation::NSRange::new(first_mip as usize, mips.max(1) as usize),
+                objc2_foundation::NSRange::new(first_slice as usize, slices.max(1) as usize),
+            )
+        }?;
+        Some(View { texture: tex.clone(), mtl: Mtl(v) })
+    }
+}
+
+/// An MTLSamplerState created for argument buffers (D3D12 sampler descriptor).
+pub struct Sampler {
+    pub mtl: Mtl<ProtocolObject<dyn MTLSamplerState>>,
+}
+
+impl Sampler {
+    pub fn create(device: &Device, p: &wire::m4dx_sampler_create_params) -> Option<Sampler> {
+        let d = MTLSamplerDescriptor::new();
+        // D3D12_FILTER: bit 0 mip linear, bit 2 mag linear, bit 4 min linear, 0x40 anisotropic, 0x80 comparison.
+        let f = p.filter;
+        let aniso = f & 0x40 != 0;
+        d.setMinFilter(if f & 0x10 != 0 || aniso { MTLSamplerMinMagFilter::Linear } else { MTLSamplerMinMagFilter::Nearest });
+        d.setMagFilter(if f & 0x04 != 0 || aniso { MTLSamplerMinMagFilter::Linear } else { MTLSamplerMinMagFilter::Nearest });
+        d.setMipFilter(if f & 0x01 != 0 || aniso { MTLSamplerMipFilter::Linear } else { MTLSamplerMipFilter::Nearest });
+        if aniso {
+            d.setMaxAnisotropy(p.max_anisotropy.clamp(1, 16) as _);
+        }
+        let addr = |a: u32| match a {
+            1 => MTLSamplerAddressMode::Repeat,
+            2 => MTLSamplerAddressMode::MirrorRepeat,
+            4 => MTLSamplerAddressMode::ClampToBorderColor,
+            5 => MTLSamplerAddressMode::MirrorClampToEdge,
+            _ => MTLSamplerAddressMode::ClampToEdge,
+        };
+        d.setSAddressMode(addr(p.address_u));
+        d.setTAddressMode(addr(p.address_v));
+        d.setRAddressMode(addr(p.address_w));
+        // Metal only has three border colours.
+        let b = p.border_color;
+        d.setBorderColor(if b[3] == 0.0 { MTLSamplerBorderColor::TransparentBlack } else if b[0] >= 0.5 { MTLSamplerBorderColor::OpaqueWhite } else { MTLSamplerBorderColor::OpaqueBlack });
+        d.setLodMinClamp(p.min_lod.max(0.0));
+        d.setLodMaxClamp(if p.max_lod.is_finite() { p.max_lod } else { f32::MAX });
+        if f & 0x80 != 0 {
+            d.setCompareFunction(crate::pipeline::compare(p.comparison_func));
+        }
+        d.setSupportArgumentBuffers(true);
+        let s = device.mtl.newSamplerStateWithDescriptor(&d)?;
+        Some(Sampler { mtl: Mtl(s) })
     }
 }

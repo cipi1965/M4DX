@@ -117,7 +117,7 @@ impl Swapchain {
 
         let mut back_buffers = Vec::new();
         for _ in 0..count {
-            let t = Texture::create(device, w, h, dxgi_format, crate::wire::M4DX_TEXTURE_RENDER_TARGET).ok_or("back buffer format unsupported")?;
+            let t = Texture::create(device, w, h, dxgi_format, crate::wire::M4DX_TEXTURE_RENDER_TARGET, 1, 1).ok_or("back buffer format unsupported")?;
             back_buffers.push(Arc::new(t));
         }
 

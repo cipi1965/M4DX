@@ -96,9 +96,10 @@ unsafe extern "C" fn queue_create(args: *mut c_void) -> NTSTATUS {
 unsafe extern "C" fn texture_create(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_texture_create_params| {
         let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
-        let Some(t) = device::Texture::create(&dev, p.width, p.height, p.dxgi_format, p.flags) else {
+        let Some(t) = device::Texture::create(&dev, p.width, p.height, p.dxgi_format, p.flags, p.mip_levels, p.array_size) else {
             return STATUS_NOT_SUPPORTED;
         };
+        p.resource_id = t.mtl.gpuResourceID().to_raw();
         p.texture = handles::into_handle(Object::Texture(Arc::new(t)));
         STATUS_SUCCESS
     })
@@ -265,6 +266,40 @@ unsafe extern "C" fn pipeline_create_graphics(args: *mut c_void) -> NTSTATUS {
     })
 }
 
+unsafe extern "C" fn sampler_create(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_sampler_create_params| {
+        let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
+        let Some(s) = device::Sampler::create(&dev, p) else { return STATUS_NOT_SUPPORTED };
+        p.resource_id = s.mtl.gpuResourceID().to_raw();
+        p.sampler = handles::into_handle(Object::Sampler(Arc::new(s)));
+        STATUS_SUCCESS
+    })
+}
+
+unsafe extern "C" fn view_create(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_view_create_params| {
+        let Some(t) = (unsafe { handles::texture(p.texture) }) else { return STATUS_INVALID_HANDLE };
+        let whole = p.first_mip == 0
+            && (p.mip_count == 0 || p.mip_count == t.mips)
+            && p.first_slice == 0
+            && (p.slice_count == 0 || p.slice_count == t.array)
+            && (p.dxgi_format == 0 || p.dxgi_format == t.dxgi_format)
+            && (p.is_array != 0) == (t.array > 1);
+        if whole {
+            p.view = 0;
+            p.resource_id = t.mtl.gpuResourceID().to_raw();
+            return STATUS_SUCCESS;
+        }
+        let fmt = if p.dxgi_format == 0 { t.dxgi_format } else { p.dxgi_format };
+        let Some(v) = device::View::create(&t, fmt, p.first_mip, p.mip_count, p.first_slice, p.slice_count, p.is_array != 0) else {
+            return STATUS_NOT_SUPPORTED;
+        };
+        p.resource_id = v.mtl.gpuResourceID().to_raw();
+        p.view = handles::into_handle(Object::View(Arc::new(v)));
+        STATUS_SUCCESS
+    })
+}
+
 /// Wine's unix call table. Order must match `enum m4dx_unix_call` in unixcalls.h.
 #[unsafe(no_mangle)]
 pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] = [
@@ -285,4 +320,6 @@ pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] =
     buffer_create,
     rootsig_create,
     pipeline_create_graphics,
+    sampler_create,
+    view_create,
 ];

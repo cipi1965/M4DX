@@ -6,7 +6,7 @@
 //! the PE side's reference.
 use std::sync::Arc;
 
-use crate::device::{Buffer, Device, Fence, Texture};
+use crate::device::{Buffer, Device, Fence, Sampler, Texture, View};
 use crate::pipeline::{Pipeline, RootSig};
 use crate::queue::Queue;
 use crate::swapchain::Swapchain;
@@ -20,6 +20,8 @@ pub enum Object {
     Buffer(Arc<Buffer>),
     RootSig(Arc<RootSig>),
     Pipeline(Arc<Pipeline>),
+    View(Arc<View>),
+    Sampler(Arc<Sampler>),
 }
 
 pub fn into_handle(obj: Object) -> u64 {
@@ -63,3 +65,5 @@ getter!(swapchain, Swapchain, Swapchain);
 getter!(buffer, Buffer, Buffer);
 getter!(rootsig, RootSig, RootSig);
 getter!(pipeline, Pipeline, Pipeline);
+getter!(view, View, View);
+getter!(sampler, Sampler, Sampler);

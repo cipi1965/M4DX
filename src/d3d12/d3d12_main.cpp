@@ -36,20 +36,55 @@ struct Descriptor {
     uint32_t type;      /* 0 empty, 1 RTV */
 };
 
+/* Shader-visible descriptor: MSC's IRDescriptorTableEntry (research/p2.md). CBV/SRV/UAV and sampler
+ * heaps hold these, shader-visible or not, so CopyDescriptors is a memcpy. */
+struct GpuDescriptor {
+    uint64_t gpu_va;
+    uint64_t texture_view_id;
+    uint64_t metadata;
+};
+static_assert(sizeof(GpuDescriptor) == sizeof(Descriptor), "one increment size for every heap type");
+constexpr UINT kDescriptorSize = sizeof(Descriptor);
+
 class DescriptorHeap final : public ComObject<Stub_ID3D12DescriptorHeap> {
 public:
-    DescriptorHeap(Device *dev, const D3D12_DESCRIPTOR_HEAP_DESC &d) : device_(dev), desc_(d), entries_(d.NumDescriptors) {}
+    DescriptorHeap(Device *dev, const D3D12_DESCRIPTOR_HEAP_DESC &d) : device_(dev), desc_(d) {}
+    ~DescriptorHeap() override { release_handle(buffer_); }
+
+    /* Shader-visible heaps live in a shared MTLBuffer; the others in plain memory. */
+    bool init(uint64_t device)
+    {
+        size_t n = desc_.NumDescriptors ? desc_.NumDescriptors : 1;
+        bool gpu = (desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
+                   (desc_.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || desc_.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        if (!gpu) {
+            entries_.resize(n);
+            cpu_ = (uint64_t)entries_.data();
+            return true;
+        }
+        m4dx_buffer_create_params b = {};
+        b.device = device;
+        b.size = n * kDescriptorSize;
+        b.heap = M4DX_HEAP_UPLOAD;
+        if (call(M4DX_CALL_BUFFER_CREATE, &b))
+            return false;
+        buffer_ = b.buffer;
+        cpu_ = b.cpu_ptr;
+        gpu_ = b.gpu_va;
+        std::memset(reinterpret_cast<void *>(cpu_), 0, b.size);
+        return true;
+    }
+    uint64_t gpu_base() const { return gpu_; }
 
     D3D12_DESCRIPTOR_HEAP_DESC *STDMETHODCALLTYPE GetDesc(D3D12_DESCRIPTOR_HEAP_DESC *ret) override { *ret = desc_; return ret; }
     D3D12_CPU_DESCRIPTOR_HANDLE *STDMETHODCALLTYPE GetCPUDescriptorHandleForHeapStart(D3D12_CPU_DESCRIPTOR_HANDLE *ret) override
     {
-        ret->ptr = (SIZE_T)entries_.data();
+        ret->ptr = (SIZE_T)cpu_;
         return ret;
     }
     D3D12_GPU_DESCRIPTOR_HANDLE *STDMETHODCALLTYPE GetGPUDescriptorHandleForHeapStart(D3D12_GPU_DESCRIPTOR_HANDLE *ret) override
     {
-        M4DX_STUB("shader-visible descriptor heaps (P2)");
-        ret->ptr = 0;
+        ret->ptr = gpu_;
         return ret;
     }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override;
@@ -67,7 +102,46 @@ private:
     Device *device_;
     D3D12_DESCRIPTOR_HEAP_DESC desc_;
     std::vector<Descriptor> entries_;
+    uint64_t buffer_ = 0, cpu_ = 0, gpu_ = 0;
 };
+
+/* Size of one texel, or of one block for block-compressed formats. */
+struct TexelInfo { uint32_t bytes, block; };
+static TexelInfo texel_info(DXGI_FORMAT f)
+{
+    switch (f) {
+    case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC1_UNORM: case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC4_TYPELESS: case DXGI_FORMAT_BC4_UNORM: case DXGI_FORMAT_BC4_SNORM:
+        return { 8, 4 };
+    case DXGI_FORMAT_BC2_TYPELESS: case DXGI_FORMAT_BC2_UNORM: case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_TYPELESS: case DXGI_FORMAT_BC3_UNORM: case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC5_TYPELESS: case DXGI_FORMAT_BC5_UNORM: case DXGI_FORMAT_BC5_SNORM:
+    case DXGI_FORMAT_BC6H_TYPELESS: case DXGI_FORMAT_BC6H_UF16: case DXGI_FORMAT_BC6H_SF16:
+    case DXGI_FORMAT_BC7_TYPELESS: case DXGI_FORMAT_BC7_UNORM: case DXGI_FORMAT_BC7_UNORM_SRGB:
+        return { 16, 4 };
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT:
+        return { 16, 1 };
+    case DXGI_FORMAT_R32G32B32_TYPELESS: case DXGI_FORMAT_R32G32B32_FLOAT: case DXGI_FORMAT_R32G32B32_UINT: case DXGI_FORMAT_R32G32B32_SINT:
+        return { 12, 1 };
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_UINT:
+    case DXGI_FORMAT_R16G16B16A16_SNORM: case DXGI_FORMAT_R16G16B16A16_SINT: case DXGI_FORMAT_R32G32_TYPELESS: case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: case DXGI_FORMAT_R32G8X24_TYPELESS:
+        return { 8, 1 };
+    case DXGI_FORMAT_R16G16_TYPELESS: case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16_UINT:
+    case DXGI_FORMAT_R16G16_SNORM: case DXGI_FORMAT_R16G16_SINT: case DXGI_FORMAT_R8G8_TYPELESS: case DXGI_FORMAT_R8G8_UNORM:
+    case DXGI_FORMAT_R8G8_UINT: case DXGI_FORMAT_R8G8_SNORM: case DXGI_FORMAT_R8G8_SINT: case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R16_UINT:
+    case DXGI_FORMAT_R16_SNORM: case DXGI_FORMAT_R16_SINT: case DXGI_FORMAT_B5G6R5_UNORM: case DXGI_FORMAT_B5G5R5A1_UNORM:
+    case DXGI_FORMAT_B4G4R4A4_UNORM:
+        return { f == DXGI_FORMAT_R16G16_TYPELESS || f == DXGI_FORMAT_R16G16_FLOAT || f == DXGI_FORMAT_R16G16_UNORM || f == DXGI_FORMAT_R16G16_UINT ||
+                         f == DXGI_FORMAT_R16G16_SNORM || f == DXGI_FORMAT_R16G16_SINT ? 4u : 2u, 1 };
+    case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_UINT: case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_R8_SINT: case DXGI_FORMAT_A8_UNORM:
+        return { 1, 1 };
+    default:
+        return { 4, 1 };
+    }
+}
 
 /* ---------------------------------------------------------------- resources */
 
@@ -78,7 +152,43 @@ public:
     /* Buffer (handle is a unix buffer). */
     Resource(Device *dev, const m4dx_buffer_create_params &b, const D3D12_RESOURCE_DESC &desc)
         : device_(dev), texture_(b.buffer), desc_(desc), gpu_va_(b.gpu_va), cpu_(b.cpu_ptr) {}
-    ~Resource() override { release_handle(texture_); }
+    ~Resource() override
+    {
+        for (auto &v : views_)
+            release_handle(v.handle);
+        release_handle(texture_);
+    }
+
+    /* Resource ID of a texture view (the texture itself when the view covers all of it). Views
+     * live as long as the resource, like the descriptors that point at them may. */
+    uint64_t view_id(uint32_t format, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, bool is_array)
+    {
+        AcquireSRWLockExclusive(&lock_);
+        uint64_t id = 0;
+        for (auto &v : views_)
+            if (v.format == format && v.first_mip == first_mip && v.mips == mips && v.first_slice == first_slice && v.slices == slices &&
+                v.is_array == is_array)
+                id = v.id;
+        if (!id) {
+            m4dx_view_create_params p = {};
+            p.texture = texture_;
+            p.dxgi_format = format;
+            p.first_mip = first_mip;
+            p.mip_count = mips;
+            p.first_slice = first_slice;
+            p.slice_count = slices;
+            p.is_array = is_array;
+            if (!call(M4DX_CALL_VIEW_CREATE, &p)) {
+                views_.push_back({ format, first_mip, mips, first_slice, slices, is_array, p.view, p.resource_id });
+                id = p.resource_id;
+            } else {
+                M4DX_LOG("texture view format %u mips %u+%u slices %u+%u not supported", format, first_mip, mips, first_slice, slices);
+            }
+        }
+        ReleaseSRWLockExclusive(&lock_);
+        return id;
+    }
+    bool is_buffer() const { return desc_.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER; }
 
     HRESULT STDMETHODCALLTYPE Map(UINT sub, const D3D12_RANGE *, void **data) override
     {
@@ -122,6 +232,9 @@ private:
     D3D12_RESOURCE_DESC desc_;
     uint64_t gpu_va_ = 0;
     uint64_t cpu_ = 0;
+    struct View { uint32_t format, first_mip, mips, first_slice, slices; bool is_array; uint64_t handle, id; };
+    std::vector<View> views_;
+    SRWLOCK lock_ = SRWLOCK_INIT;
 };
 
 /* ---------------------------------------------------------------- blob, root signature, PSO */
@@ -359,9 +472,100 @@ public:
         }
         append(M4DX_OP_SET_RENDER_TARGETS, &c, sizeof(c));
     }
-    void STDMETHODCALLTYPE SetGraphicsRootSignature(ID3D12RootSignature *rs) override
+    void STDMETHODCALLTYPE SetGraphicsRootSignature(ID3D12RootSignature *rs) override { set_root_signature(rs, 0); }
+    void STDMETHODCALLTYPE SetComputeRootSignature(ID3D12RootSignature *rs) override { set_root_signature(rs, 1); }
+    void STDMETHODCALLTYPE SetDescriptorHeaps(UINT count, ID3D12DescriptorHeap *const *heaps) override
     {
-        (void)rs; /* root parameters arrive with descriptor heaps (P2b); MSC bakes the layout into the PSO */
+        m4dx_cmd_descriptor_heaps c = {};
+        for (UINT i = 0; i < count; i++) {
+            if (!heaps[i])
+                continue;
+            auto *h = static_cast<DescriptorHeap *>(heaps[i]);
+            D3D12_DESCRIPTOR_HEAP_DESC d;
+            h->GetDesc(&d);
+            (d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? c.sampler_heap_va : c.resource_heap_va) = h->gpu_base();
+        }
+        append(M4DX_OP_SET_DESCRIPTOR_HEAPS, &c, sizeof(c));
+    }
+    void STDMETHODCALLTYPE SetGraphicsRootDescriptorTable(UINT i, D3D12_GPU_DESCRIPTOR_HANDLE h) override { root_address(M4DX_OP_SET_ROOT_TABLE, i, h.ptr, 0); }
+    void STDMETHODCALLTYPE SetComputeRootDescriptorTable(UINT i, D3D12_GPU_DESCRIPTOR_HANDLE h) override { root_address(M4DX_OP_SET_ROOT_TABLE, i, h.ptr, 1); }
+    void STDMETHODCALLTYPE SetGraphicsRootConstantBufferView(UINT i, D3D12_GPU_VIRTUAL_ADDRESS a) override { root_address(M4DX_OP_SET_ROOT_DESCRIPTOR, i, a, 0); }
+    void STDMETHODCALLTYPE SetComputeRootConstantBufferView(UINT i, D3D12_GPU_VIRTUAL_ADDRESS a) override { root_address(M4DX_OP_SET_ROOT_DESCRIPTOR, i, a, 1); }
+    void STDMETHODCALLTYPE SetGraphicsRootShaderResourceView(UINT i, D3D12_GPU_VIRTUAL_ADDRESS a) override { root_address(M4DX_OP_SET_ROOT_DESCRIPTOR, i, a, 0); }
+    void STDMETHODCALLTYPE SetComputeRootShaderResourceView(UINT i, D3D12_GPU_VIRTUAL_ADDRESS a) override { root_address(M4DX_OP_SET_ROOT_DESCRIPTOR, i, a, 1); }
+    void STDMETHODCALLTYPE SetGraphicsRootUnorderedAccessView(UINT i, D3D12_GPU_VIRTUAL_ADDRESS a) override { root_address(M4DX_OP_SET_ROOT_DESCRIPTOR, i, a, 0); }
+    void STDMETHODCALLTYPE SetComputeRootUnorderedAccessView(UINT i, D3D12_GPU_VIRTUAL_ADDRESS a) override { root_address(M4DX_OP_SET_ROOT_DESCRIPTOR, i, a, 1); }
+    void STDMETHODCALLTYPE SetGraphicsRoot32BitConstant(UINT i, UINT v, UINT off) override { root_constants(i, 1, &v, off, 0); }
+    void STDMETHODCALLTYPE SetComputeRoot32BitConstant(UINT i, UINT v, UINT off) override { root_constants(i, 1, &v, off, 1); }
+    void STDMETHODCALLTYPE SetGraphicsRoot32BitConstants(UINT i, UINT n, const void *v, UINT off) override { root_constants(i, n, v, off, 0); }
+    void STDMETHODCALLTYPE SetComputeRoot32BitConstants(UINT i, UINT n, const void *v, UINT off) override { root_constants(i, n, v, off, 1); }
+    void STDMETHODCALLTYPE IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW *view) override
+    {
+        m4dx_cmd_set_index_buffer c = {};
+        if (view) {
+            c.gpu_va = view->BufferLocation;
+            c.size = view->SizeInBytes;
+            c.format = view->Format;
+        }
+        append(M4DX_OP_SET_INDEX_BUFFER, &c, sizeof(c));
+    }
+    void STDMETHODCALLTYPE DrawIndexedInstanced(UINT indices, UINT instances, UINT start_index, INT base_vertex, UINT start_instance) override
+    {
+        m4dx_cmd_draw_indexed c = {};
+        c.index_count = indices;
+        c.instance_count = instances;
+        c.start_index = start_index;
+        c.base_vertex = base_vertex;
+        c.start_instance = start_instance;
+        append(M4DX_OP_DRAW_INDEXED, &c, sizeof(c));
+    }
+    void STDMETHODCALLTYPE CopyBufferRegion(ID3D12Resource *dst, UINT64 dst_offset, ID3D12Resource *src, UINT64 src_offset, UINT64 bytes) override
+    {
+        m4dx_cmd_copy_buffer c = {};
+        c.dst = unix_handle_of(dst);
+        c.src = unix_handle_of(src);
+        c.dst_offset = dst_offset;
+        c.src_offset = src_offset;
+        c.size = bytes;
+        append(M4DX_OP_COPY_BUFFER, &c, sizeof(c));
+    }
+    void STDMETHODCALLTYPE CopyResource(ID3D12Resource *dst, ID3D12Resource *src) override
+    {
+        auto *d = static_cast<Resource *>(dst);
+        if (!d || !src || !d->is_buffer() || !static_cast<Resource *>(src)->is_buffer()) {
+            M4DX_STUB("CopyResource on textures");
+            return;
+        }
+        CopyBufferRegion(dst, 0, src, 0, d->desc().Width);
+    }
+    void STDMETHODCALLTYPE CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION *dst, UINT x, UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION *src, const D3D12_BOX *box) override
+    {
+        if (dst->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX || src->Type != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+            M4DX_STUB("CopyTextureRegion other than buffer -> texture");
+            return;
+        }
+        auto *t = static_cast<Resource *>(dst->pResource);
+        const auto &fp = src->PlacedFootprint;
+        uint32_t mips = t->desc().MipLevels ? t->desc().MipLevels : 1;
+        TexelInfo ti = texel_info(fp.Footprint.Format);
+        m4dx_cmd_copy_buffer_to_texture c = {};
+        c.src = unix_handle_of(src->pResource);
+        c.src_offset = fp.Offset;
+        c.row_pitch = fp.Footprint.RowPitch;
+        c.rows_per_image = (fp.Footprint.Height + ti.block - 1) / ti.block;
+        c.dst = t->texture();
+        c.mip = dst->SubresourceIndex % mips;
+        c.slice = dst->SubresourceIndex / mips;
+        c.x = x; c.y = y; c.z = z;
+        c.w = fp.Footprint.Width; c.hgt = fp.Footprint.Height; c.d = fp.Footprint.Depth;
+        if (box) {
+            c.src_offset += (uint64_t)box->front * c.row_pitch * c.rows_per_image + (uint64_t)(box->top / ti.block) * c.row_pitch +
+                            (uint64_t)(box->left / ti.block) * ti.bytes;
+            c.w = box->right - box->left;
+            c.hgt = box->bottom - box->top;
+            c.d = box->back - box->front;
+        }
+        append(M4DX_OP_COPY_BUFFER_TO_TEXTURE, &c, sizeof(c));
     }
     void STDMETHODCALLTYPE SetPipelineState(ID3D12PipelineState *pso) override
     {
@@ -423,6 +627,39 @@ protected:
     }
 
 private:
+    void set_root_signature(ID3D12RootSignature *rs, uint32_t compute)
+    {
+        m4dx_cmd_root_handle c = {};
+        c.handle = rs ? static_cast<RootSignature *>(rs)->handle() : 0;
+        c.compute = compute;
+        append(M4DX_OP_SET_ROOT_SIGNATURE, &c, sizeof(c));
+    }
+    void root_address(uint16_t op, UINT index, uint64_t va, uint32_t compute)
+    {
+        m4dx_cmd_root_address c = {};
+        c.gpu_va = va;
+        c.index = index;
+        c.compute = compute;
+        append(op, &c, sizeof(c));
+    }
+    void root_constants(UINT index, UINT count, const void *values, UINT offset, uint32_t compute)
+    {
+        const auto *v = static_cast<const uint32_t *>(values);
+        while (count) {
+            m4dx_cmd_root_constants c = {};
+            c.index = index;
+            c.compute = compute;
+            c.offset = offset;
+            c.count = count > 64 ? 64 : count;
+            std::memcpy(c.values, v, c.count * 4);
+            /* only the used part of values[] goes into the stream */
+            append(M4DX_OP_SET_ROOT_CONSTANTS, &c, offsetof(m4dx_cmd_root_constants, values) + c.count * 4);
+            v += c.count;
+            offset += c.count;
+            count -= c.count;
+        }
+    }
+
     /* `rec` starts with an m4dx_cmd_header that this fills in. */
     void append(uint16_t op, void *rec, uint32_t size)
     {
@@ -563,7 +800,12 @@ static bool create_unix_rootsig(uint64_t device, const RootSignatureData &rs, ui
 class Device final : public ComObject<Stub_ID3D12Device>, public IM4DXDevice, public IM4DXUnixObject {
 public:
     Device(const m4dx_device_create_params &p) : device_(p.device) {}
-    ~Device() override { release_handle(device_); }
+    ~Device() override
+    {
+        for (auto &s : samplers_)
+            release_handle(s.handle);
+        release_handle(device_);
+    }
 
     ULONG STDMETHODCALLTYPE AddRef() override { return ComObject::AddRef(); }
     ULONG STDMETHODCALLTYPE Release() override { return ComObject::Release(); }
@@ -595,9 +837,181 @@ public:
     {
         if (!desc)
             return E_INVALIDARG;
-        return return_interface(new DescriptorHeap(this, *desc), riid, out);
+        auto *h = new DescriptorHeap(this, *desc);
+        if (!h->init(device_)) {
+            h->Release();
+            return E_OUTOFMEMORY;
+        }
+        return return_interface(h, riid, out);
     }
-    UINT STDMETHODCALLTYPE GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE) override { return sizeof(Descriptor); }
+    UINT STDMETHODCALLTYPE GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE) override { return kDescriptorSize; }
+    void STDMETHODCALLTYPE CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
+    {
+        auto *e = reinterpret_cast<GpuDescriptor *>(handle.ptr);
+        *e = {};
+        if (desc)
+            *e = { desc->BufferLocation, 0, desc->SizeInBytes };
+    }
+    void STDMETHODCALLTYPE CreateShaderResourceView(ID3D12Resource *resource, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
+    {
+        auto *e = reinterpret_cast<GpuDescriptor *>(handle.ptr);
+        *e = {};
+        if (!resource)
+            return; /* null descriptor: reads return 0 (MSC checks for a zero entry) */
+        auto *r = static_cast<Resource *>(resource);
+        if (r->is_buffer()) {
+            if (!desc || desc->ViewDimension != D3D12_SRV_DIMENSION_BUFFER)
+                return;
+            buffer_descriptor(e, r, desc->Format, desc->Buffer.FirstElement, desc->Buffer.NumElements, desc->Buffer.StructureByteStride,
+                              desc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW);
+            return;
+        }
+        uint32_t fmt = desc && desc->Format ? desc->Format : r->desc().Format;
+        uint32_t first_mip = 0, mips = 0, first_slice = 0, slices = 0;
+        float min_lod = 0.0f;
+        bool is_array = r->desc().DepthOrArraySize > 1;
+        if (desc) {
+            switch (desc->ViewDimension) {
+            case D3D12_SRV_DIMENSION_TEXTURE2D:
+                first_mip = desc->Texture2D.MostDetailedMip;
+                mips = desc->Texture2D.MipLevels == UINT(-1) ? 0 : desc->Texture2D.MipLevels;
+                min_lod = desc->Texture2D.ResourceMinLODClamp;
+                slices = 1;
+                is_array = false;
+                break;
+            case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+                first_mip = desc->Texture2DArray.MostDetailedMip;
+                mips = desc->Texture2DArray.MipLevels == UINT(-1) ? 0 : desc->Texture2DArray.MipLevels;
+                first_slice = desc->Texture2DArray.FirstArraySlice;
+                slices = desc->Texture2DArray.ArraySize;
+                min_lod = desc->Texture2DArray.ResourceMinLODClamp;
+                is_array = true;
+                break;
+            default:
+                M4DX_STUB("SRV dimension other than 2D / 2D array");
+                return;
+            }
+        }
+        texture_descriptor(e, r, fmt, first_mip, mips, first_slice, slices, is_array, min_lod);
+    }
+    void STDMETHODCALLTYPE CreateUnorderedAccessView(ID3D12Resource *resource, ID3D12Resource *counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
+    {
+        auto *e = reinterpret_cast<GpuDescriptor *>(handle.ptr);
+        *e = {};
+        if (!resource)
+            return;
+        if (counter)
+            M4DX_STUB("UAV counters");
+        auto *r = static_cast<Resource *>(resource);
+        if (r->is_buffer()) {
+            if (!desc || desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER)
+                return;
+            buffer_descriptor(e, r, desc->Format, desc->Buffer.FirstElement, desc->Buffer.NumElements, desc->Buffer.StructureByteStride,
+                              desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW);
+            return;
+        }
+        uint32_t fmt = desc && desc->Format ? desc->Format : r->desc().Format;
+        uint32_t mip = 0, first_slice = 0, slices = 1;
+        bool is_array = r->desc().DepthOrArraySize > 1;
+        if (desc) {
+            switch (desc->ViewDimension) {
+            case D3D12_UAV_DIMENSION_TEXTURE2D: mip = desc->Texture2D.MipSlice; is_array = false; break;
+            case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
+                mip = desc->Texture2DArray.MipSlice;
+                first_slice = desc->Texture2DArray.FirstArraySlice;
+                slices = desc->Texture2DArray.ArraySize;
+                is_array = true;
+                break;
+            default:
+                M4DX_STUB("UAV dimension other than 2D / 2D array");
+                return;
+            }
+        }
+        texture_descriptor(e, r, fmt, mip, 1, first_slice, slices, is_array, 0.0f);
+    }
+    void STDMETHODCALLTYPE CreateSampler(const D3D12_SAMPLER_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
+    {
+        auto *e = reinterpret_cast<GpuDescriptor *>(handle.ptr);
+        *e = {};
+        if (!desc)
+            return;
+        uint64_t id = 0;
+        AcquireSRWLockExclusive(&sampler_lock_);
+        for (auto &s : samplers_)
+            if (!std::memcmp(&s.desc, desc, sizeof(*desc)))
+                id = s.id;
+        if (!id) {
+            m4dx_sampler_create_params p = {};
+            p.device = device_;
+            p.filter = desc->Filter;
+            p.address_u = desc->AddressU;
+            p.address_v = desc->AddressV;
+            p.address_w = desc->AddressW;
+            p.mip_lod_bias = desc->MipLODBias;
+            p.max_anisotropy = desc->MaxAnisotropy;
+            p.comparison_func = desc->ComparisonFunc;
+            std::memcpy(p.border_color, desc->BorderColor, sizeof(p.border_color));
+            p.min_lod = desc->MinLOD;
+            p.max_lod = desc->MaxLOD;
+            if (!call(M4DX_CALL_SAMPLER_CREATE, &p)) {
+                samplers_.push_back({ *desc, p.sampler, p.resource_id });
+                id = p.resource_id;
+            }
+        }
+        ReleaseSRWLockExclusive(&sampler_lock_);
+        uint32_t bias;
+        std::memcpy(&bias, &desc->MipLODBias, 4);
+        *e = { id, 0, bias };
+    }
+    void STDMETHODCALLTYPE CopyDescriptorsSimple(UINT count, D3D12_CPU_DESCRIPTOR_HANDLE dst, D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE) override
+    {
+        std::memmove(reinterpret_cast<void *>(dst.ptr), reinterpret_cast<const void *>(src.ptr), (size_t)count * kDescriptorSize);
+    }
+    void STDMETHODCALLTYPE CopyDescriptors(UINT dst_count, const D3D12_CPU_DESCRIPTOR_HANDLE *dst, const UINT *dst_sizes, UINT src_count,
+                                           const D3D12_CPU_DESCRIPTOR_HANDLE *src, const UINT *src_sizes, D3D12_DESCRIPTOR_HEAP_TYPE) override
+    {
+        UINT di = 0, dk = 0, si = 0, sk = 0;
+        while (di < dst_count && si < src_count) {
+            UINT dn = dst_sizes ? dst_sizes[di] : 1, sn = src_sizes ? src_sizes[si] : 1;
+            UINT n = dn - dk < sn - sk ? dn - dk : sn - sk;
+            std::memmove(reinterpret_cast<uint8_t *>(dst[di].ptr) + (size_t)dk * kDescriptorSize,
+                         reinterpret_cast<const uint8_t *>(src[si].ptr) + (size_t)sk * kDescriptorSize, (size_t)n * kDescriptorSize);
+            dk += n;
+            sk += n;
+            if (dk == dn) { di++; dk = 0; }
+            if (sk == sn) { si++; sk = 0; }
+        }
+    }
+    void STDMETHODCALLTYPE GetCopyableFootprints(const D3D12_RESOURCE_DESC *desc, UINT first, UINT count, UINT64 base, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layouts,
+                                                 UINT *rows, UINT64 *row_sizes, UINT64 *total) override
+    {
+        UINT64 off = base, end = base;
+        UINT mips = desc->MipLevels ? desc->MipLevels : 1;
+        bool buffer = desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+        TexelInfo ti = texel_info(desc->Format);
+        for (UINT i = 0; i < count; i++) {
+            UINT sub = first + i, mip = sub % mips;
+            UINT w = buffer ? (UINT)desc->Width : (UINT)(desc->Width >> mip ? desc->Width >> mip : 1);
+            UINT h = buffer ? 1 : (desc->Height >> mip ? desc->Height >> mip : 1);
+            UINT d = desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? (desc->DepthOrArraySize >> mip ? desc->DepthOrArraySize >> mip : 1) : 1;
+            UINT bw = (w + ti.block - 1) / ti.block, bh = (h + ti.block - 1) / ti.block;
+            UINT64 row = buffer ? w : (UINT64)bw * ti.bytes;
+            UINT pitch = buffer ? (UINT)row : (UINT)((row + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(UINT64)(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1));
+            off = (off + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) & ~(UINT64)(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
+            if (buffer)
+                off = base;
+            if (layouts) {
+                layouts[i].Offset = off;
+                layouts[i].Footprint = { buffer ? DXGI_FORMAT_UNKNOWN : desc->Format, w, h, d, pitch };
+            }
+            if (rows) rows[i] = bh;
+            if (row_sizes) row_sizes[i] = row;
+            end = off + (UINT64)pitch * (bh * d - 1) + row;
+            off += (UINT64)pitch * bh * d;
+        }
+        if (total)
+            *total = end - base;
+    }
     void STDMETHODCALLTYPE CreateDepthStencilView(ID3D12Resource *resource, const D3D12_DEPTH_STENCIL_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
     {
         auto *d = reinterpret_cast<Descriptor *>(handle.ptr);
@@ -739,6 +1153,12 @@ public:
         p.width = (uint32_t)desc->Width;
         p.height = desc->Height;
         p.dxgi_format = desc->Format;
+        p.mip_levels = desc->MipLevels;
+        p.array_size = desc->DepthOrArraySize;
+        if (!p.mip_levels) { /* 0 = full chain */
+            uint32_t m = p.width > p.height ? p.width : p.height;
+            while (m) { p.mip_levels++; m >>= 1; }
+        }
         if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) p.flags |= M4DX_TEXTURE_RENDER_TARGET;
         if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) p.flags |= M4DX_TEXTURE_DEPTH_STENCIL;
         if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) p.flags |= M4DX_TEXTURE_UNORDERED;
@@ -797,7 +1217,27 @@ protected:
     }
 
 private:
+    static void buffer_descriptor(GpuDescriptor *e, Resource *r, DXGI_FORMAT fmt, UINT64 first, UINT n, UINT stride, bool raw)
+    {
+        if (fmt != DXGI_FORMAT_UNKNOWN && !raw) {
+            M4DX_STUB("typed buffer views");
+            return;
+        }
+        UINT elem = raw ? 4 : stride;
+        *e = { r->GetGPUVirtualAddress() + first * elem, 0, (uint64_t)n * elem };
+    }
+    static void texture_descriptor(GpuDescriptor *e, Resource *r, uint32_t fmt, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, bool is_array, float min_lod)
+    {
+        uint64_t id = r->view_id(fmt, first_mip, mips, first_slice, slices, is_array);
+        uint32_t lod;
+        std::memcpy(&lod, &min_lod, 4);
+        *e = { 0, id, lod };
+    }
+
     uint64_t device_;
+    struct Sampler { D3D12_SAMPLER_DESC desc; uint64_t handle, id; };
+    std::vector<Sampler> samplers_;
+    SRWLOCK sampler_lock_ = SRWLOCK_INIT;
 };
 
 CommandQueue::CommandQueue(Device *dev, uint64_t h, const D3D12_COMMAND_QUEUE_DESC &d) : device_(dev), queue_(h), desc_(d)
