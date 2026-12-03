@@ -1,0 +1,7 @@
+device: Apple M2 Pro, reps=40
+heater: 9621 iterations for ~2.00 ms
+heat: 2.00 ms per sample
+B1: render-encoder fixed cost
+B2: split vs merged encoders
+B3: barrier costs
+B7: suspend/resume vs separate encoders
