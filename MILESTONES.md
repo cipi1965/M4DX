@@ -1,0 +1,22 @@
+# Milestones
+
+Every entry records the machine. Exit tests are defined in PLAN.md section 4.
+
+## P1 Skeleton: DONE (2026-12-04)
+**Exit test:** a trivial D3D12 app (clear + present) shows a colour in a CrossOver bottle.
+**Result: PASS** on Apple M5 Max, macOS 27.2.1, CrossOver 26.3 (Wine 11.0), bottle `m4dx-test`.
+
+`tests/clear/cleartest.exe`:
+- opens a 640x400 window, creates our own DXGI factory/adapter (`Apple M5 Max`), D3D12 device, direct queue, flip-discard swapchain (2 × R8G8B8A8_UNORM) and RTV heap;
+- 121 frames: barrier → ClearRenderTargetView → barrier → ExecuteCommandLists → Present(1) → Signal + SetEventOnCompletion;
+- reads the centre pixel back through the bridge: `64 128 191 255`, expected `~64 128 191 255` → PASS;
+- a window screenshot shows the final colour on screen.
+
+Path exercised: C++ `d3d12.dll`/`dxgi.dll` (native PE) → `m4dxbridge.dll` (Wine builtin) → Rust `m4dxbridge.so` (x86_64, Rosetta) → Metal 4 (MTL4CommandQueue, allocators, residency set, MTLSharedEvent fences, CAMetalLayer via CrossOver's `macdrv_functions`, waitForDrawable/signalDrawable).
+
+Mode: reference interpreter (one encoder per operation, full queue barrier before each). Present draws the back buffer into the drawable with a tiny full-screen pass, since CAMetalLayer can't display RGBA8.
+
+Reproduce:
+```sh
+tools/build.sh && tools/install-bottle.sh && tools/run-in-bottle.sh out/tests/cleartest.exe
+```
