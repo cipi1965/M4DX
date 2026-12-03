@@ -5,3 +5,4 @@ bench/fvbarrier
 *.trace
 PRIVATE-NOTES.md
 CLAUDE.local.md
+planner/planner
