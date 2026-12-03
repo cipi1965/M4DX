@@ -22,6 +22,12 @@ This is *not* the machine PLAN.md was written on (M2 Pro, with `~/Developer/HZD-
 - **P1 exit test PASSED (2026-12-04):** see MILESTONES.md. d3d12.dll/dxgi.dll are *native* DLLs selected with `WINEDLLOVERRIDES=d3d12,dxgi=n,b`: Wine searches its own DLL dir before WINEDLLPATH, so builtins of the same name as CrossOver's can't win. Only `m4dxbridge.dll` is a builtin.
 - COM: `tools/gen_stubs.py` generates stub base classes from the mingw headers (every unimplemented method logs `m4dx: stub ...` once). Struct returns use `WIDL_EXPLICIT_AGGREGATE_RETURNS` (MSVC ABI).
 
+### P2 progress
+- Plan: `research/p2.md`. Test shaders: `tools/compile-hlsl.sh` (Microsoft DXC under Wine).
+- **MSC runs from Rust** (`src/unix/src/msc.rs`, runtime-loaded via libloading; bindings generated from the local MSC headers at build time). `cargo test --release --test msc_triangle` converts `tests/triangle/*.dxil` and loads both as MTLLibrary.
+- M5 Max hot benchmark (`--heat 2`, friend's encbench from PR #2): fixed encoder cost ~2 µs, sync +2.5–3 µs per boundary, full-screen split 10–44 µs. CSV kept locally until PR #2 is merged.
+- PR #3 (friend): HZD's "empty" encoders were not empty; the merge payoff on HZD is ~0.5–1 ms on the M2 Pro. PRs #2/#3 await Matteo's merge.
+
 ### Next (P2)
 - Root signatures + `D3D12SerializeRootSignature`, PSOs via Metal Shader Converter, shader-visible descriptor heaps, buffers/upload heaps (Map), draws: DirectX-Graphics-Samples HelloTriangle first.
 - Swapchain `ResizeBuffers`; `ID3D12Device1+` interfaces as samples need them.
