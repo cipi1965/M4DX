@@ -206,7 +206,7 @@ protected:
 
 private:
     Device *device_;
-    D3D12_COMMAND_LIST_TYPE type_;
+    [[maybe_unused]] D3D12_COMMAND_LIST_TYPE type_;
 };
 
 class CommandList final : public ComObject<Stub_ID3D12GraphicsCommandList> {
