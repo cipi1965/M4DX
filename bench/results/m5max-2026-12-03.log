@@ -1,0 +1,5 @@
+device: Apple M5 Max, reps=40
+B1: render-encoder fixed cost
+B2: split vs merged encoders
+B3: barrier costs
+B7: suspend/resume vs separate encoders

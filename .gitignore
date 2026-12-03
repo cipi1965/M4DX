@@ -1,0 +1,7 @@
+bench/encbench
+bench/fvbarrier
+*.o
+*.dSYM/
+*.trace
+PRIVATE-NOTES.md
+CLAUDE.local.md
