@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 3u
+#define M4DX_WIRE_VERSION 4u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -36,6 +36,8 @@ enum m4dx_unix_call {
     M4DX_CALL_BUFFER_CREATE,
     M4DX_CALL_ROOTSIG_CREATE,
     M4DX_CALL_PIPELINE_CREATE_GRAPHICS,
+    M4DX_CALL_SAMPLER_CREATE,
+    M4DX_CALL_VIEW_CREATE,
     M4DX_CALL_COUNT
 };
 
@@ -77,6 +79,9 @@ struct m4dx_texture_create_params {
     uint32_t dxgi_format;       /* in: DXGI_FORMAT */
     uint32_t flags;             /* in: M4DX_TEXTURE_* */
     uint64_t texture;           /* out */
+    uint32_t mip_levels;        /* in: 0 = 1 */
+    uint32_t array_size;        /* in: 0 = 1 (2D array when > 1) */
+    uint64_t resource_id;       /* out: MTLTexture.gpuResourceID (for SRV/UAV descriptors) */
 };
 #define M4DX_TEXTURE_RENDER_TARGET   0x1u
 #define M4DX_TEXTURE_UNORDERED       0x2u
@@ -163,6 +168,30 @@ struct m4dx_buffer_create_params {
     uint64_t buffer;            /* out */
     uint64_t gpu_va;            /* out */
     uint64_t cpu_ptr;           /* out: 0 for the default heap */
+};
+
+/* M4DX_CALL_SAMPLER_CREATE: an MTLSamplerState usable from argument buffers (D3D12_SAMPLER_DESC). */
+struct m4dx_sampler_create_params {
+    uint64_t device;            /* in */
+    uint32_t filter, address_u, address_v, address_w;
+    float mip_lod_bias;
+    uint32_t max_anisotropy, comparison_func;
+    float border_color[4];
+    float min_lod, max_lod;
+    uint32_t pad;
+    uint64_t sampler;           /* out: handle (keep alive while any descriptor refers to it) */
+    uint64_t resource_id;       /* out: gpuResourceID, goes in IRDescriptorTableEntry.gpuVA */
+};
+
+/* M4DX_CALL_VIEW_CREATE: a texture view (format reinterpretation or mip/array subrange). */
+struct m4dx_view_create_params {
+    uint64_t texture;           /* in */
+    uint32_t dxgi_format;       /* in */
+    uint32_t first_mip, mip_count;   /* in: mip_count 0 = all remaining */
+    uint32_t first_slice, slice_count; /* in: slice_count 0 = all remaining */
+    uint32_t is_array;          /* in: the shader sees a 2D array (Texture2DArray view dimension) */
+    uint64_t view;              /* out: handle (0 if the texture itself can be used) */
+    uint64_t resource_id;       /* out */
 };
 
 /* M4DX_CALL_ROOTSIG_CREATE: a root signature, flattened (always the 1.1 shape). */
@@ -258,6 +287,62 @@ enum m4dx_cmd_op {
     M4DX_OP_SET_TOPOLOGY,       /* struct m4dx_cmd_set_u32: D3D_PRIMITIVE_TOPOLOGY */
     M4DX_OP_SET_VERTEX_BUFFERS, /* struct m4dx_cmd_set_vertex_buffers */
     M4DX_OP_DRAW,               /* struct m4dx_cmd_draw */
+    M4DX_OP_SET_ROOT_SIGNATURE, /* struct m4dx_cmd_root_handle */
+    M4DX_OP_SET_DESCRIPTOR_HEAPS, /* struct m4dx_cmd_descriptor_heaps */
+    M4DX_OP_SET_ROOT_TABLE,     /* struct m4dx_cmd_root_address (descriptor table GPU handle) */
+    M4DX_OP_SET_ROOT_DESCRIPTOR,/* struct m4dx_cmd_root_address (root CBV/SRV/UAV GPU VA) */
+    M4DX_OP_SET_ROOT_CONSTANTS, /* struct m4dx_cmd_root_constants */
+    M4DX_OP_SET_INDEX_BUFFER,   /* struct m4dx_cmd_set_index_buffer */
+    M4DX_OP_DRAW_INDEXED,       /* struct m4dx_cmd_draw_indexed */
+    M4DX_OP_COPY_BUFFER,        /* struct m4dx_cmd_copy_buffer */
+    M4DX_OP_COPY_BUFFER_TO_TEXTURE, /* struct m4dx_cmd_copy_buffer_to_texture */
+};
+/* `compute` = 1 for the compute root signature/arguments, 0 for graphics. */
+struct m4dx_cmd_root_handle {
+    struct m4dx_cmd_header h;
+    uint64_t handle;
+    uint32_t compute, pad;
+};
+struct m4dx_cmd_descriptor_heaps {
+    struct m4dx_cmd_header h;
+    uint64_t resource_heap_va;  /* GPU address of the CBV/SRV/UAV heap, 0 if none */
+    uint64_t sampler_heap_va;
+};
+struct m4dx_cmd_root_address {
+    struct m4dx_cmd_header h;
+    uint64_t gpu_va;
+    uint32_t index, compute;
+};
+struct m4dx_cmd_root_constants {
+    struct m4dx_cmd_header h;
+    uint32_t index, compute;
+    uint32_t offset, count;     /* in 32-bit values */
+    uint32_t values[64];
+};
+struct m4dx_cmd_set_index_buffer {
+    struct m4dx_cmd_header h;
+    uint64_t gpu_va;
+    uint32_t size, format;      /* DXGI_FORMAT_R16_UINT / R32_UINT */
+};
+struct m4dx_cmd_draw_indexed {
+    struct m4dx_cmd_header h;
+    uint32_t index_count, instance_count, start_index;
+    int32_t base_vertex;
+    uint32_t start_instance, pad;
+};
+struct m4dx_cmd_copy_buffer {
+    struct m4dx_cmd_header h;
+    uint64_t dst, src;          /* unix buffer handles */
+    uint64_t dst_offset, src_offset, size;
+};
+struct m4dx_cmd_copy_buffer_to_texture {
+    struct m4dx_cmd_header h;
+    uint64_t src;               /* unix buffer handle */
+    uint64_t src_offset;
+    uint32_t row_pitch, rows_per_image;
+    uint64_t dst;               /* unix texture handle */
+    uint32_t mip, slice;
+    uint32_t x, y, z, w, hgt, d;
 };
 struct m4dx_cmd_set_handle {
     struct m4dx_cmd_header h;

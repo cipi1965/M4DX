@@ -22,6 +22,25 @@ pub const MAX_VERTEX_BUFFERS: usize = 31 - VERTEX_BUFFER_BASE; // argument table
 
 pub struct RootSig {
     pub ir: msc::RootSignature,
+    /// Byte offset of each root parameter in MSC's top-level argument buffer.
+    pub offsets: Vec<u32>,
+    /// Size in bytes of the top-level argument buffer.
+    pub tlab_size: u32,
+}
+
+/// MSC lays the top-level argument buffer out in root-parameter order: a descriptor table or a
+/// root descriptor is one 8-byte GPU address (8-byte aligned), 32-bit constants are packed
+/// 4-byte values.
+fn tlab_layout(params: &[wire::m4dx_root_param]) -> (Vec<u32>, u32) {
+    let mut off = 0u32;
+    let mut offsets = Vec::with_capacity(params.len());
+    for p in params {
+        let (size, align) = if p.type_ == 1 { (4 * p.num_values, 4) } else { (8, 8) };
+        off = off.next_multiple_of(align);
+        offsets.push(off);
+        off += size;
+    }
+    (offsets, off.next_multiple_of(8))
 }
 
 impl RootSig {
@@ -81,7 +100,8 @@ impl RootSig {
             Flags: p.flags as _,
         };
         let ir = msc::get()?.root_signature(&desc)?;
-        Ok(RootSig { ir })
+        let (offsets, tlab_size) = tlab_layout(params);
+        Ok(RootSig { ir, offsets, tlab_size })
     }
 }
 

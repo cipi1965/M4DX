@@ -11,9 +11,9 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 
-use crate::device::{Device, Mtl};
+use crate::device::{Buffer, Device, Mtl};
 use crate::handles;
-use crate::pipeline::{MAX_VERTEX_BUFFERS, Pipeline, VERTEX_BUFFER_BASE};
+use crate::pipeline::{MAX_VERTEX_BUFFERS, Pipeline, RootSig, VERTEX_BUFFER_BASE};
 use crate::wire;
 
 pub struct Queue {
@@ -30,6 +30,46 @@ pub struct QueueState {
     next_value: u64,
     /// Command allocators with the timeline value after which they can be reset.
     allocators: Vec<(Mtl<ProtocolObject<dyn MTL4CommandAllocator>>, u64)>,
+    /// Per-draw data written by the CPU (top-level argument buffers).
+    upload: UploadRing,
+}
+
+const UPLOAD_CHUNK: u64 = 1 << 20;
+
+/// Linear allocator over shared buffers, each reusable once the GPU passed its timeline value.
+#[derive(Default)]
+struct UploadRing {
+    chunks: Vec<(Buffer, u64)>,
+    cur: Option<usize>,
+    off: u64,
+}
+
+impl UploadRing {
+    /// Returns (cpu pointer, gpu address) of `size` fresh bytes. `retire` is the timeline value
+    /// of the command buffer being recorded.
+    fn alloc(&mut self, device: &Arc<Device>, size: u64, done: u64, retire: u64) -> Option<(*mut u8, u64)> {
+        let size = size.next_multiple_of(256).max(256);
+        if size > UPLOAD_CHUNK {
+            return None;
+        }
+        if self.cur.is_none() || self.off + size > UPLOAD_CHUNK {
+            let idx = match self.chunks.iter().position(|(_, r)| *r <= done) {
+                Some(i) => i,
+                None => {
+                    self.chunks.push((Buffer::create(device, UPLOAD_CHUNK, wire::M4DX_HEAP_UPLOAD)?, 0));
+                    self.chunks.len() - 1
+                }
+            };
+            self.cur = Some(idx);
+            self.off = 0;
+        }
+        let i = self.cur.unwrap();
+        let c = &mut self.chunks[i];
+        c.1 = retire;
+        let r = ((c.0.cpu_ptr + self.off) as *mut u8, c.0.gpu_va + self.off);
+        self.off += size;
+        Some(r)
+    }
 }
 
 impl Queue {
@@ -45,7 +85,7 @@ impl Queue {
             device: device.clone(),
             mtl: Mtl(mtl),
             table: Mtl(table),
-            state: Mutex::new(QueueState { timeline: Mtl(timeline), next_value: 0, allocators: Vec::new() }),
+            state: Mutex::new(QueueState { timeline: Mtl(timeline), next_value: 0, allocators: Vec::new(), upload: UploadRing::default() }),
         })
     }
 
@@ -89,14 +129,16 @@ impl Queue {
                 continue;
             }
             let bytes = unsafe { std::slice::from_raw_parts(list.data as *const u8, list.size as usize) };
-            self.encode_stream(&cb, bytes)?;
+            self.encode_stream(&mut st, &cb, bytes)?;
         }
         self.end_and_commit(&mut st, &cb);
         Ok(())
     }
 
-    fn encode_stream(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, mut bytes: &[u8]) -> Result<(), &'static str> {
+    fn encode_stream(&self, st: &mut QueueState, cb: &ProtocolObject<dyn MTL4CommandBuffer>, mut bytes: &[u8]) -> Result<(), &'static str> {
         let mut it = Interp::default();
+        st.upload.cur = None;
+        let (done, retire) = (st.timeline.signaledValue(), st.next_value + 1);
         while bytes.len() >= size_of::<wire::m4dx_cmd_header>() {
             let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const _) };
             let size = h.size as usize;
@@ -131,7 +173,82 @@ impl Queue {
                 }
                 wire::M4DX_OP_DRAW => {
                     let c = read::<wire::m4dx_cmd_draw>(rec)?;
-                    self.encode_draw(cb, &mut it, &c);
+                    if self.prepare_draw(cb, &mut it, &mut st.upload, done, retire) {
+                        let enc = it.enc.as_ref().unwrap();
+                        unsafe {
+                            enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                                it.prim(), c.start_vertex as _, c.vertex_count as _, c.instance_count as _, c.start_instance as _,
+                            )
+                        };
+                    }
+                }
+                wire::M4DX_OP_DRAW_INDEXED => {
+                    let c = read::<wire::m4dx_cmd_draw_indexed>(rec)?;
+                    let ib = it.ib;
+                    if ib.gpu_va != 0 && self.prepare_draw(cb, &mut it, &mut st.upload, done, retire) {
+                        let (ty, isz) = if ib.format == 57 { (MTLIndexType::UInt16, 2u64) } else { (MTLIndexType::UInt32, 4u64) };
+                        let start = c.start_index as u64 * isz;
+                        let len = (ib.size as u64).saturating_sub(start);
+                        let enc = it.enc.as_ref().unwrap();
+                        unsafe {
+                            enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferLength_instanceCount_baseVertex_baseInstance(
+                                it.prim(), c.index_count as _, ty, ib.gpu_va + start, len as _, c.instance_count as _, c.base_vertex as _, c.start_instance as _,
+                            )
+                        };
+                    }
+                }
+                wire::M4DX_OP_SET_INDEX_BUFFER => it.ib = read::<wire::m4dx_cmd_set_index_buffer>(rec)?,
+                wire::M4DX_OP_SET_ROOT_SIGNATURE => {
+                    let c = read::<wire::m4dx_cmd_root_handle>(rec)?;
+                    let rs = unsafe { handles::rootsig(c.handle) };
+                    let r = &mut it.root[(c.compute != 0) as usize];
+                    // D3D12: changing the root signature invalidates all root arguments.
+                    r.data = vec![0; rs.as_ref().map_or(0, |x| x.tlab_size as usize)];
+                    r.sig = rs;
+                }
+                wire::M4DX_OP_SET_DESCRIPTOR_HEAPS => {
+                    let c = read::<wire::m4dx_cmd_descriptor_heaps>(rec)?;
+                    it.heaps = (c.resource_heap_va, c.sampler_heap_va);
+                }
+                wire::M4DX_OP_SET_ROOT_TABLE | wire::M4DX_OP_SET_ROOT_DESCRIPTOR => {
+                    let c = read::<wire::m4dx_cmd_root_address>(rec)?;
+                    it.root[(c.compute != 0) as usize].write(c.index, 0, &c.gpu_va.to_le_bytes());
+                }
+                wire::M4DX_OP_SET_ROOT_CONSTANTS => {
+                    let c = read_partial::<wire::m4dx_cmd_root_constants>(rec);
+                    let n = c.count.min(64) as usize;
+                    let bytes: Vec<u8> = c.values[..n].iter().flat_map(|v| v.to_le_bytes()).collect();
+                    it.root[(c.compute != 0) as usize].write(c.index, c.offset * 4, &bytes);
+                }
+                wire::M4DX_OP_COPY_BUFFER => {
+                    let c = read::<wire::m4dx_cmd_copy_buffer>(rec)?;
+                    it.end_encoder();
+                    let (Some(d), Some(s)) = (unsafe { handles::buffer(c.dst) }, unsafe { handles::buffer(c.src) }) else { return Err("bad copy buffer") };
+                    let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                    full_barrier(ProtocolObject::from_ref(&*enc));
+                    unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&s.mtl, c.src_offset as _, &d.mtl, c.dst_offset as _, c.size as _) };
+                    enc.endEncoding();
+                }
+                wire::M4DX_OP_COPY_BUFFER_TO_TEXTURE => {
+                    let c = read::<wire::m4dx_cmd_copy_buffer_to_texture>(rec)?;
+                    it.end_encoder();
+                    let (Some(t), Some(s)) = (unsafe { handles::texture(c.dst) }, unsafe { handles::buffer(c.src) }) else { return Err("bad copy texture") };
+                    let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                    full_barrier(ProtocolObject::from_ref(&*enc));
+                    unsafe {
+                        enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                            &s.mtl,
+                            c.src_offset as _,
+                            c.row_pitch as _,
+                            (c.row_pitch as u64 * c.rows_per_image.max(1) as u64) as _,
+                            MTLSize { width: c.w as _, height: c.hgt.max(1) as _, depth: c.d.max(1) as _ },
+                            &t.mtl,
+                            c.slice as _,
+                            c.mip as _,
+                            MTLOrigin { x: c.x as _, y: c.y as _, z: c.z as _ },
+                        )
+                    };
+                    enc.endEncoding();
                 }
                 // Barriers are hints; hazards are tracked by the layer (P5). The reference
                 // interpreter puts a full queue barrier in front of every encoder instead.
@@ -204,10 +321,11 @@ impl Queue {
         true
     }
 
-    fn encode_draw(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, c: &wire::m4dx_cmd_draw) {
-        let Some(p) = it.pipeline.clone() else { return };
+    /// Sets all render state and bindings for a draw. False if the draw must be skipped.
+    fn prepare_draw(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64) -> bool {
+        let Some(p) = it.pipeline.clone() else { return false };
         if it.enc.is_none() && !self.begin_render(cb, it) {
-            return;
+            return false;
         }
         let enc = it.enc.as_ref().unwrap();
         enc.setRenderPipelineState(&p.state);
@@ -247,23 +365,29 @@ impl Queue {
                 unsafe { self.table.setAddress_attributeStride_atIndex(vb.gpu_va, vb.stride as _, VERTEX_BUFFER_BASE + i) };
             }
         }
+        let (heap, sheap) = it.heaps;
+        unsafe {
+            if heap != 0 {
+                self.table.setAddress_atIndex(heap, 0); // kIRDescriptorHeapBindPoint
+            }
+            if sheap != 0 {
+                self.table.setAddress_atIndex(sheap, 1); // kIRSamplerHeapBindPoint
+            }
+        }
+        let root = &it.root[0];
+        if !root.data.is_empty() {
+            let Some((cpu, gpu)) = up.alloc(&self.device, root.data.len() as u64, done, retire) else { return false };
+            unsafe {
+                std::ptr::copy_nonoverlapping(root.data.as_ptr(), cpu, root.data.len());
+                self.table.setAddress_atIndex(gpu, 2); // kIRArgumentBufferBindPoint
+            }
+        }
         enc.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
         if p.needs_draw_params {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| eprintln!("m4dx: shader needs MSC draw params (not bound yet, P2)"));
         }
-        let prim = match it.topology {
-            1 => MTLPrimitiveType::Point,
-            2 => MTLPrimitiveType::Line,
-            3 => MTLPrimitiveType::LineStrip,
-            5 => MTLPrimitiveType::TriangleStrip,
-            _ => MTLPrimitiveType::Triangle,
-        };
-        unsafe {
-            enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                prim, c.start_vertex as _, c.vertex_count as _, c.instance_count as _, c.start_instance as _,
-            )
-        };
+        true
     }
 }
 
@@ -278,9 +402,41 @@ struct Interp {
     vbs: [wire::m4dx_vertex_buffer_view; 32],
     enc: Option<Retained<ProtocolObject<dyn MTL4RenderCommandEncoder>>>,
     rt_size: (u32, u32),
+    ib: wire::m4dx_cmd_set_index_buffer,
+    heaps: (u64, u64),
+    /// Root arguments: [graphics, compute].
+    root: [RootState; 2],
+}
+
+/// A root signature and the CPU copy of its top-level argument buffer.
+#[derive(Default)]
+struct RootState {
+    sig: Option<Arc<RootSig>>,
+    data: Vec<u8>,
+}
+
+impl RootState {
+    fn write(&mut self, index: u32, offset: u32, bytes: &[u8]) {
+        let Some(sig) = &self.sig else { return };
+        let Some(&base) = sig.offsets.get(index as usize) else { return };
+        let at = (base + offset) as usize;
+        if let Some(dst) = self.data.get_mut(at..at + bytes.len()) {
+            dst.copy_from_slice(bytes);
+        }
+    }
 }
 
 impl Interp {
+    fn prim(&self) -> MTLPrimitiveType {
+        match self.topology {
+            1 => MTLPrimitiveType::Point,
+            2 => MTLPrimitiveType::Line,
+            3 => MTLPrimitiveType::LineStrip,
+            5 => MTLPrimitiveType::TriangleStrip,
+            _ => MTLPrimitiveType::Triangle,
+        }
+    }
+
     fn end_encoder(&mut self) {
         if let Some(e) = self.enc.take() {
             e.endEncoding();
@@ -293,6 +449,14 @@ fn read<T: Copy>(rec: &[u8]) -> Result<T, &'static str> {
         return Err("short command record");
     }
     Ok(unsafe { std::ptr::read_unaligned(rec.as_ptr() as *const T) })
+}
+
+/// Reads a record that may be shorter than `T` (variable-length tail); the rest is zero.
+fn read_partial<T: Copy + Default>(rec: &[u8]) -> T {
+    let mut v = T::default();
+    let n = rec.len().min(size_of::<T>());
+    unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr(), &mut v as *mut T as *mut u8, n) };
+    v
 }
 
 /// Reference-interpreter sync: wait for everything earlier on the queue.

@@ -33,3 +33,18 @@ tools/build.sh && tools/install-bottle.sh && tools/run-in-bottle.sh out/tests/cl
 Result: centroid pixel `85 86 84` (expected ~85 85 85) and corner `0 51 102` (clear colour). The screenshot shows the red/green/blue triangle.
 
 Reproduce: `tools/build.sh && tools/install-bottle.sh && tools/run-in-bottle.sh out/tests/triangletest.exe "Z:$PWD/tests/triangle"`
+
+## P2 step: descriptor heaps, root parameters, textures (2026-12-04)
+**Result: PASS** on Apple M5 Max, macOS 27.2.1, CrossOver 26.3, bottle `m4dx-test`.
+
+`tests/quad/quadtest.exe` draws a textured, indexed quad that uses every root parameter kind:
+- root signature 1.1 with 4 root constants (b0), a root CBV (b1), an SRV table (t0) and a sampler table (s0). Root arguments go into MSC's top-level argument buffer (per-draw copy from an upload ring, bound at buffer 2);
+- shader-visible heaps are shared `MTLBuffer`s of 24-byte `IRDescriptorTableEntry`, so a GPU descriptor handle is a Metal GPU address. The SRV is built in a CPU-only heap and copied in with `CopyDescriptorsSimple`. The sampler comes from a deduplicated `MTLSamplerState` with `supportArgumentBuffers`;
+- a 2x2 default-heap texture uploaded with `GetCopyableFootprints` + `CopyTextureRegion`, plus a vertex buffer copied with `CopyBufferRegion`;
+- `IASetIndexBuffer` (R16) + `DrawIndexedInstanced(6)`.
+
+All four tinted texel quadrants, the background and the offset edge read back exactly. cleartest, rootsigtest and triangletest still pass.
+
+Not yet done: typed buffer views, UAV counters, texture→texture/buffer copies, 1D/3D/cube views, compute.
+
+Reproduce: `tools/build.sh && tools/install-bottle.sh && tools/run-in-bottle.sh out/tests/quadtest.exe "Z:$PWD/tests/quad"`
