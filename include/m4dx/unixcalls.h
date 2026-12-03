@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 2u
+#define M4DX_WIRE_VERSION 3u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -33,6 +33,9 @@ enum m4dx_unix_call {
     M4DX_CALL_FENCE_GET,
     M4DX_CALL_FENCE_WAIT,
     M4DX_CALL_DEBUG_READ_PIXEL,
+    M4DX_CALL_BUFFER_CREATE,
+    M4DX_CALL_ROOTSIG_CREATE,
+    M4DX_CALL_PIPELINE_CREATE_GRAPHICS,
     M4DX_CALL_COUNT
 };
 
@@ -147,6 +150,94 @@ struct m4dx_debug_read_pixel_params {
     uint32_t pad;
 };
 
+/* M4DX_CALL_BUFFER_CREATE: committed buffer. GPU VA = Metal gpuAddress. Upload/readback heaps
+ * are shared storage; `cpu_ptr` is directly usable by the PE side (same address space). */
+#define M4DX_HEAP_DEFAULT  1u
+#define M4DX_HEAP_UPLOAD   2u
+#define M4DX_HEAP_READBACK 3u
+struct m4dx_buffer_create_params {
+    uint64_t device;            /* in */
+    uint64_t size;              /* in: bytes */
+    uint32_t heap;              /* in: M4DX_HEAP_* */
+    uint32_t pad;
+    uint64_t buffer;            /* out */
+    uint64_t gpu_va;            /* out */
+    uint64_t cpu_ptr;           /* out: 0 for the default heap */
+};
+
+/* M4DX_CALL_ROOTSIG_CREATE: a root signature, flattened (always the 1.1 shape). */
+struct m4dx_root_range {
+    uint32_t type;              /* D3D12_DESCRIPTOR_RANGE_TYPE */
+    uint32_t count;             /* NumDescriptors (0xffffffff = unbounded) */
+    uint32_t base_register, space;
+    uint32_t flags;             /* D3D12_DESCRIPTOR_RANGE_FLAGS */
+    uint32_t offset;            /* OffsetInDescriptorsFromTableStart */
+};
+struct m4dx_root_param {
+    uint32_t type;              /* D3D12_ROOT_PARAMETER_TYPE */
+    uint32_t visibility;        /* D3D12_SHADER_VISIBILITY */
+    uint32_t shader_register, space;   /* constants / root descriptors */
+    uint32_t num_values;        /* 32-bit constants */
+    uint32_t flags;             /* root descriptor flags */
+    uint32_t first_range, range_count; /* tables: index into the range array */
+};
+struct m4dx_static_sampler {    /* same layout as D3D12_STATIC_SAMPLER_DESC (52 bytes) */
+    uint32_t filter, address_u, address_v, address_w;
+    float mip_lod_bias;
+    uint32_t max_anisotropy, comparison_func, border_color;
+    float min_lod, max_lod;
+    uint32_t shader_register, space, visibility;
+};
+struct m4dx_rootsig_create_params {
+    uint64_t device;            /* in */
+    uint64_t params;            /* in: struct m4dx_root_param[param_count] */
+    uint64_t ranges;            /* in: struct m4dx_root_range[range_count] */
+    uint64_t samplers;          /* in: struct m4dx_static_sampler[sampler_count] */
+    uint32_t param_count, range_count, sampler_count;
+    uint32_t flags;             /* D3D12_ROOT_SIGNATURE_FLAGS */
+    uint64_t rootsig;           /* out */
+};
+
+/* M4DX_CALL_PIPELINE_CREATE_GRAPHICS */
+struct m4dx_input_element {
+    char semantic[32];          /* lower-cased SemanticName + index, as MSC reflection names them (e.g. "position0") */
+    uint32_t format;            /* DXGI_FORMAT */
+    uint32_t slot;              /* InputSlot */
+    uint32_t offset;            /* resolved AlignedByteOffset */
+    uint32_t per_instance;      /* 1 = per-instance data */
+    uint32_t step_rate;         /* InstanceDataStepRate */
+    uint32_t pad;
+};
+struct m4dx_blend_rt {
+    uint32_t enable;
+    uint32_t src, dst, op, src_alpha, dst_alpha, op_alpha; /* D3D12_BLEND / D3D12_BLEND_OP */
+    uint32_t write_mask;
+};
+struct m4dx_pipeline_create_graphics_params {
+    uint64_t device;            /* in */
+    uint64_t rootsig;           /* in: 0 = use the root signature embedded in the shaders */
+    uint64_t vs, vs_size, ps, ps_size; /* in: shader containers (DXIL) */
+    uint64_t input;             /* in: struct m4dx_input_element[input_count] */
+    uint32_t input_count;
+    uint32_t topology_type;     /* D3D12_PRIMITIVE_TOPOLOGY_TYPE */
+    uint32_t rt_count;
+    uint32_t rt_formats[8];     /* DXGI_FORMAT */
+    uint32_t dsv_format;
+    uint32_t sample_count;
+    uint32_t alpha_to_coverage;
+    struct m4dx_blend_rt blend[8];
+    uint32_t fill_mode, cull_mode, front_ccw;  /* D3D12_FILL_MODE, D3D12_CULL_MODE */
+    int32_t depth_bias;
+    float depth_bias_clamp, slope_scaled_depth_bias;
+    uint32_t depth_clip;
+    uint32_t depth_enable, depth_write, depth_func; /* D3D12_COMPARISON_FUNC */
+    uint32_t stencil_enable, stencil_read_mask, stencil_write_mask;
+    uint32_t stencil_front[4], stencil_back[4];    /* fail, depth_fail, pass, func */
+    uint32_t pad;
+    uint64_t pipeline;          /* out */
+    char error[256];            /* out: on failure */
+};
+
 /*
  * Command stream recorded by ID3D12GraphicsCommandList, consumed by M4DX_CALL_QUEUE_SUBMIT.
  * A sequence of records; each starts with this header and is padded to 8 bytes.
@@ -160,6 +251,53 @@ enum m4dx_cmd_op {
     M4DX_OP_NOP = 0,
     M4DX_OP_BARRIER,            /* struct m4dx_cmd_barrier (recorded; hazards are tracked later) */
     M4DX_OP_CLEAR_RTV,          /* struct m4dx_cmd_clear_rtv */
+    M4DX_OP_SET_PIPELINE,       /* struct m4dx_cmd_set_handle */
+    M4DX_OP_SET_RENDER_TARGETS, /* struct m4dx_cmd_set_render_targets */
+    M4DX_OP_SET_VIEWPORTS,      /* struct m4dx_cmd_set_viewports */
+    M4DX_OP_SET_SCISSORS,       /* struct m4dx_cmd_set_scissors */
+    M4DX_OP_SET_TOPOLOGY,       /* struct m4dx_cmd_set_u32: D3D_PRIMITIVE_TOPOLOGY */
+    M4DX_OP_SET_VERTEX_BUFFERS, /* struct m4dx_cmd_set_vertex_buffers */
+    M4DX_OP_DRAW,               /* struct m4dx_cmd_draw */
+};
+struct m4dx_cmd_set_handle {
+    struct m4dx_cmd_header h;
+    uint64_t handle;
+};
+struct m4dx_cmd_set_u32 {
+    struct m4dx_cmd_header h;
+    uint32_t value, pad;
+};
+struct m4dx_rt_view {
+    uint64_t texture;
+    uint32_t format, mip, slice, pad;
+};
+struct m4dx_cmd_set_render_targets {
+    struct m4dx_cmd_header h;
+    uint32_t count, has_depth;
+    struct m4dx_rt_view rt[8];
+    struct m4dx_rt_view depth;
+};
+struct m4dx_viewport { float x, y, w, h, min_depth, max_depth; };
+struct m4dx_cmd_set_viewports {
+    struct m4dx_cmd_header h;
+    uint32_t count, pad;
+    struct m4dx_viewport vp[16];
+};
+struct m4dx_rect { int32_t left, top, right, bottom; };
+struct m4dx_cmd_set_scissors {
+    struct m4dx_cmd_header h;
+    uint32_t count, pad;
+    struct m4dx_rect rect[16];
+};
+struct m4dx_vertex_buffer_view { uint64_t gpu_va; uint32_t size, stride; };
+struct m4dx_cmd_set_vertex_buffers {
+    struct m4dx_cmd_header h;
+    uint32_t start, count;
+    struct m4dx_vertex_buffer_view vb[32];
+};
+struct m4dx_cmd_draw {
+    struct m4dx_cmd_header h;
+    uint32_t vertex_count, instance_count, start_vertex, start_instance;
 };
 struct m4dx_cmd_barrier {
     struct m4dx_cmd_header h;
@@ -186,5 +324,9 @@ M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_header) == 8, "m4dx_cmd_header layout"
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_clear_rtv) == 48, "m4dx_cmd_clear_rtv layout");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_barrier) == 24, "m4dx_cmd_barrier layout");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_debug_read_pixel_params) == 24, "m4dx_debug_read_pixel_params layout");
+M4DX_STATIC_ASSERT(sizeof(struct m4dx_static_sampler) == 52, "m4dx_static_sampler matches D3D12_STATIC_SAMPLER_DESC");
+M4DX_STATIC_ASSERT(sizeof(struct m4dx_input_element) == 56, "m4dx_input_element layout");
+M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_set_render_targets) == 8 + 8 + 24 * 9, "m4dx_cmd_set_render_targets layout");
+M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_draw) == 24, "m4dx_cmd_draw layout");
 
 #endif /* M4DX_UNIXCALLS_H */
