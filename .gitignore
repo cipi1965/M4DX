@@ -8,3 +8,4 @@ CLAUDE.local.md
 build/
 out/
 src/unix/target/
+src/unix/planner/target/
