@@ -13,6 +13,25 @@ This is *not* the machine PLAN.md was written on (M2 Pro, with `~/Developer/HZD-
 - References cloned read-only: `~/Developer/_ref/dxmt`, `~/Developer/_ref/vkd3d-proton`.
 - **CrossOver 26.3's Wine is x86_64-only**: the layer's unix side runs under Rosetta (see decisions.md).
 
+### P1 progress (2026-12-03)
+- Toolchain: llvm-mingw 20261202, meson, Rust 1.100 (aarch64 + x86_64-apple-darwin), MSC 4.0b3 (+3.0 fallback) in `~/Developer/toolchains/`. Wine 11.0 (CrossOver 26.3's base) partially built in `~/Developer/toolchains/wine-11.0-build` for winebuild, winecrt0 and the ntdll import lib.
+- **Bridge works:** `bridgeprobe.exe` → builtin `m4dxbridge.dll` → Wine unix call → Rust `m4dxbridge.so` (x86_64 under Rosetta) → Metal 4 device, in test bottle `m4dx-test`.
+- Build: `tools/build.sh`. Install into the test bottle: `tools/install-bottle.sh`. Run: `tools/run-in-bottle.sh out/tests/bridgeprobe.exe`.
+- How loading works under CrossOver: `research/decisions.md` Q6.
+
+- **P1 exit test PASSED (2026-12-04):** see MILESTONES.md. d3d12.dll/dxgi.dll are *native* DLLs selected with `WINEDLLOVERRIDES=d3d12,dxgi=n,b`: Wine searches its own DLL dir before WINEDLLPATH, so builtins of the same name as CrossOver's can't win. Only `m4dxbridge.dll` is a builtin.
+- COM: `tools/gen_stubs.py` generates stub base classes from the mingw headers (every unimplemented method logs `m4dx: stub ...` once). Struct returns use `WIDL_EXPLICIT_AGGREGATE_RETURNS` (MSVC ABI).
+
+### P2 progress
+- Plan: `research/p2.md`. Test shaders: `tools/compile-hlsl.sh` (Microsoft DXC under Wine).
+- **MSC runs from Rust** (`src/unix/src/msc.rs`, runtime-loaded via libloading; bindings generated from the local MSC headers at build time). `cargo test --release --test msc_triangle` converts `tests/triangle/*.dxil` and loads both as MTLLibrary.
+- M5 Max hot benchmark (`--heat 2`, friend's encbench from PR #2): fixed encoder cost ~2 µs, sync +2.5–3 µs per boundary, full-screen split 10–44 µs. CSV kept locally until PR #2 is merged.
+- PR #3 (friend): HZD's "empty" encoders were not empty; the merge payoff on HZD is ~0.5–1 ms on the M2 Pro. PRs #2/#3 await Matteo's merge.
+
+### Next (P2)
+- Root signatures + `D3D12SerializeRootSignature`, PSOs via Metal Shader Converter, shader-visible descriptor heaps, buffers/upload heaps (Map), draws: DirectX-Graphics-Samples HelloTriangle first.
+- Swapchain `ResizeBuffers`; `ID3D12Device1+` interfaces as samples need them.
+
 ### Key finding so far
 On the M5 Max, the per-render-encoder fixed cost is **5–8 µs**, not the 0.5–1.4 ms measured for "empty" encoders in HZD on the M2 Pro. Splitting a full-screen pass costs 16–47 µs at 1920x1200; a fence chain adds 7–12 µs per boundary; suspend/resume is free. For a ~216-encoder frame that is 3.5–10 ms of boundary cost: worth attacking, but it doesn't explain HZD's 17.3 ms all-null frame. See `research/cost_model.md`, "Open questions".
 

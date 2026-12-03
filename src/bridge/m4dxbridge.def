@@ -1,0 +1,3 @@
+LIBRARY m4dxbridge.dll
+EXPORTS
+    m4dx_unix_call
