@@ -20,3 +20,16 @@ Reproduce:
 ```sh
 tools/build.sh && tools/install-bottle.sh && tools/run-in-bottle.sh out/tests/cleartest.exe
 ```
+
+## P2 step: first triangle (2026-12-04)
+**Result: PASS** on Apple M5 Max, macOS 27.2.1, CrossOver 26.3, bottle `m4dx-test`.
+
+`tests/triangle/triangletest.exe` is HelloTriangle-shaped:
+- root signature from `D3D12SerializeRootSignature` → `CreateRootSignature` (our RTS0 parser → MSC `IRRootSignature`);
+- PSO from precompiled DXIL via Metal Shader Converter (vertex fetch: buffers at 6+slot, attributes at 11+reflected index);
+- vertex buffer in an upload heap (`Map` gives the shared-storage pointer, `GetGPUVirtualAddress` gives the Metal `gpuAddress`);
+- `OMSetRenderTargets` / `ClearRenderTargetView` / `DrawInstanced(3)`, 60 frames presented.
+
+Result: centroid pixel `85 86 84` (expected ~85 85 85) and corner `0 51 102` (clear colour). The screenshot shows the red/green/blue triangle.
+
+Reproduce: `tools/build.sh && tools/install-bottle.sh && tools/run-in-bottle.sh out/tests/triangletest.exe "Z:$PWD/tests/triangle"`

@@ -14,6 +14,7 @@ pub mod device;
 pub mod formats;
 pub mod handles;
 pub mod msc;
+pub mod pipeline;
 pub mod queue;
 pub mod swapchain;
 
@@ -220,6 +221,50 @@ unsafe extern "C" fn debug_read_pixel(args: *mut c_void) -> NTSTATUS {
     })
 }
 
+unsafe extern "C" fn buffer_create(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_buffer_create_params| {
+        let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
+        let Some(b) = device::Buffer::create(&dev, p.size, p.heap) else { return STATUS_NO_MEMORY };
+        p.gpu_va = b.gpu_va;
+        p.cpu_ptr = b.cpu_ptr;
+        p.buffer = handles::into_handle(Object::Buffer(Arc::new(b)));
+        STATUS_SUCCESS
+    })
+}
+
+unsafe extern "C" fn rootsig_create(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_rootsig_create_params| {
+        match pipeline::RootSig::create(p) {
+            Ok(r) => {
+                p.rootsig = handles::into_handle(Object::RootSig(Arc::new(r)));
+                STATUS_SUCCESS
+            }
+            Err(e) => {
+                log(&format!("root signature: {e}"));
+                STATUS_INVALID_PARAMETER
+            }
+        }
+    })
+}
+
+unsafe extern "C" fn pipeline_create_graphics(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_pipeline_create_graphics_params| {
+        let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
+        let rs = if p.rootsig != 0 { unsafe { handles::rootsig(p.rootsig) } } else { None };
+        match pipeline::Pipeline::create(&dev, p, rs) {
+            Ok(pl) => {
+                p.pipeline = handles::into_handle(Object::Pipeline(Arc::new(pl)));
+                STATUS_SUCCESS
+            }
+            Err(e) => {
+                log(&format!("graphics pipeline: {e}"));
+                copy_name(&mut p.error, &e);
+                STATUS_INVALID_PARAMETER
+            }
+        }
+    })
+}
+
 /// Wine's unix call table. Order must match `enum m4dx_unix_call` in unixcalls.h.
 #[unsafe(no_mangle)]
 pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] = [
@@ -237,4 +282,7 @@ pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] =
     fence_get,
     fence_wait,
     debug_read_pixel,
+    buffer_create,
+    rootsig_create,
+    pipeline_create_graphics,
 ];

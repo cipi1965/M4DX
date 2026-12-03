@@ -18,6 +18,7 @@ fn main() {
     bindgen::Builder::default()
         .header(header.to_str().unwrap())
         .clang_args(["-isysroot", &sdk])
+        .derive_default(true)
         .use_core()
         .prepend_enum_name(false)
         .default_enum_style(bindgen::EnumVariation::Consts)
