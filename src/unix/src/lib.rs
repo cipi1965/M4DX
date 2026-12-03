@@ -13,6 +13,7 @@ use objc2_metal::*;
 pub mod device;
 pub mod formats;
 pub mod handles;
+pub mod msc;
 pub mod queue;
 pub mod swapchain;
 
