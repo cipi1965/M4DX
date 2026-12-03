@@ -1,0 +1,33 @@
+[package]
+name = "m4dx-unix"
+version = "0.0.1"
+edition = "2024"
+license = "LGPL-2.1-or-later"
+description = "M4DX unix side: D3D12 to Metal 4 planner and emitter, loaded by Wine as m4dxbridge.so"
+publish = false
+
+[lib]
+name = "m4dxbridge"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+objc2-metal = "0.3.2"
+objc2-quartz-core = { version = "0.3.2", features = ["objc2-metal"] }
+objc2-core-foundation = "0.3.2"
+libloading = "0.8"
+
+[build-dependencies]
+bindgen = "0.72"
+
+[profile.dev]
+panic = "abort"   # never unwind across the Wine boundary
+
+[profile.release]
+panic = "abort"
+lto = "thin"
+
+[dev-dependencies]
+dispatch2 = "0.3"

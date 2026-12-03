@@ -1,0 +1,1 @@
+option('wine_build_path', type : 'string', value : '', description : 'Path to a configured Wine build tree with winebuild, winecrt0 and ntdll built')
