@@ -8,12 +8,15 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
+#include <d3dcommon.h>
+#include <cctype>
 #include <cstring>
 #include <new>
 #include <vector>
 
 #include "com.h"
 #include "m4dx_private.h"
+#include "rootsig.h"
 #include "stubs_d3d12.h"
 
 using namespace m4dx;
@@ -70,8 +73,24 @@ private:
 
 class Resource final : public ComObject<Stub_ID3D12Resource>, public IM4DXUnixObject {
 public:
+    /* Texture (handle is a unix texture). */
     Resource(Device *dev, uint64_t texture, const D3D12_RESOURCE_DESC &desc) : device_(dev), texture_(texture), desc_(desc) {}
+    /* Buffer (handle is a unix buffer). */
+    Resource(Device *dev, const m4dx_buffer_create_params &b, const D3D12_RESOURCE_DESC &desc)
+        : device_(dev), texture_(b.buffer), desc_(desc), gpu_va_(b.gpu_va), cpu_(b.cpu_ptr) {}
     ~Resource() override { release_handle(texture_); }
+
+    HRESULT STDMETHODCALLTYPE Map(UINT sub, const D3D12_RANGE *, void **data) override
+    {
+        if (!cpu_) {
+            M4DX_LOG("Map on a resource without CPU access");
+            return E_INVALIDARG;
+        }
+        if (data)
+            *data = reinterpret_cast<void *>(cpu_);
+        return S_OK;
+    }
+    void STDMETHODCALLTYPE Unmap(UINT, const D3D12_RANGE *) override {}
 
     /* IUnknown appears twice (two bases); forward both to ComObject. */
     ULONG STDMETHODCALLTYPE AddRef() override { return ComObject::AddRef(); }
@@ -79,7 +98,7 @@ public:
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **out) override { return ComObject::QueryInterface(riid, out); }
 
     D3D12_RESOURCE_DESC *STDMETHODCALLTYPE GetDesc(D3D12_RESOURCE_DESC *ret) override { *ret = desc_; return ret; }
-    D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() override { return 0; }
+    D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() override { return gpu_va_; }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override;
     uint64_t STDMETHODCALLTYPE UnixHandle() override { return texture_; }
 
@@ -101,6 +120,71 @@ private:
     Device *device_;
     uint64_t texture_;
     D3D12_RESOURCE_DESC desc_;
+    uint64_t gpu_va_ = 0;
+    uint64_t cpu_ = 0;
+};
+
+/* ---------------------------------------------------------------- blob, root signature, PSO */
+
+class Blob final : public ComObject<ID3D10Blob> {
+public:
+    explicit Blob(std::vector<uint8_t> data) : data_(std::move(data)) {}
+    LPVOID STDMETHODCALLTYPE GetBufferPointer() override { return data_.data(); }
+    SIZE_T STDMETHODCALLTYPE GetBufferSize() override { return data_.size(); }
+
+protected:
+    void *query(REFIID riid) override
+    {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D10Blob))
+            return static_cast<ID3D10Blob *>(this);
+        return nullptr;
+    }
+
+private:
+    std::vector<uint8_t> data_;
+};
+
+class RootSignature final : public ComObject<Stub_ID3D12RootSignature> {
+public:
+    RootSignature(Device *dev, uint64_t h, RootSignatureData data) : device_(dev), handle_(h), data_(std::move(data)) { data_.relink(); }
+    ~RootSignature() override { release_handle(handle_); }
+    uint64_t handle() const { return handle_; }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override;
+
+protected:
+    void *query(REFIID riid) override
+    {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
+            riid == __uuidof(ID3D12RootSignature))
+            return static_cast<ID3D12RootSignature *>(this);
+        return nullptr;
+    }
+
+private:
+    Device *device_;
+    uint64_t handle_;
+    RootSignatureData data_;
+};
+
+class PipelineState final : public ComObject<Stub_ID3D12PipelineState> {
+public:
+    PipelineState(Device *dev, uint64_t h) : device_(dev), handle_(h) {}
+    ~PipelineState() override { release_handle(handle_); }
+    uint64_t handle() const { return handle_; }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override;
+
+protected:
+    void *query(REFIID riid) override
+    {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
+            riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12PipelineState))
+            return static_cast<ID3D12PipelineState *>(this);
+        return nullptr;
+    }
+
+private:
+    Device *device_;
+    uint64_t handle_;
 };
 
 /* ---------------------------------------------------------------- fence */
@@ -206,7 +290,7 @@ protected:
 
 private:
     Device *device_;
-    D3D12_COMMAND_LIST_TYPE type_;
+    [[maybe_unused]] D3D12_COMMAND_LIST_TYPE type_;
 };
 
 class CommandList final : public ComObject<Stub_ID3D12GraphicsCommandList> {
@@ -221,10 +305,12 @@ public:
         recording_ = false;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE Reset(ID3D12CommandAllocator *, ID3D12PipelineState *) override
+    HRESULT STDMETHODCALLTYPE Reset(ID3D12CommandAllocator *, ID3D12PipelineState *initial) override
     {
         stream_.clear();
         recording_ = true;
+        if (initial)
+            SetPipelineState(initial);
         return S_OK;
     }
     void STDMETHODCALLTYPE ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE rtv, const FLOAT color[4], UINT rect_count, const D3D12_RECT *) override
@@ -254,9 +340,74 @@ public:
             append(M4DX_OP_BARRIER, &b, sizeof(b));
         }
     }
-    void STDMETHODCALLTYPE OMSetRenderTargets(UINT, const D3D12_CPU_DESCRIPTOR_HANDLE *, WINBOOL, const D3D12_CPU_DESCRIPTOR_HANDLE *) override
+    void STDMETHODCALLTYPE OMSetRenderTargets(UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE *rtvs, WINBOOL single, const D3D12_CPU_DESCRIPTOR_HANDLE *dsv) override
     {
-        M4DX_STUB("OMSetRenderTargets (draws come in P2)");
+        m4dx_cmd_set_render_targets c = {};
+        c.count = count > 8 ? 8 : count;
+        for (UINT i = 0; i < c.count; i++) {
+            /* single = one handle pointing at `count` consecutive descriptors */
+            auto *d = single ? reinterpret_cast<const Descriptor *>(rtvs[0].ptr) + i : reinterpret_cast<const Descriptor *>(rtvs[i].ptr);
+            if (d && d->type == 1)
+                c.rt[i] = { d->texture, d->format, d->mip, d->slice, 0 };
+        }
+        if (dsv) {
+            auto *d = reinterpret_cast<const Descriptor *>(dsv->ptr);
+            if (d && d->type == 2) {
+                c.has_depth = 1;
+                c.depth = { d->texture, d->format, d->mip, d->slice, 0 };
+            }
+        }
+        append(M4DX_OP_SET_RENDER_TARGETS, &c, sizeof(c));
+    }
+    void STDMETHODCALLTYPE SetGraphicsRootSignature(ID3D12RootSignature *rs) override
+    {
+        (void)rs; /* root parameters arrive with descriptor heaps (P2b); MSC bakes the layout into the PSO */
+    }
+    void STDMETHODCALLTYPE SetPipelineState(ID3D12PipelineState *pso) override
+    {
+        m4dx_cmd_set_handle c = {};
+        c.handle = pso ? static_cast<PipelineState *>(pso)->handle() : 0;
+        append(M4DX_OP_SET_PIPELINE, &c, sizeof(c));
+    }
+    void STDMETHODCALLTYPE IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY t) override
+    {
+        m4dx_cmd_set_u32 c = {};
+        c.value = t;
+        append(M4DX_OP_SET_TOPOLOGY, &c, sizeof(c));
+    }
+    void STDMETHODCALLTYPE IASetVertexBuffers(UINT start, UINT count, const D3D12_VERTEX_BUFFER_VIEW *views) override
+    {
+        m4dx_cmd_set_vertex_buffers c = {};
+        c.start = start;
+        c.count = count > 32 ? 32 : count;
+        for (UINT i = 0; views && i < c.count; i++)
+            c.vb[i] = { views[i].BufferLocation, views[i].SizeInBytes, views[i].StrideInBytes };
+        append(M4DX_OP_SET_VERTEX_BUFFERS, &c, sizeof(c));
+    }
+    void STDMETHODCALLTYPE RSSetViewports(UINT count, const D3D12_VIEWPORT *vp) override
+    {
+        m4dx_cmd_set_viewports c = {};
+        c.count = count > 16 ? 16 : count;
+        for (UINT i = 0; i < c.count; i++)
+            c.vp[i] = { vp[i].TopLeftX, vp[i].TopLeftY, vp[i].Width, vp[i].Height, vp[i].MinDepth, vp[i].MaxDepth };
+        append(M4DX_OP_SET_VIEWPORTS, &c, sizeof(c));
+    }
+    void STDMETHODCALLTYPE RSSetScissorRects(UINT count, const D3D12_RECT *r) override
+    {
+        m4dx_cmd_set_scissors c = {};
+        c.count = count > 16 ? 16 : count;
+        for (UINT i = 0; i < c.count; i++)
+            c.rect[i] = { r[i].left, r[i].top, r[i].right, r[i].bottom };
+        append(M4DX_OP_SET_SCISSORS, &c, sizeof(c));
+    }
+    void STDMETHODCALLTYPE DrawInstanced(UINT vertices, UINT instances, UINT start_vertex, UINT start_instance) override
+    {
+        m4dx_cmd_draw c = {};
+        c.vertex_count = vertices;
+        c.instance_count = instances;
+        c.start_vertex = start_vertex;
+        c.start_instance = start_instance;
+        append(M4DX_OP_DRAW, &c, sizeof(c));
     }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override;
 
@@ -346,6 +497,67 @@ private:
     D3D12_COMMAND_QUEUE_DESC desc_;
 };
 
+/* ---------------------------------------------------------------- helpers */
+
+static UINT format_size(DXGI_FORMAT f)
+{
+    switch (f) {
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT: return 16;
+    case DXGI_FORMAT_R32G32B32_FLOAT: case DXGI_FORMAT_R32G32B32_UINT: case DXGI_FORMAT_R32G32B32_SINT: return 12;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_SNORM:
+    case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT: return 8;
+    case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16_SNORM: case DXGI_FORMAT_R16G16_UINT:
+        return 4;
+    default: return 4;
+    }
+}
+
+/* Flattens a parsed root signature for M4DX_CALL_ROOTSIG_CREATE. */
+static bool create_unix_rootsig(uint64_t device, const RootSignatureData &rs, uint64_t *out)
+{
+    std::vector<m4dx_root_param> params;
+    std::vector<m4dx_root_range> ranges;
+    for (size_t i = 0; i < rs.params.size(); i++) {
+        const auto &p = rs.params[i];
+        m4dx_root_param q = {};
+        q.type = p.ParameterType;
+        q.visibility = p.ShaderVisibility;
+        switch (p.ParameterType) {
+        case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE:
+            q.first_range = (uint32_t)ranges.size();
+            q.range_count = (uint32_t)rs.ranges[i].size();
+            for (auto &r : rs.ranges[i])
+                ranges.push_back({ (uint32_t)r.RangeType, r.NumDescriptors, r.BaseShaderRegister, r.RegisterSpace, (uint32_t)r.Flags,
+                                   r.OffsetInDescriptorsFromTableStart });
+            break;
+        case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
+            q.shader_register = p.Constants.ShaderRegister;
+            q.space = p.Constants.RegisterSpace;
+            q.num_values = p.Constants.Num32BitValues;
+            break;
+        default:
+            q.shader_register = p.Descriptor.ShaderRegister;
+            q.space = p.Descriptor.RegisterSpace;
+            q.flags = p.Descriptor.Flags;
+            break;
+        }
+        params.push_back(q);
+    }
+    m4dx_rootsig_create_params c = {};
+    c.device = device;
+    c.params = (uint64_t)(uintptr_t)params.data();
+    c.ranges = (uint64_t)(uintptr_t)ranges.data();
+    c.samplers = (uint64_t)(uintptr_t)rs.samplers.data(); /* same 52-byte layout */
+    c.param_count = (uint32_t)params.size();
+    c.range_count = (uint32_t)ranges.size();
+    c.sampler_count = (uint32_t)rs.samplers.size();
+    c.flags = rs.flags;
+    if (call(M4DX_CALL_ROOTSIG_CREATE, &c))
+        return false;
+    *out = c.rootsig;
+    return true;
+}
+
 /* ---------------------------------------------------------------- device */
 
 class Device final : public ComObject<Stub_ID3D12Device>, public IM4DXDevice, public IM4DXUnixObject {
@@ -386,6 +598,108 @@ public:
         return return_interface(new DescriptorHeap(this, *desc), riid, out);
     }
     UINT STDMETHODCALLTYPE GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE) override { return sizeof(Descriptor); }
+    void STDMETHODCALLTYPE CreateDepthStencilView(ID3D12Resource *resource, const D3D12_DEPTH_STENCIL_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
+    {
+        auto *d = reinterpret_cast<Descriptor *>(handle.ptr);
+        if (!d)
+            return;
+        *d = {};
+        if (!resource)
+            return;
+        auto *r = static_cast<Resource *>(resource);
+        d->texture = r->texture();
+        d->format = desc && desc->Format != DXGI_FORMAT_UNKNOWN ? desc->Format : r->desc().Format;
+        if (desc && desc->ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D)
+            d->mip = desc->Texture2D.MipSlice;
+        d->type = 2;
+    }
+    HRESULT STDMETHODCALLTYPE CreateRootSignature(UINT, const void *code, SIZE_T size, REFIID riid, void **out) override
+    {
+        RootSignatureData data;
+        if (!code || !parse_root_signature(code, size, data)) {
+            M4DX_LOG("CreateRootSignature: invalid root signature blob");
+            return E_INVALIDARG;
+        }
+        uint64_t h = 0;
+        if (!create_unix_rootsig(device_, data, &h))
+            return E_INVALIDARG;
+        return return_interface(new RootSignature(this, h, std::move(data)), riid, out);
+    }
+    HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d, REFIID riid, void **out) override
+    {
+        if (!d)
+            return E_INVALIDARG;
+        auto *p = new m4dx_pipeline_create_graphics_params();
+        std::memset(p, 0, sizeof(*p));
+        p->device = device_;
+        p->rootsig = d->pRootSignature ? static_cast<RootSignature *>(d->pRootSignature)->handle() : 0;
+        p->vs = (uint64_t)(uintptr_t)d->VS.pShaderBytecode;
+        p->vs_size = d->VS.BytecodeLength;
+        p->ps = (uint64_t)(uintptr_t)d->PS.pShaderBytecode;
+        p->ps_size = d->PS.BytecodeLength;
+        if (d->GS.BytecodeLength || d->HS.BytecodeLength || d->DS.BytecodeLength)
+            M4DX_STUB("GS/HS/DS in graphics pipelines (needs MSC emulation)");
+
+        std::vector<m4dx_input_element> inputs(d->InputLayout.NumElements);
+        UINT next_offset[32] = {};
+        for (UINT i = 0; i < d->InputLayout.NumElements; i++) {
+            const auto &e = d->InputLayout.pInputElementDescs[i];
+            auto &q = inputs[i];
+            std::snprintf(q.semantic, sizeof(q.semantic), "%s%u", e.SemanticName, e.SemanticIndex);
+            for (char *c = q.semantic; *c; c++)
+                *c = (char)std::tolower((unsigned char)*c);
+            q.format = e.Format;
+            q.slot = e.InputSlot < 32 ? e.InputSlot : 31;
+            q.offset = e.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT ? next_offset[q.slot] : e.AlignedByteOffset;
+            next_offset[q.slot] = q.offset + format_size(e.Format);
+            q.per_instance = e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
+            q.step_rate = e.InstanceDataStepRate;
+        }
+        p->input = (uint64_t)(uintptr_t)inputs.data();
+        p->input_count = (uint32_t)inputs.size();
+        p->topology_type = d->PrimitiveTopologyType;
+        p->rt_count = d->NumRenderTargets;
+        for (UINT i = 0; i < 8; i++) {
+            p->rt_formats[i] = d->RTVFormats[i];
+            const auto &b = d->BlendState.RenderTarget[d->BlendState.IndependentBlendEnable ? i : 0];
+            p->blend[i] = { (uint32_t)b.BlendEnable, (uint32_t)b.SrcBlend, (uint32_t)b.DestBlend, (uint32_t)b.BlendOp,
+                            (uint32_t)b.SrcBlendAlpha, (uint32_t)b.DestBlendAlpha, (uint32_t)b.BlendOpAlpha, b.RenderTargetWriteMask };
+        }
+        p->dsv_format = d->DSVFormat;
+        p->sample_count = d->SampleDesc.Count;
+        p->alpha_to_coverage = d->BlendState.AlphaToCoverageEnable;
+        p->fill_mode = d->RasterizerState.FillMode;
+        p->cull_mode = d->RasterizerState.CullMode;
+        p->front_ccw = d->RasterizerState.FrontCounterClockwise;
+        p->depth_bias = d->RasterizerState.DepthBias;
+        p->depth_bias_clamp = d->RasterizerState.DepthBiasClamp;
+        p->slope_scaled_depth_bias = d->RasterizerState.SlopeScaledDepthBias;
+        p->depth_clip = d->RasterizerState.DepthClipEnable;
+        const auto &ds = d->DepthStencilState;
+        p->depth_enable = ds.DepthEnable;
+        p->depth_write = ds.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
+        p->depth_func = ds.DepthFunc;
+        p->stencil_enable = ds.StencilEnable;
+        p->stencil_read_mask = ds.StencilReadMask;
+        p->stencil_write_mask = ds.StencilWriteMask;
+        const D3D12_DEPTH_STENCILOP_DESC *faces[2] = { &ds.FrontFace, &ds.BackFace };
+        uint32_t *dst[2] = { p->stencil_front, p->stencil_back };
+        for (int f = 0; f < 2; f++) {
+            dst[f][0] = faces[f]->StencilFailOp;
+            dst[f][1] = faces[f]->StencilDepthFailOp;
+            dst[f][2] = faces[f]->StencilPassOp;
+            dst[f][3] = faces[f]->StencilFunc;
+        }
+        HRESULT hr = S_OK;
+        if (call(M4DX_CALL_PIPELINE_CREATE_GRAPHICS, p)) {
+            M4DX_LOG("CreateGraphicsPipelineState failed: %s", p->error);
+            hr = E_INVALIDARG;
+        } else {
+            hr = return_interface(new PipelineState(this, p->pipeline), riid, out);
+        }
+        delete p;
+        return hr;
+    }
     void STDMETHODCALLTYPE CreateRenderTargetView(ID3D12Resource *resource, const D3D12_RENDER_TARGET_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
     {
         auto *d = reinterpret_cast<Descriptor *>(handle.ptr);
@@ -401,11 +715,23 @@ public:
             d->mip = desc->Texture2D.MipSlice;
         d->type = 1;
     }
-    HRESULT STDMETHODCALLTYPE CreateCommittedResource(const D3D12_HEAP_PROPERTIES *, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES,
+    HRESULT STDMETHODCALLTYPE CreateCommittedResource(const D3D12_HEAP_PROPERTIES *heap, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES,
                                                       const D3D12_CLEAR_VALUE *, REFIID riid, void **out) override
     {
+        if (desc && desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            m4dx_buffer_create_params b = {};
+            b.device = device_;
+            b.size = desc->Width;
+            D3D12_HEAP_TYPE ht = heap ? heap->Type : D3D12_HEAP_TYPE_DEFAULT;
+            if (ht == D3D12_HEAP_TYPE_CUSTOM && heap->CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE)
+                ht = D3D12_HEAP_TYPE_UPLOAD;
+            b.heap = ht == D3D12_HEAP_TYPE_UPLOAD ? M4DX_HEAP_UPLOAD : ht == D3D12_HEAP_TYPE_READBACK ? M4DX_HEAP_READBACK : M4DX_HEAP_DEFAULT;
+            if (call(M4DX_CALL_BUFFER_CREATE, &b))
+                return E_OUTOFMEMORY;
+            return return_interface(new Resource(this, b, *desc), riid, out);
+        }
         if (!desc || desc->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
-            M4DX_STUB("CreateCommittedResource: only 2D textures in P1");
+            M4DX_STUB("CreateCommittedResource: only buffers and 2D textures so far");
             return E_NOTIMPL;
         }
         m4dx_texture_create_params p = {};
@@ -493,6 +819,8 @@ M4DX_GETDEVICE(Fence)
 M4DX_GETDEVICE(CommandAllocator)
 M4DX_GETDEVICE(CommandList)
 M4DX_GETDEVICE(CommandQueue)
+M4DX_GETDEVICE(RootSignature)
+M4DX_GETDEVICE(PipelineState)
 
 } // namespace
 
@@ -525,10 +853,34 @@ extern "C" HRESULT WINAPI D3D12GetDebugInterface(REFIID, void **out)
 
 extern "C" HRESULT WINAPI D3D12EnableExperimentalFeatures(UINT, const IID *, void *, UINT *) { return E_NOINTERFACE; }
 
-extern "C" HRESULT WINAPI D3D12SerializeRootSignature(const D3D12_ROOT_SIGNATURE_DESC *, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob **blob, ID3DBlob **err)
+static HRESULT serialize_out(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC &d, ID3DBlob **blob, ID3DBlob **err)
 {
-    M4DX_STUB("D3D12SerializeRootSignature (P2)");
-    if (blob) *blob = nullptr;
-    if (err) *err = nullptr;
-    return E_NOTIMPL;
+    if (err)
+        *err = nullptr;
+    if (!blob)
+        return E_INVALIDARG;
+    std::vector<uint8_t> bytes;
+    if (!serialize_root_signature(d, bytes)) {
+        *blob = nullptr;
+        return E_INVALIDARG;
+    }
+    *blob = new Blob(std::move(bytes));
+    return S_OK;
+}
+
+extern "C" HRESULT WINAPI D3D12SerializeRootSignature(const D3D12_ROOT_SIGNATURE_DESC *desc, D3D_ROOT_SIGNATURE_VERSION version, ID3DBlob **blob, ID3DBlob **err)
+{
+    if (!desc || version != D3D_ROOT_SIGNATURE_VERSION_1_0)
+        return E_INVALIDARG;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC d = {};
+    d.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+    d.Desc_1_0 = *desc;
+    return serialize_out(d, blob, err);
+}
+
+extern "C" HRESULT WINAPI D3D12SerializeVersionedRootSignature(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc, ID3DBlob **blob, ID3DBlob **err)
+{
+    if (!desc)
+        return E_INVALIDARG;
+    return serialize_out(*desc, blob, err);
 }

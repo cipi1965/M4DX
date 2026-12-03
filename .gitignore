@@ -8,4 +8,7 @@ CLAUDE.local.md
 build/
 out/
 src/unix/target/
+__pycache__/
+planner/planner
+.DS_Store
 src/unix/planner/target/

@@ -10,10 +10,15 @@ fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
 
+    let sdk = std::process::Command::new("xcrun").args(["--sdk", "macosx", "--show-sdk-path"]).output().expect("xcrun");
+    let sdk = String::from_utf8(sdk.stdout).unwrap().trim().to_string();
+
     let header = manifest.join("../../include/m4dx/unixcalls.h");
     println!("cargo:rerun-if-changed={}", header.display());
     bindgen::Builder::default()
         .header(header.to_str().unwrap())
+        .clang_args(["-isysroot", &sdk])
+        .derive_default(true)
         .use_core()
         .prepend_enum_name(false)
         .default_enum_style(bindgen::EnumVariation::Consts)
@@ -37,8 +42,6 @@ fn main() {
         .expect("Metal Shader Converter headers not found: install MSC 4.0 or set MSC_ROOT");
     let msc_header = root.join("include/metal_irconverter/metal_irconverter.h");
     println!("cargo:rerun-if-changed={}", msc_header.display());
-    let sdk = std::process::Command::new("xcrun").args(["--sdk", "macosx", "--show-sdk-path"]).output().expect("xcrun");
-    let sdk = String::from_utf8(sdk.stdout).unwrap().trim().to_string();
     bindgen::Builder::default()
         .header(msc_header.to_str().unwrap())
         .clang_args(["-isysroot", &sdk, "-I", root.join("include").to_str().unwrap()])

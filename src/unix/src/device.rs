@@ -167,3 +167,32 @@ impl Fence {
         Some(Fence { event: Mtl(event) })
     }
 }
+
+/// Committed buffer. The D3D12 GPU virtual address is the Metal `gpuAddress`.
+pub struct Buffer {
+    pub device: std::sync::Arc<Device>,
+    pub mtl: Mtl<ProtocolObject<dyn MTLBuffer>>,
+    pub gpu_va: u64,
+    pub cpu_ptr: u64,
+}
+
+impl Buffer {
+    pub fn create(device: &std::sync::Arc<Device>, size: u64, heap: u32) -> Option<Buffer> {
+        let opts = match heap {
+            wire::M4DX_HEAP_UPLOAD => MTLResourceOptions::StorageModeShared | MTLResourceOptions::CPUCacheModeWriteCombined,
+            wire::M4DX_HEAP_READBACK => MTLResourceOptions::StorageModeShared,
+            _ => MTLResourceOptions::StorageModePrivate,
+        } | MTLResourceOptions::HazardTrackingModeUntracked;
+        let buf = device.mtl.newBufferWithLength_options(size.max(1) as usize, opts)?;
+        device.add_resident(ProtocolObject::from_ref(&*buf));
+        let gpu_va = buf.gpuAddress();
+        let cpu_ptr = if heap == wire::M4DX_HEAP_DEFAULT { 0 } else { buf.contents().as_ptr() as u64 };
+        Some(Buffer { device: device.clone(), mtl: Mtl(buf), gpu_va, cpu_ptr })
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        self.device.remove_resident(ProtocolObject::from_ref(&*self.mtl.0));
+    }
+}
