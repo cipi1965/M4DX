@@ -10,3 +10,4 @@ out/
 src/unix/target/
 __pycache__/
 planner/planner
+.DS_Store
