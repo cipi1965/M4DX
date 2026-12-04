@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 26u
+#define M4DX_WIRE_VERSION 27u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -268,13 +268,15 @@ struct m4dx_swapchain_resize_params {
     uint64_t back_buffers[M4DX_MAX_BACK_BUFFERS]; /* out: new texture handles */
 };
 
-/* M4DX_CALL_HEAP_CREATE: an ID3D12Heap, as a placement MTLHeap. */
+/* M4DX_CALL_HEAP_CREATE: an ID3D12Heap, as a placement MTLHeap; or, with host_ptr, over existing
+ * application memory (OpenExistingHeapFromAddress: page-aligned, size bytes; buffers only). */
 struct m4dx_heap_create_params {
     uint64_t device;            /* in */
     uint64_t size;              /* in: bytes */
     uint32_t heap;              /* in: M4DX_HEAP_* */
     uint32_t pad;
     uint64_t out_heap;          /* out */
+    uint64_t host_ptr;          /* in: 0, or the memory to wrap */
 };
 
 /* M4DX_CALL_ALLOCATION_INFO: size and alignment of a resource placed in a heap. */
