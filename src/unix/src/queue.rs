@@ -1695,10 +1695,14 @@ impl Encoder {
         let (mut w, mut h) = (u32::MAX, u32::MAX);
         let none: wire::m4dx_cmd_set_render_targets = unsafe { std::mem::zeroed() };
         let rts = it.rts.as_ref().unwrap_or(&none);
+        let (mask, placeholders) = color_masks(it.rts.as_ref(), it.pipeline.as_deref());
         // Layered rendering: views covering several slices let SV_RenderTargetArrayIndex pick one.
         let mut layers = u32::MAX;
         for i in 0..rts.count.min(8) as usize {
             let v = &rts.rt[i];
+            if mask & (1 << i) == 0 {
+                continue;
+            }
             let Some(tex) = (unsafe { handles::texture(v.texture) }) else { continue };
             layers = layers.min(v.slices.max(1));
             let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(i) };
@@ -1744,6 +1748,21 @@ impl Encoder {
             let samples = it.pipeline.as_ref().map_or(1, |p| p.sample_count);
             unsafe { rp.setDefaultRasterSampleCount(samples as _) };
         }
+        // Slots the pipeline writes but nothing is bound to (null RTVs): a placeholder.
+        if placeholders != 0 {
+            let p = it.pipeline.as_ref().unwrap();
+            for i in 0..8 {
+                if placeholders & (1 << i) == 0 {
+                    continue;
+                }
+                let Some(fmt) = crate::formats::mtl_format(p.rt_formats[i]) else { continue };
+                let Some(t) = self.device.placeholder(fmt, w, h, p.sample_count) else { continue };
+                let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(i) };
+                att.setTexture(Some(&t));
+                att.setLoadAction(MTLLoadAction::DontCare);
+                att.setStoreAction(MTLStoreAction::DontCare);
+            }
+        }
         rp.setRenderTargetWidth(w as _);
         rp.setRenderTargetHeight(h as _);
         if layers != u32::MAX && layers > 1 {
@@ -1759,6 +1778,7 @@ impl Encoder {
             unsafe { enc.setVisibilityResultMode_offset(MTLVisibilityResultMode::Counting, *off as _) };
         }
         it.rt_size = (w, h);
+        it.pass_mask = mask as u16 | (placeholders as u16) << 8;
         it.enc = Some(enc);
         true
     }
@@ -1777,6 +1797,11 @@ impl Encoder {
                     eprintln!("m4dx: draw with pipeline formats {:?} but render targets (rtv, resource) {:?}", want, bound);
                 }
             }
+        }
+        // D3D12 writes RT i only if it is both bound and declared by the pipeline; Metal needs the
+        // pass's attachments to match the pipeline, so a different set starts a new pass.
+        if it.enc.is_some() && it.pass_mask != pass_key(it.rts.as_ref(), Some(&p)) {
+            it.end_render();
         }
         if it.enc.is_none() {
             it.end_compute();
@@ -1885,6 +1910,9 @@ struct Interp {
     /// Open compute encoder of consecutive dispatches (encode_dispatch).
     cenc: Option<Retained<ProtocolObject<dyn MTL4ComputeCommandEncoder>>>,
     rt_size: (u32, u32),
+    /// Colour attachments of the open render pass: slots bound and declared by the pipeline (low
+    /// byte), placeholder slots declared but unbound (high byte).
+    pass_mask: u16,
     ib: wire::m4dx_cmd_set_index_buffer,
     heaps: (u64, u64),
     blend_factor: [f32; 4],
@@ -2189,6 +2217,28 @@ impl Sync {
         self.attachments.clear();
         self.pending = Some((MTLStages::All, MTLStages::All));
     }
+}
+
+/// (colour slots the pass attaches: bound and declared by the pipeline, slots the pipeline declares
+/// with nothing bound). Without a pipeline every bound slot is attached.
+fn color_masks(rts: Option<&wire::m4dx_cmd_set_render_targets>, p: Option<&crate::pipeline::Pipeline>) -> (u8, u8) {
+    let mut bound = 0u8;
+    if let Some(r) = rts {
+        for i in 0..r.count.min(8) as usize {
+            if r.rt[i].texture != 0 && unsafe { handles::texture(r.rt[i].texture) }.is_some() {
+                bound |= 1 << i;
+            }
+        }
+    }
+    let Some(p) = p else { return (bound, 0) };
+    let declared = (0..8).fold(0u8, |m, i| if p.rt_formats[i] != 0 { m | 1 << i } else { m });
+    (bound & declared, declared & !bound)
+}
+
+/// The colour attachments a pass for this pipeline and these render targets has (Interp::pass_mask).
+fn pass_key(rts: Option<&wire::m4dx_cmd_set_render_targets>, p: Option<&crate::pipeline::Pipeline>) -> u16 {
+    let (mask, placeholders) = color_masks(rts, p);
+    mask as u16 | (placeholders as u16) << 8
 }
 
 /// Texture handles a render pass with these render targets writes.
