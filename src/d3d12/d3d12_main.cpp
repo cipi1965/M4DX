@@ -497,6 +497,15 @@ public:
         c.slice = d->slice;
         append(M4DX_OP_CLEAR_DSV, &c, sizeof(c));
     }
+    void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *bundle) override
+    {
+        /* A bundle is a recorded stream like ours: inline it. State it sets carries over, as in D3D12
+         * for everything a bundle may set (PSO, topology, VB/IB, root arguments). */
+        if (!bundle)
+            return;
+        const auto &b = static_cast<CommandList *>(bundle)->stream();
+        stream_.insert(stream_.end(), b.begin(), b.end());
+    }
     void STDMETHODCALLTYPE Dispatch(UINT x, UINT y, UINT z) override
     {
         m4dx_cmd_dispatch c = {};
@@ -1330,27 +1339,152 @@ public:
     }
     HRESULT STDMETHODCALLTYPE CheckFeatureSupport(D3D12_FEATURE feature, void *data, UINT size) override
     {
+#define M4DX_FEATURE(T) if (size != sizeof(T)) return E_INVALIDARG; auto *f = static_cast<T *>(data)
         switch (feature) {
+        case D3D12_FEATURE_D3D12_OPTIONS: {
+            M4DX_FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS);
+            std::memset(f, 0, size);
+            f->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
+            f->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+            f->ResourceHeapTier = D3D12_RESOURCE_HEAP_TIER_2;
+            f->TypedUAVLoadAdditionalFormats = TRUE;
+            f->OutputMergerLogicOp = FALSE;
+            f->MaxGPUVirtualAddressBitsPerResource = 40;
+            f->CrossNodeSharingTier = D3D12_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
+            f->ConservativeRasterizationTier = D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
+            return S_OK;
+        }
+        case D3D12_FEATURE_ARCHITECTURE: {
+            M4DX_FEATURE(D3D12_FEATURE_DATA_ARCHITECTURE);
+            f->TileBasedRenderer = TRUE;
+            f->UMA = TRUE;
+            f->CacheCoherentUMA = TRUE;
+            return S_OK;
+        }
+        case D3D12_FEATURE_ARCHITECTURE1: {
+            M4DX_FEATURE(D3D12_FEATURE_DATA_ARCHITECTURE1);
+            f->TileBasedRenderer = TRUE;
+            f->UMA = TRUE;
+            f->CacheCoherentUMA = TRUE;
+            f->IsolatedMMU = TRUE;
+            return S_OK;
+        }
         case D3D12_FEATURE_FEATURE_LEVELS: {
-            if (size != sizeof(D3D12_FEATURE_DATA_FEATURE_LEVELS))
-                return E_INVALIDARG;
-            auto *f = static_cast<D3D12_FEATURE_DATA_FEATURE_LEVELS *>(data);
-            f->MaxSupportedFeatureLevel = D3D_FEATURE_LEVEL_12_0;
+            M4DX_FEATURE(D3D12_FEATURE_DATA_FEATURE_LEVELS);
+            f->MaxSupportedFeatureLevel = (D3D_FEATURE_LEVEL)0;
             for (UINT i = 0; i < f->NumFeatureLevels; i++)
                 if (f->pFeatureLevelsRequested[i] <= D3D_FEATURE_LEVEL_12_0 && f->pFeatureLevelsRequested[i] > f->MaxSupportedFeatureLevel)
                     f->MaxSupportedFeatureLevel = f->pFeatureLevelsRequested[i];
             return S_OK;
         }
-        case D3D12_FEATURE_D3D12_OPTIONS:
-            if (size != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS))
-                return E_INVALIDARG;
-            std::memset(data, 0, size);
-            static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS *>(data)->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
+        case D3D12_FEATURE_FORMAT_SUPPORT: {
+            M4DX_FEATURE(D3D12_FEATURE_DATA_FORMAT_SUPPORT);
+            /* Coarse but honest enough for engines that probe before creating: everything we map is
+             * sampleable and copyable; colour formats render/blend; depth formats are depth targets. */
+            f->Support1 = D3D12_FORMAT_SUPPORT1_NONE;
+            f->Support2 = D3D12_FORMAT_SUPPORT2_NONE;
+            DXGI_FORMAT fmt = f->Format;
+            if (fmt == DXGI_FORMAT_UNKNOWN) {
+                f->Support1 = D3D12_FORMAT_SUPPORT1_BUFFER;
+                return S_OK;
+            }
+            m4dx_allocation_info_params p = {};
+            p.device = device_;
+            p.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            p.dxgi_format = fmt;
+            p.width = p.height = 4;
+            p.depth_or_array = p.mip_levels = p.sample_count = 1;
+            p.heap = M4DX_HEAP_DEFAULT;
+            if (call(M4DX_CALL_ALLOCATION_INFO, &p))
+                return E_FAIL;
+            bool depth = fmt == DXGI_FORMAT_D32_FLOAT || fmt == DXGI_FORMAT_D16_UNORM || fmt == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+                         fmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+            bool bc = fmt >= DXGI_FORMAT_BC1_TYPELESS && fmt <= DXGI_FORMAT_BC5_SNORM || fmt >= DXGI_FORMAT_BC6H_TYPELESS && fmt <= DXGI_FORMAT_BC7_UNORM_SRGB;
+            f->Support1 = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_TEXTURE3D | D3D12_FORMAT_SUPPORT1_TEXTURECUBE |
+                          D3D12_FORMAT_SUPPORT1_SHADER_LOAD | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE | D3D12_FORMAT_SUPPORT1_MIP;
+            if (depth)
+                f->Support1 = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_TEXTURECUBE | D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL |
+                              D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON | D3D12_FORMAT_SUPPORT1_MIP;
+            else if (!bc)
+                f->Support1 |= D3D12_FORMAT_SUPPORT1_TEXTURE1D | D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_BLENDABLE |
+                               D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET |
+                               D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE |
+                               D3D12_FORMAT_SUPPORT1_DISPLAY | D3D12_FORMAT_SUPPORT1_BUFFER;
+            if (!depth && !bc)
+                f->Support2 = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
             return S_OK;
+        }
+        case D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS: {
+            M4DX_FEATURE(D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS);
+            UINT n = f->SampleCount;
+            f->NumQualityLevels = (n == 1 || n == 2 || n == 4) ? 1 : 0; /* Apple GPUs: 1, 2, 4 (8 is not universal) */
+            return S_OK;
+        }
+        case D3D12_FEATURE_FORMAT_INFO: {
+            M4DX_FEATURE(D3D12_FEATURE_DATA_FORMAT_INFO);
+            f->PlaneCount = (f->Format == DXGI_FORMAT_D24_UNORM_S8_UINT || f->Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
+                             f->Format == DXGI_FORMAT_R24G8_TYPELESS || f->Format == DXGI_FORMAT_R32G8X24_TYPELESS) ? 2 : 1;
+            return S_OK;
+        }
+        case D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT: {
+            M4DX_FEATURE(D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT);
+            f->MaxGPUVirtualAddressBitsPerResource = 40;
+            f->MaxGPUVirtualAddressBitsPerProcess = 40;
+            return S_OK;
+        }
+        case D3D12_FEATURE_SHADER_MODEL: {
+            M4DX_FEATURE(D3D12_FEATURE_DATA_SHADER_MODEL);
+            /* MSC 4.0 accepts up to SM 6.6 for our purposes (bindless heaps at 0/1). */
+            if (f->HighestShaderModel > D3D_SHADER_MODEL_6_6)
+                f->HighestShaderModel = D3D_SHADER_MODEL_6_6;
+            return S_OK;
+        }
+        case D3D12_FEATURE_ROOT_SIGNATURE: {
+            M4DX_FEATURE(D3D12_FEATURE_DATA_ROOT_SIGNATURE);
+            if (f->HighestVersion > D3D_ROOT_SIGNATURE_VERSION_1_1)
+                f->HighestVersion = D3D_ROOT_SIGNATURE_VERSION_1_1;
+            return S_OK;
+        }
+        case D3D12_FEATURE_D3D12_OPTIONS1: {
+            M4DX_FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS1);
+            std::memset(f, 0, size);
+            f->WaveOps = TRUE;
+            f->WaveLaneCountMin = f->WaveLaneCountMax = 32;
+            f->TotalLaneCount = 32 * 40 * 32;
+            return S_OK;
+        }
+        case D3D12_FEATURE_D3D12_OPTIONS2: case D3D12_FEATURE_D3D12_OPTIONS3: case D3D12_FEATURE_D3D12_OPTIONS4:
+        case D3D12_FEATURE_D3D12_OPTIONS5: case D3D12_FEATURE_D3D12_OPTIONS6: case D3D12_FEATURE_D3D12_OPTIONS7:
+        case D3D12_FEATURE_D3D12_OPTIONS8: case D3D12_FEATURE_D3D12_OPTIONS9: case D3D12_FEATURE_D3D12_OPTIONS10:
+        case D3D12_FEATURE_D3D12_OPTIONS11: case D3D12_FEATURE_D3D12_OPTIONS12: case D3D12_FEATURE_D3D12_OPTIONS13:
+            /* Everything optional off (no raytracing, VRS, mesh shaders, sampler feedback, ...) for now. */
+            std::memset(data, 0, size);
+            return S_OK;
+        case D3D12_FEATURE_SHADER_CACHE: {
+            M4DX_FEATURE(D3D12_FEATURE_DATA_SHADER_CACHE);
+            f->SupportFlags = D3D12_SHADER_CACHE_SUPPORT_NONE;
+            return S_OK;
+        }
+        case D3D12_FEATURE_COMMAND_QUEUE_PRIORITY: {
+            M4DX_FEATURE(D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY);
+            f->PriorityForTypeIsSupported = f->Priority != D3D12_COMMAND_QUEUE_PRIORITY_GLOBAL_REALTIME;
+            return S_OK;
+        }
+        case D3D12_FEATURE_EXISTING_HEAPS: {
+            M4DX_FEATURE(D3D12_FEATURE_DATA_EXISTING_HEAPS);
+            f->Supported = FALSE;
+            return S_OK;
+        }
+        case D3D12_FEATURE_SERIALIZATION: {
+            M4DX_FEATURE(D3D12_FEATURE_DATA_SERIALIZATION);
+            f->HeapSerializationTier = D3D12_HEAP_SERIALIZATION_TIER_0;
+            return S_OK;
+        }
         default:
             M4DX_LOG("CheckFeatureSupport: feature %d not implemented", (int)feature);
             return E_INVALIDARG;
         }
+#undef M4DX_FEATURE
     }
 
     HRESULT STDMETHODCALLTYPE WrapTexture(uint64_t texture, const D3D12_RESOURCE_DESC *desc, ID3D12Resource **out) override

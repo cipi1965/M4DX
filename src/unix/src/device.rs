@@ -64,6 +64,43 @@ impl Device {
         }
     }
 
+    /// Debug hook: reads mip 0 / slice 0 of an 8-bit RGBA/BGRA texture as RGBA rows (waits for the
+    /// GPU). The caller must already have waited for the GPU work that wrote the texture.
+    pub fn debug_read_image(&self, tex: &Texture) -> Option<Vec<u8>> {
+        let (w, h) = (tex.width as usize, tex.height as usize);
+        let buf = self.mtl.newBufferWithLength_options(w * h * 4, MTLResourceOptions::StorageModeShared)?;
+        let queue = self.mtl.newMTL4CommandQueue()?;
+        queue.addResidencySet(&self.residency);
+        self.add_resident(ProtocolObject::from_ref(&*buf));
+        self.commit_residency();
+        let alloc = self.mtl.newCommandAllocator()?;
+        let event = self.mtl.newSharedEvent()?;
+        let cb = self.mtl.newCommandBuffer()?;
+        cb.beginCommandBufferWithAllocator(&alloc);
+        let enc = cb.computeCommandEncoder()?;
+        unsafe {
+            enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                &tex.mtl, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 }, MTLSize { width: w, height: h, depth: 1 },
+                &buf, 0, w * 4, w * h * 4,
+            );
+        }
+        enc.endEncoding();
+        cb.endCommandBuffer();
+        let mut ptr = std::ptr::NonNull::from(&*cb);
+        unsafe { queue.commit_count(std::ptr::NonNull::from(&mut ptr), 1) };
+        queue.signalEvent_value(ProtocolObject::from_ref(&*event), 1);
+        let ok = event.waitUntilSignaledValue_timeoutMS(1, 5000);
+        self.remove_resident(ProtocolObject::from_ref(&*buf));
+        if !ok {
+            return None;
+        }
+        let mut px = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr() as *const u8, w * h * 4) }.to_vec();
+        if matches!(tex.dxgi_format, 87 | 91) {
+            px.chunks_exact_mut(4).for_each(|c| c.swap(0, 2));
+        }
+        Some(px)
+    }
+
     /// Test hook: copies one texel to a shared buffer on a private queue and waits for it.
     /// The caller must already have waited for the GPU work that wrote the texture.
     pub fn debug_read_pixel(&self, tex: &Texture, x: u32, y: u32) -> Option<[u8; 4]> {
@@ -412,4 +449,24 @@ pub fn view_mtl_type(view_type: u32) -> Option<MTLTextureType> {
         wire::M4DX_VIEW_2D_MS => MTLTextureType::Type2DMultisample,
         _ => return None,
     })
+}
+
+/// Writes RGBA rows as a 32-bit BMP (debug captures).
+pub fn write_bmp(path: &str, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()> {
+    let size = 54 + rgba.len() as u32;
+    let mut out = Vec::with_capacity(size as usize);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(-(h as i32)).to_le_bytes()); // top-down
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&[0; 24]);
+    for p in rgba.chunks_exact(4) {
+        out.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+    }
+    std::fs::write(path, out)
 }

@@ -27,4 +27,12 @@ check depthtest     "$RUN" "$T/depthtest.exe" "Z:$ROOT/tests/triangle"
 check heapstest     "$RUN" "$T/heapstest.exe"
 check cargo-unix    sh -c "cd \"$ROOT/src/unix\" && cargo test --release --target x86_64-apple-darwin -q 2>&1 && echo PASS"
 check cargo-planner sh -c "cd \"$ROOT/src/unix/planner\" && cargo test -q 2>&1 && echo PASS"
+# Microsoft's D3D12 HelloWorld samples, if built (tools/build-samples.sh): capture frame 30 and
+# check the clear colour and that something was drawn in the middle.
+CAP="${TMPDIR:-/tmp}/m4dx-sample.bmp"
+for s in HelloTriangle HelloTexture HelloConstBuffers HelloFrameBuffering HelloBundles; do
+  [ -f "$ROOT/out/samples/$s/D3D12$s.exe" ] || continue
+  rm -f "$CAP"
+  check "sample $s" sh -c "cd \"$ROOT/out/samples/$s\" && M4DX_CAPTURE_FRAME=30 M4DX_CAPTURE_PATH=\"$CAP\" timeout 8 \"$RUN\" ./D3D12$s.exe >/dev/null 2>&1; \"$ROOT/tools/check-capture.py\" \"$CAP\" 5,5,0,51,102 640,400,!0,51,102"
+done
 exit $fail
