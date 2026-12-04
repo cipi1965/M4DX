@@ -13,14 +13,14 @@ GAME="$STEAM/steamapps/common/Horizon Zero Dawn"
 LOG="${M4DX_HZD_LOG:-$ROOT/out/hzd.log}"
 case "${1:-}" in
 install)
-    cp "$ROOT/out/x86_64-windows/d3d12.dll" "$ROOT/out/x86_64-windows/dxgi.dll" "$GAME/"
+    cp "$ROOT/out/x86_64-windows/d3d12.dll" "$ROOT/out/x86_64-windows/dxgi.dll" "$ROOT/out/x86_64-windows/d3d11.dll" "$GAME/"
     cp "$ROOT/out/x86_64-windows/m4dxbridge.dll" "$PFX/drive_c/windows/system32/"
     echo "installed into $BOTTLE" ;;
 launch)
     shift; for a in "$@"; do export "$a"; done
     "$0" kill >/dev/null 2>&1 || true
     # CrossOver's nvapi64 (made for D3DMetal) hands HZD a null function pointer: disable it.
-    export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-d3d12,dxgi=n,b;nvapi64,nvapi=d}"
+    export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-d3d12,dxgi,d3d11=n,b;nvapi64,nvapi=d}"
     export WINEDEBUG="${WINEDEBUG:--all,err+module}"
     nohup perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' "$ROOT/tools/run-in-bottle.sh" --bottle "$BOTTLE" \
         "C:\\Program Files (x86)\\Steam\\steam.exe" -silent -applaunch 1151640 > "$LOG" 2>&1 &

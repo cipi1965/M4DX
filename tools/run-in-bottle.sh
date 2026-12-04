@@ -15,10 +15,10 @@ export WINELOADER="$CX_ROOT/bin/wineloader"
 export WINESERVER="$CX_ROOT/bin/wineserver"
 export WINEDLLPATH="$ROOT/out:$ROOT/out/x86_64-windows:$CXW/x86_64-windows:$CXW/i386-windows:$CXW"
 export WINEDEBUG="${WINEDEBUG:--all,err+module}"
-# Our d3d12/dxgi are native DLLs in system32 (tools/install-bottle.sh); prefer them over CrossOver's builtins.
+# Our d3d12/dxgi/d3d11 are native DLLs in system32 (tools/install-bottle.sh); prefer them over CrossOver's builtins.
 # winedbg disabled: a crashing app exits instead of hanging in the crash debugger (M4DX_WINEDBG=1 keeps it).
 if [ "${M4DX_WINEDBG:-0}" = 1 ]; then DBG=""; else DBG=";winedbg.exe=d"; fi
-export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-d3d12,dxgi=n,b}$DBG"
+export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-d3d12,dxgi,d3d11=n,b}$DBG"
 [ -d "$WINEPREFIX" ] || { echo "no bottle $WINEPREFIX" >&2; exit 1; }
 # Never let a crashing test open a window on the desktop: winedbg prints the backtrace to the log and
 # exits (HKCU\Software\Wine\WineDbg ShowCrashDialog=0). Set once per bottle; the marker file records it.
