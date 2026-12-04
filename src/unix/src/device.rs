@@ -41,8 +41,10 @@ pub struct Device {
     pub so_kernels: std::sync::OnceLock<Result<crate::so::Kernels, String>>,
     /// GPU timestamp ring for timestamp queries, created on first use.
     pub timestamps: std::sync::OnceLock<Result<crate::timestamps::Timestamps, String>>,
-    /// Memoryless colour attachments standing in for null RTVs, by (format, width, height, samples).
+    /// Scratch colour attachments standing in for null RTVs, by (format, width, height, samples).
     placeholders: Mutex<std::collections::HashMap<(usize, u32, u32, u32), Mtl<ProtocolObject<dyn MTLTexture>>>>,
+    /// MSC's tessellator lookup tables (build.rs), uploaded on the first tessellated draw.
+    tessellator_tables: std::sync::OnceLock<Option<Mtl<ProtocolObject<dyn MTLBuffer>>>>,
 }
 
 struct DebugQueue {
@@ -79,12 +81,28 @@ impl Device {
         Some(t)
     }
 
+    /// The buffer MSC's tessellation emulation reads at kIRRuntimeTessellatorTablesBindPoint
+    /// (IRRuntimeLoadTessellatorTables). Without it the tessellator finds no triangles in the
+    /// outer rings: only the interior of a patch was drawn.
+    pub fn tessellator_tables(&self) -> Option<u64> {
+        static TABLES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tessellator_tables.bin"));
+        self.tessellator_tables
+            .get_or_init(|| {
+                let b = self.mtl.newBufferWithLength_options(TABLES.len(), MTLResourceOptions::StorageModeShared)?;
+                unsafe { std::ptr::copy_nonoverlapping(TABLES.as_ptr(), b.contents().as_ptr() as *mut u8, TABLES.len()) };
+                self.add_resident(ProtocolObject::from_ref(&*b));
+                Some(Mtl(b))
+            })
+            .as_ref()
+            .map(|b| b.0.gpuAddress())
+    }
+
     pub fn create() -> Option<Device> {
         let mtl = MTLCreateSystemDefaultDevice()?;
         let desc = MTLResidencySetDescriptor::new();
         unsafe { desc.setInitialCapacity(1024) };
         let residency = mtl.newResidencySetWithDescriptor_error(&desc).ok()?;
-        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), residency_lock: Mutex::new(()), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new(), null_fragment: std::sync::OnceLock::new(), resolves: std::sync::OnceLock::new(), so_kernels: std::sync::OnceLock::new(), timestamps: std::sync::OnceLock::new(), placeholders: Mutex::new(std::collections::HashMap::new()) })
+        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), residency_lock: Mutex::new(()), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new(), null_fragment: std::sync::OnceLock::new(), resolves: std::sync::OnceLock::new(), so_kernels: std::sync::OnceLock::new(), timestamps: std::sync::OnceLock::new(), placeholders: Mutex::new(std::collections::HashMap::new()), tessellator_tables: std::sync::OnceLock::new() })
     }
 
     // add/remove/commit hold residency_lock: with only the dirty flag, a submit on one thread

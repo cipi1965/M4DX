@@ -42,7 +42,10 @@ This is *not* the machine PLAN.md was written on (M2 Pro, with `~/Developer/HZD-
   runtime header's `IRRuntime4Draw*Emulation` arithmetic (Apache-2.0, Apple's notice kept; text in `LICENSES/`).
   Vertex buffers go as an `IRRuntimeVertexBuffers` array at table slot 6, draw params/info at 4/5. *Undocumented:*
   hull and domain shaders read the root arguments from slot 3 (`kIRArgumentBufferHullDomainBindPoint`), so we bind the
-  top-level argument buffer at both 2 and 3. D3D12 doesn't check `PrimitiveTopologyType` against HS/DS; tessellation
+  top-level argument buffer at both 2 and 3. Tessellated draws also need MSC's tessellator lookup tables at slot 7
+  (`kIRRuntimeTessellatorTablesBindPoint`, `IRRuntimeLoadTessellatorTables`): build.rs extracts them from the MSC
+  install's `ir_tessellator_tables.h` and the device uploads them on first use. Without them only the interior of
+  each patch came out (a quad at factor f gave 2(f-2)^2 triangles, not 2f^2; factor 2 gave none). D3D12 doesn't check `PrimitiveTopologyType` against HS/DS; tessellation
   pipelines always compile with the patch topology. vkd3d GS/tess/SO tests: 2 → 13 of 34 pass (M5 Max, macOS 27.2.1,
   CrossOver 26.3). Open: SV_RenderTargetArrayIndex from the GS (layered rendering, ps_layer), primitive IDs through
   emulation, GS/topology-mismatch validation, stream output (MSC has none; the quad/line/tesslevel tests read their
@@ -62,7 +65,7 @@ This is *not* the machine PLAN.md was written on (M2 Pro, with `~/Developer/HZD-
   PSV0 (tessellator output primitive), and counts slots atomically (SV_PrimitiveID numbers patches there).
   SO statistics (stream 0) are per-list GPU counters the update kernel advances; BeginQuery snapshots them
   and EndQuery stores the difference. Not yet: SO after an application GS (logged and ignored), streams 1-3
-  statistics (read 0); vkd3d test_quad_tessellation's tess-factor-2 query draws count 0 primitives.
+  statistics (read 0).
   *MSC finding:* the runtime header's `IRRuntimeCalculateDrawInfoForGSEmulation` stores the draw's instance count in
   `gsInstanceCount`, but the object shader launches that many mesh threadgroups per batch (SV_GSInstanceID), so an
   instanced N-instance draw ran the GS N times per primitive. `gsemu.rs` passes the GS's `[instance(n)]` count.

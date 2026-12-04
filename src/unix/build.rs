@@ -4,6 +4,7 @@
 // 2. Runtime-loaded bindings for Apple's Metal Shader Converter C API, generated from the headers
 //    of the user's MSC install (Apple's headers are not redistributed with M4DX). Set MSC_ROOT to
 //    the install prefix (default ~/Developer/toolchains/msc-4.0b3, then /usr/local).
+// 3. MSC's tessellator lookup tables, from the same install (see the end of main).
 use std::{env, path::PathBuf};
 
 fn main() {
@@ -58,4 +59,35 @@ fn main() {
         .expect("bindgen failed on metal_irconverter.h")
         .write_to_file(out.join("msc.rs"))
         .expect("cannot write MSC bindings");
+
+    // 3. The tessellator lookup tables that MSC's tessellation emulation reads at
+    //    kIRRuntimeTessellatorTablesBindPoint, extracted from the install's runtime header into
+    //    one blob (counts-and-offsets as little-endian u32, then the lookup bytes).
+    let tables = root.join("include/metal_irconverter_runtime/ir_tessellator_tables.h");
+    println!("cargo:rerun-if-changed={}", tables.display());
+    let src = std::fs::read_to_string(&tables).expect("ir_tessellator_tables.h not found in the MSC install");
+    let numbers = |name: &str| -> Vec<u64> {
+        // The definition: the occurrence followed by `=` before any `;` (not the extern declaration).
+        let body = src
+            .match_indices(name)
+            .map(|(i, _)| &src[i + name.len()..])
+            .find(|r| r.find('=').is_some_and(|e| !r[..e].contains(';')))
+            .unwrap_or_else(|| panic!("{name} not defined in ir_tessellator_tables.h"));
+        let body = &body[body.find('=').unwrap() + 1..];
+        let body = &body[..body.find(';').unwrap()];
+        body.lines()
+            .map(|l| l.split("//").next().unwrap())
+            .flat_map(|l| l.split(|c: char| !c.is_ascii_digit()))
+            .filter(|t| !t.is_empty())
+            .map(|t| t.parse().unwrap())
+            .collect()
+    };
+    let counts = numbers("kIRTessellatorTablesCountsAndOffset[");
+    let lookup = numbers("kIRTessellatorTablesLookupTable[");
+    assert_eq!(counts.len(), 64 * 64 * 2, "unexpected tessellator counts table");
+    let declared = numbers("kIRRuntimeTessellatorTablesLookupTableLength");
+    assert_eq!(declared.first().copied(), Some(lookup.len() as u64), "unexpected tessellator lookup table");
+    let mut blob: Vec<u8> = counts.iter().flat_map(|&v| (v as u32).to_le_bytes()).collect();
+    blob.extend(lookup.iter().map(|&v| u8::try_from(v).expect("tessellator lookup value")));
+    std::fs::write(out.join("tessellator_tables.bin"), blob).expect("cannot write tessellator tables");
 }
