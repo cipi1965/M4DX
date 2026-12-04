@@ -206,7 +206,7 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
         }
         let Some(q) = (unsafe { handles::queue(p.queue) }) else { return STATUS_INVALID_HANDLE };
         stats::count(stats::QUEUE_SIGNAL, 1);
-        let st = q.lock(); // keep ordering with submissions
+        let mut st = q.lock(); // keep ordering with submissions
         let ev = f.event();
         if p.value < ev.signaledValue() {
             // A GPU rewind: Metal can't lower an event, so let the queue's earlier work finish and
@@ -217,6 +217,7 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
             f.cpu_signal(p.value);
             return STATUS_SUCCESS;
         }
+        q.flush_for_signal(&mut st);
         q.mtl.signalEvent_value(objc2::runtime::ProtocolObject::from_ref(&*ev), p.value);
         STATUS_SUCCESS
     })
