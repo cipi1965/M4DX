@@ -294,6 +294,9 @@ impl Queue {
             }
             let cb: &ProtocolObject<dyn MTL4CommandBuffer> = &cur;
             let mut predicate: Option<(*const u64, u32)> = None;
+            // ExecuteIndirect with an emulated (mesh) pipeline: (records in upload memory, count,
+            // stride, kind), drawn one by one after a GPU round trip.
+            let mut emu_indirect: Option<(*const u32, u32, u64, u32)> = None;
             match h.op as u32 {
                 wire::M4DX_OP_SET_PREDICATION => {
                     let c = read::<wire::m4dx_cmd_set_predication>(rec)?;
@@ -333,6 +336,14 @@ impl Queue {
                         it.pipeline = unsafe { handles::pipeline(c.handle) };
                     }
                 }
+                wire::M4DX_OP_SO_SET_TARGETS => {
+                    let c = read::<wire::m4dx_cmd_so_targets>(rec)?;
+                    for i in 0..c.count.min(4) as usize {
+                        if let Some(v) = it.so.get_mut(c.start as usize + i) {
+                            *v = c.views[i];
+                        }
+                    }
+                }
                 wire::M4DX_OP_SET_VIEWPORTS => it.viewports = Some(read::<wire::m4dx_cmd_set_viewports>(rec)?),
                 wire::M4DX_OP_SET_SCISSORS => it.scissors = Some(read::<wire::m4dx_cmd_set_scissors>(rec)?),
                 wire::M4DX_OP_SET_TOPOLOGY => it.topology = read::<wire::m4dx_cmd_set_u32>(rec)?.value,
@@ -349,7 +360,7 @@ impl Queue {
                     let c = read::<wire::m4dx_cmd_draw>(rec)?;
                     if self.prepare_draw(cb, &mut it, &mut st.upload, done, retire) {
                         if let Some(emu) = it.pipeline.as_ref().and_then(|p| p.emu) {
-                            self.emulated_draw(&it, &mut st.upload, done, retire, emu, None, c.vertex_count, c.instance_count, c.start_vertex, c.start_instance);
+                            self.emu_draw(cb, &mut it, &mut st.upload, done, retire, emu, None, c.vertex_count, c.instance_count, c.start_vertex, c.start_instance)?;
                             bytes = &bytes[size..];
                             continue;
                         }
@@ -363,16 +374,26 @@ impl Queue {
                     }
                 }
                 wire::M4DX_OP_DRAW_INDEXED => {
-                    let c = read::<wire::m4dx_cmd_draw_indexed>(rec)?;
-                    let ib = it.ib;
+                    let mut c = read::<wire::m4dx_cmd_draw_indexed>(rec)?;
+                    let mut ib = it.ib;
+                    if ib.gpu_va == 0 && c.index_count != 0 {
+                        // No index buffer (NULL view or address): every index reads as 0, like
+                        // the native drivers vkd3d-proton tests against.
+                        let n = c.index_count as u64 * 4;
+                        if let Some((cpu, gpu)) = st.upload.alloc(&self.device, n, done, retire) {
+                            unsafe { std::ptr::write_bytes(cpu, 0, n as usize) };
+                            ib = wire::m4dx_cmd_set_index_buffer { gpu_va: gpu, size: n as _, format: 42, ..ib };
+                            c.start_index = 0;
+                        }
+                    }
                     if ib.gpu_va != 0 && self.prepare_draw(cb, &mut it, &mut st.upload, done, retire) {
                         if let Some(emu) = it.pipeline.as_ref().and_then(|p| p.emu) {
-                            let indexed = Some((ib.format != 57, ib.gpu_va, c.start_index, c.base_vertex as i32));
-                            self.emulated_draw(&it, &mut st.upload, done, retire, emu, indexed, c.index_count, c.instance_count, 0, c.start_instance);
+                            let indexed = Some((index_is_32(ib.format), ib.gpu_va, c.start_index, c.base_vertex as i32));
+                            self.emu_draw(cb, &mut it, &mut st.upload, done, retire, emu, indexed, c.index_count, c.instance_count, 0, c.start_instance)?;
                             bytes = &bytes[size..];
                             continue;
                         }
-                        let (ty, isz) = if ib.format == 57 { (MTLIndexType::UInt16, 2u64) } else { (MTLIndexType::UInt32, 4u64) };
+                        let (ty, isz) = if !index_is_32(ib.format) { (MTLIndexType::UInt16, 2u64) } else { (MTLIndexType::UInt32, 4u64) };
                         self.bind_draw_params(
                             &it, &mut st.upload, done, retire,
                             [c.index_count, c.instance_count, c.start_index, c.base_vertex as u32, c.start_instance],
@@ -572,6 +593,7 @@ impl Queue {
                     // arguments (gpu address, stride)): the app's buffer when nothing needs rewriting,
                     // otherwise scratch filled by the indirect_multi kernel.
                     let (mut base, mut stride) = (args.gpu_va + c.args_offset + c.draw_offset as u64, c.stride as u64);
+                    let mut src: (Retained<ProtocolObject<dyn MTLBuffer>>, u64) = (args.mtl.0.clone(), c.args_offset + c.draw_offset as u64);
                     let mut tlabs: Option<(u64, u64)> = None;
                     let counted = c.count_buffer != 0;
                     if c.max_count > 0 && (counted || !patches.is_empty()) {
@@ -624,6 +646,7 @@ impl Queue {
                         enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: c.max_count as _, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
                         enc.endEncoding();
                         (base, stride) = (dst, rec_w as u64 * 4);
+                        src = (abuf.clone(), aoff);
                     }
                     if c.kind == wire::M4DX_INDIRECT_DISPATCH {
                         it.end_encoder();
@@ -641,6 +664,23 @@ impl Queue {
                                 enc.endEncoding();
                             }
                         }
+                    } else if it.pipeline.as_ref().is_some_and(|p| p.emu.is_some()) {
+                        // Mesh pipelines have no indirect vertex draws: read the records back and
+                        // draw them directly (slow path; GS/tessellation/SO with ExecuteIndirect).
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| eprintln!("m4dx: ExecuteIndirect with a GS/tessellation pipeline waits for the GPU (slow path)"));
+                        it.end_encoder();
+                        let n = c.max_count.min(4096);
+                        let bytes_n = (n as u64 * stride).max(4);
+                        if n > 0 && bytes_n <= UPLOAD_CHUNK {
+                            let (cpu, _) = st.upload.alloc(&self.device, bytes_n, done, retire).ok_or("upload ring")?;
+                            let (chunk, off) = st.upload.last();
+                            let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                            full_barrier(ProtocolObject::from_ref(&*enc));
+                            unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&src.0, src.1 as _, &chunk, off as _, bytes_n as _) };
+                            enc.endEncoding();
+                            emu_indirect = Some((cpu as *const u32, n, stride, c.kind));
+                        }
                     } else if self.prepare_draw(cb, &mut it, &mut st.upload, done, retire) {
                         let enc = it.enc.as_ref().unwrap();
                         let ib = it.ib;
@@ -651,7 +691,7 @@ impl Queue {
                             }
                             let at = base + i * stride;
                             if c.kind == wire::M4DX_INDIRECT_DRAW_INDEXED {
-                                let ty = if ib.format == 57 { MTLIndexType::UInt16 } else { MTLIndexType::UInt32 };
+                                let ty = if !index_is_32(ib.format) { MTLIndexType::UInt16 } else { MTLIndexType::UInt32 };
                                 unsafe { enc.drawIndexedPrimitives_indexType_indexBuffer_indexBufferLength_indirectBuffer(it.prim(), ty, ib.gpu_va, ib.size as _, at) };
                             } else {
                                 enc.drawPrimitives_indirectBuffer(it.prim(), at);
@@ -913,6 +953,27 @@ impl Queue {
                 // interpreter puts a full queue barrier in front of every encoder instead.
                 wire::M4DX_OP_BARRIER | wire::M4DX_OP_NOP => {}
                 _ => return Err("unknown command"),
+            }
+            if let Some((ptr, n, stride, kind)) = emu_indirect {
+                self.end_and_commit(st, &cur);
+                self.wait_idle(st);
+                cur = self.begin(st).ok_or("no command buffer")?;
+                (done, retire) = (st.timeline.signaledValue(), st.next_value + 1);
+                let emu = it.pipeline.as_ref().and_then(|p| p.emu);
+                for i in 0..n as usize {
+                    let w = |k: usize| unsafe { std::ptr::read_volatile((ptr as *const u8).add(i * stride as usize + k * 4) as *const u32) };
+                    let Some(emu) = emu else { break };
+                    if !self.prepare_draw(&cur, &mut it, &mut st.upload, done, retire) {
+                        break;
+                    }
+                    if kind == wire::M4DX_INDIRECT_DRAW_INDEXED {
+                        let ib = it.ib;
+                        let indexed = Some((index_is_32(ib.format), ib.gpu_va, w(2), w(3) as i32));
+                        self.emu_draw(&cur, &mut it, &mut st.upload, done, retire, emu, indexed, w(0), w(1), 0, w(4))?;
+                    } else {
+                        self.emu_draw(&cur, &mut it, &mut st.upload, done, retire, emu, None, w(0), w(1), w(2), w(3))?;
+                    }
+                }
             }
             if let Some((ptr, op)) = predicate {
                 // Slow path: one GPU round trip per SetPredication (logged once).
@@ -1200,6 +1261,113 @@ impl Queue {
         );
     }
 
+    /// Stream-output pipelines: the top-level argument buffer in the derived root signature's
+    /// layout (application parameters, then so.rs's root UAVs, then the static-sampler slot).
+    fn so_bind(&self, it: &mut Interp, p: &Pipeline, up: &mut UploadRing, done: u64, retire: u64) -> Result<(), &'static str> {
+        let (Some((_, app_n)), Some(rs)) = (&p.so, &p.rootsig) else { return Ok(()) };
+        let app = &it.root[0].data;
+        let mut data = vec![0u8; rs.tlab_size as usize];
+        let app_end = (rs.offsets.get(*app_n).copied().unwrap_or(rs.tlab_size) as usize).min(app.len());
+        data[..app_end].copy_from_slice(&app[..app_end]);
+        // Info: see so::INFO_SIZE. Word 4 (zero) also stands in for unbound filled sizes.
+        let (icpu, igpu) = up.alloc(&self.device, crate::so::INFO_SIZE, done, retire).ok_or("upload ring")?;
+        unsafe { std::ptr::write_bytes(icpu, 0, crate::so::INFO_SIZE as usize) };
+        it.so_info = icpu as usize;
+        it.so_info_gpu = igpu;
+        let mut addrs = [0u64; crate::so::EXTRA_UAVS as usize];
+        for k in 0..4 {
+            let v = &it.so[k];
+            if v.buffer_va != 0 {
+                addrs[k] = v.buffer_va;
+                unsafe { std::ptr::write_unaligned((icpu as *mut u32).add(k), v.size.min(u32::MAX as u64) as u32) };
+            }
+            addrs[4 + k] = if v.filled_size_va != 0 && v.buffer_va != 0 { v.filled_size_va } else { igpu + 16 };
+        }
+        addrs[8] = igpu;
+        // The index buffer, for strip cuts (emu_draw); 4-byte aligned, the rest in the start index.
+        addrs[9] = if it.ib.gpu_va != 0 { it.ib.gpu_va & !3 } else { igpu };
+        for (k, a) in addrs.iter().enumerate() {
+            if let Some(&off) = rs.offsets.get(app_n + k) {
+                data[off as usize..off as usize + 8].copy_from_slice(&a.to_le_bytes());
+            }
+        }
+        if let Some((slot, va)) = rs.static_table {
+            data[slot as usize..slot as usize + 8].copy_from_slice(&va.to_le_bytes());
+        }
+        let (cpu, gpu) = up.alloc(&self.device, data.len() as u64, done, retire).ok_or("upload ring")?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), cpu, data.len());
+            self.table.setAddress_atIndex(gpu, 2);
+            self.table.setAddress_atIndex(gpu, 3);
+        }
+        Ok(())
+    }
+
+    /// An emulated draw (prepare_draw done), plus stream output's bookkeeping. SV_PrimitiveID
+    /// restarts per instance and the GS can't see the instance, so instanced SO draws set the
+    /// info buffer's instanced flag: the GS then takes primitive slots from an atomic counter.
+    #[allow(clippy::too_many_arguments)]
+    fn emu_draw(
+        &self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64, emu: crate::pipeline::Emu,
+        indexed: Option<(bool, u64, u32, i32)>, count: u32, instances: u32, start_vertex: u32, start_instance: u32,
+    ) -> Result<(), &'static str> {
+        if it.so_info != 0 && it.pipeline.as_ref().is_some_and(|p| p.so.is_some()) {
+            let info = it.so_info as *mut u32;
+            let mut flags = if instances > 1 { crate::so::INFO_ATOMIC_SLOTS } else { 0 };
+            // Strips with an index buffer: the GS drops primitives containing the cut index (Metal
+            // always cuts at the all-ones index, so the native path does too).
+            if let (Some((is32, va, start, _)), 3 | 5) = (indexed, it.topology) {
+                flags |= crate::so::INFO_ATOMIC_SLOTS | crate::so::INFO_STRIP_CUT | if is32 { crate::so::INFO_INDEX_32 } else { 0 };
+                let start = start + if is32 { 0 } else { ((va & 3) >> 1) as u32 };
+                unsafe { std::ptr::write_unaligned(info.add(8), start) };
+            }
+            unsafe { std::ptr::write_unaligned(info.add(5), flags) };
+        }
+        self.emulated_draw(it, up, done, retire, emu, indexed, count, instances, start_vertex, start_instance);
+        self.so_after_draw(cb, it, up, done, retire, count, instances)
+    }
+
+    /// After an SO draw: advance each bound BufferFilledSize by the whole primitives written.
+    #[allow(clippy::too_many_arguments)]
+    fn so_after_draw(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64, count: u32, instances: u32) -> Result<(), &'static str> {
+        let Some(p) = it.pipeline.clone() else { return Ok(()) };
+        let Some((so, _)) = &p.so else { return Ok(()) };
+        let k = match self.device.so_kernels.get_or_init(|| crate::so::Kernels::new(&self.device)) {
+            Ok(k) => k,
+            Err(e) => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| eprintln!("m4dx: {e}"));
+                return Ok(());
+            }
+        };
+        let mut mask = 0u32;
+        let (mut filled, mut size) = ([0u64; 4], [0u32; 4]);
+        for i in 0..4 {
+            let v = &it.so[i];
+            if v.buffer_va != 0 && v.filled_size_va != 0 && so.strides[i] != 0 {
+                mask |= 1 << i;
+                filled[i] = v.filled_size_va;
+                size[i] = v.size.min(u32::MAX as u64) as u32;
+            }
+        }
+        if mask == 0 {
+            return Ok(());
+        }
+        let prims = crate::so::primitive_count(it.topology, count, instances);
+        it.end_encoder();
+        let args = crate::so::update_args(filled, size, so.strides, prims, so.verts, mask, it.so_info_gpu);
+        let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
+        unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
+        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+        full_barrier(ProtocolObject::from_ref(&*enc));
+        enc.setComputePipelineState(k.update());
+        unsafe { self.table.setAddress_atIndex(gpu, 0) };
+        enc.setArgumentTable(Some(&self.table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
+        enc.endEncoding();
+        Ok(())
+    }
+
     /// Binds descriptor heaps and a fresh copy of the root arguments (`which`: 0 graphics, 1 compute).
     fn bind_root(&self, it: &Interp, which: usize, up: &mut UploadRing, done: u64, retire: u64) -> Result<(), &'static str> {
         let (heap, sheap) = it.heaps;
@@ -1377,6 +1545,9 @@ impl Queue {
         if self.bind_root(it, 0, up, done, retire).is_err() {
             return false;
         }
+        if p.so.is_some() && self.so_bind(it, &p, up, done, retire).is_err() {
+            return false;
+        }
         let enc = it.enc.as_ref().unwrap();
         enc.setArgumentTable_atStages(&self.table, stages);
         true
@@ -1424,6 +1595,11 @@ struct Interp {
     root: [RootState; 2],
     /// SetPredication's condition holds: predicated commands are skipped.
     predicate_skip: bool,
+    /// SOSetTargets.
+    so: [wire::m4dx_so_view; 4],
+    /// CPU and GPU addresses of the current SO draw's info buffer (so_bind), for per-draw flags.
+    so_info: usize,
+    so_info_gpu: u64,
 }
 
 /// A root signature and the CPU copy of its top-level argument buffer.
@@ -1524,4 +1700,10 @@ fn read_partial<T: Copy + Default>(rec: &[u8]) -> T {
 /// Reference-interpreter sync: wait for everything earlier on the queue.
 pub fn full_barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
     enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::All, MTL4VisibilityOptions::Device);
+}
+
+/// Whether an index buffer format (DXGI) is 32-bit. DXGI_FORMAT_UNKNOWN is invalid but works as
+/// R16_UINT on native drivers (vkd3d-proton's index_buffer_edge_case tests).
+fn index_is_32(format: u32) -> bool {
+    format == 42 // DXGI_FORMAT_R32_UINT
 }

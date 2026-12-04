@@ -857,6 +857,17 @@ public:
         append(M4DX_OP_SET_PREDICATION, &c, sizeof(c));
     }
     /* ---- ID3D12GraphicsCommandList1-4 ---- */
+    void STDMETHODCALLTYPE SOSetTargets(UINT start, UINT count, const D3D12_STREAM_OUTPUT_BUFFER_VIEW *views) override
+    {
+        if (start >= 4)
+            return;
+        m4dx_cmd_so_targets c = {};
+        c.start = start;
+        c.count = count > 4 - start ? 4 - start : count;
+        for (UINT i = 0; i < c.count && views; i++)
+            c.views[i] = { views[i].BufferLocation, views[i].SizeInBytes, views[i].BufferFilledSizeLocation };
+        append(M4DX_OP_SO_SET_TARGETS, &c, sizeof(c));
+    }
     void STDMETHODCALLTYPE WriteBufferImmediate(UINT count, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *params, const D3D12_WRITEBUFFERIMMEDIATE_MODE *modes) override
     {
         /* The modes only order the write against other GPU work, and every op is ordered here. */
@@ -2270,6 +2281,25 @@ public:
         p->ds = (uint64_t)(uintptr_t)d->DS.pShaderBytecode;
         p->ds_size = d->DS.pShaderBytecode ? d->DS.BytecodeLength : 0;
 
+        std::vector<m4dx_so_entry> so(d->StreamOutput.pSODeclaration ? d->StreamOutput.NumEntries : 0);
+        for (size_t i = 0; i < so.size(); i++) {
+            const auto &e = d->StreamOutput.pSODeclaration[i];
+            if (e.SemanticName)
+                std::snprintf(so[i].semantic, sizeof(so[i].semantic), "%s", e.SemanticName);
+            so[i].stream = e.Stream;
+            so[i].semantic_index = e.SemanticIndex;
+            so[i].start_component = e.StartComponent;
+            so[i].component_count = e.ComponentCount;
+            so[i].output_slot = e.OutputSlot;
+        }
+        if (!so.empty()) {
+            p->so_entries = (uint64_t)(uintptr_t)so.data();
+            p->so_entry_count = (uint32_t)so.size();
+            p->so_rasterized_stream = d->StreamOutput.RasterizedStream;
+            p->so_stride_count = d->StreamOutput.NumStrides < 4 ? d->StreamOutput.NumStrides : 4;
+            for (uint32_t i = 0; i < p->so_stride_count; i++)
+                p->so_strides[i] = d->StreamOutput.pBufferStrides ? d->StreamOutput.pBufferStrides[i] : 0;
+        }
         std::vector<m4dx_input_element> inputs(d->InputLayout.NumElements);
         UINT next_offset[32] = {};
         for (UINT i = 0; i < d->InputLayout.NumElements; i++) {

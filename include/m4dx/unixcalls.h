@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 18u
+#define M4DX_WIRE_VERSION 19u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -316,6 +316,12 @@ struct m4dx_input_element {
     uint32_t step_rate;         /* InstanceDataStepRate */
     uint32_t semantic_index;    /* SemanticIndex (semantic = name + this index, in decimal) */
 };
+/* One D3D12_SO_DECLARATION_ENTRY. semantic[0] = 0: a gap of component_count components. */
+struct m4dx_so_entry {
+    char semantic[32];          /* SemanticName as given (case kept), without the index */
+    uint32_t stream, semantic_index;
+    uint32_t start_component, component_count, output_slot, pad;
+};
 struct m4dx_blend_rt {
     uint32_t enable;
     uint32_t src, dst, op, src_alpha, dst_alpha, op_alpha; /* D3D12_BLEND / D3D12_BLEND_OP */
@@ -326,6 +332,9 @@ struct m4dx_pipeline_create_graphics_params {
     uint64_t rootsig;           /* in: 0 = use the root signature embedded in the shaders */
     uint64_t vs, vs_size, ps, ps_size; /* in: shader containers (DXIL) */
     uint64_t gs, gs_size, hs, hs_size, ds, ds_size; /* in: optional stages; any of them makes an emulated (mesh) pipeline */
+    uint64_t so_entries;        /* in: struct m4dx_so_entry[so_entry_count]; 0 = no stream output */
+    uint32_t so_entry_count, so_rasterized_stream; /* D3D12_SO_NO_RASTERIZED_STREAM = 0xffffffff */
+    uint32_t so_strides[4], so_stride_count, so_pad;
     uint64_t input;             /* in: struct m4dx_input_element[input_count] */
     uint32_t input_count;
     uint32_t topology_type;     /* D3D12_PRIMITIVE_TOPOLOGY_TYPE */
@@ -399,6 +408,7 @@ enum m4dx_cmd_op {
     M4DX_OP_RESOLVE,            /* struct m4dx_cmd_resolve */
     M4DX_OP_WRITE_IMMEDIATE,    /* struct m4dx_cmd_write_immediate */
     M4DX_OP_SET_PREDICATION,    /* struct m4dx_cmd_set_predication */
+    M4DX_OP_SO_SET_TARGETS,     /* struct m4dx_cmd_so_targets */
 };
 /* SetPredication: buffer 0 turns predication off. op: D3D12_PREDICATION_OP. */
 struct m4dx_cmd_set_predication {
@@ -580,6 +590,13 @@ struct m4dx_cmd_resolve {
     uint32_t has_region, dst_x, dst_y;
     uint32_t mode;              /* D3D12_RESOLVE_MODE: MIN/MAX and depth resolves run as shaders */
     int32_t rect[4];
+};
+/* SOSetTargets: views [start, start + count); a zero buffer_va unbinds the slot. */
+struct m4dx_so_view { uint64_t buffer_va, size, filled_size_va; };
+struct m4dx_cmd_so_targets {
+    struct m4dx_cmd_header h;
+    uint32_t start, count;
+    struct m4dx_so_view views[4];
 };
 struct m4dx_cmd_dispatch {
     struct m4dx_cmd_header h;

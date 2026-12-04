@@ -3,7 +3,8 @@
 # Builds Microsoft's dxilconv (DXBC -> DXIL, DirectXShaderCompiler/projects/dxilconv, NCSA) as a
 # macOS dylib for M4DX's unix side, from source with dxilconv-unix.patch applied.
 # Never uses the copy bundled in D3DMetal/GPTK (CLAUDE.md).
-# Output: ~/Developer/toolchains/dxilconv-<arch>/libdxilconv.dylib (nothing goes into git).
+# Output: ~/Developer/toolchains/dxilconv-<arch>/libdxilconv.dylib and dxcompiler-<arch>/libdxcompiler.dylib
+# (nothing goes into git).
 # Usage: tools/dxilconv/build.sh [x86_64|arm64]
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -30,7 +31,12 @@ cmake -G Ninja -S "$DXC" -B "$BUILD" -C "$DXC/cmake/caches/PredefinedParams.cmak
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="$ARCH" -DDXILCONV_UNIX=ON \
   -DHLSL_INCLUDE_TESTS=OFF -DSPIRV_BUILD_TESTS=OFF -DLLVM_ENABLE_ASSERTIONS=OFF \
   -DCLANG_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_TESTS=OFF >/dev/null
-ninja -C "$BUILD" dxilconv
+ninja -C "$BUILD" dxilconv dxcompiler
 mkdir -p "$OUT"
 cp "$BUILD/lib/libdxilconv.dylib" "$OUT/"
 echo "built $OUT/libdxilconv.dylib"
+# dxcompiler (HLSL -> DXIL): stream output compiles a generated pass-through GS per pipeline (dxc.rs).
+OUT2="$HOME/Developer/toolchains/dxcompiler-$ARCH"
+mkdir -p "$OUT2"
+cp "$BUILD/lib/libdxcompiler.dylib" "$OUT2/"
+echo "built $OUT2/libdxcompiler.dylib"

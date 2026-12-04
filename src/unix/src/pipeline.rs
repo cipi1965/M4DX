@@ -31,6 +31,17 @@ pub struct RootSig {
     pub static_table: Option<(u32, u64)>,
     _static_buffer: Option<crate::device::Buffer>,
     _static_samplers: Vec<crate::device::Sampler>,
+    /// What it was created from (stream output derives root signatures with extra root UAVs).
+    src: RootSigSource,
+}
+
+#[derive(Clone)]
+struct RootSigSource {
+    device: u64,
+    params: Vec<wire::m4dx_root_param>,
+    ranges: Vec<wire::m4dx_root_range>,
+    samplers: Vec<wire::m4dx_static_sampler>,
+    flags: u32,
 }
 
 /// MSC lays the top-level argument buffer out in root-parameter order: a descriptor table or a
@@ -155,7 +166,39 @@ impl RootSig {
             buffer = Some(b);
             states = s;
         }
-        Ok(RootSig { ir, offsets, tlab_size, static_table, _static_buffer: buffer, _static_samplers: states })
+        let src = RootSigSource { device: p.device, params: params.to_vec(), ranges: ranges.to_vec(), samplers: samplers.to_vec(), flags: p.flags };
+        Ok(RootSig { ir, offsets, tlab_size, static_table, _static_buffer: buffer, _static_samplers: states, src })
+    }
+}
+
+impl RootSig {
+    /// Number of the application's root parameters.
+    pub fn param_count(&self) -> usize {
+        self.src.params.len()
+    }
+
+    /// This root signature plus `count` root UAVs u0.. in register `space`, visible to all stages
+    /// (stream output's generated GS). Geometry-shader root access is allowed.
+    pub fn with_root_uavs(&self, count: u32, space: u32) -> Result<RootSig, String> {
+        let mut params = self.src.params.clone();
+        for r in 0..count {
+            let mut q: wire::m4dx_root_param = unsafe { std::mem::zeroed() };
+            q.type_ = 4; // D3D12_ROOT_PARAMETER_TYPE_UAV
+            q.visibility = 0;
+            q.shader_register = r;
+            q.space = space;
+            params.push(q);
+        }
+        let mut p: wire::m4dx_rootsig_create_params = unsafe { std::mem::zeroed() };
+        p.device = self.src.device;
+        p.params = params.as_ptr() as u64;
+        p.param_count = params.len() as u32;
+        p.ranges = self.src.ranges.as_ptr() as u64;
+        p.range_count = self.src.ranges.len() as u32;
+        p.samplers = self.src.samplers.as_ptr() as u64;
+        p.sampler_count = self.src.samplers.len() as u32;
+        p.flags = self.src.flags & !0x20; // DENY_GEOMETRY_SHADER_ROOT_ACCESS
+        RootSig::create(&p)
     }
 }
 
@@ -181,6 +224,9 @@ pub struct Pipeline {
     pub sample_count: u32,
     /// GS/HS/DS through MSC's emulation: a mesh pipeline, drawn with gsemu.
     pub emu: Option<Emu>,
+    /// Stream output, and the application root signature's parameter count: `rootsig` is then the
+    /// derived one (application parameters, then so::EXTRA_UAVS root UAVs).
+    pub so: Option<(crate::so::SoState, usize)>,
 }
 
 struct Stage {
@@ -488,7 +534,40 @@ impl Pipeline {
     pub fn create(device: &Arc<Device>, p: &wire::m4dx_pipeline_create_graphics_params, rootsig: Option<Arc<RootSig>>) -> Result<Pipeline, String> {
         let vs_code: &[u8] = slice(p.vs, p.vs_size as u32);
         let ps_code: &[u8] = slice(p.ps, p.ps_size as u32);
-        let gs_code: &[u8] = slice(p.gs, p.gs_size as u32);
+        let mut gs_code: &[u8] = slice(p.gs, p.gs_size as u32);
+        // Stream output: a generated pass-through GS (so.rs) and a root signature with its UAVs.
+        let so_entries: &[wire::m4dx_so_entry] = slice(p.so_entries, p.so_entry_count);
+        let so_unsupported = !so_entries.is_empty() && (!gs_code.is_empty() || p.hs_size != 0);
+        if so_unsupported {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("m4dx: stream output from a GS or tessellation pipeline is not supported yet (ignored)"));
+        }
+        let (so_gs, so_state, rootsig) = if so_entries.is_empty() || so_unsupported {
+            (None, None, rootsig)
+        } else {
+            let rs = rootsig.as_ref().ok_or("stream output needs a root signature")?;
+            let derived = Arc::new(rs.with_root_uavs(crate::so::EXTRA_UAVS, crate::so::SPACE)?);
+            let sig = crate::so::output_signature(vs_code).ok_or("no VS output signature")?;
+            let mut strides = [0u32; 4];
+            for i in 0..(p.so_stride_count as usize).min(4) {
+                strides[i] = p.so_strides[i];
+            }
+            let rasterize = p.so_rasterized_stream == 0;
+            let hlsl = crate::so::passthrough_gs(&sig, p.topology_type, so_entries, &strides, rasterize)?;
+            if std::env::var_os("M4DX_TRACE").is_some() {
+                eprintln!("m4dx: stream-output GS:\n{hlsl}");
+            }
+            let dxil = crate::dxc::compile(&hlsl, "gs_6_0")?;
+            let verts = match p.topology_type {
+                1 => 1,
+                2 => 2,
+                _ => 3,
+            };
+            (Some(dxil), Some((crate::so::SoState { strides, verts }, rs.param_count())), Some(derived))
+        };
+        if let Some(g) = &so_gs {
+            gs_code = g;
+        }
         let hs_code: &[u8] = slice(p.hs, p.hs_size as u32);
         let ds_code: &[u8] = slice(p.ds, p.ds_size as u32);
         if vs_code.is_empty() {
@@ -642,6 +721,7 @@ impl Pipeline {
                 Emu::Geometry(crate::gsemu::GeometryConfig {
                     gs_vertex_size_in_bytes: vs.vs_output_size,
                     gs_max_input_primitives_per_mesh_threadgroup: gi.max_input_primitives_per_mesh_threadgroup,
+                    gs_instance_count: gi.instance_count.max(1),
                 })
             };
             set_attachments!(&d, p, rts, dual, renderable, depth_fmt);
@@ -747,8 +827,13 @@ impl Pipeline {
             rt_formats: std::array::from_fn(|i| if i < p.rt_count as usize { p.rt_formats[i] } else { 0 }),
             sample_count: p.sample_count.max(1),
             emu,
+            so: so_state,
         })
     }
+}
+
+pub fn cstr_pub(b: &[core::ffi::c_char]) -> &str {
+    cstr(b)
 }
 
 fn cstr(b: &[core::ffi::c_char]) -> &str {
