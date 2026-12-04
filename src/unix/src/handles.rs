@@ -25,6 +25,8 @@ pub enum Object {
     ComputePipeline(Arc<ComputePipeline>),
     Heap(Arc<Heap>),
     BufferView(Arc<BufferView>),
+    Allocator(Arc<crate::queue::Allocator>),
+    Encoded(Arc<crate::queue::Encoded>),
 }
 
 pub fn into_handle(obj: Object) -> u64 {
@@ -72,3 +74,5 @@ getter!(view, View, View);
 getter!(sampler, Sampler, Sampler);
 getter!(compute_pipeline, ComputePipeline, ComputePipeline);
 getter!(heap, Heap, Heap);
+getter!(allocator, Allocator, crate::queue::Allocator);
+getter!(encoded, Encoded, crate::queue::Encoded);

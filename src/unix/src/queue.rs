@@ -34,6 +34,8 @@ pub struct QueueState {
     upload: UploadRing,
     /// Encode contexts for parallel submit-time encoding, with the timeline value after which each is free.
     ctxs: Vec<(EncodeContext, u64)>,
+    /// Lists encoded at Close that were committed, kept alive until the GPU passed the value.
+    inflight: Vec<(Arc<Encoded>, u64)>,
 }
 
 const UPLOAD_CHUNK: u64 = 1 << 20;
@@ -175,7 +177,7 @@ impl Queue {
             device: device.clone(),
             mtl: Mtl(mtl),
             enc: Encoder::create(device)?,
-            state: Mutex::new(QueueState { timeline: Mtl(timeline), next_value: 0, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new() }),
+            state: Mutex::new(QueueState { timeline: Mtl(timeline), next_value: 0, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new() }),
         })
     }
 
@@ -313,22 +315,58 @@ impl Queue {
             .map(|l| unsafe { std::slice::from_raw_parts(l.data as *const u8, l.size as usize) })
             .collect();
         crate::stats::count(crate::stats::LISTS, streams.len() as u64);
-        if streams.len() >= 2 && parallel_encode() {
+        if streams.len() >= 2 && parallel_encode() && lists.iter().all(|l| l.enc == 0) {
             return self.submit_parallel(&streams);
         }
         let mut st = self.lock();
-        let mut cb = self.begin(&mut st).ok_or("no command buffer")?;
+        let done = st.timeline.signaledValue();
+        st.inflight.retain(|(_, v)| *v > done);
+        let mut cb: Option<Retained<ProtocolObject<dyn MTL4CommandBuffer>>> = None;
+        // Command buffers of consecutive lists encoded at Close, committed together with one commit.
+        let mut pending: Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>> = Vec::new();
+        let mut held: Vec<Arc<Encoded>> = Vec::new();
+        let flush = |q: &Queue, st: &mut QueueState, pending: &mut Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>>, held: &mut Vec<Arc<Encoded>>| {
+            if pending.is_empty() {
+                return;
+            }
+            let refs: Vec<&ProtocolObject<dyn MTL4CommandBuffer>> = pending.iter().map(|c| &*c.0).collect();
+            q.commit_ended(st, &refs);
+            let v = st.next_value;
+            st.inflight.extend(held.drain(..).map(|e| (e, v)));
+            pending.clear();
+        };
         for list in lists {
+            // Encoded at Close and not committed yet: queue its buffers for one commit.
+            if list.enc != 0 {
+                if let Some(e) = unsafe { crate::handles::encoded(list.enc) } {
+                    if let Some(cbs) = e.take() {
+                        if let Some(c) = cb.take() {
+                            self.end_and_commit(&mut st, &c);
+                        }
+                        pending.extend(cbs);
+                        held.push(e);
+                        continue;
+                    }
+                }
+            }
             if list.data == 0 || list.size == 0 {
                 continue;
             }
+            flush(self, &mut st, &mut pending, &mut held);
             let bytes = unsafe { std::slice::from_raw_parts(list.data as *const u8, list.size as usize) };
+            let c = match cb.take() {
+                Some(c) => c,
+                None => self.begin(&mut st).ok_or("no command buffer")?,
+            };
             let mut up = std::mem::take(&mut st.upload);
-            let r = self.enc.encode_stream(&mut up, &mut QueueSink { q: self, st: &mut st }, cb, bytes);
+            let r = self.enc.encode_stream(&mut up, &mut QueueSink { q: self, st: &mut st }, c, bytes);
             st.upload = up;
-            cb = r?;
+            cb = Some(r?);
         }
-        self.end_and_commit(&mut st, &cb);
+        flush(self, &mut st, &mut pending, &mut held);
+        if let Some(c) = cb {
+            self.end_and_commit(&mut st, &c);
+        }
         let verify = crate::env_flags::verify_copies();
         if verify || crate::env_flags::sync() {
             self.wait_idle(&st);
@@ -364,6 +402,91 @@ pub(crate) const DEFERRED: &str = "deferred: the list waits for the GPU mid-stre
 fn parallel_encode() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("M4DX_PARALLEL_ENCODE").is_ok_and(|v| v == "1"))
+}
+
+/// An ID3D12CommandAllocator for encoding at Close (wire v20): encoder, MTL4 command allocator and
+/// upload arena. Lists are recorded from one allocator one at a time, so the lock is uncontended;
+/// different allocators encode concurrently on the app's threads.
+pub struct Allocator {
+    ctx: Mutex<AllocCtx>,
+}
+
+struct AllocCtx {
+    enc: Encoder,
+    alloc: Mtl<ProtocolObject<dyn MTL4CommandAllocator>>,
+    up: UploadRing,
+    /// Bumped by Reset. Arena chunks used in an earlier epoch are free: D3D12 guarantees the GPU is
+    /// done with an allocator's lists before Reset. Used as UploadRing's (done, retire) window.
+    epoch: u64,
+}
+
+// SAFETY: see EncodeContext; the Mutex serialises use.
+unsafe impl Send for AllocCtx {}
+
+/// The command buffers of one list encoded at Close. Committed at most once (MTL4 command buffers
+/// are single-commit); a second submission of the list re-encodes from its stream.
+pub struct Encoded {
+    cbs: Mutex<Option<Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>>>>,
+    /// Keeps the allocator (its MTL4 allocator and arena) alive while the buffers may run.
+    _alloc: Arc<Allocator>,
+}
+
+// SAFETY: the buffers are ended (immutable) and only taken once, under the Mutex.
+unsafe impl Send for Encoded {}
+unsafe impl std::marker::Sync for Encoded {}
+unsafe impl std::marker::Sync for Allocator {}
+unsafe impl Send for Allocator {}
+
+/// M4DX_ENCODE_AT_SUBMIT=1 turns encoding at Close off (ALLOCATOR_CREATE fails, the PE side keeps 0).
+pub fn encode_at_submit() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_ENCODE_AT_SUBMIT").is_ok_and(|v| v == "1"))
+}
+
+impl Allocator {
+    pub fn create(device: &Arc<Device>) -> Option<Allocator> {
+        let ctx = AllocCtx { enc: Encoder::create(device)?, alloc: Mtl(device.mtl.newCommandAllocator()?), up: UploadRing::default(), epoch: 1 };
+        Some(Allocator { ctx: Mutex::new(ctx) })
+    }
+
+    /// ID3D12CommandAllocator::Reset (the GPU is done with everything encoded here).
+    pub fn reset(&self) {
+        let mut c = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+        c.alloc.reset();
+        c.epoch += 1;
+        c.up.cur = None;
+    }
+
+    /// ID3D12GraphicsCommandList::Close: encodes the stream. Ok(None) = deferred (the list waits for
+    /// the GPU mid-stream), encode it at submit.
+    pub fn encode(self: &Arc<Self>, bytes: &[u8]) -> Result<Option<Arc<Encoded>>, &'static str> {
+        let mut guard = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+        let AllocCtx { enc, alloc, up, epoch } = &mut *guard;
+        let window = (*epoch - 1, *epoch);
+        let begin = || -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
+            let cb = enc.device.mtl.newCommandBuffer().ok_or("no command buffer")?;
+            cb.beginCommandBufferWithAllocator(alloc);
+            Ok(cb)
+        };
+        let mut sink = CollectSink { begin: &begin, window, out: Vec::new() };
+        match enc.encode_stream(up, &mut sink, begin()?, bytes) {
+            Ok(last) => {
+                last.endCommandBuffer();
+                sink.out.push(Mtl(last));
+                crate::stats::count(crate::stats::ENCODED_AT_CLOSE, 1);
+                Ok(Some(Arc::new(Encoded { cbs: Mutex::new(Some(sink.out)), _alloc: self.clone() })))
+            }
+            Err(e) if e == DEFERRED => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Encoded {
+    /// The command buffers for their one commit, or None once committed.
+    fn take(&self) -> Option<Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>>> {
+        self.cbs.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
 }
 
 /// What one command list is encoded with: argument table, command allocator and upload memory.
