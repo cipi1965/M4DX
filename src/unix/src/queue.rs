@@ -1748,7 +1748,7 @@ fn read_partial<T: Copy + Default>(rec: &[u8]) -> T {
 ///   waits for them.
 /// So the barriers saved are those between dispatches and between render passes.
 /// The state lives in the list's Interp, so it holds for encoding at Close time as well.
-/// `M4DX_SYNC=full` restores the old barrier before every encoder.
+/// `M4DX_BARRIERS=always` restores the old barrier before every encoder.
 struct Sync {
     /// (after, before) stages of the barrier the next encoder needs.
     pending: Option<(MTLStages, MTLStages)>,
@@ -1764,8 +1764,7 @@ impl Default for Sync {
 
 impl Sync {
     fn full() -> bool {
-        static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *FULL.get_or_init(|| std::env::var("M4DX_SYNC").is_ok_and(|v| v == "full"))
+        barrier_mode() == 3
     }
 
     fn need(&mut self, after: MTLStages, before: MTLStages) {
@@ -1890,12 +1889,14 @@ pub fn full_barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
     barrier(enc, MTLStages::All, MTLStages::All);
 }
 
-/// M4DX_BARRIERS: 0 full, 1 novis, 2 none.
+/// M4DX_BARRIERS: 0 full (default: barriers where Sync needs them), 1 novis, 2 none, 3 always (a full
+/// barrier before every encoder, as before P5).
 fn barrier_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("M4DX_BARRIERS").as_deref() {
         Ok("none") => 2,
         Ok("novis") => 1,
+        Ok("always") => 3,
         _ => 0,
     })
 }
