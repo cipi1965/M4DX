@@ -419,6 +419,31 @@ impl Queue {
                     let c = read::<wire::m4dx_cmd_write_query>(rec)?;
                     it.end_encoder();
                     let Some(dst) = (unsafe { handles::buffer(c.buffer) }) else { return Err("bad query heap") };
+                    match c.kind {
+                        wire::M4DX_QUERY_OCCLUSION_END | wire::M4DX_QUERY_BINARY_END => {
+                            it.visibility = None;
+                            if c.kind == wire::M4DX_QUERY_BINARY_END {
+                                let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
+                                if let Ok(k) = k {
+                                    let p = k.pipeline(&self.device, "query_bool").ok_or("query kernel")?;
+                                    let args = (dst.gpu_va + c.offset).to_le_bytes();
+                                    let (cpu, gpu) = st.upload.alloc(&self.device, 8, done, retire).ok_or("upload ring")?;
+                                    unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, 8) };
+                                    let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                                    full_barrier(ProtocolObject::from_ref(&*enc));
+                                    enc.setComputePipelineState(&p);
+                                    unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                                    enc.setArgumentTable(Some(&self.table));
+                                    enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
+                                    enc.endEncoding();
+                                }
+                            }
+                            bytes = &bytes[size..];
+                            continue;
+                        }
+                        wire::M4DX_QUERY_OCCLUSION_BEGIN => it.visibility = Some((dst.mtl.0.clone(), c.offset)),
+                        _ => {}
+                    }
                     let size = c.size.clamp(8, 256) as usize;
                     let (cpu, _) = st.upload.alloc(&self.device, size as u64, done, retire).ok_or("upload ring")?;
                     let (chunk, off) = st.upload.last();
@@ -845,8 +870,15 @@ impl Queue {
         }
         rp.setRenderTargetWidth(w as _);
         rp.setRenderTargetHeight(h as _);
+        if let Some((b, _)) = &it.visibility {
+            unsafe { rp.setVisibilityResultBuffer(Some(b)) };
+            rp.setVisibilityResultType(MTLVisibilityResultType::Accumulate);
+        }
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return false };
         full_barrier(ProtocolObject::from_ref(&*enc));
+        if let Some((_, off)) = &it.visibility {
+            unsafe { enc.setVisibilityResultMode_offset(MTLVisibilityResultMode::Counting, *off as _) };
+        }
         it.rt_size = (w, h);
         it.enc = Some(enc);
         true
@@ -940,6 +972,8 @@ struct Interp {
     heaps: (u64, u64),
     blend_factor: [f32; 4],
     stencil_ref: u32,
+    /// Active occlusion query: render passes count passed samples into (buffer, offset).
+    visibility: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u64)>,
     /// Root arguments: [graphics, compute].
     root: [RootState; 2],
 }

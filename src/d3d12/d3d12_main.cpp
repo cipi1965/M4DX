@@ -733,7 +733,18 @@ public:
     {
         clear_uav(cpu, res, values, true, rects);
     }
-    void STDMETHODCALLTYPE BeginQuery(ID3D12QueryHeap *, D3D12_QUERY_TYPE, UINT) override {}
+    void STDMETHODCALLTYPE BeginQuery(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT index) override
+    {
+        auto *h = static_cast<QueryHeap *>(heap);
+        if (!h || (type != D3D12_QUERY_TYPE_OCCLUSION && type != D3D12_QUERY_TYPE_BINARY_OCCLUSION))
+            return;
+        m4dx_cmd_write_query c = {};
+        c.buffer = h->buffer();
+        c.size = 8;
+        c.offset = (uint64_t)index * 8;
+        c.kind = M4DX_QUERY_OCCLUSION_BEGIN;
+        append(M4DX_OP_WRITE_QUERY, &c, sizeof(c));
+    }
     void STDMETHODCALLTYPE OMSetBlendFactor(const FLOAT f[4]) override
     {
         m4dx_cmd_blend_factor c = {};
@@ -775,7 +786,8 @@ public:
         c.size = QueryHeap::stride(h->desc().Type);
         c.offset = (uint64_t)index * c.size;
         c.kind = type == D3D12_QUERY_TYPE_TIMESTAMP ? M4DX_QUERY_TIMESTAMP
-               : (type == D3D12_QUERY_TYPE_OCCLUSION || type == D3D12_QUERY_TYPE_BINARY_OCCLUSION) ? M4DX_QUERY_OCCLUSION
+               : type == D3D12_QUERY_TYPE_OCCLUSION ? M4DX_QUERY_OCCLUSION_END
+               : type == D3D12_QUERY_TYPE_BINARY_OCCLUSION ? M4DX_QUERY_BINARY_END
                : M4DX_QUERY_ZERO;
         append(M4DX_OP_WRITE_QUERY, &c, sizeof(c));
     }
