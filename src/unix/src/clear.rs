@@ -46,6 +46,8 @@ fn source() -> String {
                  for (uint w = 0; w < a.p[k].words; w++) t[a.p[k].dst + w] = r[a.p[k].src + w];\n\
          }\n\
          kernel void query_bool(constant QueryArgs &a [[buffer(0)]]) { *a.p = *a.p != 0 ? 1 : 0; }\n\
+         struct QueryAddArgs { device const ulong *src; device ulong *dst; };\n\
+         kernel void query_add(constant QueryAddArgs &a [[buffer(0)]]) { *a.dst += *a.src; }\n\
          struct WriteArgs { device uint *p; uint v; };\n\
          kernel void write_u32(constant WriteArgs &a [[buffer(0)]]) { *a.p = a.v; }\n\
          struct D24Args { device uint *p; uint pitch; uint image; };\n\
