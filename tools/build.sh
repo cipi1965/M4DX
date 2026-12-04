@@ -19,7 +19,12 @@ fi
 meson compile -C "$BUILD"
 meson install -C "$BUILD" --quiet
 
-export LIBCLANG_PATH="${LIBCLANG_PATH:-$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib}"
+# libclang for bindgen: Xcode's toolchain, or with only the Command Line Tools installed, theirs.
+if [ -z "${LIBCLANG_PATH:-}" ]; then
+    LIBCLANG_PATH="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+    [ -e "$LIBCLANG_PATH/libclang.dylib" ] || LIBCLANG_PATH="$(xcode-select -p)/usr/lib"
+fi
+export LIBCLANG_PATH
 case "$ARCH" in
   x86_64) RUST_TARGET=x86_64-apple-darwin ;;
   *) echo "unsupported arch $ARCH" >&2; exit 1 ;;
