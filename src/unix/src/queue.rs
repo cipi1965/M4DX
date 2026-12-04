@@ -1539,7 +1539,8 @@ impl Encoder {
 
     /// A draw with a GS/HS/DS pipeline: object/mesh threadgroups per gsemu, with the draw
     /// arguments and draw info in upload memory at kIRArgumentBufferDrawArgumentsBindPoint (4)
-    /// and kIRArgumentBufferUniformsBindPoint (5).
+    /// and kIRArgumentBufferUniformsBindPoint (5), and for tessellation the tessellator tables
+    /// at kIRRuntimeTessellatorTablesBindPoint (7).
     #[allow(clippy::too_many_arguments)]
     fn emulated_draw(&self, it: &Interp, up: &mut UploadRing, done: u64, retire: u64, emu: crate::pipeline::Emu, indexed: Option<(bool, u64, u32, i32)>, count: u32, instances: u32, start_vertex: u32, start_instance: u32) {
         use crate::gsemu;
@@ -1557,6 +1558,12 @@ impl Encoder {
         unsafe {
             self.table.setAddress_atIndex(gpu, 4);
             self.table.setAddress_atIndex(gpu + gsemu::SCRATCH_INFO_OFFSET, 5);
+        }
+        if let crate::pipeline::Emu::Tessellation(_) = emu {
+            match self.device.tessellator_tables() {
+                Some(va) => unsafe { self.table.setAddress_atIndex(va, 7) }, // kIRRuntimeTessellatorTablesBindPoint
+                None => return,
+            }
         }
         enc.setArgumentTable_atStages(&self.table, MTLRenderStages::Object | MTLRenderStages::Mesh | MTLRenderStages::Fragment);
         if let Some(mem) = d.object_tg_memory {
