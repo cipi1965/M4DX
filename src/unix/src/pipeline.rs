@@ -179,6 +179,8 @@ pub struct Pipeline {
     pub rt_formats: [u32; 8],
     /// Raster sample count (render passes without attachments take it from the pipeline).
     pub sample_count: u32,
+    /// GS/HS/DS through MSC's emulation: a mesh pipeline, drawn with gsemu.
+    pub emu: Option<Emu>,
 }
 
 struct Stage {
@@ -187,6 +189,19 @@ struct Stage {
     reflection: serde_json::Value,
     tg_size: [u32; 3],
     hash: u64,
+    /// Emulation: the synthesized stage-in function's library (vertex shaders).
+    stage_in: Option<Retained<ProtocolObject<dyn MTLLibrary>>>,
+    vs_output_size: u32,
+    gs: Option<msc::GsInfo>,
+    hs: Option<msc::HsInfo>,
+    ds: Option<msc::DsInfo>,
+}
+
+/// How draws with an emulated (mesh) pipeline are encoded (gsemu.rs).
+#[derive(Clone, Copy, Debug)]
+pub enum Emu {
+    Geometry(crate::gsemu::GeometryConfig),
+    Tessellation(crate::gsemu::TessellationConfig),
 }
 
 /// Debugging aid: M4DX_SKIP_SHADERS=hash,hash,... drops draws and dispatches using those shaders.
@@ -204,6 +219,10 @@ fn shader_hash(code: &[u8]) -> u64 {
 }
 
 fn convert(device: &Device, code: &[u8], rootsig: Option<&RootSig>, int_rt_mask: u8, dual_source: bool) -> Result<Stage, String> {
+    convert_with(device, code, rootsig, &msc::Options { int_rt_mask, dual_source, ..Default::default() })
+}
+
+fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &msc::Options) -> Result<Stage, String> {
     // Debugging aids: M4DX_SHADER_DUMP=dir writes every shader as <hash>.bin; M4DX_SHADER_REPLACE=dir
     // uses <hash>.bin from there instead of the application's bytecode when it exists.
     let hash = shader_hash(code);
@@ -227,14 +246,21 @@ fn convert(device: &Device, code: &[u8], rootsig: Option<&RootSig>, int_rt_mask:
     } else {
         code
     };
-    let c = msc::get()?.convert(code, rootsig.map(|r| &r.ir), int_rt_mask, dual_source)?;
-    let data = dispatch2::DispatchData::from_bytes(&c.metallib);
-    let lib = device.mtl.newLibraryWithData_error(&data).map_err(|e| format!("newLibraryWithData: {e:?}"))?;
+    let c = msc::get()?.convert_with(code, rootsig.map(|r| &r.ir), opts)?;
+    let new_lib = |bytes: &[u8]| {
+        let data = dispatch2::DispatchData::from_bytes(bytes);
+        device.mtl.newLibraryWithData_error(&data).map_err(|e| format!("newLibraryWithData: {e:?}"))
+    };
+    let lib = new_lib(&c.metallib)?;
+    let stage_in = match &c.stage_in {
+        Some(b) => Some(new_lib(b)?),
+        None => None,
+    };
     if std::env::var_os("M4DX_DUMP_REFLECTION").is_some() {
         eprintln!("m4dx: reflection {hash:016x} {}: {}", c.entry_point, c.reflection_json);
     }
     let reflection = serde_json::from_str(&c.reflection_json).unwrap_or(serde_json::Value::Null);
-    Ok(Stage { lib, entry: c.entry_point, reflection, tg_size: c.tg_size, hash })
+    Ok(Stage { lib, entry: c.entry_point, reflection, tg_size: c.tg_size, hash, stage_in, vs_output_size: c.vs_output_size, gs: c.gs, hs: c.hs, ds: c.ds })
 }
 
 fn vertex_format(dxgi: u32) -> Option<MTLVertexFormat> {
@@ -349,83 +375,15 @@ fn has_stencil(f: MTLPixelFormat) -> bool {
     f == MTLPixelFormat::Depth32Float_Stencil8 || f == MTLPixelFormat::Stencil8
 }
 
-impl Pipeline {
-    pub fn create(device: &Arc<Device>, p: &wire::m4dx_pipeline_create_graphics_params, rootsig: Option<Arc<RootSig>>) -> Result<Pipeline, String> {
-        let vs_code: &[u8] = slice(p.vs, p.vs_size as u32);
-        let ps_code: &[u8] = slice(p.ps, p.ps_size as u32);
-        if vs_code.is_empty() {
-            return Err("no vertex shader".into());
-        }
-        let vs = convert(device, vs_code, rootsig.as_deref(), 0, false)?;
-        let int_rt_mask = (0..(p.rt_count as usize).min(8))
-            .filter(|&i| mtl_format(p.rt_formats[i]).is_some_and(|f| crate::formats::component_kind(f) != 'f'))
-            .fold(0u8, |m, i| m | 1 << i);
-        let dual_source = p.blend[0].enable != 0 && [p.blend[0].src, p.blend[0].dst, p.blend[0].src_alpha, p.blend[0].dst_alpha].iter().any(|f| (16..=19).contains(f));
-        let ps = if ps_code.is_empty() { None } else { Some(convert(device, ps_code, rootsig.as_deref(), int_rt_mask, dual_source)?) };
-        let skip = skipped(vs.hash) || ps.as_ref().is_some_and(|p| skipped(p.hash));
-
-        let d = MTLRenderPipelineDescriptor::new();
-        let vfn = vs.lib.newFunctionWithName(&NSString::from_str(&vs.entry)).ok_or("vertex entry point missing")?;
-        d.setVertexFunction(Some(&vfn));
-        if let Some(ps) = &ps {
-            let f = ps.lib.newFunctionWithName(&NSString::from_str(&ps.entry)).ok_or("fragment entry point missing")?;
-            d.setFragmentFunction(Some(&f));
-        }
-
-        // Vertex fetch: match D3D12 input elements to MSC's reflected attribute indices by name.
-        let state = &vs.reflection["state"];
-        let needs_draw_params = state["needs_draw_params"].as_bool().unwrap_or(false);
-        let inputs: &[wire::m4dx_input_element] = slice(p.input, p.input_count);
-        if let Some(attrs) = state["vertex_inputs"].as_array() {
-            let vd = MTLVertexDescriptor::new();
-            for a in attrs {
-                let name = a["name"].as_str().unwrap_or("");
-                let index = a["index"].as_u64().unwrap_or(0) as usize;
-                let Some(e) = inputs.iter().find(|e| cstr(&e.semantic).eq_ignore_ascii_case(name)) else {
-                    return Err(format!("vertex input '{name}' not in the input layout"));
-                };
-                if e.slot as usize >= MAX_VERTEX_BUFFERS {
-                    return Err(format!("input slot {} beyond {}", e.slot, MAX_VERTEX_BUFFERS));
-                }
-                let fmt = vertex_format(e.format).ok_or_else(|| format!("vertex format {} unsupported", e.format))?;
-                let buffer = VERTEX_BUFFER_BASE + e.slot as usize;
-                let att = unsafe { vd.attributes().objectAtIndexedSubscript(STAGE_IN_ATTRIBUTE_BASE + index) };
-                att.setFormat(fmt);
-                unsafe {
-                    att.setOffset(e.offset as _);
-                    att.setBufferIndex(buffer);
-                }
-                let layout = unsafe { vd.layouts().objectAtIndexedSubscript(buffer) };
-                unsafe { layout.setStride(MTLBufferLayoutStrideDynamic) };
-                if e.per_instance != 0 {
-                    layout.setStepFunction(MTLVertexStepFunction::PerInstance);
-                    unsafe { layout.setStepRate(e.step_rate.max(1) as _) };
-                }
-            }
-            d.setVertexDescriptor(Some(&vd));
-        }
-
-        // Reject what Metal would assert on (D3D12 fails these PSOs with E_INVALIDARG too).
-        let rts = (p.rt_count as usize).min(8);
-        let renderable = |i: usize| mtl_format(p.rt_formats[i]).filter(|f| crate::formats::block_info(*f).is_none());
-        let src1 = |b: &wire::m4dx_blend_rt| b.enable != 0 && [b.src, b.dst, b.src_alpha, b.dst_alpha].iter().any(|f| (16..=19).contains(f));
-        // Dual-source blending: only RT 0 may be written. RT formats the PS doesn't write are allowed
-        // (and dropped from the Metal pipeline); blending SRC1 into an RT other than 0 is not.
-        let ps_rts = ps.as_ref().and_then(|p| p.reflection["state"]["num_render_targets"].as_u64()).unwrap_or(8) as usize;
-        let dual = src1(&p.blend[0]);
-        if dual && (1..rts.min(ps_rts)).any(|i| renderable(i).is_some()) {
-            return Err("dual-source blending with more than one render target".into());
-        }
-        // Only RTs the pixel shader writes count (D3D12 accepts blending on an integer RT the PS doesn't write).
-        for i in 0..rts.min(ps_rts) {
-            if p.blend[i].enable != 0 && renderable(i).is_some_and(|f| crate::formats::component_kind(f) != 'f') {
-                return Err(format!("blending enabled on integer render target {i}"));
-            }
-        }
-        for i in 0..rts {
+/// Colour/depth attachments, sample count and alpha-to-coverage: the same on a vertex
+/// (MTLRenderPipelineDescriptor) and a mesh (MTLMeshRenderPipelineDescriptor) pipeline.
+macro_rules! set_attachments {
+    ($d:expr, $p:expr, $rts:expr, $dual:expr, $renderable:expr, $depth_fmt:expr) => {{
+        let (d, p) = ($d, $p);
+        for i in 0..$rts {
             // Formats that can't be render targets (block-compressed) are accepted by D3D12 and ignored.
-            let Some(fmt) = renderable(i) else { continue };
-            if dual && i > 0 {
+            let Some(fmt) = $renderable(i) else { continue };
+            if $dual && i > 0 {
                 continue;
             }
             let ca = unsafe { d.colorAttachments().objectAtIndexedSubscript(i) };
@@ -447,25 +405,286 @@ impl Pipeline {
                 ca.setAlphaBlendOperation(blend_op(b.op_alpha));
             }
         }
-        // Depth-aware mapping (typeless R32 -> Depth32Float...); a non-depth DSVFormat is ignored.
-        let depth_fmt = crate::formats::texture_format(p.dsv_format, true).filter(|f| crate::formats::is_depth(*f));
-        if let Some(f) = depth_fmt {
+        if let Some(f) = $depth_fmt {
             d.setDepthAttachmentPixelFormat(f);
             if has_stencil(f) {
                 d.setStencilAttachmentPixelFormat(f);
             }
         }
-        d.setRasterSampleCount(p.sample_count.max(1) as _);
+        #[allow(unused_unsafe)]
+        unsafe { d.setRasterSampleCount(p.sample_count.max(1) as _) };
         d.setAlphaToCoverageEnabled(p.alpha_to_coverage != 0);
-        unsafe {
-            d.setInputPrimitiveTopology(match p.topology_type {
-                1 => MTLPrimitiveTopologyClass::Point,
-                2 => MTLPrimitiveTopologyClass::Line,
-                3 => MTLPrimitiveTopologyClass::Triangle,
-                _ => MTLPrimitiveTopologyClass::Unspecified,
-            })
+    }};
+}
+
+/// The input layout as MSC's stage-in synthesis takes it (semantic names split from their index).
+fn stage_in_layout(inputs: &[wire::m4dx_input_element]) -> Result<(Box<IRVersionedInputLayoutDescriptor>, Vec<std::ffi::CString>), String> {
+    if inputs.len() > 31 {
+        return Err("more than 31 input elements".into());
+    }
+    let mut desc: Box<IRVersionedInputLayoutDescriptor> = Box::new(unsafe { std::mem::zeroed() });
+    desc.version = IRInputLayoutDescriptorVersion_1;
+    let mut names = Vec::with_capacity(inputs.len());
+    let d = unsafe { &mut desc.__bindgen_anon_1.desc_1_0 };
+    for (i, e) in inputs.iter().enumerate() {
+        let full = cstr(&e.semantic);
+        let suffix = e.semantic_index.to_string();
+        let name = full.strip_suffix(suffix.as_str()).unwrap_or(full).to_ascii_uppercase();
+        names.push(std::ffi::CString::new(name).map_err(|_| "bad semantic name")?);
+        d.semanticNames[i] = names[i].as_ptr();
+        d.inputElementDescs[i] = IRInputElementDescriptor1 {
+            semanticIndex: e.semantic_index,
+            format: e.format as _,
+            inputSlot: e.slot,
+            alignedByteOffset: e.offset,
+            instanceDataStepRate: if e.per_instance != 0 { e.step_rate } else { 0 },
+            inputSlotClass: if e.per_instance != 0 { IRInputClassificationPerInstanceData } else { IRInputClassificationPerVertexData } as _,
         };
-        let state = device.mtl.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| format!("pipeline: {e:?}"))?;
+    }
+    d.numElements = inputs.len() as u32;
+    Ok((desc, names))
+}
+
+fn function(lib: &ProtocolObject<dyn MTLLibrary>, name: &str, constants: Option<&MTLFunctionConstantValues>) -> Result<Retained<ProtocolObject<dyn MTLFunction>>, String> {
+    let n = NSString::from_str(name);
+    match constants {
+        Some(c) => lib.newFunctionWithName_constantValues_error(&n, c).map_err(|e| format!("function {name}: {e:?}")),
+        None => lib.newFunctionWithName(&n).ok_or_else(|| format!("function {name} missing")),
+    }
+}
+
+fn set_bool(c: &MTLFunctionConstantValues, name: &str, v: bool) {
+    unsafe { c.setConstantValue_type_withName(std::ptr::NonNull::from(&v).cast(), MTLDataType::Bool, &NSString::from_str(name)) };
+}
+fn set_int(c: &MTLFunctionConstantValues, name: &str, v: i32) {
+    unsafe { c.setConstantValue_type_withName(std::ptr::NonNull::from(&v).cast(), MTLDataType::Int, &NSString::from_str(name)) };
+}
+fn set_float(c: &MTLFunctionConstantValues, name: &str, v: f32) {
+    unsafe { c.setConstantValue_type_withName(std::ptr::NonNull::from(&v).cast(), MTLDataType::Float, &NSString::from_str(name)) };
+}
+
+fn linked(fns: &[&ProtocolObject<dyn MTLFunction>]) -> Retained<MTLLinkedFunctions> {
+    let l = MTLLinkedFunctions::new();
+    l.setFunctions(Some(&objc2_foundation::NSArray::from_slice(fns)));
+    l
+}
+
+impl Pipeline {
+    pub fn create(device: &Arc<Device>, p: &wire::m4dx_pipeline_create_graphics_params, rootsig: Option<Arc<RootSig>>) -> Result<Pipeline, String> {
+        let vs_code: &[u8] = slice(p.vs, p.vs_size as u32);
+        let ps_code: &[u8] = slice(p.ps, p.ps_size as u32);
+        let gs_code: &[u8] = slice(p.gs, p.gs_size as u32);
+        let hs_code: &[u8] = slice(p.hs, p.hs_size as u32);
+        let ds_code: &[u8] = slice(p.ds, p.ds_size as u32);
+        if vs_code.is_empty() {
+            return Err("no vertex shader".into());
+        }
+        if hs_code.is_empty() != ds_code.is_empty() {
+            return Err("hull and domain shaders must come together".into());
+        }
+        let tess = !hs_code.is_empty();
+        let emulated = tess || !gs_code.is_empty();
+        let inputs: &[wire::m4dx_input_element] = slice(p.input, p.input_count);
+        // Emulated pipelines: every stage compiled with emulation and the pipeline's input topology
+        // (D3D12_PRIMITIVE_TOPOLOGY_TYPE 1..4 = IRInputTopology point, line, triangle, patch).
+        // D3D12 doesn't check PrimitiveTopologyType against the stages (vkd3d's
+        // test_nop_tessellation_shaders creates HS/DS pipelines with TRIANGLE); tessellation
+        // pipelines always take patches.
+        let emulation = emulated.then_some(if tess { 4 } else { p.topology_type });
+        let layout = if emulated { Some(stage_in_layout(inputs)?) } else { None };
+        let vs = convert_with(
+            device,
+            vs_code,
+            rootsig.as_deref(),
+            &msc::Options { emulation, stage_in: layout.as_ref().map(|l| &*l.0), ..Default::default() },
+        )?;
+        let int_rt_mask = (0..(p.rt_count as usize).min(8))
+            .filter(|&i| mtl_format(p.rt_formats[i]).is_some_and(|f| crate::formats::component_kind(f) != 'f'))
+            .fold(0u8, |m, i| m | 1 << i);
+        let dual_source = p.blend[0].enable != 0 && [p.blend[0].src, p.blend[0].dst, p.blend[0].src_alpha, p.blend[0].dst_alpha].iter().any(|f| (16..=19).contains(f));
+        let ps = if ps_code.is_empty() {
+            None
+        } else {
+            Some(convert_with(device, ps_code, rootsig.as_deref(), &msc::Options { int_rt_mask, dual_source, emulation, stage_in: None })?)
+        };
+        let other = |code: &[u8]| -> Result<Option<Stage>, String> {
+            if code.is_empty() { Ok(None) } else { convert_with(device, code, rootsig.as_deref(), &msc::Options { emulation, ..Default::default() }).map(Some) }
+        };
+        let gs = other(gs_code)?;
+        let hs = other(hs_code)?;
+        let ds = other(ds_code)?;
+        // The GS input primitive (IRInputPrimitive: 1 point, 2 line, 3 triangle, 6 line-adj,
+        // 7 triangle-adj) must match the topology type, or with tessellation the tessellator's
+        // output (no adjacency then). D3D12 fails such PSOs (vkd3d test_gs_topology_mismatch).
+        if let Some(gi) = gs.as_ref().and_then(|g| g.gs) {
+            let (class, adj) = match gi.input_primitive {
+                1 => (1, false),
+                2 => (2, false),
+                3 => (3, false),
+                6 => (2, true),
+                7 => (3, true),
+                _ => (0, false),
+            };
+            let want = match hs.as_ref().and_then(|h| h.hs) {
+                Some(hi) => (if adj { 0 } else { hi.tessellator_output_primitive.min(3) }, "the tessellator output"),
+                None => (p.topology_type, "PrimitiveTopologyType"),
+            };
+            if class != 0 && class != want.0 {
+                return Err(format!("GS input primitive {} doesn't match {}", gi.input_primitive, want.1));
+            }
+        }
+        let skip = [Some(&vs), ps.as_ref(), gs.as_ref(), hs.as_ref(), ds.as_ref()].iter().flatten().any(|s| skipped(s.hash));
+
+        // Reject what Metal would assert on (D3D12 fails these PSOs with E_INVALIDARG too).
+        let rts = (p.rt_count as usize).min(8);
+        let renderable = |i: usize| mtl_format(p.rt_formats[i]).filter(|f| crate::formats::block_info(*f).is_none());
+        let src1 = |b: &wire::m4dx_blend_rt| b.enable != 0 && [b.src, b.dst, b.src_alpha, b.dst_alpha].iter().any(|f| (16..=19).contains(f));
+        // Dual-source blending: only RT 0 may be written. RT formats the PS doesn't write are allowed
+        // (and dropped from the Metal pipeline); blending SRC1 into an RT other than 0 is not.
+        let ps_rts = ps.as_ref().and_then(|p| p.reflection["state"]["num_render_targets"].as_u64()).unwrap_or(8) as usize;
+        let dual = src1(&p.blend[0]);
+        if dual && (1..rts.min(ps_rts)).any(|i| renderable(i).is_some()) {
+            return Err("dual-source blending with more than one render target".into());
+        }
+        // Only RTs the pixel shader writes count (D3D12 accepts blending on an integer RT the PS doesn't write).
+        for i in 0..rts.min(ps_rts) {
+            if p.blend[i].enable != 0 && renderable(i).is_some_and(|f| crate::formats::component_kind(f) != 'f') {
+                return Err(format!("blending enabled on integer render target {i}"));
+            }
+        }
+        // Depth-aware mapping (typeless R32 -> Depth32Float...); a non-depth DSVFormat is ignored.
+        let depth_fmt = crate::formats::texture_format(p.dsv_format, true).filter(|f| crate::formats::is_depth(*f));
+
+        let state = &vs.reflection["state"];
+        let needs_draw_params = state["needs_draw_params"].as_bool().unwrap_or(false);
+        let (state, emu) = if emulated {
+            let stage_in_lib = vs.stage_in.as_ref().ok_or("no stage-in function")?;
+            let stage_in = function(stage_in_lib, "irconverter_stage_in_shader", None)
+                .or_else(|_| {
+                    let names = stage_in_lib.functionNames();
+                    let first = names.firstObject().ok_or("stage-in library is empty")?;
+                    function(stage_in_lib, &first.to_string(), None)
+                })?;
+            let d = MTLMeshRenderPipelineDescriptor::new();
+            let k = MTLFunctionConstantValues::new();
+            set_bool(&k, "tessellationEnabled", tess);
+            let object = function(&vs.lib, &format!("{}.dxil_irconverter_object_shader", vs.entry), Some(&k))?;
+            unsafe { d.setObjectFunction(Some(&object)) };
+            if let Some(ps) = &ps {
+                let f = function(&ps.lib, &ps.entry, None)?;
+                unsafe { d.setFragmentFunction(Some(&f)) };
+            }
+            let emu = if tess {
+                let (hs, ds) = (hs.as_ref().unwrap(), ds.as_ref().unwrap());
+                let hi = hs.hs.ok_or("no hull shader reflection")?;
+                let di = ds.ds.ok_or("no domain shader reflection")?;
+                let hk = MTLFunctionConstantValues::new();
+                set_int(&hk, "vertex_shader_output_size_fc", vs.vs_output_size as i32);
+                set_float(&hk, "max_tessellation_factor_fc", hi.max_tessellation_factor);
+                let hull = function(&hs.lib, "irconverter_hull_shader", Some(&hk))?;
+                let tessellator = function(&hs.lib, "irconverter_tessellator", Some(&hk))?;
+                let domain = function(&ds.lib, "irconverter_dxil_domain_shader", None)?;
+                let (mesh, gs_prims, gs_instances) = match &gs {
+                    Some(g) => {
+                        let gi = g.gs.ok_or("no geometry shader reflection")?;
+                        let gk = MTLFunctionConstantValues::new();
+                        set_bool(&gk, "tessellationEnabled", true);
+                        set_bool(&gk, "streamOutEnabled", false);
+                        set_int(&gk, "vertex_shader_output_size_fc", vs.vs_output_size as i32);
+                        (function(&g.lib, &g.entry, Some(&gk))?, gi.max_input_primitives_per_mesh_threadgroup, gi.instance_count.max(1))
+                    }
+                    None => {
+                        let name = match hi.tessellator_output_primitive {
+                            1 => "irconverter_domain_shader_point_passthrough",
+                            2 => "irconverter_domain_shader_line_passthrough",
+                            _ => "irconverter_domain_shader_triangle_passthrough",
+                        };
+                        (function(&ds.lib, name, None)?, di.max_input_prims_per_mesh_threadgroup, 1)
+                    }
+                };
+                unsafe { d.setMeshFunction(Some(&mesh)) };
+                d.setObjectLinkedFunctions(Some(&linked(&[&stage_in, &hull])));
+                d.setMeshLinkedFunctions(Some(&linked(&[&tessellator, &domain])));
+                Emu::Tessellation(crate::gsemu::TessellationConfig {
+                    output_primitive: hi.tessellator_output_primitive,
+                    vs_output_size_in_bytes: vs.vs_output_size,
+                    gs_max_input_primitives_per_mesh_threadgroup: gs_prims,
+                    hs_max_patches_per_object_threadgroup: hi.max_patches_per_object_threadgroup,
+                    hs_input_control_point_count: hi.input_control_point_count,
+                    hs_max_object_threads_per_threadgroup: hi.max_object_threads_per_patch,
+                    hs_max_tessellation_factor: hi.max_tessellation_factor,
+                    gs_instance_count: gs_instances,
+                })
+            } else {
+                let g = gs.as_ref().unwrap();
+                let gi = g.gs.ok_or("no geometry shader reflection")?;
+                set_int(&k, "vertex_shader_output_size_fc", vs.vs_output_size as i32);
+                let mesh = function(&g.lib, &g.entry, Some(&k))?;
+                unsafe { d.setMeshFunction(Some(&mesh)) };
+                d.setObjectLinkedFunctions(Some(&linked(&[&stage_in])));
+                Emu::Geometry(crate::gsemu::GeometryConfig {
+                    gs_vertex_size_in_bytes: vs.vs_output_size,
+                    gs_max_input_primitives_per_mesh_threadgroup: gi.max_input_primitives_per_mesh_threadgroup,
+                })
+            };
+            set_attachments!(&d, p, rts, dual, renderable, depth_fmt);
+            let state = device
+                .mtl
+                .newRenderPipelineStateWithMeshDescriptor_options_reflection_error(&d, MTLPipelineOption::None, None)
+                .map_err(|e| format!("mesh pipeline: {e:?}"))?;
+            if std::env::var_os("M4DX_TRACE").is_some() {
+                eprintln!("m4dx: emulated pipeline {emu:?}");
+            }
+            (state, Some(emu))
+        } else {
+            let d = MTLRenderPipelineDescriptor::new();
+            let vfn = vs.lib.newFunctionWithName(&NSString::from_str(&vs.entry)).ok_or("vertex entry point missing")?;
+            d.setVertexFunction(Some(&vfn));
+            if let Some(ps) = &ps {
+                let f = ps.lib.newFunctionWithName(&NSString::from_str(&ps.entry)).ok_or("fragment entry point missing")?;
+                d.setFragmentFunction(Some(&f));
+            }
+
+            // Vertex fetch: match D3D12 input elements to MSC's reflected attribute indices by name.
+            if let Some(attrs) = state["vertex_inputs"].as_array() {
+                let vd = MTLVertexDescriptor::new();
+                for a in attrs {
+                    let name = a["name"].as_str().unwrap_or("");
+                    let index = a["index"].as_u64().unwrap_or(0) as usize;
+                    let Some(e) = inputs.iter().find(|e| cstr(&e.semantic).eq_ignore_ascii_case(name)) else {
+                        return Err(format!("vertex input '{name}' not in the input layout"));
+                    };
+                    if e.slot as usize >= MAX_VERTEX_BUFFERS {
+                        return Err(format!("input slot {} beyond {}", e.slot, MAX_VERTEX_BUFFERS));
+                    }
+                    let fmt = vertex_format(e.format).ok_or_else(|| format!("vertex format {} unsupported", e.format))?;
+                    let buffer = VERTEX_BUFFER_BASE + e.slot as usize;
+                    let att = unsafe { vd.attributes().objectAtIndexedSubscript(STAGE_IN_ATTRIBUTE_BASE + index) };
+                    att.setFormat(fmt);
+                    unsafe {
+                        att.setOffset(e.offset as _);
+                        att.setBufferIndex(buffer);
+                    }
+                    let layout = unsafe { vd.layouts().objectAtIndexedSubscript(buffer) };
+                    unsafe { layout.setStride(MTLBufferLayoutStrideDynamic) };
+                    if e.per_instance != 0 {
+                        layout.setStepFunction(MTLVertexStepFunction::PerInstance);
+                        unsafe { layout.setStepRate(e.step_rate.max(1) as _) };
+                    }
+                }
+                d.setVertexDescriptor(Some(&vd));
+            }
+            set_attachments!(&d, p, rts, dual, renderable, depth_fmt);
+            unsafe {
+                d.setInputPrimitiveTopology(match p.topology_type {
+                    1 => MTLPrimitiveTopologyClass::Point,
+                    2 => MTLPrimitiveTopologyClass::Line,
+                    3 => MTLPrimitiveTopologyClass::Triangle,
+                    _ => MTLPrimitiveTopologyClass::Unspecified,
+                })
+            };
+            (device.mtl.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| format!("pipeline: {e:?}"))?, None)
+        };
 
         let depth_stencil = if depth_fmt.is_some() {
             let dd = MTLDepthStencilDescriptor::new();
@@ -507,6 +726,7 @@ impl Pipeline {
             skip,
             rt_formats: std::array::from_fn(|i| if i < p.rt_count as usize { p.rt_formats[i] } else { 0 }),
             sample_count: p.sample_count.max(1),
+            emu,
         })
     }
 }

@@ -19,6 +19,9 @@
 #include "com.h"
 #include "m4dx_private.h"
 #include "rootsig.h"
+#include "null_ps.h"
+#include <algorithm>
+#include <cstdlib>
 #include "stubs_d3d12.h"
 
 using namespace m4dx;
@@ -504,6 +507,40 @@ static uint64_t fnv1a(uint64_t h, const void *data, size_t n)
     return h;
 }
 static const uint64_t kFnvBasis = 0xcbf29ce484222325ull;
+
+/* M4DX_NULL_PS: replace pixel shaders with null_ps.h shaders (constant output, no inputs or resources) to measure
+   what the rest of a frame costs. "1" or "all": every pixel shader; otherwise a comma list of shader hashes (the
+   FNV-1a 64 of the application's bytecode, as printed by M4DX_SHADER_DUMP). */
+static bool null_ps_selected(const D3D12_SHADER_BYTECODE &ps)
+{
+    static const struct Sel {
+        bool all = false;
+        std::vector<uint64_t> hashes;
+        Sel()
+        {
+            const char *e = std::getenv("M4DX_NULL_PS");
+            if (!e || !*e || !std::strcmp(e, "0"))
+                return;
+            if (!std::strcmp(e, "1") || !std::strcmp(e, "all")) {
+                all = true;
+                return;
+            }
+            for (const char *q = e; *q;) {
+                char *next;
+                uint64_t h = std::strtoull(q, &next, 16);
+                if (next != q)
+                    hashes.push_back(h);
+                q = *next ? next + 1 : next;
+            }
+        }
+    } sel;
+    if (sel.all)
+        return true;
+    if (sel.hashes.empty())
+        return false;
+    uint64_t h = fnv1a(kFnvBasis, ps.pShaderBytecode, ps.BytecodeLength);
+    return std::find(sel.hashes.begin(), sel.hashes.end(), h) != sel.hashes.end();
+}
 static const char kCachedPsoMagic[8] = { 'M', '4', 'D', 'X', 'P', 'S', 'O', '1' };
 
 /* A cached PSO blob is the magic plus a key over the shaders and the root signature: we don't
@@ -1106,13 +1143,13 @@ public:
             /* single = one handle pointing at `count` consecutive descriptors */
             auto *d = single ? reinterpret_cast<const Descriptor *>(rtvs[0].ptr) + i : reinterpret_cast<const Descriptor *>(rtvs[i].ptr);
             if (d && d->type == 1)
-                c.rt[i] = { d->texture, d->format, d->mip, d->slice, 0 };
+                c.rt[i] = { d->texture, d->format, d->mip, d->slice, d->slices };
         }
         if (dsv) {
             auto *d = reinterpret_cast<const Descriptor *>(dsv->ptr);
             if (d && d->type == 2) {
                 c.has_depth = 1;
-                c.depth = { d->texture, d->format, d->mip, d->slice, 0 };
+                c.depth = { d->texture, d->format, d->mip, d->slice, d->slices };
             }
         }
         append(M4DX_OP_SET_RENDER_TARGETS, &c, sizeof(c));
@@ -2181,8 +2218,24 @@ public:
         p->vs_size = d->VS.BytecodeLength;
         p->ps = (uint64_t)(uintptr_t)d->PS.pShaderBytecode;
         p->ps_size = d->PS.BytecodeLength;
-        if (d->GS.BytecodeLength || d->HS.BytecodeLength || d->DS.BytecodeLength)
-            M4DX_STUB("GS/HS/DS in graphics pipelines (needs MSC emulation)");
+        if (d->PS.pShaderBytecode && d->PS.BytecodeLength && null_ps_selected(d->PS)) {
+            /* Same render-target count; two outputs when the blend reads the second source (dual-source blending). */
+            UINT n = d->NumRenderTargets < 8 ? d->NumRenderTargets : 8;
+            auto src1 = [](D3D12_BLEND b) {
+                return b == D3D12_BLEND_SRC1_COLOR || b == D3D12_BLEND_INV_SRC1_COLOR || b == D3D12_BLEND_SRC1_ALPHA || b == D3D12_BLEND_INV_SRC1_ALPHA;
+            };
+            const D3D12_RENDER_TARGET_BLEND_DESC &b0 = d->BlendState.RenderTarget[0];
+            if (b0.BlendEnable && (src1(b0.SrcBlend) || src1(b0.DestBlend) || src1(b0.SrcBlendAlpha) || src1(b0.DestBlendAlpha)) && n < 2)
+                n = 2;
+            p->ps = (uint64_t)(uintptr_t)null_ps[n].code;
+            p->ps_size = null_ps[n].size;
+        }
+        p->gs = (uint64_t)(uintptr_t)d->GS.pShaderBytecode;
+        p->gs_size = d->GS.pShaderBytecode ? d->GS.BytecodeLength : 0;
+        p->hs = (uint64_t)(uintptr_t)d->HS.pShaderBytecode;
+        p->hs_size = d->HS.pShaderBytecode ? d->HS.BytecodeLength : 0;
+        p->ds = (uint64_t)(uintptr_t)d->DS.pShaderBytecode;
+        p->ds_size = d->DS.pShaderBytecode ? d->DS.BytecodeLength : 0;
 
         std::vector<m4dx_input_element> inputs(d->InputLayout.NumElements);
         UINT next_offset[32] = {};
@@ -2198,6 +2251,7 @@ public:
             next_offset[q.slot] = q.offset + format_size(e.Format);
             q.per_instance = e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
             q.step_rate = e.InstanceDataStepRate;
+            q.semantic_index = e.SemanticIndex;
         }
         p->input = (uint64_t)(uintptr_t)inputs.data();
         p->input_count = (uint32_t)inputs.size();

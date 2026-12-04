@@ -324,6 +324,11 @@ impl Queue {
                 wire::M4DX_OP_DRAW => {
                     let c = read::<wire::m4dx_cmd_draw>(rec)?;
                     if self.prepare_draw(cb, &mut it, &mut st.upload, done, retire) {
+                        if let Some(emu) = it.pipeline.as_ref().and_then(|p| p.emu) {
+                            self.emulated_draw(&it, &mut st.upload, done, retire, emu, None, c.vertex_count, c.instance_count, c.start_vertex, c.start_instance);
+                            bytes = &bytes[size..];
+                            continue;
+                        }
                         let enc = it.enc.as_ref().unwrap();
                         unsafe {
                             enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
@@ -336,6 +341,12 @@ impl Queue {
                     let c = read::<wire::m4dx_cmd_draw_indexed>(rec)?;
                     let ib = it.ib;
                     if ib.gpu_va != 0 && self.prepare_draw(cb, &mut it, &mut st.upload, done, retire) {
+                        if let Some(emu) = it.pipeline.as_ref().and_then(|p| p.emu) {
+                            let indexed = Some((ib.format != 57, ib.gpu_va, c.start_index, c.base_vertex as i32));
+                            self.emulated_draw(&it, &mut st.upload, done, retire, emu, indexed, c.index_count, c.instance_count, 0, c.start_instance);
+                            bytes = &bytes[size..];
+                            continue;
+                        }
                         let (ty, isz) = if ib.format == 57 { (MTLIndexType::UInt16, 2u64) } else { (MTLIndexType::UInt32, 4u64) };
                         let start = c.start_index as u64 * isz;
                         let len = (ib.size as u64).saturating_sub(start);
@@ -1025,6 +1036,41 @@ impl Queue {
         Ok(())
     }
 
+    /// A draw with a GS/HS/DS pipeline: object/mesh threadgroups per gsemu, with the draw
+    /// arguments and draw info in upload memory at kIRArgumentBufferDrawArgumentsBindPoint (4)
+    /// and kIRArgumentBufferUniformsBindPoint (5).
+    #[allow(clippy::too_many_arguments)]
+    fn emulated_draw(&self, it: &Interp, up: &mut UploadRing, done: u64, retire: u64, emu: crate::pipeline::Emu, indexed: Option<(bool, u64, u32, i32)>, count: u32, instances: u32, start_vertex: u32, start_instance: u32) {
+        use crate::gsemu;
+        let Some(prim) = gsemu::Prim::from_d3d(it.topology) else { return };
+        let d = match emu {
+            crate::pipeline::Emu::Geometry(cfg) => gsemu::geometry(&cfg, prim, indexed, count, instances, start_vertex, start_instance),
+            crate::pipeline::Emu::Tessellation(cfg) => gsemu::tessellation(&cfg, prim, indexed, count, instances, start_vertex, start_instance),
+        };
+        if d.object_tg_count.0 == 0 || d.object_tg_count.1 == 0 {
+            return;
+        }
+        let Some((cpu, gpu)) = up.alloc(&self.device, gsemu::SCRATCH_SIZE, done, retire) else { return };
+        gsemu::write_scratch(&d, cpu);
+        let enc = it.enc.as_ref().unwrap();
+        unsafe {
+            self.table.setAddress_atIndex(gpu, 4);
+            self.table.setAddress_atIndex(gpu + gsemu::SCRATCH_INFO_OFFSET, 5);
+        }
+        enc.setArgumentTable_atStages(&self.table, MTLRenderStages::Object | MTLRenderStages::Mesh | MTLRenderStages::Fragment);
+        if let Some(mem) = d.object_tg_memory {
+            unsafe { enc.setObjectThreadgroupMemoryLength_atIndex(mem as _, 0) };
+        }
+        if std::env::var_os("M4DX_TRACE").is_some() {
+            eprintln!("m4dx: emulated draw {prim:?} count {count} x{instances}: {d:?}");
+        }
+        enc.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+            MTLSize { width: d.object_tg_count.0 as _, height: d.object_tg_count.1 as _, depth: 1 },
+            MTLSize { width: d.object_tg_size as _, height: 1, depth: 1 },
+            MTLSize { width: d.mesh_tg_size as _, height: 1, depth: 1 },
+        );
+    }
+
     /// Binds descriptor heaps and a fresh copy of the root arguments (`which`: 0 graphics, 1 compute).
     fn bind_root(&self, it: &Interp, which: usize, up: &mut UploadRing, done: u64, retire: u64) -> Result<(), &'static str> {
         let (heap, sheap) = it.heaps;
@@ -1042,6 +1088,12 @@ impl Queue {
             unsafe {
                 std::ptr::copy_nonoverlapping(root.data.as_ptr(), cpu, root.data.len());
                 self.table.setAddress_atIndex(gpu, 2); // kIRArgumentBufferBindPoint
+                // Hull and domain shaders under emulation read the same root arguments from
+                // kIRArgumentBufferHullDomainBindPoint (undocumented; found by vkd3d's
+                // test_nop_tessellation_shaders reading tessellation factors from root constants).
+                if which == 0 {
+                    self.table.setAddress_atIndex(gpu, 3);
+                }
             }
         }
         Ok(())
@@ -1053,9 +1105,12 @@ impl Queue {
         let (mut w, mut h) = (u32::MAX, u32::MAX);
         let none: wire::m4dx_cmd_set_render_targets = unsafe { std::mem::zeroed() };
         let rts = it.rts.as_ref().unwrap_or(&none);
+        // Layered rendering: views covering several slices let SV_RenderTargetArrayIndex pick one.
+        let mut layers = u32::MAX;
         for i in 0..rts.count.min(8) as usize {
             let v = &rts.rt[i];
             let Some(tex) = (unsafe { handles::texture(v.texture) }) else { continue };
+            layers = layers.min(v.slices.max(1));
             let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(i) };
             att.setTexture(Some(&tex.attachment(v.format)));
             att.setLevel(v.mip as _);
@@ -1069,11 +1124,14 @@ impl Queue {
             if let Some(tex) = unsafe { handles::texture(rts.depth.texture) } {
                 let da = rp.depthAttachment();
                 da.setTexture(Some(&tex.mtl));
+                da.setSlice(rts.depth.slice as _);
+                layers = layers.min(rts.depth.slices.max(1));
                 da.setLoadAction(MTLLoadAction::Load);
                 da.setStoreAction(MTLStoreAction::Store);
                 if tex.mtl.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
                     let sa = rp.stencilAttachment();
                     sa.setTexture(Some(&tex.mtl));
+                    sa.setSlice(rts.depth.slice as _);
                     sa.setLoadAction(MTLLoadAction::Load);
                     sa.setStoreAction(MTLStoreAction::Store);
                 }
@@ -1098,6 +1156,9 @@ impl Queue {
         }
         rp.setRenderTargetWidth(w as _);
         rp.setRenderTargetHeight(h as _);
+        if layers != u32::MAX && layers > 1 {
+            rp.setRenderTargetArrayLength(layers as _);
+        }
         if let Some((b, _)) = &it.visibility {
             unsafe { rp.setVisibilityResultBuffer(Some(b)) };
             rp.setVisibilityResultType(MTLVisibilityResultType::Accumulate);
@@ -1166,16 +1227,29 @@ impl Queue {
             None => vec![MTLScissorRect { x: 0, y: 0, width: 0, height: 0 }],
         };
         unsafe { enc.setScissorRects_count(std::ptr::NonNull::new(rects.as_mut_ptr()).unwrap(), rects.len()) };
-        for (i, vb) in it.vbs.iter().enumerate().take(MAX_VERTEX_BUFFERS) {
-            if vb.gpu_va != 0 {
-                unsafe { self.table.setAddress_attributeStride_atIndex(vb.gpu_va, vb.stride as _, VERTEX_BUFFER_BASE + i) };
+        let stages = if p.emu.is_some() {
+            // Emulated pipelines fetch vertices in software: an IRRuntimeVertexBuffers array
+            // ({ address, length, stride } per input slot) at kIRVertexBufferBindPoint.
+            let Some((cpu, gpu)) = up.alloc(&self.device, 31 * 16, done, retire) else { return false };
+            for (i, vb) in it.vbs.iter().enumerate().take(31) {
+                let e: [u64; 2] = [vb.gpu_va, vb.size as u64 | (vb.stride as u64) << 32];
+                unsafe { std::ptr::write_unaligned((cpu as *mut [u64; 2]).add(i), e) };
             }
-        }
+            unsafe { self.table.setAddress_atIndex(gpu, VERTEX_BUFFER_BASE) };
+            MTLRenderStages::Object | MTLRenderStages::Mesh | MTLRenderStages::Fragment
+        } else {
+            for (i, vb) in it.vbs.iter().enumerate().take(MAX_VERTEX_BUFFERS) {
+                if vb.gpu_va != 0 {
+                    unsafe { self.table.setAddress_attributeStride_atIndex(vb.gpu_va, vb.stride as _, VERTEX_BUFFER_BASE + i) };
+                }
+            }
+            MTLRenderStages::Vertex | MTLRenderStages::Fragment
+        };
         if self.bind_root(it, 0, up, done, retire).is_err() {
             return false;
         }
         let enc = it.enc.as_ref().unwrap();
-        enc.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
+        enc.setArgumentTable_atStages(&self.table, stages);
         if p.needs_draw_params {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| eprintln!("m4dx: shader needs MSC draw params (not bound yet, P2)"));
