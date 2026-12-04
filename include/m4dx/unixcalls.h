@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 23u
+#define M4DX_WIRE_VERSION 24u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -399,9 +399,9 @@ struct m4dx_pipeline_create_graphics_params {
     float depth_bias_clamp, slope_scaled_depth_bias;
     uint32_t depth_clip;
     uint32_t depth_enable, depth_write, depth_func; /* D3D12_COMPARISON_FUNC */
-    uint32_t stencil_enable, stencil_read_mask, stencil_write_mask;
+    uint32_t stencil_enable, stencil_read_mask, stencil_write_mask; /* bits 0-7 front; with bit 16, bits 8-15 back (else = front) */
     uint32_t stencil_front[4], stencil_back[4];    /* fail, depth_fail, pass, func */
-    uint32_t pad;
+    uint32_t flags;             /* D3D12_PIPELINE_STATE_FLAGS (DYNAMIC_DEPTH_BIAS = 0x4: bias from RSSetDepthBias) */
     uint64_t pipeline;          /* out */
     char error[256];            /* out: on failure */
 };
@@ -459,6 +459,19 @@ enum m4dx_cmd_op {
     M4DX_OP_WRITE_IMMEDIATE,    /* struct m4dx_cmd_write_immediate */
     M4DX_OP_SET_PREDICATION,    /* struct m4dx_cmd_set_predication */
     M4DX_OP_SO_SET_TARGETS,     /* struct m4dx_cmd_so_targets */
+    M4DX_OP_SET_DEPTH_BIAS,     /* struct m4dx_cmd_depth_bias */
+    M4DX_OP_SET_STENCIL_REFS,   /* struct m4dx_cmd_stencil_refs */
+};
+/* RSSetDepthBias (ID3D12GraphicsCommandList9): the bias of pipelines created with
+ * D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS. */
+struct m4dx_cmd_depth_bias {
+    struct m4dx_cmd_header h;
+    float bias, clamp, slope, pad;
+};
+/* OMSetFrontAndBackStencilRef (ID3D12GraphicsCommandList8); OMSetStencilRef sets both. */
+struct m4dx_cmd_stencil_refs {
+    struct m4dx_cmd_header h;
+    uint32_t front, back;
 };
 /* SetPredication: buffer 0 turns predication off. op: D3D12_PREDICATION_OP. */
 struct m4dx_cmd_set_predication {

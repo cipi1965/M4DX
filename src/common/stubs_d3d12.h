@@ -215,7 +215,7 @@ protected:
     m4dx::PrivateData private_data_;
 };
 
-struct Stub_ID3D12GraphicsCommandList7 : public ID3D12GraphicsCommandList7 {
+struct Stub_ID3D12GraphicsCommandList9 : public ID3D12GraphicsCommandList9 {
     HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *data_size, void *data) override
         { return private_data_.get(guid, data_size, data); }
     HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT data_size, const void *data) override
@@ -372,6 +372,12 @@ struct Stub_ID3D12GraphicsCommandList7 : public ID3D12GraphicsCommandList7 {
         { M4DX_STUB("ID3D12GraphicsCommandList6::DispatchMesh"); }
     void STDMETHODCALLTYPE Barrier(UINT32 barrier_groups_count, const D3D12_BARRIER_GROUP *barrier_groups) override
         { M4DX_STUB("ID3D12GraphicsCommandList7::Barrier"); }
+    void STDMETHODCALLTYPE OMSetFrontAndBackStencilRef(UINT front_stencil_ref, UINT back_stencil_ref) override
+        { M4DX_STUB("ID3D12GraphicsCommandList8::OMSetFrontAndBackStencilRef"); }
+    void STDMETHODCALLTYPE RSSetDepthBias(FLOAT depth_bias, FLOAT depth_bias_clamp, FLOAT slope_scaled_depth_bias) override
+        { M4DX_STUB("ID3D12GraphicsCommandList9::RSSetDepthBias"); }
+    void STDMETHODCALLTYPE IASetIndexBufferStripCutValue(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE ib_strip_cut_value) override
+        { M4DX_STUB("ID3D12GraphicsCommandList9::IASetIndexBufferStripCutValue"); }
 protected:
     m4dx::PrivateData private_data_;
 };

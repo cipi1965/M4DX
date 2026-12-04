@@ -939,15 +939,17 @@ impl Pipeline {
                     sd.setDepthFailureOperation(stencil_op(s[1]));
                     sd.setDepthStencilPassOperation(stencil_op(s[2]));
                     sd.setStencilCompareFunction(compare(s[3]));
-                    sd.setReadMask(p.stencil_read_mask);
-                    sd.setWriteMask(if ro & 2 == 0 { p.stencil_write_mask } else { 0 });
+                    // Bits 0-7 front; bit 16 marks a separate back-face mask in bits 8-15 (DEPTH_STENCIL2).
+                    let face = |m: u32| if !front && m & 0x10000 != 0 { (m >> 8) & 0xff } else { m & 0xff };
+                    sd.setReadMask(face(p.stencil_read_mask));
+                    sd.setWriteMask(if ro & 2 == 0 { face(p.stencil_write_mask) } else { 0 });
                     if front { dd.setFrontFaceStencil(Some(&sd)) } else { dd.setBackFaceStencil(Some(&sd)) }
                 }
             }
             device.mtl.newDepthStencilStateWithDescriptor(&dd).map(Mtl)
         };
         let depth_stencil = if depth_fmt.is_some() {
-            let writes = (p.depth_enable != 0 && p.depth_write != 0, p.stencil_enable != 0 && p.stencil_write_mask != 0);
+            let writes = (p.depth_enable != 0 && p.depth_write != 0, p.stencil_enable != 0 && p.stencil_write_mask & 0xffff != 0);
             let rw = ds_state(0);
             let dup = || rw.as_ref().map(|m| Mtl(m.0.clone()));
             // Variants only where a read-only flag changes something.

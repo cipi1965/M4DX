@@ -23,7 +23,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include "d3d12_ext.h"
 #include "stubs_d3d12.h"
+
+/* CreatePipelineState -> CreateGraphicsPipelineState: DEPTH_STENCIL2 back-face masks (read | write << 8), -1 if none. */
+static thread_local int t_back_stencil_masks = -1;
 
 using namespace m4dx;
 
@@ -1013,7 +1017,7 @@ private:
     uint64_t handle_ = 0;
 };
 
-class CommandList final : public ComObject<Stub_ID3D12GraphicsCommandList7> {
+class CommandList final : public ComObject<Stub_ID3D12GraphicsCommandList9> {
 public:
     CommandList(Device *dev, D3D12_COMMAND_LIST_TYPE t) : device_(dev), type_(t) {}
 
@@ -1232,6 +1236,26 @@ public:
         c.value = ref;
         append(M4DX_OP_SET_STENCIL_REF, &c, sizeof(c));
     }
+    /* ---- ID3D12GraphicsCommandList8-9 ---- */
+    void STDMETHODCALLTYPE OMSetFrontAndBackStencilRef(UINT front, UINT back) override
+    {
+        m4dx_cmd_stencil_refs c = {};
+        c.front = front;
+        c.back = back;
+        append(M4DX_OP_SET_STENCIL_REFS, &c, sizeof(c));
+    }
+    /* Used by pipelines created with D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS. */
+    void STDMETHODCALLTYPE RSSetDepthBias(FLOAT bias, FLOAT clamp, FLOAT slope) override
+    {
+        m4dx_cmd_depth_bias c = {};
+        c.bias = bias;
+        c.clamp = clamp;
+        c.slope = slope;
+        append(M4DX_OP_SET_DEPTH_BIAS, &c, sizeof(c));
+    }
+    /* Metal always restarts strips at the all-ones index of the index type, which is what the
+     * 0xFFFF / 0xFFFFFFFF values select; DISABLED can't be honoured (OPTIONS15 reports no support). */
+    void STDMETHODCALLTYPE IASetIndexBufferStripCutValue(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE) override {}
     void STDMETHODCALLTYPE ResolveSubresource(ID3D12Resource *dst, UINT dst_sub, ID3D12Resource *src, UINT src_sub, DXGI_FORMAT format) override
     {
         /* The runtime rejects (Close fails) an unknown or typeless resolve format, and one whose
@@ -1600,8 +1624,9 @@ protected:
         if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
             riid == __uuidof(ID3D12CommandList) || riid == __uuidof(ID3D12GraphicsCommandList) || riid == __uuidof(ID3D12GraphicsCommandList1) ||
             riid == __uuidof(ID3D12GraphicsCommandList2) || riid == __uuidof(ID3D12GraphicsCommandList3) || riid == __uuidof(ID3D12GraphicsCommandList4) ||
-            riid == __uuidof(ID3D12GraphicsCommandList5) || riid == __uuidof(ID3D12GraphicsCommandList6) || riid == __uuidof(ID3D12GraphicsCommandList7))
-            return static_cast<ID3D12GraphicsCommandList7 *>(this);
+            riid == __uuidof(ID3D12GraphicsCommandList5) || riid == __uuidof(ID3D12GraphicsCommandList6) || riid == __uuidof(ID3D12GraphicsCommandList7) ||
+            riid == __uuidof(ID3D12GraphicsCommandList8) || riid == __uuidof(ID3D12GraphicsCommandList9))
+            return static_cast<ID3D12GraphicsCommandList9 *>(this);
         return nullptr;
     }
 
@@ -2148,6 +2173,7 @@ public:
                                 D3D12_DEFAULT_STENCIL_WRITE_MASK, keep, keep };
         g.SampleDesc = { 1, 0 };
         bool compute = false;
+        int back_stencil_masks = -1; /* DEPTH_STENCIL2: back-face read | write << 8 */
         const auto *p = static_cast<const uint8_t *>(desc->pPipelineStateSubobjectStream);
         size_t off = 0, end = desc->SizeInBytes;
         auto align = [](size_t v, size_t a) { return (v + a - 1) / a * a; };
@@ -2198,6 +2224,19 @@ public:
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK: M4DX_SUB(UINT, 4, g.NodeMask); c.NodeMask = g.NodeMask; break;
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO: M4DX_SUB(D3D12_CACHED_PIPELINE_STATE, 8, g.CachedPSO); c.CachedPSO = g.CachedPSO; break;
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS: M4DX_SUB(D3D12_PIPELINE_STATE_FLAGS, 4, g.Flags); c.Flags = g.Flags; break;
+            case M4DX_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2: {
+                M4DX_DEPTH_STENCIL_DESC2 d2;
+                M4DX_SUB(M4DX_DEPTH_STENCIL_DESC2, 4, d2);
+                auto op = [](const M4DX_DEPTH_STENCILOP_DESC1 &f) {
+                    return D3D12_DEPTH_STENCILOP_DESC{ f.StencilFailOp, f.StencilDepthFailOp, f.StencilPassOp, f.StencilFunc };
+                };
+                g.DepthStencilState = { d2.DepthEnable, d2.DepthWriteMask, d2.DepthFunc, d2.StencilEnable, d2.FrontFace.StencilReadMask,
+                                        d2.FrontFace.StencilWriteMask, op(d2.FrontFace), op(d2.BackFace) };
+                back_stencil_masks = d2.BackFace.StencilReadMask | d2.BackFace.StencilWriteMask << 8;
+                if (d2.DepthBoundsTestEnable)
+                    M4DX_STUB("depth bounds test");
+                break;
+            }
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1: {
                 D3D12_DEPTH_STENCIL_DESC1 d1;
                 M4DX_SUB(D3D12_DEPTH_STENCIL_DESC1, 4, d1);
@@ -2229,7 +2268,10 @@ public:
             return CreateComputePipelineState(&c, riid, out);
         if (!g.VS.pShaderBytecode)
             return E_INVALIDARG;
-        return CreateGraphicsPipelineState(&g, riid, out);
+        t_back_stencil_masks = back_stencil_masks;
+        HRESULT hr = CreateGraphicsPipelineState(&g, riid, out);
+        t_back_stencil_masks = -1;
+        return hr;
     }
 
     HRESULT STDMETHODCALLTYPE CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC *desc, REFIID riid, void **out) override
@@ -2687,6 +2729,10 @@ public:
         p->stencil_enable = ds.StencilEnable;
         p->stencil_read_mask = ds.StencilReadMask;
         p->stencil_write_mask = ds.StencilWriteMask;
+        if (t_back_stencil_masks >= 0) { /* from a DEPTH_STENCIL2 subobject (CreatePipelineState) */
+            p->stencil_read_mask |= (uint32_t)(t_back_stencil_masks & 0xff) << 8 | 0x10000;
+            p->stencil_write_mask |= (uint32_t)(t_back_stencil_masks >> 8 & 0xff) << 8 | 0x10000;
+        }
         const D3D12_DEPTH_STENCILOP_DESC *faces[2] = { &ds.FrontFace, &ds.BackFace };
         uint32_t *dst[2] = { p->stencil_front, p->stencil_back };
         for (int f = 0; f < 2; f++) {
@@ -2695,6 +2741,7 @@ public:
             dst[f][2] = faces[f]->StencilPassOp;
             dst[f][3] = faces[f]->StencilFunc;
         }
+        p->flags = d->Flags;
         HRESULT hr = S_OK;
         if (call(M4DX_CALL_PIPELINE_CREATE_GRAPHICS, p)) {
             M4DX_LOG("CreateGraphicsPipelineState failed: %s", p->error);
@@ -3142,6 +3189,21 @@ public:
             f->TotalLaneCount = 32 * 40 * 32;
             return S_OK;
         }
+        case D3D12_FEATURE_D3D12_OPTIONS14: {
+            /* Metal has separate front/back stencil reference values and masks
+             * (OMSetFrontAndBackStencilRef, DEPTH_STENCIL2). */
+            M4DX_FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS14);
+            *f = {};
+            f->IndependentFrontAndBackStencilRefMaskSupported = TRUE;
+            return S_OK;
+        }
+        case D3D12_FEATURE_D3D12_OPTIONS16: {
+            /* Depth bias is encoder state in Metal: RSSetDepthBias is free. No GPU upload heaps. */
+            M4DX_FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS16);
+            *f = {};
+            f->DynamicDepthBiasSupported = TRUE;
+            return S_OK;
+        }
         case D3D12_FEATURE_D3D12_OPTIONS19: {
             /* No RASTERIZER_DESC2 line modes or aniso-with-point-mip; heap limits as on Windows. */
             M4DX_FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS19);
@@ -3155,7 +3217,7 @@ public:
         case D3D12_FEATURE_D3D12_OPTIONS2: case D3D12_FEATURE_D3D12_OPTIONS3: case D3D12_FEATURE_D3D12_OPTIONS4:
         case D3D12_FEATURE_D3D12_OPTIONS5: case D3D12_FEATURE_D3D12_OPTIONS6: case D3D12_FEATURE_D3D12_OPTIONS7:
         case D3D12_FEATURE_D3D12_OPTIONS8: case D3D12_FEATURE_D3D12_OPTIONS9: case D3D12_FEATURE_D3D12_OPTIONS10:
-        case D3D12_FEATURE_D3D12_OPTIONS11: case D3D12_FEATURE_D3D12_OPTIONS12: case D3D12_FEATURE_D3D12_OPTIONS13:
+        case D3D12_FEATURE_D3D12_OPTIONS11: case D3D12_FEATURE_D3D12_OPTIONS12: case D3D12_FEATURE_D3D12_OPTIONS13: case D3D12_FEATURE_D3D12_OPTIONS15:
             /* Everything optional off (no raytracing, VRS, mesh shaders, sampler feedback, ...) for now. */
             std::memset(data, 0, size);
             return S_OK;
