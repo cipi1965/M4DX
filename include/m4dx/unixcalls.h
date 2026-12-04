@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 19u
+#define M4DX_WIRE_VERSION 20u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -44,6 +44,10 @@ enum m4dx_unix_call {
     M4DX_CALL_BUFFER_VIEW_CREATE,
     M4DX_CALL_SWAPCHAIN_RESIZE,
     M4DX_CALL_TEXTURE_RW,
+    M4DX_CALL_ALLOCATOR_CREATE,
+    M4DX_CALL_ALLOCATOR_RESET,
+    M4DX_CALL_LIST_ENCODE,
+    M4DX_CALL_LIST_RELEASE,
     M4DX_CALL_COUNT
 };
 
@@ -130,16 +134,53 @@ struct m4dx_swapchain_present_params {
     uint32_t sync_interval;     /* in: 0 = no vsync */
 };
 
-/* M4DX_CALL_QUEUE_SUBMIT: one ExecuteCommandLists. `lists` points at `count` m4dx_cmd_list. */
+/* M4DX_CALL_QUEUE_SUBMIT: one ExecuteCommandLists. `lists` points at `count` m4dx_cmd_list.
+ * Encode at Close (wire v20): `enc` is the list's LIST_ENCODE result, or 0. The stream is always passed too, so the
+ * unix side can encode at submit instead (enc 0, a deferred list, a 2nd+ submission, M4DX_ENCODE_AT_SUBMIT=1). */
 struct m4dx_cmd_list {
-    uint64_t data;              /* pointer to the recorded command stream */
+    uint64_t data;              /* pointer to the recorded command stream (valid until the list's next Reset/Release) */
     uint64_t size;              /* bytes */
+    uint64_t enc;               /* LIST_ENCODE handle, or 0 */
 };
 struct m4dx_queue_submit_params {
     uint64_t queue;             /* in */
     uint64_t lists;             /* in: pointer to struct m4dx_cmd_list[count] */
     uint32_t count;             /* in */
     uint32_t pad;
+};
+
+/* M4DX_CALL_ALLOCATOR_CREATE: an ID3D12CommandAllocator (MTL4CommandAllocator + upload arena for list contents).
+ * Destroyed with M4DX_CALL_OBJECT_RELEASE. */
+struct m4dx_allocator_create_params {
+    uint64_t device;            /* in */
+    uint32_t list_type;         /* in: D3D12_COMMAND_LIST_TYPE */
+    uint32_t pad;
+    uint64_t allocator;         /* out: 0 on failure (the PE side then never calls LIST_ENCODE) */
+};
+
+/* M4DX_CALL_ALLOCATOR_RESET: ID3D12CommandAllocator::Reset. D3D12 guarantees the GPU is done with the allocator's
+ * lists and none is recording (checked on the PE side), so both the MTL4 allocator and the arena are reset. */
+struct m4dx_allocator_reset_params {
+    uint64_t allocator;         /* in */
+};
+
+/* M4DX_CALL_LIST_ENCODE: called from ID3D12GraphicsCommandList::Close on the app's thread (concurrently with other
+ * lists). Encodes the stream into MTL4 command buffers from `allocator`. Returns one reference to `enc`, owned by the
+ * PE list until M4DX_CALL_LIST_RELEASE; QUEUE_SUBMIT takes its own until the GPU is done. A list that has to wait
+ * for the GPU mid-stream may come back "deferred" (an enc the submit encodes from the stream); that's invisible to
+ * the PE side. */
+struct m4dx_list_encode_params {
+    uint64_t allocator;         /* in */
+    uint64_t data;              /* in: pointer to the recorded command stream */
+    uint64_t size;              /* in: bytes */
+    uint32_t list_type;         /* in: D3D12_COMMAND_LIST_TYPE */
+    uint32_t pad;
+    uint64_t enc;               /* out: 0 = not encoded (the submit encodes from the stream) */
+};
+
+/* M4DX_CALL_LIST_RELEASE: drops the PE list's reference to an enc (list Reset / Release). */
+struct m4dx_list_release_params {
+    uint64_t enc;               /* in */
 };
 
 /* M4DX_CALL_FENCE_CREATE: an ID3D12Fence (MTLSharedEvent). */

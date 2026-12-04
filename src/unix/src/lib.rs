@@ -479,7 +479,18 @@ pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] =
     buffer_view_create,
     swapchain_resize,
     texture_rw,
+    allocator_create,
+    allocator_reset,
+    list_encode,
+    list_release,
 ];
+
+// Wire v20, encode at Close (perf plan item A). Placeholders until the unix side lands: allocator_create and
+// list_encode fail, so the PE side keeps handles at 0 and every list is encoded at submit exactly as before.
+unsafe extern "C" fn allocator_create(_args: *mut c_void) -> NTSTATUS { STATUS_NOT_SUPPORTED }
+unsafe extern "C" fn allocator_reset(_args: *mut c_void) -> NTSTATUS { STATUS_SUCCESS }
+unsafe extern "C" fn list_encode(_args: *mut c_void) -> NTSTATUS { STATUS_NOT_SUPPORTED }
+unsafe extern "C" fn list_release(_args: *mut c_void) -> NTSTATUS { STATUS_SUCCESS }
 
 /// ID3D12Resource::Write/ReadFromSubresource on a shared-storage texture. The caller (the app)
 /// is responsible for the GPU not using the texture meanwhile, as in D3D12.
