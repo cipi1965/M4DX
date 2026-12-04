@@ -20,4 +20,11 @@ export WINEDEBUG="${WINEDEBUG:--all,err+module}"
 if [ "${M4DX_WINEDBG:-0}" = 1 ]; then DBG=""; else DBG=";winedbg.exe=d"; fi
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-d3d12,dxgi=n,b}$DBG"
 [ -d "$WINEPREFIX" ] || { echo "no bottle $WINEPREFIX" >&2; exit 1; }
+# Never let a crashing test open a window on the desktop: winedbg prints the backtrace to the log and
+# exits (HKCU\Software\Wine\WineDbg ShowCrashDialog=0). Set once per bottle; the marker file records it.
+MARK="$WINEPREFIX/.m4dx-no-crash-dialog"
+if [ ! -f "$MARK" ]; then
+    WINEDLLOVERRIDES="winedbg.exe=d" "$WINELOADER" reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f >/dev/null 2>&1 &&
+        touch "$MARK"
+fi
 exec "$WINELOADER" "$@"
