@@ -108,8 +108,18 @@ pub struct Options<'a> {
     pub stage_in: Option<&'a IRVersionedInputLayoutDescriptor>,
 }
 
-/// Owns an IRRootSignature built from a descriptor.
-pub struct RootSignature(pub *mut IRRootSignature);
+/// MSC compatibility flags: D3D12 semantics MSC only provides on request (see convert_inner).
+fn compat_flags() -> u32 {
+    std::env::var("M4DX_MSC_FLAGS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(
+        IRCompatibilityFlagBoundsCheck as u32
+            | IRCompatibilityFlagTextureMinLODClamp as u32
+            | IRCompatibilityFlagSamplerLODBias as u32
+            | IRCompatibilityFlagDisableNanInfOptimization as u32,
+    )
+}
+
+/// Owns an IRRootSignature built from a descriptor; .1 hashes the descriptor (shader cache key).
+pub struct RootSignature(pub *mut IRRootSignature, pub u64);
 unsafe impl Send for RootSignature {}
 unsafe impl Sync for RootSignature {}
 impl Drop for RootSignature {
@@ -138,10 +148,10 @@ impl Msc {
         }
     }
 
-    pub fn root_signature(&self, desc: &IRVersionedRootSignatureDescriptor) -> Result<RootSignature, String> {
+    pub fn root_signature(&self, desc: &IRVersionedRootSignatureDescriptor, hash: u64) -> Result<RootSignature, String> {
         let mut err: *mut IRError = std::ptr::null_mut();
         let rs = unsafe { self.lib.IRRootSignatureCreateFromDescriptor(desc, &mut err) };
-        if rs.is_null() { Err(self.error_string(err)) } else { Ok(RootSignature(rs)) }
+        if rs.is_null() { Err(self.error_string(err)) } else { Ok(RootSignature(rs, hash)) }
     }
 
     /// Converts one DXIL shader. `root_sig` = None uses the root signature embedded in the DXIL, if any.
@@ -150,7 +160,20 @@ impl Msc {
     }
 
     pub fn convert_with(&self, dxil: &[u8], root_sig: Option<&RootSignature>, o: &Options) -> Result<Converted, String> {
-        crate::stats::timed(crate::stats::MSC, || self.convert_inner(dxil, root_sig, o))
+        let key = if o.stage_in.is_some() {
+            None
+        } else {
+            crate::shader_cache::key(dxil, root_sig.map_or(0, |r| r.1), compat_flags(), o.int_rt_mask, o.dual_source, o.emulation)
+        };
+        if let Some(c) = key.and_then(crate::shader_cache::load) {
+            crate::stats::count(crate::stats::MSC_CACHE_HIT, 1);
+            return Ok(c);
+        }
+        let r = crate::stats::timed(crate::stats::MSC, || self.convert_inner(dxil, root_sig, o));
+        if let (Some(k), Ok(c)) = (key, &r) {
+            crate::shader_cache::store(k, c);
+        }
+        r
     }
 
     fn convert_inner(&self, dxil: &[u8], root_sig: Option<&RootSignature>, o: &Options) -> Result<Converted, String> {
@@ -166,12 +189,7 @@ impl Msc {
             // D3D12 semantics MSC only provides on request: robust buffer access, the min-LOD clamp and
             // LOD bias we encode in descriptors, and IEEE NaN/Inf behaviour (MSC 4 optimises it away
             // by default). M4DX_MSC_FLAGS overrides (bit values of IRCompatibilityFlags).
-            let flags = std::env::var("M4DX_MSC_FLAGS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(
-                IRCompatibilityFlagBoundsCheck as u32
-                    | IRCompatibilityFlagTextureMinLODClamp as u32
-                    | IRCompatibilityFlagSamplerLODBias as u32
-                    | IRCompatibilityFlagDisableNanInfOptimization as u32,
-            );
+            let flags = compat_flags();
             l.IRCompilerSetCompatibilityFlags(compiler, flags as _);
             // Pixel shaders: render targets with integer formats (MSC bitcasts float outputs to them).
             l.IRCompilerSetIntRTMask(compiler, o.int_rt_mask);

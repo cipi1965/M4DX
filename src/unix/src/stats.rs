@@ -15,7 +15,8 @@ pub const QUEUE_SIGNAL: usize = 6;
 pub const RESIDENCY: usize = 7;
 pub const ENCODERS: usize = 8; // count only
 pub const COMMITS: usize = 9; // count only
-const NAMES: [&str; 10] = ["submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits"];
+pub const MSC_CACHE_HIT: usize = 10; // count only
+const NAMES: [&str; 11] = ["submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "msc_cache_hit"];
 
 struct Slot {
     n: AtomicU64,
@@ -24,7 +25,7 @@ struct Slot {
 }
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: Slot = Slot { n: AtomicU64::new(0), ns: AtomicU64::new(0), max: AtomicU64::new(0) };
-static SLOTS: [Slot; 10] = [ZERO; 10];
+static SLOTS: [Slot; 11] = [ZERO; 11];
 static LAST: AtomicU64 = AtomicU64::new(0);
 
 fn start() -> Option<&'static Instant> {
