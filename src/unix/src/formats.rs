@@ -145,6 +145,47 @@ pub fn block_info(f: F) -> Option<(u32, u32)> {
 }
 
 /// 'u' for unsigned-integer formats, 'i' for signed-integer ones, 'f' otherwise.
+/// A D3D12 clear colour converted the way D3D12 converts it to `f` (Metal converts clear colours
+/// differently: it wraps integers and overflows small floats to infinity): integer channels drop NaN
+/// to 0, truncate and saturate to the channel's range; float16 and the packed unsigned floats clamp
+/// finite values to their largest finite value (packed ones also drop negatives); UNORM/SNORM drop NaN.
+pub fn clear_color(f: F, rgba: [f32; 4]) -> [f64; 4] {
+    let bits: Option<[u32; 4]> = match f {
+        F::R8Uint | F::RG8Uint | F::RGBA8Uint | F::R8Sint | F::RG8Sint | F::RGBA8Sint => Some([8; 4]),
+        F::R16Uint | F::RG16Uint | F::RGBA16Uint | F::R16Sint | F::RG16Sint | F::RGBA16Sint => Some([16; 4]),
+        F::R32Uint | F::RG32Uint | F::RGBA32Uint | F::R32Sint | F::RG32Sint | F::RGBA32Sint => Some([32; 4]),
+        F::RGB10A2Uint => Some([10, 10, 10, 2]),
+        _ => None,
+    };
+    let mut out = [0f64; 4];
+    for (i, &v) in rgba.iter().enumerate() {
+        let v = v as f64;
+        out[i] = match (component_kind(f), bits) {
+            ('u', Some(b)) => if v.is_nan() { 0.0 } else { v.trunc().clamp(0.0, ((1u64 << b[i]) - 1) as f64) },
+            ('i', Some(b)) => {
+                let half = (1u64 << (b[i] - 1)) as f64;
+                if v.is_nan() { 0.0 } else { v.trunc().clamp(-half, half - 1.0) }
+            }
+            _ => match f {
+                F::R16Float | F::RG16Float | F::RGBA16Float if v.is_finite() => v.clamp(-65504.0, 65504.0),
+                F::RG11B10Float => {
+                    let max = if i == 2 { 64512.0 } else { 65024.0 };
+                    if v.is_nan() { v } else if v.is_finite() { v.clamp(0.0, max) } else if v > 0.0 { v } else { 0.0 }
+                }
+                F::RGB9E5Float => if v.is_nan() { 0.0 } else { v.clamp(0.0, 65408.0) },
+                _ if v.is_nan() && !is_float_format(f) => 0.0,
+                _ => v,
+            },
+        };
+    }
+    out
+}
+
+/// Formats whose channels are floating point (NaN survives a clear).
+fn is_float_format(f: F) -> bool {
+    matches!(f, F::R16Float | F::RG16Float | F::RGBA16Float | F::R32Float | F::RG32Float | F::RGBA32Float | F::RG11B10Float | F::RGB9E5Float)
+}
+
 pub fn component_kind(f: F) -> char {
     match f {
         F::R8Uint | F::R16Uint | F::R32Uint | F::RG8Uint | F::RG16Uint | F::RG32Uint | F::RGBA8Uint | F::RGB10A2Uint | F::RGBA16Uint

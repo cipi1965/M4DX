@@ -1266,7 +1266,8 @@ impl Encoder {
         set_layer(&att, &tex, c.slice);
         att.setLoadAction(MTLLoadAction::Clear);
         att.setStoreAction(MTLStoreAction::Store);
-        att.setClearColor(MTLClearColor { red: c.rgba[0] as f64, green: c.rgba[1] as f64, blue: c.rgba[2] as f64, alpha: c.rgba[3] as f64 });
+        let v = crate::formats::clear_color(att.texture().map_or(MTLPixelFormat::Invalid, |t| t.pixelFormat()), c.rgba);
+        att.setClearColor(MTLClearColor { red: v[0], green: v[1], blue: v[2], alpha: v[3] });
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
         sync.pass(ProtocolObject::from_ref(&*enc), &[c.texture]);
         sync.end(ProtocolObject::from_ref(&*enc), Sync::RENDER);
@@ -1312,7 +1313,7 @@ impl Encoder {
             att.setLoadAction(MTLLoadAction::Load);
             att.setStoreAction(MTLStoreAction::Store);
             let p = rc.pipeline(&self.device, fmt, MTLPixelFormat::Invalid, MTLPixelFormat::Invalid, samples).ok_or("rect clear pipeline")?;
-            (p, None, 0, crate::clear::rect_args(c.rgba, crate::formats::component_kind(fmt) == 'i', 0.0))
+            (p, None, 0, crate::clear::rect_args(crate::formats::clear_color(fmt, c.rgba), crate::formats::component_kind(fmt) == 'i', 0.0))
         } else {
             let c = dsv.unwrap();
             let fmt = tex.mtl.pixelFormat();
