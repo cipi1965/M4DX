@@ -50,7 +50,10 @@ static void frame(Gpu &g, UINT f, ID3D12Fence *fence)
     g.list[s]->SetPipelineState(g.pso);
     g.list[s]->SetComputeRoot32BitConstant(0, f, 0);
     g.list[s]->SetComputeRootUnorderedAccessView(1, g.buf->GetGPUVirtualAddress());
-    g.list[s]->Dispatch(1, 1, 1);
+    /* Frames longer than 100 ms (the M4 runs HZD at ~10 fps): the waitable's retire thread used to
+     * double-arm its completion event across timeouts and release a slot early (Mac mini, #121). */
+    for (UINT d = 0; d < 16; d++)
+        g.list[s]->Dispatch(1, 1, 1);
     g.list[s]->Close();
     ID3D12CommandList *l[] = { g.list[s] };
     g.queue->ExecuteCommandLists(1, l);
@@ -60,7 +63,7 @@ static void frame(Gpu &g, UINT f, ID3D12Fence *fence)
 /* Runs FRAMES frames on a new swapchain; returns the number of violations, or -1 on setup failure. */
 static int run(Gpu &g, IDXGIFactory2 *factory, HWND hwnd, bool waitable, UINT latency)
 {
-    const UINT FRAMES = 24;
+    const UINT FRAMES = 10;
     DXGI_SWAP_CHAIN_DESC1 sd = {};
     sd.Width = 320; sd.Height = 200; sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sd.SampleDesc.Count = 1;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = 3; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;

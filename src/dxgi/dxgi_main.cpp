@@ -241,6 +241,8 @@ public:
     {
         if (!n || n > DXGI_MAX_SWAP_CHAIN_BUFFERS)
             return DXGI_ERROR_INVALID_CALL;
+        if (n != max_latency_)
+            M4DX_LOG("swapchain: SetMaximumFrameLatency(%u)%s", n, waitable_ ? " (waitable)" : "");
         AcquireSRWLockExclusive(&latency_lock_);
         if (waitable_ && n > max_latency_)
             ReleaseSemaphore(waitable_, (LONG)(n - max_latency_), nullptr);
@@ -279,23 +281,34 @@ private:
         if (n > max_latency_ && frame_fence_->GetCompletedValue() < n - max_latency_)
             frame_fence_->SetEventOnCompletion(n - max_latency_, nullptr); /* blocks */
     }
+    /* Gives a waitable slot back per presented frame whose fence value has completed. The fence
+     * value decides, never the wake-up: the completion event is armed once per value, and a wait
+     * that times out (frames longer than 100 ms) just re-checks, so a stale SetEvent can't
+     * release a slot early. */
     static DWORD WINAPI retire_thread(void *arg)
     {
         auto *sc = static_cast<SwapChain *>(arg);
         HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        UINT64 retired = 0;
+        UINT64 retired = 0, armed = 0;
         while (!sc->stop_) {
-            if (retired >= sc->presented_) {
+            UINT64 presented = sc->presented_;
+            if (retired >= presented) {
                 WaitForSingleObject(sc->kick_, 100);
                 continue;
             }
-            if (sc->frame_fence_->GetCompletedValue() <= retired) {
-                sc->frame_fence_->SetEventOnCompletion(retired + 1, done);
-                if (WaitForSingleObject(done, 100) != WAIT_OBJECT_0)
-                    continue;
+            UINT64 completed = sc->frame_fence_->GetCompletedValue();
+            if (completed > presented)
+                completed = presented;
+            if (completed <= retired) {
+                if (armed != retired + 1) {
+                    sc->frame_fence_->SetEventOnCompletion(retired + 1, done);
+                    armed = retired + 1;
+                }
+                WaitForSingleObject(done, 100);
+                continue;
             }
-            retired++;
-            ReleaseSemaphore(sc->waitable_, 1, nullptr);
+            ReleaseSemaphore(sc->waitable_, (LONG)(completed - retired), nullptr);
+            retired = completed;
         }
         CloseHandle(done);
         return 0;
@@ -518,6 +531,8 @@ SwapChain::SwapChain(Factory *f, ID3D12CommandQueue *queue, HWND hwnd, const DXG
         dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&frame_fence_);
         dev->Release();
     }
+    M4DX_LOG("swapchain: %ux%u, %u buffers, flags %#x, frame latency %s", desc_.Width, desc_.Height, desc_.BufferCount, desc_.Flags,
+             !frame_fence_ ? "off (M4DX_FRAME_LATENCY=0)" : (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) ? "waitable, 1" : "3");
     if (frame_fence_ && (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
         max_latency_ = 1;
         waitable_ = CreateSemaphoreW(nullptr, 1, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
