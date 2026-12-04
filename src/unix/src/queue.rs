@@ -88,6 +88,8 @@ struct UploadRing {
     last_off: u64,
     /// Scratch buffers larger than a chunk, kept until the GPU passed their timeline value.
     big: Vec<(Buffer, u64)>,
+    /// Transient textures (region resolves), resident until the GPU passed their timeline value.
+    temps: Vec<(Retained<ProtocolObject<dyn MTLTexture>>, u64)>,
 }
 
 impl UploadRing {
@@ -121,6 +123,19 @@ impl UploadRing {
     /// The chunk buffer and offset of the most recent allocation (for GPU copies out of it).
     fn last(&self) -> (Retained<ProtocolObject<dyn MTLBuffer>>, u64) {
         (self.chunks[self.cur.unwrap()].0.mtl.0.clone(), self.last_off)
+    }
+
+    /// Keeps a transient texture alive and resident for the command buffer being recorded.
+    fn keep_texture(&mut self, device: &Arc<Device>, t: Retained<ProtocolObject<dyn MTLTexture>>, done: u64, retire: u64) {
+        self.temps.retain(|(old, r)| {
+            let keep = *r > done;
+            if !keep {
+                device.remove_resident(ProtocolObject::from_ref(&**old));
+            }
+            keep
+        });
+        device.add_resident(ProtocolObject::from_ref(&*t));
+        self.temps.push((t, retire));
     }
 
     /// GPU scratch memory for staged copies: (buffer, offset), valid for the command buffer being recorded.
@@ -582,6 +597,25 @@ impl Queue {
                         }
                     }
                 }
+                wire::M4DX_OP_WRITE_IMMEDIATE => {
+                    let c = read::<wire::m4dx_cmd_write_immediate>(rec)?;
+                    it.end_encoder();
+                    let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
+                    let Ok(k) = k else { return Err("write kernel") };
+                    let p = k.pipeline(&self.device, "write_u32").ok_or("write kernel")?;
+                    let mut a = Vec::with_capacity(16);
+                    a.extend_from_slice(&c.gpu_va.to_le_bytes());
+                    a.extend_from_slice(&c.value.to_le_bytes());
+                    let (cpu, gpu) = st.upload.alloc(&self.device, a.len() as u64, done, retire).ok_or("upload ring")?;
+                    unsafe { std::ptr::copy_nonoverlapping(a.as_ptr(), cpu, a.len()) };
+                    let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                    full_barrier(ProtocolObject::from_ref(&*enc));
+                    enc.setComputePipelineState(&p);
+                    unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                    enc.setArgumentTable(Some(&self.table));
+                    enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
+                    enc.endEncoding();
+                }
                 wire::M4DX_OP_CLEAR_UAV => {
                     let c = read::<wire::m4dx_cmd_clear_uav>(rec)?;
                     it.end_encoder();
@@ -625,6 +659,24 @@ impl Queue {
                     let c = read::<wire::m4dx_cmd_resolve>(rec)?;
                     it.end_encoder();
                     let (Some(s), Some(d)) = (unsafe { handles::texture(c.src) }, unsafe { handles::texture(c.dst) }) else { return Err("bad resolve") };
+                    // A region resolves the whole subresource into a transient texture, then copies
+                    // the rect (Metal resolves whole attachments only).
+                    let region = if c.has_region != 0 {
+                        let (w, h) = (s.width.max(1), s.height.max(1));
+                        let td = MTLTextureDescriptor::new();
+                        unsafe {
+                            td.setWidth(w as _);
+                            td.setHeight(h as _);
+                        }
+                        td.setPixelFormat(d.mtl.pixelFormat());
+                        td.setStorageMode(MTLStorageMode::Private);
+                        td.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+                        let t = self.device.mtl.newTextureWithDescriptor(&td).ok_or("resolve temp")?;
+                        st.upload.keep_texture(&self.device, t.clone(), done, retire);
+                        Some(t)
+                    } else {
+                        None
+                    };
                     let rp = MTL4RenderPassDescriptor::new();
                     let depth = crate::formats::is_depth(s.mtl.pixelFormat());
                     if depth {
@@ -633,22 +685,50 @@ impl Queue {
                         a.setSlice(c.src_slice as _);
                         a.setLoadAction(MTLLoadAction::Load);
                         a.setStoreAction(MTLStoreAction::StoreAndMultisampleResolve);
-                        a.setResolveTexture(Some(&d.mtl));
-                        a.setResolveLevel(c.dst_mip as _);
-                        a.setResolveSlice(c.dst_slice as _);
+                        match &region {
+                            Some(t) => a.setResolveTexture(Some(t)),
+                            None => {
+                                a.setResolveTexture(Some(&d.mtl));
+                                a.setResolveLevel(c.dst_mip as _);
+                                a.setResolveSlice(c.dst_slice as _);
+                            }
+                        }
                     } else {
                         let a = unsafe { rp.colorAttachments().objectAtIndexedSubscript(0) };
                         a.setTexture(Some(&s.mtl));
                         a.setSlice(c.src_slice as _);
                         a.setLoadAction(MTLLoadAction::Load);
                         a.setStoreAction(MTLStoreAction::StoreAndMultisampleResolve);
-                        a.setResolveTexture(Some(&d.mtl));
-                        a.setResolveLevel(c.dst_mip as _);
-                        a.setResolveSlice(c.dst_slice as _);
+                        match &region {
+                            Some(t) => a.setResolveTexture(Some(t)),
+                            None => {
+                                a.setResolveTexture(Some(&d.mtl));
+                                a.setResolveLevel(c.dst_mip as _);
+                                a.setResolveSlice(c.dst_slice as _);
+                            }
+                        }
                     }
                     let enc = cb.renderCommandEncoderWithDescriptor(&rp).ok_or("no resolve encoder")?;
                     full_barrier(ProtocolObject::from_ref(&*enc));
                     enc.endEncoding();
+                    if let Some(t) = &region {
+                        let (sw, sh) = (s.width as i64, s.height as i64);
+                        let (l, top) = ((c.rect[0] as i64).clamp(0, sw), (c.rect[1] as i64).clamp(0, sh));
+                        let (r, b) = ((c.rect[2] as i64).clamp(l, sw), (c.rect[3] as i64).clamp(top, sh));
+                        let (dw, dh) = ((d.width >> c.dst_mip).max(1) as i64, (d.height >> c.dst_mip).max(1) as i64);
+                        let (w, h) = ((r - l).min(dw - c.dst_x as i64), (b - top).min(dh - c.dst_y as i64));
+                        if w > 0 && h > 0 {
+                            let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                            full_barrier(ProtocolObject::from_ref(&*enc));
+                            unsafe {
+                                enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                                    t, 0, 0, MTLOrigin { x: l as _, y: top as _, z: 0 }, MTLSize { width: w as _, height: h as _, depth: 1 },
+                                    &d.mtl, c.dst_slice as _, c.dst_mip as _, MTLOrigin { x: c.dst_x as _, y: c.dst_y as _, z: 0 },
+                                );
+                            }
+                            enc.endEncoding();
+                        }
+                    }
                 }
                 wire::M4DX_OP_DISPATCH => {
                     let c = read::<wire::m4dx_cmd_dispatch>(rec)?;
