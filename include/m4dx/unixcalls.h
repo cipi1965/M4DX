@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 6u
+#define M4DX_WIRE_VERSION 8u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -348,6 +348,12 @@ enum m4dx_cmd_op {
     M4DX_OP_CLEAR_DSV,          /* struct m4dx_cmd_clear_dsv */
     M4DX_OP_COPY_TEXTURE_TO_BUFFER, /* struct m4dx_cmd_copy_buffer_to_texture (same fields, reverse direction) */
     M4DX_OP_COPY_TEXTURE,       /* struct m4dx_cmd_copy_texture */
+    M4DX_OP_WRITE_QUERY,        /* struct m4dx_cmd_write_query */
+    M4DX_OP_EXECUTE_INDIRECT,   /* struct m4dx_cmd_execute_indirect */
+    M4DX_OP_CLEAR_UAV,          /* struct m4dx_cmd_clear_uav */
+    M4DX_OP_SET_BLEND_FACTOR,   /* struct m4dx_cmd_blend_factor */
+    M4DX_OP_SET_STENCIL_REF,    /* struct m4dx_cmd_set_u32 */
+    M4DX_OP_RESOLVE,            /* struct m4dx_cmd_resolve */
 };
 /* `compute` = 1 for the compute root signature/arguments, 0 for graphics. */
 struct m4dx_cmd_root_handle {
@@ -448,6 +454,53 @@ struct m4dx_cmd_copy_texture {
     uint32_t dst_mip, dst_slice, dx, dy, dz;
     uint32_t w, hgt, d;         /* 0 = the whole source subresource */
     uint32_t pad;
+};
+/* EndQuery: writes one query result into the query heap's buffer (resolved with COPY_BUFFER). */
+#define M4DX_QUERY_TIMESTAMP 1u     /* u64 nanoseconds (GetTimestampFrequency = 1 GHz) */
+#define M4DX_QUERY_OCCLUSION 2u     /* u64 samples passed (conservative: never 0 yet) */
+#define M4DX_QUERY_ZERO      3u     /* `size` zero bytes (pipeline / stream-output statistics) */
+struct m4dx_cmd_write_query {
+    struct m4dx_cmd_header h;
+    uint64_t buffer;            /* unix buffer handle of the query heap */
+    uint64_t offset;            /* bytes */
+    uint32_t kind, size;
+};
+/* ExecuteIndirect with a single-argument signature; D3D12's argument structs have Metal's layout. */
+#define M4DX_INDIRECT_DRAW         1u
+#define M4DX_INDIRECT_DRAW_INDEXED 2u
+#define M4DX_INDIRECT_DISPATCH     3u
+struct m4dx_cmd_execute_indirect {
+    struct m4dx_cmd_header h;
+    uint64_t args;              /* unix buffer handle */
+    uint64_t args_offset;
+    uint64_t count_buffer;      /* unix buffer handle, 0 = none */
+    uint64_t count_offset;
+    uint32_t kind, stride, max_count, pad;
+};
+/* ClearUnorderedAccessView{Uint,Float}. Textures: the view's resource ID and shape; buffers: a range. */
+#define M4DX_CLEAR_FLOAT 0u
+#define M4DX_CLEAR_UINT  1u
+#define M4DX_CLEAR_SINT  2u
+struct m4dx_cmd_clear_uav {
+    struct m4dx_cmd_header h;
+    uint64_t texture;           /* unix texture handle (0 for buffers) */
+    uint64_t view_id;           /* gpuResourceID of the UAV's texture view */
+    uint64_t buffer_va, buffer_size; /* buffers: bytes to fill with values[0] per 32-bit word */
+    uint32_t values[4];         /* bit patterns (floats for ClearUnorderedAccessViewFloat) */
+    uint32_t comp;              /* M4DX_CLEAR_*: the view format's component type */
+    uint32_t view_type;         /* M4DX_VIEW_* */
+    uint32_t mip, first_slice, slices;
+    uint32_t pad;
+};
+struct m4dx_cmd_blend_factor {
+    struct m4dx_cmd_header h;
+    float rgba[4];
+};
+/* ResolveSubresource: MSAA src -> single-sample dst (a render pass with a resolve store action). */
+struct m4dx_cmd_resolve {
+    struct m4dx_cmd_header h;
+    uint64_t src, dst;          /* unix texture handles */
+    uint32_t src_slice, dst_mip, dst_slice, format;
 };
 struct m4dx_cmd_dispatch {
     struct m4dx_cmd_header h;

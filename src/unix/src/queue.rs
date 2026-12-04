@@ -42,6 +42,7 @@ struct UploadRing {
     chunks: Vec<(Buffer, u64)>,
     cur: Option<usize>,
     off: u64,
+    last_off: u64,
 }
 
 impl UploadRing {
@@ -67,8 +68,14 @@ impl UploadRing {
         let c = &mut self.chunks[i];
         c.1 = retire;
         let r = ((c.0.cpu_ptr + self.off) as *mut u8, c.0.gpu_va + self.off);
+        self.last_off = self.off;
         self.off += size;
         Some(r)
+    }
+
+    /// The chunk buffer and offset of the most recent allocation (for GPU copies out of it).
+    fn last(&self) -> (Retained<ProtocolObject<dyn MTLBuffer>>, u64) {
+        (self.chunks[self.cur.unwrap()].0.mtl.0.clone(), self.last_off)
     }
 }
 
@@ -262,6 +269,126 @@ impl Queue {
                             MTLOrigin { x: c.dx as _, y: c.dy as _, z: c.dz as _ },
                         )
                     };
+                    enc.endEncoding();
+                }
+                wire::M4DX_OP_WRITE_QUERY => {
+                    let c = read::<wire::m4dx_cmd_write_query>(rec)?;
+                    it.end_encoder();
+                    let Some(dst) = (unsafe { handles::buffer(c.buffer) }) else { return Err("bad query heap") };
+                    let size = c.size.clamp(8, 256) as usize;
+                    let (cpu, _) = st.upload.alloc(&self.device, size as u64, done, retire).ok_or("upload ring")?;
+                    let (chunk, off) = st.upload.last();
+                    let mut v = vec![0u8; size];
+                    match c.kind {
+                        wire::M4DX_QUERY_TIMESTAMP => v[..8].copy_from_slice(&timestamp_ns().to_le_bytes()),
+                        wire::M4DX_QUERY_OCCLUSION => v[..8].copy_from_slice(&1u64.to_le_bytes()),
+                        _ => {}
+                    }
+                    unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), cpu, size) };
+                    let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                    full_barrier(ProtocolObject::from_ref(&*enc));
+                    unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&chunk, off as _, &dst.mtl, c.offset as _, size) };
+                    enc.endEncoding();
+                }
+                wire::M4DX_OP_EXECUTE_INDIRECT => {
+                    let c = read::<wire::m4dx_cmd_execute_indirect>(rec)?;
+                    let Some(args) = (unsafe { handles::buffer(c.args) }) else { return Err("bad indirect args") };
+                    if c.count_buffer != 0 {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| eprintln!("m4dx: stub ExecuteIndirect with a count buffer (skipped)"));
+                    } else if c.kind == wire::M4DX_INDIRECT_DISPATCH {
+                        it.end_encoder();
+                        if let Some(p) = it.compute.clone() {
+                            for i in 0..c.max_count as u64 {
+                                let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                                full_barrier(ProtocolObject::from_ref(&*enc));
+                                enc.setComputePipelineState(&p.state);
+                                self.bind_root(&it, 1, &mut st.upload, done, retire)?;
+                                enc.setArgumentTable(Some(&self.table));
+                                unsafe { enc.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(args.gpu_va + c.args_offset + i * c.stride as u64, p.tg_size) };
+                                enc.endEncoding();
+                            }
+                        }
+                    } else if self.prepare_draw(cb, &mut it, &mut st.upload, done, retire) {
+                        let enc = it.enc.as_ref().unwrap();
+                        let ib = it.ib;
+                        for i in 0..c.max_count as u64 {
+                            let at = args.gpu_va + c.args_offset + i * c.stride as u64;
+                            if c.kind == wire::M4DX_INDIRECT_DRAW_INDEXED {
+                                let ty = if ib.format == 57 { MTLIndexType::UInt16 } else { MTLIndexType::UInt32 };
+                                unsafe { enc.drawIndexedPrimitives_indexType_indexBuffer_indexBufferLength_indirectBuffer(it.prim(), ty, ib.gpu_va, ib.size as _, at) };
+                            } else {
+                                enc.drawPrimitives_indirectBuffer(it.prim(), at);
+                            }
+                        }
+                    }
+                }
+                wire::M4DX_OP_CLEAR_UAV => {
+                    let c = read::<wire::m4dx_cmd_clear_uav>(rec)?;
+                    it.end_encoder();
+                    let tex = if c.texture != 0 { unsafe { handles::texture(c.texture) } } else { None };
+                    let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
+                    match (k, crate::clear::plan(&c, tex.as_deref())) {
+                        (Ok(k), Some((name, args, grid))) if grid.width > 0 => {
+                            let Some(p) = k.pipeline(&self.device, &name) else { return Err("clear kernel") };
+                            let (cpu, gpu) = st.upload.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
+                            unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
+                            let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                            full_barrier(ProtocolObject::from_ref(&*enc));
+                            enc.setComputePipelineState(&p);
+                            unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                            enc.setArgumentTable(Some(&self.table));
+                            let tg = MTLSize { width: if grid.height > 1 { 8 } else { 64 }, height: if grid.height > 1 { 8 } else { 1 }, depth: 1 };
+                            enc.dispatchThreads_threadsPerThreadgroup(grid, tg);
+                            enc.endEncoding();
+                        }
+                        (Err(e), _) => {
+                            static ONCE: std::sync::Once = std::sync::Once::new();
+                            ONCE.call_once(|| eprintln!("m4dx: {e}"));
+                        }
+                        _ => {}
+                    }
+                }
+                wire::M4DX_OP_SET_BLEND_FACTOR => {
+                    it.blend_factor = read::<wire::m4dx_cmd_blend_factor>(rec)?.rgba;
+                    if let Some(e) = &it.enc {
+                        let b = it.blend_factor;
+                        e.setBlendColorRed_green_blue_alpha(b[0], b[1], b[2], b[3]);
+                    }
+                }
+                wire::M4DX_OP_SET_STENCIL_REF => {
+                    it.stencil_ref = read::<wire::m4dx_cmd_set_u32>(rec)?.value;
+                    if let Some(e) = &it.enc {
+                        e.setStencilReferenceValue(it.stencil_ref);
+                    }
+                }
+                wire::M4DX_OP_RESOLVE => {
+                    let c = read::<wire::m4dx_cmd_resolve>(rec)?;
+                    it.end_encoder();
+                    let (Some(s), Some(d)) = (unsafe { handles::texture(c.src) }, unsafe { handles::texture(c.dst) }) else { return Err("bad resolve") };
+                    let rp = MTL4RenderPassDescriptor::new();
+                    let depth = crate::formats::is_depth(s.mtl.pixelFormat());
+                    if depth {
+                        let a = rp.depthAttachment();
+                        a.setTexture(Some(&s.mtl));
+                        a.setSlice(c.src_slice as _);
+                        a.setLoadAction(MTLLoadAction::Load);
+                        a.setStoreAction(MTLStoreAction::StoreAndMultisampleResolve);
+                        a.setResolveTexture(Some(&d.mtl));
+                        a.setResolveLevel(c.dst_mip as _);
+                        a.setResolveSlice(c.dst_slice as _);
+                    } else {
+                        let a = unsafe { rp.colorAttachments().objectAtIndexedSubscript(0) };
+                        a.setTexture(Some(&s.mtl));
+                        a.setSlice(c.src_slice as _);
+                        a.setLoadAction(MTLLoadAction::Load);
+                        a.setStoreAction(MTLStoreAction::StoreAndMultisampleResolve);
+                        a.setResolveTexture(Some(&d.mtl));
+                        a.setResolveLevel(c.dst_mip as _);
+                        a.setResolveSlice(c.dst_slice as _);
+                    }
+                    let enc = cb.renderCommandEncoderWithDescriptor(&rp).ok_or("no resolve encoder")?;
+                    full_barrier(ProtocolObject::from_ref(&*enc));
                     enc.endEncoding();
                 }
                 wire::M4DX_OP_DISPATCH => {
@@ -488,6 +615,9 @@ impl Queue {
         enc.setTriangleFillMode(p.fill);
         enc.setDepthBias_slopeScale_clamp(p.depth_bias.0, p.depth_bias.1, p.depth_bias.2);
         enc.setDepthClipMode(if p.depth_clip { MTLDepthClipMode::Clip } else { MTLDepthClipMode::Clamp });
+        let b = it.blend_factor;
+        enc.setBlendColorRed_green_blue_alpha(b[0], b[1], b[2], b[3]);
+        enc.setStencilReferenceValue(it.stencil_ref);
         if let Some(v) = &it.viewports {
             let mut vps: Vec<MTLViewport> = (0..v.count.clamp(1, 16) as usize)
                 .map(|i| {
@@ -543,6 +673,8 @@ struct Interp {
     rt_size: (u32, u32),
     ib: wire::m4dx_cmd_set_index_buffer,
     heaps: (u64, u64),
+    blend_factor: [f32; 4],
+    stencil_ref: u32,
     /// Root arguments: [graphics, compute].
     root: [RootState; 2],
 }
@@ -588,6 +720,12 @@ fn read<T: Copy>(rec: &[u8]) -> Result<T, &'static str> {
         return Err("short command record");
     }
     Ok(unsafe { std::ptr::read_unaligned(rec.as_ptr() as *const T) })
+}
+
+/// Query timestamps: nanoseconds on a monotonic clock (encode time; GPU timestamps come later).
+fn timestamp_ns() -> u64 {
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
 }
 
 /// Metal asserts on out-of-range copies; D3D12 calls them undefined. Skip them instead.

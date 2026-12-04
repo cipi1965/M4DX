@@ -28,9 +28,12 @@ This is *not* the machine PLAN.md was written on (M2 Pro, with `~/Developer/HZD-
 - M5 Max hot benchmark (`--heat 2`, friend's encbench from PR #2): fixed encoder cost ~2 µs, sync +2.5–3 µs per boundary, full-screen split 10–44 µs. CSV kept locally until PR #2 is merged.
 - PR #3 (friend): HZD's "empty" encoders were not empty; the merge payoff on HZD is ~0.5–1 ms on the M2 Pro. PRs #2/#3 await Matteo's merge.
 
-### Next (P2)
-- Root signatures + `D3D12SerializeRootSignature`, PSOs via Metal Shader Converter, shader-visible descriptor heaps, buffers/upload heaps (Map), draws: DirectX-Graphics-Samples HelloTriangle first.
-- Swapchain `ResizeBuffers`; `ID3D12Device1+` interfaces as samples need them.
+### State (2026-12-04, night): end of P2, P3 started
+- **Working:** root signatures (RTS0, deserializers), graphics + compute PSOs via MSC; DXBC (SM 4/5) via dxilconv built for macOS (`research/dxilconv.md`); descriptor heaps in MSC's `IRDescriptorTableEntry` format; every root parameter kind; textures 1D/2D/3D/cube/arrays/MSAA with views; samplers; committed + placed resources and heaps; all copy kinds; draws/indexed draws/dispatches; bundles; queries (timestamps are encode-time CPU nanoseconds for now; occlusion is always 1); single-argument ExecuteIndirect; UAV clears (built-in Metal kernels); DXGI 1.6.
+- **Samples:** Microsoft's D3D12 HelloWorld samples (Triangle, Texture, ConstBuffers, FrameBuffering, Bundles) render correctly (`tools/build-samples.sh`, checked by `tools/run-tests.sh` through frame captures).
+- **Debug switches:** `M4DX_CAPTURE_FRAME=N M4DX_CAPTURE_PATH=x.bmp` (back-buffer capture), `M4DX_DUMP_REFLECTION=1` (MSC reflection, including the top-level AB layout), `M4DX_TRACE=1` (dispatch trace).
+- **vkd3d-proton tests:** `tools/run-vkd3d.py <dir with d3d12.exe> out.csv native.csv`. The binaries come from the PC session's draft release `win-tests-20261204` (collaborators only; keep it a draft).
+- **Known gaps:** typed buffer views, UAV counters, ExecuteIndirect with count buffers / multi-argument signatures, GS/HS/DS, ResizeBuffers, ID3D12Device1+ interfaces, real GPU timestamps (MTL4CounterHeap), occlusion queries, MSC segfaults on some shaders (convert in a helper process?).
 
 ### Key finding so far
 On the M5 Max, the per-render-encoder fixed cost is **5–8 µs**, not the 0.5–1.4 ms measured for "empty" encoders in HZD on the M2 Pro. Splitting a full-screen pass costs 16–47 µs at 1920x1200; a fence chain adds 7–12 µs per boundary; suspend/resume is free. For a ~216-encoder frame that is 3.5–10 ms of boundary cost: worth attacking, but it doesn't explain HZD's 17.3 ms all-null frame. See `research/cost_model.md`, "Open questions".
