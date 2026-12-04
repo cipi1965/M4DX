@@ -441,6 +441,28 @@ public:
         c.slice = d->slice;
         append(M4DX_OP_CLEAR_RTV, &c, sizeof(c));
     }
+    void STDMETHODCALLTYPE ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE dsv, D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil, UINT rect_count, const D3D12_RECT *) override
+    {
+        auto *d = reinterpret_cast<const Descriptor *>(dsv.ptr);
+        if (!d || d->type != 2)
+            return;
+        if (rect_count)
+            M4DX_STUB("ClearDepthStencilView with rects (clears whole view)");
+        m4dx_cmd_clear_dsv c = {};
+        c.texture = d->texture;
+        c.depth = depth;
+        c.stencil = stencil;
+        c.flags = flags;
+        c.mip = d->mip;
+        c.slice = d->slice;
+        append(M4DX_OP_CLEAR_DSV, &c, sizeof(c));
+    }
+    void STDMETHODCALLTYPE Dispatch(UINT x, UINT y, UINT z) override
+    {
+        m4dx_cmd_dispatch c = {};
+        c.x = x; c.y = y; c.z = z;
+        append(M4DX_OP_DISPATCH, &c, sizeof(c));
+    }
     void STDMETHODCALLTYPE ResourceBarrier(UINT count, const D3D12_RESOURCE_BARRIER *barriers) override
     {
         for (UINT i = 0; i < count; i++) {
@@ -829,9 +851,11 @@ public:
     {
         return return_interface(new CommandAllocator(this, type), riid, out);
     }
-    HRESULT STDMETHODCALLTYPE CreateCommandList(UINT, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator *, ID3D12PipelineState *, REFIID riid, void **out) override
+    HRESULT STDMETHODCALLTYPE CreateCommandList(UINT, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator *alloc, ID3D12PipelineState *initial, REFIID riid, void **out) override
     {
-        return return_interface(new CommandList(this, type), riid, out);
+        auto *list = new CommandList(this, type);
+        list->Reset(alloc, initial); /* a new list is open, with the initial PSO set */
+        return return_interface(list, riid, out);
     }
     HRESULT STDMETHODCALLTYPE CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC *desc, REFIID riid, void **out) override
     {
@@ -1107,6 +1131,26 @@ public:
         HRESULT hr = S_OK;
         if (call(M4DX_CALL_PIPELINE_CREATE_GRAPHICS, p)) {
             M4DX_LOG("CreateGraphicsPipelineState failed: %s", p->error);
+            hr = E_INVALIDARG;
+        } else {
+            hr = return_interface(new PipelineState(this, p->pipeline), riid, out);
+        }
+        delete p;
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE CreateComputePipelineState(const D3D12_COMPUTE_PIPELINE_STATE_DESC *d, REFIID riid, void **out) override
+    {
+        if (!d || !d->CS.BytecodeLength)
+            return E_INVALIDARG;
+        auto *p = new m4dx_pipeline_create_compute_params();
+        std::memset(p, 0, sizeof(*p));
+        p->device = device_;
+        p->rootsig = d->pRootSignature ? static_cast<RootSignature *>(d->pRootSignature)->handle() : 0;
+        p->cs = (uint64_t)(uintptr_t)d->CS.pShaderBytecode;
+        p->cs_size = d->CS.BytecodeLength;
+        HRESULT hr;
+        if (call(M4DX_CALL_PIPELINE_CREATE_COMPUTE, p)) {
+            M4DX_LOG("CreateComputePipelineState failed: %s", p->error);
             hr = E_INVALIDARG;
         } else {
             hr = return_interface(new PipelineState(this, p->pipeline), riid, out);

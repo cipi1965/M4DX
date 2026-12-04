@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use crate::device::{Buffer, Device, Fence, Sampler, Texture, View};
-use crate::pipeline::{Pipeline, RootSig};
+use crate::pipeline::{ComputePipeline, Pipeline, RootSig};
 use crate::queue::Queue;
 use crate::swapchain::Swapchain;
 
@@ -22,6 +22,7 @@ pub enum Object {
     Pipeline(Arc<Pipeline>),
     View(Arc<View>),
     Sampler(Arc<Sampler>),
+    ComputePipeline(Arc<ComputePipeline>),
 }
 
 pub fn into_handle(obj: Object) -> u64 {
@@ -67,3 +68,4 @@ getter!(rootsig, RootSig, RootSig);
 getter!(pipeline, Pipeline, Pipeline);
 getter!(view, View, View);
 getter!(sampler, Sampler, Sampler);
+getter!(compute_pipeline, ComputePipeline, ComputePipeline);

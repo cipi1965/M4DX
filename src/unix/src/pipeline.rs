@@ -125,14 +125,18 @@ struct Stage {
     lib: Retained<ProtocolObject<dyn MTLLibrary>>,
     entry: String,
     reflection: serde_json::Value,
+    tg_size: [u32; 3],
 }
 
 fn convert(device: &Device, code: &[u8], rootsig: Option<&RootSig>) -> Result<Stage, String> {
     let c = msc::get()?.convert(code, rootsig.map(|r| &r.ir))?;
     let data = dispatch2::DispatchData::from_bytes(&c.metallib);
     let lib = device.mtl.newLibraryWithData_error(&data).map_err(|e| format!("newLibraryWithData: {e:?}"))?;
+    if std::env::var_os("M4DX_DUMP_REFLECTION").is_some() {
+        eprintln!("m4dx: reflection {}: {}", c.entry_point, c.reflection_json);
+    }
     let reflection = serde_json::from_str(&c.reflection_json).unwrap_or(serde_json::Value::Null);
-    Ok(Stage { lib, entry: c.entry_point, reflection })
+    Ok(Stage { lib, entry: c.entry_point, reflection, tg_size: c.tg_size })
 }
 
 fn vertex_format(dxgi: u32) -> Option<MTLVertexFormat> {
@@ -358,4 +362,29 @@ fn cstr(b: &[core::ffi::c_char]) -> &str {
     let bytes = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u8, b.len()) };
     let n = bytes.iter().position(|&c| c == 0).unwrap_or(bytes.len());
     std::str::from_utf8(&bytes[..n]).unwrap_or("")
+}
+
+/// A compute pipeline state (CS through MSC).
+pub struct ComputePipeline {
+    pub state: Mtl<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub tg_size: MTLSize,
+    pub rootsig: Option<Arc<RootSig>>,
+}
+
+impl ComputePipeline {
+    pub fn create(device: &Arc<Device>, p: &wire::m4dx_pipeline_create_compute_params, rootsig: Option<Arc<RootSig>>) -> Result<ComputePipeline, String> {
+        let code: &[u8] = slice(p.cs, p.cs_size as u32);
+        if code.is_empty() {
+            return Err("no compute shader".into());
+        }
+        let cs = convert(device, code, rootsig.as_deref())?;
+        let f = cs.lib.newFunctionWithName(&NSString::from_str(&cs.entry)).ok_or("compute entry point missing")?;
+        let state = device.mtl.newComputePipelineStateWithFunction_error(&f).map_err(|e| format!("compute pipeline: {e:?}"))?;
+        let [x, y, z] = cs.tg_size;
+        Ok(ComputePipeline {
+            state: Mtl(state),
+            tg_size: MTLSize { width: x.max(1) as _, height: y.max(1) as _, depth: z.max(1) as _ },
+            rootsig,
+        })
+    }
 }

@@ -48,3 +48,11 @@ All four tinted texel quadrants, the background and the offset edge read back ex
 Not yet done: typed buffer views, UAV counters, texture→texture/buffer copies, 1D/3D/cube views, compute.
 
 Reproduce: `tools/build.sh && tools/install-bottle.sh && tools/run-in-bottle.sh out/tests/quadtest.exe "Z:$PWD/tests/quad"`
+
+## P2 step: compute + depth (2026-12-04)
+**Result: PASS** on Apple M5 Max, macOS 27.2.1, CrossOver 26.3.
+- `computetest.exe`: compute PSO through MSC (threadgroup size from MSC reflection), compute root signature with a root constant, an SRV table (structured buffer) and a root UAV. Two dispatches with a UAV barrier between them, then a copy to a readback heap: all 256 values correct.
+- `depthtest.exe`: D32_FLOAT DSV, `ClearDepthStencilView`, depth LESS + write. Three overlapping triangles drawn near-first; the nearest one wins at every probe.
+- Bug found by computetest: resources created *while encoding* (upload-ring chunks for root arguments) weren't in the committed residency set, so a single submission read zeros. Residency is now committed again right before each queue commit.
+- `CreateCommandList` now returns an open list with the initial PSO set (it was ignored before).
+- `tools/run-tests.sh` runs the whole suite. Set `M4DX_DUMP_REFLECTION=1` to print MSC reflection per shader, and `M4DX_TRACE=1` to trace dispatches.
