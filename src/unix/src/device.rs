@@ -375,15 +375,37 @@ impl Drop for Texture {
     }
 }
 
+/// An ID3D12Fence. D3D12 lets the CPU signal a lower value (a rewind), which an MTLSharedEvent
+/// ignores; a rewind therefore swaps in a fresh event at the lower value. The old event is
+/// signalled to u64::MAX so GPU work still waiting on it can't hang.
 pub struct Fence {
-    pub event: Mtl<ProtocolObject<dyn MTLSharedEvent>>,
+    event: Mutex<Mtl<ProtocolObject<dyn MTLSharedEvent>>>,
+    device: Mtl<ProtocolObject<dyn MTLDevice>>,
 }
 
 impl Fence {
     pub fn create(device: &Device, initial: u64) -> Option<Fence> {
         let event = device.mtl.newSharedEvent()?;
         event.setSignaledValue(initial);
-        Some(Fence { event: Mtl(event) })
+        Some(Fence { event: Mutex::new(Mtl(event)), device: Mtl(device.mtl.0.clone()) })
+    }
+
+    /// The current event (GPU signals and waits are encoded against it).
+    pub fn event(&self) -> Retained<ProtocolObject<dyn MTLSharedEvent>> {
+        self.event.lock().unwrap_or_else(|e| e.into_inner()).0.clone()
+    }
+
+    /// ID3D12Fence::Signal from the CPU.
+    pub fn cpu_signal(&self, value: u64) {
+        let mut e = self.event.lock().unwrap_or_else(|e| e.into_inner());
+        if value >= e.signaledValue() {
+            e.setSignaledValue(value);
+            return;
+        }
+        let Some(fresh) = self.device.newSharedEvent() else { return };
+        fresh.setSignaledValue(value);
+        let old = std::mem::replace(&mut *e, Mtl(fresh));
+        old.setSignaledValue(u64::MAX);
     }
 }
 
