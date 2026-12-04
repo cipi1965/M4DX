@@ -982,6 +982,8 @@ public:
     }
     void STDMETHODCALLTYPE CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION *dst, UINT x, UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION *src, const D3D12_BOX *box) override
     {
+        if (box && (box->right <= box->left || box->bottom <= box->top || box->back <= box->front))
+            return; /* an empty box copies nothing (vkd3d-proton test_copy_buffer_texture) */
         bool dst_tex = dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, src_tex = src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         if (dst_tex && src_tex) {
             auto *st = static_cast<Resource *>(src->pResource), *dt = static_cast<Resource *>(dst->pResource);
