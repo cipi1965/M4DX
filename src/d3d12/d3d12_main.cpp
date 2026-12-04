@@ -1621,6 +1621,19 @@ public:
         return call(M4DX_CALL_QUEUE_WAIT, &p) ? E_FAIL : S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetTimestampFrequency(UINT64 *f) override { *f = 1000000000ull; return S_OK; }
+    /* GPU timestamps tick in nanoseconds (GetTimestampFrequency); query timestamps are still taken on
+       the CPU at encode time, so the "GPU" clock is the performance counter in nanoseconds. */
+    HRESULT STDMETHODCALLTYPE GetClockCalibration(UINT64 *gpu, UINT64 *cpu) override
+    {
+        if (!gpu || !cpu)
+            return E_INVALIDARG;
+        LARGE_INTEGER c, f;
+        QueryPerformanceCounter(&c);
+        QueryPerformanceFrequency(&f);
+        *cpu = c.QuadPart;
+        *gpu = (UINT64)((unsigned __int128)c.QuadPart * 1000000000ull / (UINT64)f.QuadPart);
+        return S_OK;
+    }
     D3D12_COMMAND_QUEUE_DESC *STDMETHODCALLTYPE GetDesc(D3D12_COMMAND_QUEUE_DESC *ret) override { *ret = desc_; return ret; }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override;
 
@@ -2637,6 +2650,14 @@ public:
             hr = E_INVALIDARG; /* D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS */
         if (FAILED(hr))
             return hr;
+        /* An MSAA texture has to fit in the heap at that offset with its 4 MiB granularity. (Only
+           MSAA: our sizes for small-alignment textures are 64 KiB-granular, coarser than native's.) */
+        if (desc->SampleDesc.Count > 1) {
+            D3D12_RESOURCE_ALLOCATION_INFO info;
+            GetResourceAllocationInfo(&info, 0, 1, desc);
+            if (info.SizeInBytes == UINT64_MAX || offset > hd.SizeInBytes || info.SizeInBytes > hd.SizeInBytes - offset)
+                return E_INVALIDARG;
+        }
         Resource *r;
         hr = create_resource(h->kind(), h, offset, *desc, &r);
         return FAILED(hr) ? hr : return_interface(r, riid, out);
@@ -2672,6 +2693,11 @@ public:
                 ret->Alignment = 0;
                 return ret;
             }
+            /* Forza Horizon 4 asks for MSAA textures with the 64 KiB alignment, which D3D12 doesn't
+               allow for MSAA; it works on native, so report that alignment (vkd3d-proton's
+               test_placed_msaa_alignment_workaround). Placing it without one then fails, as there. */
+            if (d.SampleDesc.Count > 1 && descs[i].Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
+                p.alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
             if (p.alignment > align)
                 align = p.alignment;
             size = (size + p.alignment - 1) / p.alignment * p.alignment + p.size;
@@ -2807,7 +2833,17 @@ public:
         case D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS: {
             M4DX_FEATURE(D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS);
             UINT n = f->SampleCount;
-            f->NumQualityLevels = (n == 1 || n == 2 || n == 4) ? 1 : 0; /* Apple GPUs: 1, 2, 4 (8 is not universal) */
+            if (!n) {
+                f->Flags = D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE;
+                f->NumQualityLevels = 0;
+                return E_FAIL;
+            }
+            /* One sample: one level for any format; UNKNOWN has no multisampled levels.
+               Apple GPUs: 2 and 4 samples (8 is not universal). */
+            if (n == 1)
+                f->NumQualityLevels = 1;
+            else
+                f->NumQualityLevels = f->Format != DXGI_FORMAT_UNKNOWN && (n == 2 || n == 4) ? 1 : 0;
             return S_OK;
         }
         case D3D12_FEATURE_FORMAT_INFO: {
@@ -3072,6 +3108,8 @@ private:
     {
         if ((flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER) && cpu_visible(p))
             return E_INVALIDARG;
+        if ((flags & D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH) && !cpu_visible(p))
+            return E_INVALIDARG; /* write watch tracks CPU writes: only CPU-visible heaps */
         if (p.Type == D3D12_HEAP_TYPE_CUSTOM) {
             if (p.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_UNKNOWN || p.MemoryPoolPreference != D3D12_MEMORY_POOL_L0)
                 return E_INVALIDARG;
