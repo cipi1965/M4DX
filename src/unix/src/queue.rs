@@ -36,6 +36,40 @@ pub struct QueueState {
 
 const UPLOAD_CHUNK: u64 = 1 << 20;
 
+/// Debug (M4DX_VERIFY_COPIES): a buffer-to-texture copy with a snapshot of its source bytes.
+type VerifyEntry = (Arc<crate::device::Texture>, Vec<u8>, wire::m4dx_cmd_copy_buffer_to_texture);
+/// Copies recorded in the current submit, checked once it completes.
+static VERIFY: Mutex<Vec<VerifyEntry>> = Mutex::new(Vec::new());
+/// Every copy seen so far, checked again by recheck_copies (at the capture frame).
+static VERIFIED: Mutex<Vec<VerifyEntry>> = Mutex::new(Vec::new());
+
+fn verify_copy(t: &crate::device::Texture, src: &[u8], c: &wire::m4dx_cmd_copy_buffer_to_texture, when: &str) -> usize {
+    let (pitch, rows) = (c.row_pitch as usize, c.rows_per_image.max(1) as usize);
+    let size = MTLSize { width: c.w as _, height: c.hgt.max(1) as _, depth: 1 };
+    let Some(got) = t.device.debug_read_region(t, c.mip, c.slice, MTLOrigin { x: c.x as _, y: c.y as _, z: c.z as _ }, size, pitch, rows) else {
+        eprintln!("m4dx: verify: readback failed");
+        return 0;
+    };
+    // Compare only the bytes of each row the copy wrote, not the pitch padding.
+    let row_bytes = match crate::formats::block_info(t.mtl.pixelFormat()) {
+        Some((bw, bytes)) => (c.w as usize).div_ceil(bw as usize) * bytes as usize,
+        None => pitch,
+    }
+    .min(pitch);
+    let bad = (0..rows).filter(|r| got[r * pitch..r * pitch + row_bytes] != src[r * pitch..r * pitch + row_bytes]).count();
+    if bad > 0 || when == "copy" {
+        eprintln!("m4dx: verify[{when}] tex={:p} {:?} mip={} {}x{}: {} of {} rows differ", t as *const _, t.mtl.pixelFormat(), c.mip, c.w, c.hgt, bad, rows);
+    }
+    bad
+}
+
+/// Re-reads every texture region copied so far and compares it with the uploaded bytes.
+pub fn recheck_copies() {
+    let list = VERIFIED.lock().unwrap();
+    let bad = list.iter().filter(|(t, src, c)| verify_copy(t, src, c, "recheck") > 0).count();
+    eprintln!("m4dx: recheck: {bad} of {} copied regions changed since upload", list.len());
+}
+
 /// Linear allocator over shared buffers, each reusable once the GPU passed its timeline value.
 #[derive(Default)]
 struct UploadRing {
@@ -146,6 +180,17 @@ impl Queue {
             self.encode_stream(&mut st, &cb, bytes)?;
         }
         self.end_and_commit(&mut st, &cb);
+        let verify = std::env::var_os("M4DX_VERIFY_COPIES").is_some();
+        if verify || std::env::var_os("M4DX_SYNC").is_some() {
+            self.wait_idle(&st);
+        }
+        if verify {
+            let done: Vec<_> = VERIFY.lock().unwrap().drain(..).collect();
+            for (t, src, c) in &done {
+                verify_copy(t, src, c, "copy");
+            }
+            VERIFIED.lock().unwrap().extend(done);
+        }
         Ok(())
     }
 
@@ -441,6 +486,19 @@ impl Queue {
                         bytes = &bytes[size..];
                         continue;
                     }
+                    if std::env::var_os("M4DX_TRACE").is_some() {
+                        eprintln!(
+                            "m4dx: copy b2t src={:x} off={} pitch={} rows={} size={}x{}x{} -> tex={:x} {:?} mip={} slice={} at {},{},{} buflen={}",
+                            c.src, c.src_offset, c.row_pitch, c.rows_per_image, c.w, c.hgt, c.d, c.dst, t.mtl.pixelFormat(), c.mip, c.slice, c.x, c.y, c.z, s.mtl.length()
+                        );
+                    }
+                    if std::env::var_os("M4DX_VERIFY_COPIES").is_some() {
+                        let len = c.row_pitch as usize * c.rows_per_image.max(1) as usize;
+                        if c.src_offset as usize + len <= s.mtl.length() as usize {
+                            let src = unsafe { std::slice::from_raw_parts((s.mtl.contents().as_ptr() as *const u8).add(c.src_offset as usize), len) };
+                            VERIFY.lock().unwrap().push((t.clone(), src.to_vec(), c));
+                        }
+                    }
                     let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                     full_barrier(ProtocolObject::from_ref(&*enc));
                     unsafe {
@@ -473,7 +531,7 @@ impl Queue {
         let Some(tex) = (unsafe { handles::texture(c.texture) }) else { return };
         let rp = MTL4RenderPassDescriptor::new();
         let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(0) };
-        att.setTexture(Some(&tex.mtl));
+        att.setTexture(Some(&tex.attachment(c.dxgi_format)));
         att.setLevel(c.mip as _);
         att.setSlice(c.slice as _);
         att.setLoadAction(MTLLoadAction::Clear);
@@ -513,10 +571,10 @@ impl Queue {
         &self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64, c: &wire::m4dx_cmd_dispatch,
     ) -> Result<(), &'static str> {
         if std::env::var_os("M4DX_TRACE").is_some() {
-            eprintln!("m4dx: dispatch {}x{}x{} pipeline={} root={:02x?} heaps={:x?}", c.x, c.y, c.z, it.compute.is_some(), it.root[1].data, it.heaps);
+            eprintln!("m4dx: dispatch {}x{}x{} cs={:016x}", c.x, c.y, c.z, it.compute.as_ref().map_or(0, |p| p.hash));
         }
         let Some(p) = it.compute.clone() else { return Ok(()) };
-        if c.x == 0 || c.y == 0 || c.z == 0 {
+        if c.x == 0 || c.y == 0 || c.z == 0 || p.skip {
             return Ok(());
         }
         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
@@ -563,7 +621,7 @@ impl Queue {
             let v = &rts.rt[i];
             let Some(tex) = (unsafe { handles::texture(v.texture) }) else { continue };
             let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(i) };
-            att.setTexture(Some(&tex.mtl));
+            att.setTexture(Some(&tex.attachment(v.format)));
             att.setLevel(v.mip as _);
             att.setSlice(v.slice as _);
             att.setLoadAction(MTLLoadAction::Load);
@@ -602,6 +660,18 @@ impl Queue {
     /// Sets all render state and bindings for a draw. False if the draw must be skipped.
     fn prepare_draw(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64) -> bool {
         let Some(p) = it.pipeline.clone() else { return false };
+        if p.skip {
+            return false;
+        }
+        if std::env::var_os("M4DX_TRACE").is_some() {
+            if let Some(rts) = &it.rts {
+                let bound: Vec<(u32, u32)> = (0..rts.count.min(8) as usize).map(|i| (rts.rt[i].format, unsafe { handles::texture(rts.rt[i].texture) }.map_or(0, |t| t.dxgi_format))).collect();
+                let want = &p.rt_formats[..bound.len()];
+                if bound.iter().zip(want).any(|((v, _), w)| v != w) {
+                    eprintln!("m4dx: draw with pipeline formats {:?} but render targets (rtv, resource) {:?}", want, bound);
+                }
+            }
+        }
         if it.enc.is_none() && !self.begin_render(cb, it) {
             return false;
         }

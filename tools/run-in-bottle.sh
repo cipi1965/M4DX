@@ -16,6 +16,8 @@ export WINESERVER="$CX_ROOT/bin/wineserver"
 export WINEDLLPATH="$ROOT/out:$ROOT/out/x86_64-windows:$CXW/x86_64-windows:$CXW/i386-windows:$CXW"
 export WINEDEBUG="${WINEDEBUG:--all,err+module}"
 # Our d3d12/dxgi are native DLLs in system32 (tools/install-bottle.sh); prefer them over CrossOver's builtins.
-export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-d3d12,dxgi=n,b}"
+# winedbg disabled: a crashing app exits instead of hanging in the crash debugger (M4DX_WINEDBG=1 keeps it).
+if [ "${M4DX_WINEDBG:-0}" = 1 ]; then DBG=""; else DBG=";winedbg.exe=d"; fi
+export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-d3d12,dxgi=n,b}$DBG"
 [ -d "$WINEPREFIX" ] || { echo "no bottle $WINEPREFIX" >&2; exit 1; }
 exec "$WINELOADER" "$@"

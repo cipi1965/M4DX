@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 8u
+#define M4DX_WIRE_VERSION 10u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -41,6 +41,8 @@ enum m4dx_unix_call {
     M4DX_CALL_PIPELINE_CREATE_COMPUTE,
     M4DX_CALL_HEAP_CREATE,
     M4DX_CALL_ALLOCATION_INFO,
+    M4DX_CALL_BUFFER_VIEW_CREATE,
+    M4DX_CALL_SWAPCHAIN_RESIZE,
     M4DX_CALL_COUNT
 };
 
@@ -177,6 +179,30 @@ struct m4dx_buffer_create_params {
     uint64_t cpu_ptr;           /* out: 0 for the default heap */
     uint64_t placed_heap;       /* in: heap handle (0 = committed) */
     uint64_t heap_offset;       /* in */
+};
+
+/* M4DX_CALL_BUFFER_VIEW_CREATE: a texture-buffer view of a buffer range, for typed buffer SRV/UAVs and
+ * UAV counters (MSC: IRDescriptorTableEntry.textureViewID + element offset in the metadata). Metal
+ * needs 16-byte aligned views, so the view starts at offset & ~15 and `pad_elements` says where the
+ * requested range begins inside it. */
+struct m4dx_buffer_view_create_params {
+    uint64_t buffer;            /* in: unix buffer handle */
+    uint64_t offset;            /* in: bytes */
+    uint32_t elements;          /* in */
+    uint32_t dxgi_format;       /* in: element format (R32_UINT for counters) */
+    uint32_t writable;          /* in: UAV */
+    uint32_t pad_elements;      /* out */
+    uint64_t view;              /* out: handle */
+    uint64_t resource_id;       /* out */
+};
+
+/* M4DX_CALL_SWAPCHAIN_RESIZE: IDXGISwapChain::ResizeBuffers (the old back buffers must be released). */
+struct m4dx_swapchain_resize_params {
+    uint64_t swapchain;         /* in */
+    uint32_t width, height;     /* in */
+    uint32_t dxgi_format;       /* in */
+    uint32_t buffer_count;      /* in */
+    uint64_t back_buffers[M4DX_MAX_BACK_BUFFERS]; /* out: new texture handles */
 };
 
 /* M4DX_CALL_HEAP_CREATE: an ID3D12Heap, as a placement MTLHeap. */

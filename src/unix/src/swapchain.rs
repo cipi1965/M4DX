@@ -70,7 +70,7 @@ fragment float4 m4dx_present_fs(V in [[stage_in]], texture2d<float> t [[texture(
 
 pub struct Swapchain {
     pub queue: Arc<Queue>,
-    pub back_buffers: Vec<Arc<Texture>>,
+    pub back_buffers: Mutex<Vec<Arc<Texture>>>,
     layer: Mtl<CAMetalLayer>,
     metal_view: usize,
     present: Mutex<PresentState>,
@@ -81,6 +81,7 @@ struct PresentState {
     table: Mtl<ProtocolObject<dyn MTL4ArgumentTable>>,
     display_sync: bool,
     frame: u64,
+    drawable_format: MTLPixelFormat,
 }
 
 impl Swapchain {
@@ -116,36 +117,24 @@ impl Swapchain {
         layer.setDisplaySyncEnabled(true);
         queue.mtl.addResidencySet(&layer.residencySet());
 
-        let mut back_buffers = Vec::new();
-        for _ in 0..count {
-            let t = Texture::create(device, w, h, dxgi_format, crate::wire::M4DX_TEXTURE_RENDER_TARGET, 1, 1).ok_or("back buffer format unsupported")?;
-            back_buffers.push(Arc::new(t));
-        }
-
-        let lib = device
-            .mtl
-            .newLibraryWithSource_options_error(&NSString::from_str(PRESENT_MSL), None)
-            .map_err(|_| "present shader compile failed")?;
-        let pd = MTLRenderPipelineDescriptor::new();
-        pd.setVertexFunction(lib.newFunctionWithName(&NSString::from_str("m4dx_present_vs")).as_deref());
-        pd.setFragmentFunction(lib.newFunctionWithName(&NSString::from_str("m4dx_present_fs")).as_deref());
-        unsafe { pd.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(dfmt);
-        let pipeline = device.mtl.newRenderPipelineStateWithDescriptor_error(&pd).map_err(|_| "present pipeline failed")?;
+        let back_buffers = make_back_buffers(device, w, h, dxgi_format, count)?;
+        let pipeline = present_pipeline(device, dfmt)?;
         let td = MTL4ArgumentTableDescriptor::new();
         td.setMaxTextureBindCount(1);
         let table = device.mtl.newArgumentTableWithDescriptor_error(&td).map_err(|_| "argument table failed")?;
 
         Ok(Swapchain {
             queue: queue.clone(),
-            back_buffers,
+            back_buffers: Mutex::new(back_buffers),
             layer: Mtl(layer),
             metal_view: view as usize,
-            present: Mutex::new(PresentState { pipeline: Mtl(pipeline), table: Mtl(table), display_sync: true, frame: 0 }),
+            present: Mutex::new(PresentState { pipeline: Mtl(pipeline), table: Mtl(table), display_sync: true, frame: 0, drawable_format: dfmt }),
         })
     }
 
     pub fn present(&self, index: u32, sync_interval: u32) -> Result<(), &'static str> {
-        let back = self.back_buffers.get(index as usize).ok_or("bad back buffer index")?;
+        let back = self.back_buffers.lock().unwrap().get(index as usize).cloned().ok_or("bad back buffer index")?;
+        let back = &back;
         let mut ps = self.present.lock().unwrap();
         let want_sync = sync_interval > 0;
         if ps.display_sync != want_sync {
@@ -158,6 +147,18 @@ impl Swapchain {
                 let st = self.queue.lock();
                 self.queue.wait_idle(&st);
                 drop(st);
+                // M4DX_DUMP_TEXTURES=dir: also dump every live texture of the native size given as
+                // M4DX_DUMP_SIZE=WxH (default: the back buffer's size).
+                if let Some(dir) = std::env::var("M4DX_DUMP_TEXTURES").ok() {
+                    let (w, h) = std::env::var("M4DX_DUMP_SIZE")
+                        .ok()
+                        .and_then(|s| s.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
+                        .unwrap_or((back.width, back.height));
+                    crate::device::debug_dump_textures(&dir, w, h);
+                }
+                if std::env::var_os("M4DX_VERIFY_COPIES").is_some() {
+                    crate::queue::recheck_copies();
+                }
                 let path = std::env::var("M4DX_CAPTURE_PATH").unwrap_or_else(|_| "/tmp/m4dx-capture.bmp".into());
                 match self.queue.device.debug_read_image(back) {
                     Some(px) => match crate::device::write_bmp(&path, back.width, back.height, &px) {
@@ -192,6 +193,46 @@ impl Swapchain {
         drawable.present();
         Ok(())
     }
+}
+
+impl Swapchain {
+    /// ResizeBuffers: new back buffers and drawable size/format. The caller has drained the queue.
+    pub fn resize(&self, w: u32, h: u32, dxgi_format: u32, count: u32) -> Result<Vec<Arc<Texture>>, &'static str> {
+        let device = &self.queue.device;
+        let bufs = make_back_buffers(device, w, h, dxgi_format, count)?;
+        let dfmt = drawable_format(dxgi_format);
+        let mut ps = self.present.lock().unwrap();
+        if ps.drawable_format != dfmt {
+            ps.pipeline = Mtl(present_pipeline(device, dfmt)?);
+            ps.drawable_format = dfmt;
+            self.layer.setPixelFormat(dfmt);
+        }
+        self.layer.setDrawableSize(CGSize { width: w as f64, height: h as f64 });
+        *self.back_buffers.lock().unwrap() = bufs.clone();
+        Ok(bufs)
+    }
+}
+
+fn make_back_buffers(device: &Arc<crate::device::Device>, w: u32, h: u32, dxgi_format: u32, count: u32) -> Result<Vec<Arc<Texture>>, &'static str> {
+    (0..count)
+        .map(|_| {
+            Texture::create(device, w.max(1), h.max(1), dxgi_format, crate::wire::M4DX_TEXTURE_RENDER_TARGET, 1, 1)
+                .map(Arc::new)
+                .ok_or("back buffer format unsupported")
+        })
+        .collect()
+}
+
+fn present_pipeline(device: &crate::device::Device, dfmt: MTLPixelFormat) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, &'static str> {
+    let lib = device
+        .mtl
+        .newLibraryWithSource_options_error(&NSString::from_str(PRESENT_MSL), None)
+        .map_err(|_| "present shader compile failed")?;
+    let pd = MTLRenderPipelineDescriptor::new();
+    pd.setVertexFunction(lib.newFunctionWithName(&NSString::from_str("m4dx_present_vs")).as_deref());
+    pd.setFragmentFunction(lib.newFunctionWithName(&NSString::from_str("m4dx_present_fs")).as_deref());
+    unsafe { pd.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(dfmt);
+    device.mtl.newRenderPipelineStateWithDescriptor_error(&pd).map_err(|_| "present pipeline failed")
 }
 
 impl Drop for Swapchain {

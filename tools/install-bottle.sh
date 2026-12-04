@@ -14,3 +14,9 @@ for dll in "$ROOT"/out/x86_64-windows/*.dll; do
   cp "$dll" "$SYS32/"
   echo "installed $(basename "$dll") -> $BOTTLE"
 done
+# Test bottle only: no crash debugger, so a crashing test exits instead of hanging in winedbg.
+if [ "${M4DX_KEEP_WINEDBG:-0}" = 0 ]; then
+  KEY='HKLM\Software\Microsoft\Windows NT\CurrentVersion\AeDebug'
+  WINEDEBUG=-all "$ROOT/tools/run-in-bottle.sh" --bottle "$BOTTLE" reg add "$KEY" /v Auto /t REG_SZ /d 0 /f >/dev/null 2>&1 || true
+  WINEDEBUG=-all "$ROOT/tools/run-in-bottle.sh" --bottle "$BOTTLE" reg add "$KEY" /v Debugger /t REG_SZ /d "" /f >/dev/null 2>&1 || true
+fi

@@ -112,6 +112,16 @@ impl Msc {
             if let Some(rs) = root_sig {
                 l.IRCompilerSetGlobalRootSignature(compiler, rs.0);
             }
+            // D3D12 semantics MSC only provides on request: robust buffer access, the min-LOD clamp and
+            // LOD bias we encode in descriptors, and IEEE NaN/Inf behaviour (MSC 4 optimises it away
+            // by default). M4DX_MSC_FLAGS overrides (bit values of IRCompatibilityFlags).
+            let flags = std::env::var("M4DX_MSC_FLAGS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(
+                IRCompatibilityFlagBoundsCheck as u32
+                    | IRCompatibilityFlagTextureMinLODClamp as u32
+                    | IRCompatibilityFlagSamplerLODBias as u32
+                    | IRCompatibilityFlagDisableNanInfOptimization as u32,
+            );
+            l.IRCompilerSetCompatibilityFlags(compiler, flags as _);
             let input = l.IRObjectCreateFromDXIL(dxil.as_ptr(), dxil.len(), IRBytecodeOwnershipNone);
             let mut err: *mut IRError = std::ptr::null_mut();
             let out = l.IRCompilerAllocCompileAndLink(compiler, std::ptr::null(), input, &mut err);

@@ -11,6 +11,7 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <cstdint>
+#include <initializer_list>
 #include <cstdio>
 #include <cstring>
 
@@ -108,6 +109,7 @@ int main()
     CHECK(queue->Signal(fence, 1));
     CHECK(fence->SetEventOnCompletion(1, ev));
     if (WaitForSingleObject(ev, 5000) != WAIT_OBJECT_0) { std::printf("FAIL: fence timeout\n"); return 1; }
+    UINT64 fv = 1;
 
     std::printf("copies\n");
     CHECK(rb->Map(0, nullptr, (void **)&m));
@@ -125,6 +127,49 @@ int main()
     rb->Unmap(0, nullptr);
     std::printf("  %u of %u texels wrong\n", wrong, W * H);
     EXPECT(wrong == 0);
+
+    std::printf("BC1 / BC3 round trip (mips 0 and 1)\n");
+    for (DXGI_FORMAT bf : { DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM }) {
+        D3D12_RESOURCE_DESC bcd = tex_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 64, 32, 1, 2, bf);
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fps[2]; UINT rows2[2]; UINT64 rs2[2], tot2;
+        dev->GetCopyableFootprints(&bcd, 0, 2, 0, fps, rows2, rs2, &tot2);
+        ID3D12Resource *bct, *bup, *brb;
+        CHECK(dev->CreateCommittedResource(&dp, D3D12_HEAP_FLAG_NONE, &bcd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), (void **)&bct));
+        D3D12_HEAP_PROPERTIES uhp = {}; uhp.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC ubd = buf_desc(tot2);
+        CHECK(dev->CreateCommittedResource(&uhp, D3D12_HEAP_FLAG_NONE, &ubd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource), (void **)&bup));
+        uhp.Type = D3D12_HEAP_TYPE_READBACK;
+        CHECK(dev->CreateCommittedResource(&uhp, D3D12_HEAP_FLAG_NONE, &ubd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), (void **)&brb));
+        uint8_t *bm; CHECK(bup->Map(0, nullptr, (void **)&bm));
+        for (UINT64 i = 0; i < tot2; i++) bm[i] = (uint8_t)(i * 7 + 3);
+        bup->Unmap(0, nullptr);
+        alloc->Reset();
+        list->Reset(alloc, nullptr);
+        for (UINT sub = 0; sub < 2; sub++) {
+            D3D12_TEXTURE_COPY_LOCATION t = {}, b = {};
+            t.pResource = bct; t.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; t.SubresourceIndex = sub;
+            b.pResource = bup; b.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; b.PlacedFootprint = fps[sub];
+            list->CopyTextureRegion(&t, 0, 0, 0, &b, nullptr);
+            b.pResource = brb;
+            list->CopyTextureRegion(&b, 0, 0, 0, &t, nullptr);
+        }
+        CHECK(list->Close());
+        queue->ExecuteCommandLists(1, lists);
+        CHECK(queue->Signal(fence, ++fv));
+        CHECK(fence->SetEventOnCompletion(fv, ev));
+        if (WaitForSingleObject(ev, 5000) != WAIT_OBJECT_0) { std::printf("FAIL: fence timeout\n"); return 1; }
+        uint8_t *src; CHECK(bup->Map(0, nullptr, (void **)&src));
+        CHECK(brb->Map(0, nullptr, (void **)&bm));
+        UINT bad = 0;
+        for (UINT sub = 0; sub < 2; sub++)
+            for (UINT r = 0; r < rows2[sub]; r++)
+                bad += std::memcmp(src + fps[sub].Offset + r * fps[sub].Footprint.RowPitch, bm + fps[sub].Offset + r * fps[sub].Footprint.RowPitch, (size_t)rs2[sub]) != 0;
+        std::printf("  format %d: %u bad block rows (mip0 %ux%u pitch %u rows %u)\n", (int)bf, bad, fps[0].Footprint.Width, fps[0].Footprint.Height,
+                    fps[0].Footprint.RowPitch, rows2[0]);
+        EXPECT(bad == 0);
+        bup->Unmap(0, nullptr);
+        brb->Unmap(0, nullptr);
+    }
 
     std::printf("texture dimensions and views\n");
     D3D12_DESCRIPTOR_HEAP_DESC hd = {}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 8;
