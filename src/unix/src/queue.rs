@@ -841,6 +841,7 @@ impl Encoder {
                                 }
                                 enc.setArgumentTable(Some(&self.table));
                                 unsafe { enc.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(base + i * stride, p.tg_size) };
+                                it.sync.end(ProtocolObject::from_ref(&*enc), Sync::COMPUTE);
                                 enc.endEncoding();
                             }
                         }
@@ -1188,6 +1189,7 @@ impl Encoder {
         att.setClearColor(MTLClearColor { red: c.rgba[0] as f64, green: c.rgba[1] as f64, blue: c.rgba[2] as f64, alpha: c.rgba[3] as f64 });
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
         sync.pass(ProtocolObject::from_ref(&*enc), &[c.texture]);
+        sync.end(ProtocolObject::from_ref(&*enc), Sync::RENDER);
         enc.endEncoding();
     }
 
@@ -1268,6 +1270,7 @@ impl Encoder {
         unsafe { self.table.setAddress_atIndex(gpu, 0) };
         enc.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
         unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
+        sync.end(ProtocolObject::from_ref(&*enc), Sync::RENDER);
         enc.endEncoding();
         Ok(())
     }
@@ -1380,6 +1383,7 @@ impl Encoder {
         }
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
         sync.pass(ProtocolObject::from_ref(&*enc), &[c.texture]);
+        sync.end(ProtocolObject::from_ref(&*enc), Sync::RENDER);
         enc.endEncoding();
     }
 
@@ -1853,12 +1857,14 @@ impl Interp {
 
     fn end_render(&mut self) {
         if let Some(e) = self.enc.take() {
+            self.sync.end(ProtocolObject::from_ref(&*e), Sync::RENDER);
             e.endEncoding();
         }
     }
 
     fn end_compute(&mut self) {
         if let Some(e) = self.cenc.take() {
+            self.sync.end(ProtocolObject::from_ref(&*e), Sync::COMPUTE);
             e.endEncoding();
         }
     }
@@ -1941,13 +1947,17 @@ fn read_partial<T: Copy + Default>(rec: &[u8]) -> T {
 struct Sync {
     /// (after, before) stages of the barrier the next encoder needs.
     pending: Option<(MTLStages, MTLStages)>,
+    /// Queue stages of later work that must wait for the open app encoder to finish: a producer
+    /// barrier issued when it ends. Metal's consumer barriers order only their own encoder, so the
+    /// encoder that waited for a D3D12 barrier passes the ordering on to everything after it.
+    producer: MTLStages,
     /// Attachments (texture handles) render passes wrote since the last barrier covering fragment work.
     attachments: Vec<u64>,
 }
 
 impl Default for Sync {
     fn default() -> Sync {
-        Sync { pending: Some((MTLStages::All, MTLStages::All)), attachments: Vec::new() }
+        Sync { pending: Some((MTLStages::All, MTLStages::All)), producer: MTLStages::empty(), attachments: Vec::new() }
     }
 }
 
@@ -1970,18 +1980,43 @@ impl Sync {
         }
     }
 
-    fn emit(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
+    /// Stages a compute encoder runs (dispatches, copies).
+    const COMPUTE: MTLStages = MTLStages::Dispatch.union(MTLStages::Blit);
+    /// Stages a render encoder runs.
+    const RENDER: MTLStages =
+        MTLStages::Vertex.union(MTLStages::Object).union(MTLStages::Mesh).union(MTLStages::Fragment).union(MTLStages::Tile);
+
+    /// Applies the pending barrier to a new or continuing encoder running `stages`. It takes only the
+    /// stages it runs; the rest stays pending for the next encoder of the other kind. It then passes
+    /// the ordering on to all later work with a producer barrier when it ends (end_encoder).
+    fn emit(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, stages: MTLStages) {
         if Sync::full() {
             barrier(enc, MTLStages::All, MTLStages::All);
             self.pending = None;
             return;
         }
         if let Some((after, before)) = self.pending.take() {
-            barrier(enc, after, before);
-            if after.contains(MTLStages::Fragment) {
-                self.attachments.clear();
+            let now = before & stages;
+            if !now.is_empty() {
+                barrier(enc, after, now);
+            }
+            self.producer |= before & (Sync::COMPUTE | Sync::RENDER);
+            let rest = before & (Sync::COMPUTE | Sync::RENDER) & !stages;
+            if !rest.is_empty() {
+                self.pending = Some((after, rest));
             }
         }
+    }
+
+    /// The open app encoder (running `stages`) ends: the producer barrier, if it waited for one.
+    fn end(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, stages: MTLStages) {
+        let before = std::mem::replace(&mut self.producer, MTLStages::empty());
+        if before.is_empty() || Sync::full() || barrier_mode() == 2 {
+            return;
+        }
+        let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
+        crate::stats::count(crate::stats::BARRIERS, 1);
+        enc.barrierAfterStages_beforeQueueStages_visibilityOptions(stages, before, vis);
     }
 
     /// A barrier recorded while a render pass is open, applied to the draws after it. A queue barrier
@@ -2000,9 +2035,9 @@ impl Sync {
         }
         let render = MTLStages::Fragment | geometry;
         // Later non-render work (dispatches, copies) still needs it as well.
-        if (before & !render).is_empty() {
-            self.pending = None;
-        }
+        let rest = before & Sync::COMPUTE;
+        self.pending = if rest.is_empty() { None } else { Some((after, rest)) };
+        self.producer |= before & (Sync::COMPUTE | Sync::RENDER);
         if before.intersects(render) {
             barrier(enc, after, before & render);
         }
@@ -2016,7 +2051,7 @@ impl Sync {
     /// A new encoder of application work: dispatches.
     fn app(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
         crate::stats::count(crate::stats::ENCODERS, 1);
-        self.emit(enc);
+        self.emit(enc, Sync::COMPUTE);
     }
 
     /// More application work in an open encoder (the next dispatch of a compute encoder). A queue
@@ -2029,7 +2064,7 @@ impl Sync {
                 enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Dispatch | MTLStages::Blit, MTLStages::Dispatch, vis);
             }
         }
-        self.emit(enc);
+        self.emit(enc, Sync::COMPUTE);
     }
 
     /// Copies, UAV clears and resolves: synchronised on both sides, like M4DX's own passes.
@@ -2057,7 +2092,7 @@ impl Sync {
             self.need(MTLStages::All, MTLStages::All);
         }
         crate::stats::count(crate::stats::ENCODERS, 1);
-        self.emit(enc);
+        self.emit(enc, Sync::RENDER);
         for a in attachments {
             if *a != 0 && !self.attachments.contains(a) {
                 self.attachments.push(*a);
