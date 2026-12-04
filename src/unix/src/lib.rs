@@ -211,6 +211,7 @@ unsafe extern "C" fn queue_submit(args: *mut c_void) -> NTSTATUS {
         } else {
             unsafe { std::slice::from_raw_parts(p.lists as *const wire::m4dx_cmd_list, p.count as usize) }
         };
+        if flog() { eprintln!("FLOG {:.3} submit q={:x} n={}", fnow(), p.queue, lists.len()); }
         match stats::timed(stats::SUBMIT, || q.submit(lists)) {
             Ok(()) => STATUS_SUCCESS,
             Err(e) => {
@@ -254,8 +255,19 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
         q.flush_for_signal(&mut st);
         q.mtl.signalEvent_value(objc2::runtime::ProtocolObject::from_ref(&*ev), p.value);
         f.note_gpu_signal(&ev, p.value);
+        if flog() { eprintln!("FLOG {:.3} signal q={:x} f={:x} v={}", fnow(), p.queue, p.fence, p.value); }
         STATUS_SUCCESS
     })
+}
+
+/// TEMP (fence-chain investigation, not for merging): M4DX_FENCE_LOG=1 logs fence waits and signals with times.
+fn flog() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_FENCE_LOG").is_ok())
+}
+fn fnow() -> f64 {
+    static B: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    B.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1e3
 }
 
 unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
@@ -264,6 +276,7 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
         let Some(q) = (unsafe { handles::queue(p.queue) }) else { return STATUS_INVALID_HANDLE };
         let _st = q.lock();
         q.mtl.waitForEvent_value(objc2::runtime::ProtocolObject::from_ref(&*f.event()), p.value);
+        if flog() { eprintln!("FLOG {:.3} gpuwait q={:x} f={:x} v={} cur={}", fnow(), p.queue, p.fence, p.value, f.event().signaledValue()); }
         STATUS_SUCCESS
     })
 }
@@ -280,6 +293,7 @@ unsafe extern "C" fn fence_wait(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_fence_wait_params| {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
         let ms = if p.timeout_ms == u32::MAX { u64::MAX } else { p.timeout_ms as u64 };
+        let t0 = if flog() { Some((fnow(), f.event().signaledValue())) } else { None };
         // A rewind during the wait swaps the event (and releases the old one): wait again on the new one.
         stats::timed(stats::FENCE_WAIT, || loop {
             let e = f.event();
@@ -290,6 +304,7 @@ unsafe extern "C" fn fence_wait(args: *mut c_void) -> NTSTATUS {
                 break;
             }
         });
+        if let Some((t, cur)) = t0 { eprintln!("FLOG {:.3} cpuwait f={:x} v={} cur={} ms={:.3} tid={:?}", t, p.fence, p.value, cur, fnow() - t, std::thread::current().id()); }
         if p.reached != 0 { STATUS_SUCCESS } else { STATUS_TIMEOUT }
     })
 }
