@@ -82,5 +82,56 @@ fn report(t0: &Instant) {
             }
         }
     }
+    // Render passes ended, by the command that ended them (most frequent first).
+    let mut ends: Vec<(u64, usize)> = PASS_ENDS.iter().enumerate().map(|(i, c)| (c.swap(0, Relaxed), i)).filter(|e| e.0 > 0).collect();
+    if !ends.is_empty() {
+        ends.sort_unstable_by(|a, b| b.cmp(a));
+        line += " | pass_end";
+        for (n, i) in ends {
+            line += &format!(" {}={}", pass_end_name(i as u32), n);
+        }
+    }
     eprintln!("{line}");
+}
+
+/// Reasons beside opcodes: a draw whose pipeline/RT set needs other attachments; end of the list.
+pub const PASS_END_ATTACHMENTS: u32 = 62;
+pub const PASS_END_LIST: u32 = 63;
+#[allow(clippy::declare_interior_mutable_const)]
+const ZERO_N: AtomicU64 = AtomicU64::new(0);
+static PASS_ENDS: [AtomicU64; 64] = [ZERO_N; 64];
+
+/// Counts a render pass ended while encoding `op` (an M4DX_OP_* or PASS_END_*).
+pub fn pass_end(op: u32) {
+    if enabled() {
+        PASS_ENDS[op.min(63) as usize].fetch_add(1, Relaxed);
+    }
+}
+
+fn pass_end_name(op: u32) -> String {
+    use crate::wire::*;
+    let n = match op {
+        PASS_END_ATTACHMENTS => "draw_new_attachments",
+        PASS_END_LIST => "end_of_list",
+        M4DX_OP_BARRIER => "barrier",
+        M4DX_OP_CLEAR_RTV => "clear_rtv",
+        M4DX_OP_CLEAR_DSV => "clear_dsv",
+        M4DX_OP_SET_RENDER_TARGETS => "set_rts",
+        M4DX_OP_SET_PIPELINE => "set_pipeline",
+        M4DX_OP_DRAW | M4DX_OP_DRAW_INDEXED => "draw",
+        M4DX_OP_DISPATCH => "dispatch",
+        M4DX_OP_COPY_BUFFER => "copy_buffer",
+        M4DX_OP_COPY_BUFFER_TO_TEXTURE => "copy_b2t",
+        M4DX_OP_COPY_TEXTURE_TO_BUFFER => "copy_t2b",
+        M4DX_OP_COPY_TEXTURE => "copy_texture",
+        M4DX_OP_WRITE_QUERY => "query",
+        M4DX_OP_EXECUTE_INDIRECT => "execute_indirect",
+        M4DX_OP_CLEAR_UAV => "clear_uav",
+        M4DX_OP_RESOLVE => "resolve",
+        M4DX_OP_WRITE_IMMEDIATE => "write_immediate",
+        M4DX_OP_SET_PREDICATION => "predication",
+        M4DX_OP_SO_SET_TARGETS => "so_targets",
+        _ => return format!("op{op}"),
+    };
+    n.to_string()
 }
