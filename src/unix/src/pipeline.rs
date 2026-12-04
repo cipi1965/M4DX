@@ -147,7 +147,7 @@ fn shader_hash(code: &[u8]) -> u64 {
     code.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
 }
 
-fn convert(device: &Device, code: &[u8], rootsig: Option<&RootSig>) -> Result<Stage, String> {
+fn convert(device: &Device, code: &[u8], rootsig: Option<&RootSig>, int_rt_mask: u8) -> Result<Stage, String> {
     // Debugging aids: M4DX_SHADER_DUMP=dir writes every shader as <hash>.bin; M4DX_SHADER_REPLACE=dir
     // uses <hash>.bin from there instead of the application's bytecode when it exists.
     let hash = shader_hash(code);
@@ -171,7 +171,7 @@ fn convert(device: &Device, code: &[u8], rootsig: Option<&RootSig>) -> Result<St
     } else {
         code
     };
-    let c = msc::get()?.convert(code, rootsig.map(|r| &r.ir))?;
+    let c = msc::get()?.convert(code, rootsig.map(|r| &r.ir), int_rt_mask)?;
     let data = dispatch2::DispatchData::from_bytes(&c.metallib);
     let lib = device.mtl.newLibraryWithData_error(&data).map_err(|e| format!("newLibraryWithData: {e:?}"))?;
     if std::env::var_os("M4DX_DUMP_REFLECTION").is_some() {
@@ -300,8 +300,11 @@ impl Pipeline {
         if vs_code.is_empty() {
             return Err("no vertex shader".into());
         }
-        let vs = convert(device, vs_code, rootsig.as_deref())?;
-        let ps = if ps_code.is_empty() { None } else { Some(convert(device, ps_code, rootsig.as_deref())?) };
+        let vs = convert(device, vs_code, rootsig.as_deref(), 0)?;
+        let int_rt_mask = (0..(p.rt_count as usize).min(8))
+            .filter(|&i| mtl_format(p.rt_formats[i]).is_some_and(|f| crate::formats::component_kind(f) != 'f'))
+            .fold(0u8, |m, i| m | 1 << i);
+        let ps = if ps_code.is_empty() { None } else { Some(convert(device, ps_code, rootsig.as_deref(), int_rt_mask)?) };
         let skip = skipped(vs.hash) || ps.as_ref().is_some_and(|p| skipped(p.hash));
 
         let d = MTLRenderPipelineDescriptor::new();
@@ -450,7 +453,7 @@ impl ComputePipeline {
         if code.is_empty() {
             return Err("no compute shader".into());
         }
-        let cs = convert(device, code, rootsig.as_deref())?;
+        let cs = convert(device, code, rootsig.as_deref(), 0)?;
         let f = cs.lib.newFunctionWithName(&NSString::from_str(&cs.entry)).ok_or("compute entry point missing")?;
         let state = device.mtl.newComputePipelineStateWithFunction_error(&f).map_err(|e| format!("compute pipeline: {e:?}"))?;
         let [x, y, z] = cs.tg_size;
