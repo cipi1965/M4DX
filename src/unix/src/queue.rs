@@ -1839,8 +1839,18 @@ impl Encoder {
             Some(s) => (0..s.count.clamp(1, 16) as usize)
                 .map(|i| {
                     let r = &s.rect[i];
-                    let (l, t) = ((r.left as i64).clamp(0, w), (r.top as i64).clamp(0, h));
-                    let (rr, b) = ((r.right as i64).clamp(l, w), (r.bottom as i64).clamp(t, h));
+                    let (mut l, mut t, mut rr, mut b) = (r.left as i64, r.top as i64, r.right as i64, r.bottom as i64);
+                    // D3D12 also clips to the viewport, with its edges truncated to whole pixels
+                    // (a viewport ending at x = 33.75 doesn't cover the pixel centred at 33.5);
+                    // Metal rasterizes up to the exact edge.
+                    if let Some(v) = it.viewports.as_ref().filter(|v| (i as u32) < v.count) {
+                        let q = &v.vp[i];
+                        let (x0, x1) = (q.x.min(q.x + q.w).floor() as i64, q.x.max(q.x + q.w).floor() as i64);
+                        let (y0, y1) = (q.y.min(q.y + q.h).floor() as i64, q.y.max(q.y + q.h).floor() as i64);
+                        (l, t, rr, b) = (l.max(x0), t.max(y0), rr.min(x1), b.min(y1));
+                    }
+                    let (l, t) = (l.clamp(0, w), t.clamp(0, h));
+                    let (rr, b) = (rr.clamp(l, w), b.clamp(t, h));
                     MTLScissorRect { x: l as _, y: t as _, width: (rr - l) as _, height: (b - t) as _ }
                 })
                 .collect(),
