@@ -53,6 +53,18 @@ fn source() -> String {
          kernel void query_bool(constant QueryArgs &a [[buffer(0)]]) { *a.p = *a.p != 0 ? 1 : 0; }\n\
          struct QueryAddArgs { device const ulong *src; device ulong *dst; };\n\
          kernel void query_add(constant QueryAddArgs &a [[buffer(0)]]) { *a.dst += *a.src; }\n\
+         /* Occlusion-query work deferred while a render pass stayed open, in recording order:\n\
+            0 zero `size` bytes at a, 1 *b += *a (segment into query), 2 *a = *a != 0. */\n\
+         struct QOp { uint kind; uint size; device ulong *a; device ulong *b; };\n\
+         struct QOpsArgs { device const QOp *ops; uint n; };\n\
+         kernel void query_ops(constant QOpsArgs &q [[buffer(0)]]) {\n\
+             for (uint i = 0; i < q.n; i++) {\n\
+                 QOp o = q.ops[i];\n\
+                 if (o.kind == 0) { for (uint w = 0; w < o.size / 8; w++) o.a[w] = 0; }\n\
+                 else if (o.kind == 1) { *o.b += *o.a; }\n\
+                 else { *o.a = *o.a != 0 ? 1 : 0; }\n\
+             }\n\
+         }\n\
          struct WriteArgs { device uint *p; uint v; };\n\
          kernel void write_u32(constant WriteArgs &a [[buffer(0)]]) { *a.p = a.v; }\n\
          struct D24Args { device uint *p; uint pitch; uint image; };\n\
