@@ -197,6 +197,26 @@ public:
         if (!desc_.Alignment) desc_.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     }
     ~Heap() override { release_handle(handle_); }
+    /* Placed resources keep the heap alive with an internal reference that the app's refcount
+     * doesn't show (as on Windows). total_ counts both kinds. */
+    ULONG STDMETHODCALLTYPE AddRef() override
+    {
+        ++total_;
+        return ++public_;
+    }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        ULONG r = --public_;
+        if (!--total_)
+            delete this;
+        return r;
+    }
+    void internal_addref() { ++total_; }
+    void internal_release()
+    {
+        if (!--total_)
+            delete this;
+    }
     uint64_t handle() const { return handle_; }
     uint32_t kind() const
     {
@@ -223,6 +243,7 @@ private:
     DeviceRef device_;
     uint64_t handle_;
     D3D12_HEAP_DESC desc_;
+    std::atomic<ULONG> public_{1}, total_{1};
 };
 
 class Resource final : public ComObject<Stub_ID3D12Resource>, public IM4DXUnixObject {
@@ -240,12 +261,12 @@ public:
             release_handle(v.handle);
         release_handle(texture_);
         if (heap_)
-            heap_->Release(); /* after the resource: the unix side also keeps the MTLHeap alive */
+            heap_->internal_release(); /* after the resource: the unix side also keeps the MTLHeap alive */
     }
     void set_heap(Heap *h)
     {
         heap_ = h;
-        h->AddRef();
+        h->internal_addref();
     }
     void set_heap_properties(const D3D12_HEAP_PROPERTIES &p, D3D12_HEAP_FLAGS f)
     {
@@ -330,8 +351,8 @@ public:
     {
         if (desc_.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && sub != 0)
             return E_INVALIDARG; /* *data is left untouched, as on Windows */
-        if (!cpu_ && cpu_texture_ && !data)
-            return S_OK; /* textures in CPU-visible custom heaps: Map(nullptr) before Read/WriteToSubresource */
+        if (!cpu_ && cpu_texture_ && !data) /* textures in CPU-visible custom heaps: Map(nullptr) before Read/WriteToSubresource */
+            return desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && desc_.MipLevels > 1 ? E_INVALIDARG : S_OK;
         if (!cpu_) {
             M4DX_LOG("Map on a resource without CPU access");
             return E_INVALIDARG;
@@ -1721,13 +1742,21 @@ public:
         }
         d->type = 1;
     }
-    HRESULT STDMETHODCALLTYPE CreateCommittedResource(const D3D12_HEAP_PROPERTIES *heap, D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES,
-                                                      const D3D12_CLEAR_VALUE *, REFIID riid, void **out) override
+    HRESULT STDMETHODCALLTYPE CreateCommittedResource(const D3D12_HEAP_PROPERTIES *heap, D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES state,
+                                                      const D3D12_CLEAR_VALUE *clear, REFIID riid, void **out) override
     {
+        if (out)
+            *out = nullptr;
         if (!desc || !heap)
             return E_INVALIDARG;
+        HRESULT hr = validate_heap_properties(*heap, flags);
+        if (FAILED(hr))
+            return hr;
+        hr = validate_resource(*heap, flags, *desc, state, clear);
+        if (FAILED(hr))
+            return hr;
         Resource *r;
-        HRESULT hr = create_resource(heap_kind(heap), nullptr, 0, *desc, &r);
+        hr = create_resource(heap_kind(heap), nullptr, 0, *desc, &r);
         if (FAILED(hr))
             return hr;
         D3D12_HEAP_PROPERTIES p = *heap;
@@ -1742,11 +1771,11 @@ public:
     }
     D3D12_HEAP_PROPERTIES *STDMETHODCALLTYPE GetCustomHeapProperties(D3D12_HEAP_PROPERTIES *ret, UINT, D3D12_HEAP_TYPE type) override
     {
-        /* UMA, cache-coherent: upload = write-combine, readback = write-back, both in L0. */
+        /* Cache-coherent UMA: upload and readback are both write-back, in L0. */
         *ret = {};
         ret->Type = D3D12_HEAP_TYPE_CUSTOM;
         ret->CPUPageProperty = type == D3D12_HEAP_TYPE_DEFAULT ? D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE
-                             : type == D3D12_HEAP_TYPE_UPLOAD ? D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE : D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+                             : D3D12_CPU_PAGE_PROPERTY_WRITE_BACK; /* cache-coherent UMA */
         ret->MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
         ret->CreationNodeMask = ret->VisibleNodeMask = 1;
         return ret;
@@ -1782,7 +1811,13 @@ public:
     }
     HRESULT STDMETHODCALLTYPE CreateHeap(const D3D12_HEAP_DESC *desc, REFIID riid, void **out) override
     {
-        if (!desc || !desc->SizeInBytes)
+        if (out)
+            *out = nullptr;
+        if (!desc || !desc->SizeInBytes || FAILED(validate_heap_properties(desc->Properties, desc->Flags)))
+            return E_INVALIDARG;
+        if (desc->Alignment && desc->Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT && desc->Alignment != D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT)
+            return E_INVALIDARG;
+        if (desc->Flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY)
             return E_INVALIDARG;
         m4dx_heap_create_params p = {};
         p.device = device_;
@@ -1792,14 +1827,24 @@ public:
             return E_OUTOFMEMORY;
         return return_interface(new Heap(this, p.out_heap, *desc), riid, out);
     }
-    HRESULT STDMETHODCALLTYPE CreatePlacedResource(ID3D12Heap *heap, UINT64 offset, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES,
-                                                   const D3D12_CLEAR_VALUE *, REFIID riid, void **out) override
+    HRESULT STDMETHODCALLTYPE CreatePlacedResource(ID3D12Heap *heap, UINT64 offset, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES state,
+                                                   const D3D12_CLEAR_VALUE *clear, REFIID riid, void **out) override
     {
+        if (out)
+            *out = nullptr;
         if (!heap || !desc)
             return E_INVALIDARG;
         auto *h = static_cast<Heap *>(heap);
+        D3D12_HEAP_DESC hd;
+        h->GetDesc(&hd);
+        HRESULT hr = validate_resource(hd.Properties, hd.Flags, *desc, state, clear);
+        if (SUCCEEDED(hr) && desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && (hd.Flags & D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES) &&
+            (hd.Flags & D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES))
+            hr = E_INVALIDARG; /* D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS */
+        if (FAILED(hr))
+            return hr;
         Resource *r;
-        HRESULT hr = create_resource(h->kind(), h, offset, *desc, &r);
+        hr = create_resource(h->kind(), h, offset, *desc, &r);
         return FAILED(hr) ? hr : return_interface(r, riid, out);
     }
     D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE GetResourceAllocationInfo(D3D12_RESOURCE_ALLOCATION_INFO *ret, UINT, UINT count, const D3D12_RESOURCE_DESC *descs) override
@@ -2064,6 +2109,83 @@ private:
             while (m) { d.MipLevels++; m >>= 1; }
         }
         return d;
+    }
+    /* Heap properties the runtime accepts on a cache-coherent UMA device: no GPU upload heap (not
+     * reported), and no L1 pool (UMA has only L0). */
+    static bool cpu_visible(const D3D12_HEAP_PROPERTIES &p)
+    {
+        if (p.Type == D3D12_HEAP_TYPE_CUSTOM)
+            return p.CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+        return p.Type != D3D12_HEAP_TYPE_DEFAULT;
+    }
+    static HRESULT validate_heap_properties(const D3D12_HEAP_PROPERTIES &p, D3D12_HEAP_FLAGS flags)
+    {
+        if ((flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER) && cpu_visible(p))
+            return E_INVALIDARG;
+        if (p.Type == D3D12_HEAP_TYPE_CUSTOM) {
+            if (p.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_UNKNOWN || p.MemoryPoolPreference != D3D12_MEMORY_POOL_L0)
+                return E_INVALIDARG;
+            return S_OK;
+        }
+        if (p.Type < D3D12_HEAP_TYPE_DEFAULT || p.Type > D3D12_HEAP_TYPE_READBACK)
+            return E_INVALIDARG;
+        if (p.CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_UNKNOWN || p.MemoryPoolPreference != D3D12_MEMORY_POOL_UNKNOWN)
+            return E_INVALIDARG;
+        return S_OK;
+    }
+    /* Checks the D3D12 runtime makes before a resource reaches the driver (vkd3d-proton
+     * test_create_committed_resource). heap_type is the D3D12 heap type the resource lives in. */
+    static HRESULT validate_resource(const D3D12_HEAP_PROPERTIES &hp, D3D12_HEAP_FLAGS heap_flags, const D3D12_RESOURCE_DESC &d, D3D12_RESOURCE_STATES state,
+                                     const D3D12_CLEAR_VALUE *clear)
+    {
+        D3D12_HEAP_TYPE heap_type = hp.Type;
+        if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && d.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR) {
+            /* Row-major textures only exist for cross-adapter sharing: one 2D subresource in a
+             * shared cross-adapter heap the CPU can't see. */
+            if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.MipLevels != 1 || d.DepthOrArraySize != 1 ||
+                !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER) || !(heap_flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER) || cpu_visible(hp))
+                return E_INVALIDARG;
+        }
+        if (heap_type == (D3D12_HEAP_TYPE)5) /* GPU_UPLOAD: OPTIONS16.GPUUploadHeapSupported is reported as FALSE */
+            return E_INVALIDARG;
+        bool cpu = heap_type == D3D12_HEAP_TYPE_UPLOAD || heap_type == D3D12_HEAP_TYPE_READBACK;
+        if (heap_type == D3D12_HEAP_TYPE_UPLOAD && (state & ~D3D12_RESOURCE_STATE_GENERIC_READ))
+            return E_INVALIDARG;
+        if (heap_type == D3D12_HEAP_TYPE_READBACK && state && state != D3D12_RESOURCE_STATE_COPY_DEST)
+            return E_INVALIDARG;
+        if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            if (clear || d.MipLevels != 1 || d.SampleDesc.Count != 1 || d.Height != 1 || d.DepthOrArraySize != 1)
+                return E_INVALIDARG;
+            if (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)
+                return E_INVALIDARG;
+            if (cpu && (d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
+                return E_INVALIDARG;
+        } else {
+            if (cpu)
+                return E_INVALIDARG;
+            if (!d.SampleDesc.Count)
+                return E_INVALIDARG;
+            if ((state & D3D12_RESOURCE_STATE_RENDER_TARGET) && !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
+                return E_INVALIDARG;
+            if (texel_info(d.Format).block > 1 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+                return E_INVALIDARG;
+            if (d.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT || d.Alignment == D3D12_SMALL_MSAA_RESOURCE_PLACEMENT_ALIGNMENT) {
+                /* Small placement alignment only for textures whose most-detailed mip fits in 64 KiB
+                 * (4 MiB for MSAA), and never for render targets or depth-stencil. */
+                TexelInfo ti = texel_info(d.Format);
+                UINT64 b = ti.block ? ti.block : 1, w = (d.Width + b - 1) / b, h = (d.Height + b - 1) / b;
+                UINT64 bytes = w * h * (ti.bytes ? ti.bytes : 4) * (d.DepthOrArraySize ? d.DepthOrArraySize : 1) * (d.SampleDesc.Count ? d.SampleDesc.Count : 1);
+                UINT64 limit = d.SampleDesc.Count > 1 ? D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+                if (bytes > limit || (d.SampleDesc.Count <= 1 && (d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))))
+                    return E_INVALIDARG;
+            }
+        }
+        /* A write state can't be combined with any other state. */
+        const D3D12_RESOURCE_STATES write = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_DEPTH_WRITE |
+                                            D3D12_RESOURCE_STATE_STREAM_OUT | D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST;
+        if ((state & write) && (state & ~(state & write) || (state & write) & ((state & write) - 1)))
+            return E_INVALIDARG;
+        return S_OK;
     }
     HRESULT create_resource(uint32_t kind, Heap *heap, UINT64 offset, const D3D12_RESOURCE_DESC &in, Resource **out)
     {
