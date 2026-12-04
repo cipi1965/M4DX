@@ -14,9 +14,12 @@ for dll in "$ROOT"/out/x86_64-windows/*.dll; do
   cp "$dll" "$SYS32/"
   echo "installed $(basename "$dll") -> $BOTTLE"
 done
-# Test bottle only: no crash debugger, so a crashing test exits instead of hanging in winedbg.
+# Test bottle only: no crash debugger and no prompt, so a crashing test just exits. Auto MUST be 1:
+# with Auto=0 the crashing program itself shows "Exception raised ... Do you wish to debug it?" on
+# the desktop (kernelbase), whatever the debugger setting. Debugger is empty and run-in-bottle.sh
+# disables winedbg, so nothing starts.
 if [ "${M4DX_KEEP_WINEDBG:-0}" = 0 ]; then
   KEY='HKLM\Software\Microsoft\Windows NT\CurrentVersion\AeDebug'
-  WINEDEBUG=-all "$ROOT/tools/run-in-bottle.sh" --bottle "$BOTTLE" reg add "$KEY" /v Auto /t REG_SZ /d 0 /f >/dev/null 2>&1 || true
+  WINEDEBUG=-all "$ROOT/tools/run-in-bottle.sh" --bottle "$BOTTLE" reg add "$KEY" /v Auto /t REG_SZ /d 1 /f >/dev/null 2>&1 || true
   WINEDEBUG=-all "$ROOT/tools/run-in-bottle.sh" --bottle "$BOTTLE" reg add "$KEY" /v Debugger /t REG_SZ /d "" /f >/dev/null 2>&1 || true
 fi
