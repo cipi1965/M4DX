@@ -271,7 +271,7 @@ unsafe extern "C" fn buffer_create(args: *mut c_void) -> NTSTATUS {
             let Some(h) = (unsafe { handles::heap(p.placed_heap) }) else { return STATUS_INVALID_HANDLE };
             device::Buffer::create_placed(&h, p.size, p.heap_offset)
         } else {
-            device::Buffer::create(&dev, p.size, p.heap)
+            device::Buffer::create_committed(&dev, p.size, p.heap)
         };
         let Some(b) = b else { return STATUS_NO_MEMORY };
         p.gpu_va = b.gpu_va;

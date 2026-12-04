@@ -297,7 +297,10 @@ impl Texture {
                 desc.setStorageMode(h.mtl.storageMode());
                 desc.setCpuCacheMode(h.mtl.cpuCacheMode());
                 // Offset/size are validated by Metal against the heap (nil on overflow).
-                unsafe { h.mtl.newTextureWithDescriptor_offset(&desc, off as usize) }?
+                if off >= h.size {
+                    return None;
+                }
+                unsafe { h.mtl.newTextureWithDescriptor_offset(&desc, (off + h.pad) as usize) }?
             }
             None => {
                 // Textures in CPU-visible custom heaps are shared, so Read/WriteToSubresource can use
@@ -338,6 +341,13 @@ pub struct Heap {
     pub device: std::sync::Arc<Device>,
     pub mtl: Mtl<ProtocolObject<dyn MTLHeap>>,
     pub kind: u32, // M4DX_HEAP_*
+    /// D3D12 places resources at 64 KiB-aligned GPU addresses (apps and vkd3d's
+    /// test_suballocate_va_alignment rely on it); a Metal heap starts on a 16 KiB page. The heap is
+    /// 64 KiB larger and every placement is shifted by `pad` so heap offset 0 is 64 KiB aligned.
+    /// Placed textures need at most 2 KiB alignment (M5 Max), so the shift keeps them valid.
+    pub pad: u64,
+    /// Size the application asked for.
+    pub size: u64,
 }
 
 pub fn storage_options(kind: u32) -> MTLResourceOptions {
@@ -350,13 +360,18 @@ pub fn storage_options(kind: u32) -> MTLResourceOptions {
 
 impl Heap {
     pub fn create(device: &std::sync::Arc<Device>, size: u64, kind: u32) -> Option<Heap> {
+        const VA_ALIGN: u64 = 64 * 1024;
         let d = MTLHeapDescriptor::new();
         d.setType(MTLHeapType::Placement);
-        d.setSize(size.max(1) as usize);
-        d.setResourceOptions(storage_options(kind) | MTLResourceOptions::HazardTrackingModeUntracked);
+        d.setSize((size.max(1) + VA_ALIGN) as usize);
+        let opts = storage_options(kind) | MTLResourceOptions::HazardTrackingModeUntracked;
+        d.setResourceOptions(opts);
         let h = device.mtl.newHeapWithDescriptor(&d)?;
+        // The heap's base address: a probe buffer at offset 0.
+        let base = unsafe { h.newBufferWithLength_options_offset(256, opts, 0) }.map_or(0, |b| b.gpuAddress());
+        let pad = base.next_multiple_of(VA_ALIGN) - base;
         device.add_resident(ProtocolObject::from_ref(&*h));
-        Some(Heap { device: device.clone(), mtl: Mtl(h), kind })
+        Some(Heap { device: device.clone(), mtl: Mtl(h), kind, pad, size: size.max(1) })
     }
 }
 
@@ -425,12 +440,19 @@ impl Buffer {
         Some(Buffer::wrap(device, buf, kind, None))
     }
 
+    /// A committed ID3D12Resource buffer: alone in its own heap, so its GPU address is 64 KiB
+    /// aligned like D3D12's (see Heap::pad). D3D12 rounds committed buffers to 64 KiB anyway.
+    pub fn create_committed(device: &std::sync::Arc<Device>, size: u64, kind: u32) -> Option<Buffer> {
+        let heap = std::sync::Arc::new(Heap::create(device, size.max(1), kind)?);
+        Buffer::create_placed(&heap, size.max(1), 0)
+    }
+
     pub fn create_placed(heap: &std::sync::Arc<Heap>, size: u64, offset: u64) -> Option<Buffer> {
         let opts = storage_options(heap.kind) | MTLResourceOptions::HazardTrackingModeUntracked;
-        if offset.checked_add(size)? > heap.mtl.size() as u64 {
+        if offset.checked_add(size)? > heap.size {
             return None;
         }
-        let buf = unsafe { heap.mtl.newBufferWithLength_options_offset(size.max(1) as usize, opts, offset as usize) }?;
+        let buf = unsafe { heap.mtl.newBufferWithLength_options_offset(size.max(1) as usize, opts, (offset + heap.pad) as usize) }?;
         Some(Buffer::wrap(&heap.device, buf, heap.kind, Some(heap.clone())))
     }
 
