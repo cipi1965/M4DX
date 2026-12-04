@@ -1,0 +1,600 @@
+name,file,feature,milestone,native_result,shader_il,p2_gate
+test_sdk_configuration_creation,device,device/queue/fence,P2,pass,none,1
+test_sdk_configuration_set_sdk_path,device,device/queue/fence,P2,pass,none,1
+test_sdk_configuration1,device,device/queue/fence,P2,pass,none,1
+test_device_factory,device,device/queue/fence,P2,fail,none,0
+test_device_factory_creation,device,device/queue/fence,P2,pass,none,1
+test_device_factory_create_device,device,device/queue/fence,P2,pass,none,1
+test_device_configuration,device,device/queue/fence,P2,fail,dxil,0
+test_create_device,device,device/queue/fence,P2,pass,none,1
+test_node_count,device,device/queue/fence,P2,pass,none,1
+test_check_feature_support,device,device/queue/fence,P2,pass,none,1
+test_format_support,device,textures/samplers,P2,pass,none,1
+test_multisample_quality_levels,device,MSAA/resolve,P3,pass,none,0
+test_create_command_allocator,device,device/queue/fence,P2,pass,none,1
+test_create_command_list,device,device/queue/fence,P2,pass,none,1
+test_create_command_queue,device,device/queue/fence,P2,pass,none,1
+test_create_command_signature,device,device/queue/fence,P2,pass,none,1
+test_create_committed_resource,resource,resources/heaps,P2,pass,none,1
+test_create_heap,resource,resources/heaps,P2,pass,none,1
+test_create_placed_resource,resource,resources/heaps,P2,pass,none,0
+test_create_placed_resource_size,resource,resources/heaps,P2,pass,none,0
+test_create_reserved_resource,resource,tiled resources,out,fail,none,0
+test_create_descriptor_heap,descriptors,descriptor heaps/tables,P2,pass,none,1
+test_create_sampler,descriptors,textures/samplers,P2,pass,none,1
+test_create_sampler2,descriptors,textures/samplers,P2,pass,none,1
+test_create_unordered_access_view,descriptors,UAV/compute,P2,pass,none,1
+test_create_root_signature,root_signature,root signature,P2,pass,none,1
+test_root_signature_limits,root_signature,root signature,P2,pass,none,1
+test_create_compute_pipeline_state,pso,UAV/compute,P2,pass,dxbc,1
+test_create_graphics_pipeline_state,pso,PSO/shaders,P2,pass,dxbc,1
+test_create_pipeline_state,pso,PSO/shaders,P2,pass,dxbc,1
+test_create_fence,sync,device/queue/fence,P2,pass,none,1
+test_object_interface,device,device/queue/fence,P2,pass,dxbc,1
+test_object_interface_null_cases,device,device/queue/fence,P2,pass,none,0
+test_multithread_private_data,device,device/queue/fence,P2,pass,none,1
+test_reset_command_allocator,device,device/queue/fence,P2,pass,none,1
+test_cpu_signal_fence,sync,device/queue/fence,P2,pass,none,1
+test_gpu_signal_fence,sync,device/queue/fence,P2,pass,none,1
+test_multithread_fence_wait,sync,device/queue/fence,P2,pass,none,1
+test_multithread_fence_wait_duplicate_handle,sync,device/queue/fence,P2,pass,none,1
+test_fence_values,sync,device/queue/fence,P2,pass,none,1
+test_fence_pending_signal_cpu_rewind_plain,sync,device/queue/fence,P2,pass,dxbc,1
+test_fence_ping_pong_deadlock_stress_plain,sync,device/queue/fence,P2,pass,dxbc,0
+test_fence_signal_order_deadlock_stress_plain,sync,device/queue/fence,P2,pass,none,0
+test_fence_signal_availability_plain,sync,device/queue/fence,P2,pass,none,1
+test_fence_pending_signal_cpu_rewind_shared,sync,device/queue/fence,P2,pass,dxbc,0
+test_fence_ping_pong_deadlock_stress_shared,sync,device/queue/fence,P2,pass,dxbc,0
+test_fence_signal_order_deadlock_stress_shared,sync,device/queue/fence,P2,pass,none,0
+test_fence_signal_availability_shared,sync,device/queue/fence,P2,pass,none,0
+test_fence_signal_ordering_raced_signal,sync,device/queue/fence,P2,pass,none,1
+test_fence_signal_ordering_raced_signal_shared,sync,device/queue/fence,P2,pass,none,0
+test_clear_depth_stencil_view,clear,clears,P2,pass,dxbc,1
+test_clear_render_target_view,clear,clears,P2,pass,dxbc,1
+test_clear_render_target_view_extreme_values,clear,clears,P2,pass,dxbc,1
+test_clear_uav_extreme_values,clear,UAV/compute,P2,pass,dxbc,1
+test_clear_unordered_access_view_buffer,clear,UAV/compute,P2,crash,dxbc,0
+test_clear_unordered_access_view_image,clear,UAV/compute,P2,pass,dxbc,1
+test_set_render_targets,command,command lists/draws,P2,pass,dxbc,1
+test_draw_instanced,command,command lists/draws,P2,pass,dxbc,1
+test_draw_indexed_instanced,command,command lists/draws,P2,pass,dxbc,1
+test_draw_no_descriptor_bindings,command,command lists/draws,P2,pass,dxbc,1
+test_multiple_render_targets,command,command lists/draws,P2,pass,dxbc,1
+test_unknown_rtv_format,render_target,textures/samplers,P2,pass,dxbc,1
+test_unknown_dsv_format,render_target,textures/samplers,P2,pass,dxbc,1
+test_append_aligned_element,pso,PSO/shaders,P2,pass,dxbc,1
+test_gpu_virtual_address,va,video,out,pass,dxbc,0
+test_fragment_coords,shaders,shader instructions,P3,pass,dxbc,0
+test_fractional_viewports,command,command lists/draws,P2,pass,dxbc,1
+test_negative_viewports,command,command lists/draws,P2,pass,dxbc,1
+test_scissor,command,command lists/draws,P2,pass,dxbc,1
+test_draw_depth_no_ps,command,command lists/draws,P2,pass,dxbc,1
+test_draw_depth_only,command,command lists/draws,P2,pass,dxbc,1
+test_draw_uav_only,command,UAV/compute,P2,pass,dxbc,1
+test_texture_resource_barriers,command,textures/samplers,P2,pass,none,1
+test_device_removed_reason,device,device/queue/fence,P2,pass,none,1
+test_enumerate_meta_commands,device,device/queue/fence,P2,pass,none,1
+test_map_resource,resource,buffers/upload,P2,pass,none,1
+test_map_placed_resources,resource,buffers/upload,P2,pass,dxbc,0
+test_bundle_state_inheritance,command,bundles,P3,pass,dxbc,0
+test_shader_instructions,shaders,shader instructions,P3,fail,dxbc,0
+test_shader_instructions_dxil,shaders,shader instructions,P3,fail,dxil,0
+test_compute_shader_instructions,shaders,UAV/compute,P3,pass,dxbc,0
+test_discard_instruction,shaders,shader instructions,P3,pass,dxbc,0
+test_shader_interstage_interface,pso,PSO/shaders,P2,pass,dxbc,1
+test_shader_input_output_components,pso,PSO/shaders,P2,pass,dxbc,1
+test_root_signature_byte_code,root_signature,root signature,P2,pass,dxbc,1
+test_root_signature_byte_code2,root_signature,root signature,P2,pass,dxbc,1
+test_cs_constant_buffer,shaders,constant buffers,P3,pass,dxbc,0
+test_constant_buffer_relative_addressing,shaders,constant buffers,P3,pass,dxbc,0
+test_immediate_constant_buffer_dxbc,misc,constant buffers,P2,pass,dxbc,0
+test_immediate_constant_buffer_dxil,misc,constant buffers,P2,pass,dxil,1
+test_root_constants,shaders,constant buffers,P3,pass,dxbc,0
+test_sample_instructions,shaders,shader instructions,P3,pass,dxbc,0
+test_texture_ld,shaders,textures/samplers,P3,pass,dxbc,0
+test_gather,shaders,shader instructions,P3,pass,dxbc,0
+test_gather_c,shaders,shader instructions,P3,pass,dxbc,0
+test_sample_c_lz,shaders,shader instructions,P3,pass,dxbc,0
+test_cube_maps,shaders,buffers/upload,P3,pass,dxbc,0
+test_multisample_array_texture,shaders,MSAA/resolve,P3,pass,dxbc,0
+test_resinfo,shaders,shader instructions,P3,pass,dxbc,0
+test_srv_component_mapping,shaders,textures/samplers,P3,pass,dxbc,0
+test_descriptor_tables,descriptors,descriptor heaps/tables,P2,pass,dxbc,1
+test_descriptor_tables_overlapping_bindings,descriptors,descriptor heaps/tables,P2,pass,dxbc,1
+test_update_root_descriptors,descriptors,descriptor heaps/tables,P2,pass,dxil,1
+test_update_descriptor_tables,descriptors,descriptor heaps/tables,P2,pass,dxbc,1
+test_update_descriptor_heap_after_closing_command_list,descriptors,descriptor heaps/tables,P2,pass,dxbc,1
+test_update_compute_descriptor_tables,descriptors,UAV/compute,P2,pass,dxbc,1
+test_update_descriptor_tables_after_root_signature_change,descriptors,descriptor heaps/tables,P2,pass,dxbc,1
+test_copy_descriptors,descriptors,copies,P2,pass,dxbc,1
+test_copy_descriptors_range_sizes,descriptors,copies,P2,pass,dxbc,1
+test_copy_rtv_descriptors,descriptors,copies,P2,pass,dxbc,1
+test_descriptors_visibility,descriptors,descriptor heaps/tables,P2,pass,dxbc,1
+test_create_null_descriptors,descriptors,descriptor heaps/tables,P2,pass,dxbc,0
+test_null_cbv,descriptors,constant buffers,P2,pass,dxbc,0
+test_null_srv,descriptors,textures/samplers,P2,pass,dxbc,0
+test_null_uav,descriptors,UAV/compute,P2,pass,dxbc,0
+test_null_rtv,descriptors,descriptor heaps/tables,P2,pass,dxbc,0
+test_null_vbv,command,command lists/draws,P2,fail,dxbc,0
+test_get_copyable_footprints,resource,copies,P2,pass,none,1
+test_depth_clip,depth_stencil,depth/stencil,P2,pass,dxbc,1
+test_depth_stencil_sampling,depth_stencil,depth/stencil,P2,pass,dxbc,1
+test_depth_load,depth_stencil,depth/stencil,P2,pass,dxbc,1
+test_depth_read_only_view,depth_stencil,depth/stencil,P2,pass,dxbc,1
+test_stencil_load,depth_stencil,depth/stencil,P2,pass,dxbc,1
+test_typed_buffer_uav,shaders,UAV/compute,P3,pass,dxbc,0
+test_typed_uav_store,shaders,UAV/compute,P3,pass,dxbc,0
+test_compute_shader_registers,shaders,UAV/compute,P3,pass,dxbc,0
+test_tgsm,shaders,shader instructions,P3,pass,dxbc,0
+test_uav_load,shaders,UAV/compute,P3,pass,dxbc,0
+test_cs_uav_store,shaders,UAV/compute,P3,pass,dxbc,0
+test_uav_counters,shaders,UAV/compute,P3,pass,dxbc,0
+test_uav_counter_null_behavior_dxbc,descriptors,UAV/compute,P2,pass,dxbc,0
+test_uav_counter_null_behavior_dxil,descriptors,UAV/compute,P2,pass,dxil,0
+test_decrement_uav_counter,shaders,UAV/compute,P3,pass,dxbc,0
+test_atomic_instructions_dxbc,shaders,shader instructions,P3,pass,dxbc,0
+test_atomic_instructions_dxil,shaders,shader instructions,P3,pass,dxil,0
+test_buffer_srv,shaders,textures/samplers,P3,pass,dxbc,0
+test_create_query_heap,query,queries,P3,pass,none,0
+test_query_timestamp,query,queries,P3,pass,dxbc,0
+test_query_timestamp_write_after_read,query,queries,P3,pass,none,0
+test_query_pipeline_statistics,query,queries,P3,pass,dxbc,0
+test_query_occlusion,query,queries,P3,pass,dxbc,0
+test_resolve_non_issued_query_data,query,MSAA/resolve,P3,pass,dxbc,0
+test_resolve_query_data_in_different_command_list,query,MSAA/resolve,P3,pass,dxbc,0
+test_resolve_query_data_in_reordered_command_list,query,MSAA/resolve,P3,pass,dxbc,0
+test_execute_indirect,command,indirect draws/dispatch,P3,pass,dxbc,0
+test_execute_indirect_state,command,indirect draws/dispatch,P3,fail,dxbc,0
+test_execute_indirect_state_predication,command,queries,P3,pass,dxbc,0
+test_execute_indirect_state_tier_11,command,indirect draws/dispatch,P3,pass,both,0
+test_execute_indirect_multi_dispatch,command,indirect draws/dispatch,P3,fail,dxbc,0
+test_execute_indirect_multi_dispatch_root_constants,command,indirect draws/dispatch,P3,pass,dxbc,0
+test_execute_indirect_multi_dispatch_root_descriptors,command,indirect draws/dispatch,P3,pass,dxbc,0
+test_execute_indirect_state_vbo_offsets,command,indirect draws/dispatch,P3,pass,dxbc,0
+test_dispatch_zero_thread_groups,command,UAV/compute,P2,pass,dxbc,1
+test_dispatch_huge_groups,command,UAV/compute,P2,pass,dxbc,1
+test_unaligned_vertex_stride,command,command lists/draws,P2,pass,dxbc,0
+test_zero_vertex_stride,command,command lists/draws,P2,pass,dxbc,1
+test_instance_id_dxbc,shaders,command lists/draws,P3,pass,dxbc,0
+test_instance_id_dxil,shaders,command lists/draws,P3,pass,dxil,0
+test_vertex_id_dxbc,shaders,shader instructions,P3,pass,dxbc,0
+test_vertex_id_dxil,shaders,shader instructions,P3,pass,dxil,0
+test_copy_texture,copy,copies,P2,pass,dxbc,1
+test_copy_texture_ds_edge_cases,copy,copies,P2,fail,dxbc,0
+test_copy_texture_buffer,copy,copies,P2,pass,dxbc,1
+test_copy_texture_bc_rgba,copy,copies,P2,pass,none,0
+test_copy_buffer_texture_bc_rgba,copy,copies,P2,pass,none,0
+test_copy_texture_mismatch_format,copy,copies,P2,fail,none,0
+test_copy_buffer_texture,copy,copies,P2,pass,dxbc,1
+test_copy_block_compressed_texture,copy,copies,P2,pass,dxbc,1
+test_copy_buffer_overlap,copy,copies,P2,pass,none,1
+test_separate_bindings,shaders,shader instructions,P3,pass,dxbc,0
+test_face_culling_dxbc,shaders,shader instructions,P3,pass,dxbc,0
+test_face_culling_dxil,shaders,shader instructions,P3,pass,dxil,0
+test_multithread_command_queue_exec,command,device/queue/fence,P2,pass,dxbc,1
+test_geometry_shader_dxbc,geometry_shader,geometry shader,P3,pass,dxbc,0
+test_geometry_shader_dxil,geometry_shader,geometry shader,P3,pass,dxil,0
+test_layered_rendering_dxbc,geometry_shader,geometry shader,P3,pass,dxbc,0
+test_layered_rendering_dxil,geometry_shader,geometry shader,P3,pass,dxil,0
+test_ps_layer_dxbc,geometry_shader,geometry shader,P3,pass,dxbc,0
+test_ps_layer_dxil,geometry_shader,geometry shader,P3,pass,dxil,0
+test_nop_tessellation_shaders,tessellation,tessellation,P3,crash,dxbc,0
+test_quad_tessellation_dxbc,tessellation,tessellation,P3,pass,dxbc,0
+test_quad_tessellation_dxil,tessellation,tessellation,P3,pass,dxil,0
+test_quad_tessellation_wrong_pso_topology_dxbc,tessellation,tessellation,P3,crash,dxbc,0
+test_quad_tessellation_wrong_pso_topology_dxil,tessellation,tessellation,P3,crash,dxil,0
+test_quad_tessellation_wrong_input_count_dxbc,tessellation,tessellation,P3,fail,dxbc,0
+test_quad_tessellation_wrong_input_count_dxil,tessellation,tessellation,P3,fail,dxil,0
+test_tessellation_dcl_index_range_dxbc,tessellation,tessellation,P3,pass,dxbc,0
+test_tessellation_dcl_index_range_dxil,tessellation,tessellation,P3,pass,dxil,0
+test_tessellation_dcl_index_range_complex_dxbc,tessellation,tessellation,P3,pass,dxbc,0
+test_tessellation_dcl_index_range_complex_dxil,tessellation,tessellation,P3,pass,dxil,0
+test_hull_shader_vertex_input_patch_constant_phase,tessellation,tessellation,P3,pass,dxbc,0
+test_hull_shader_control_point_phase_dxbc,tessellation,tessellation,P3,pass,dxbc,0
+test_hull_shader_control_point_phase_dxil,tessellation,tessellation,P3,pass,dxil,0
+test_hull_shader_fork_phase_dxbc,tessellation,tessellation,P3,pass,dxbc,0
+test_hull_shader_fork_phase_dxil,tessellation,tessellation,P3,pass,dxil,0
+test_tessellation_read_tesslevel,tessellation,tessellation,P3,pass,dxbc,0
+test_line_tessellation_dxbc,tessellation,tessellation,P3,pass,dxbc,0
+test_line_tessellation_dxil,tessellation,tessellation,P3,pass,dxil,0
+test_tessellation_primitive_id,tessellation,tessellation,P3,pass,dxbc,0
+test_render_a8_dxbc,render_target,render targets/blend,P2,pass,dxbc,0
+test_render_a8_dxil,render_target,render targets/blend,P2,pass,dxil,1
+test_cpu_descriptors_lifetime,descriptors,descriptor heaps/tables,P2,pass,dxbc,1
+test_clip_distance_dxbc,clip_cull_distance,clip/cull distance,P3,pass,dxbc,0
+test_clip_distance_dxil,clip_cull_distance,clip/cull distance,P3,pass,dxil,0
+test_combined_clip_and_cull_distances_dxbc,clip_cull_distance,clip/cull distance,P3,pass,dxbc,0
+test_combined_clip_and_cull_distances_dxil,clip_cull_distance,clip/cull distance,P3,pass,dxil,0
+test_resource_allocation_info,resource,resources/heaps,P2,pass,none,1
+test_suballocate_small_textures,resource,textures/samplers,P2,pass,none,1
+test_suballocate_small_textures_size,resource,textures/samplers,P2,pass,none,1
+test_suballocate_va_alignment,resource,resources/heaps,P2,pass,none,1
+test_command_list_initial_pipeline_state,command,command lists/draws,P2,pass,dxbc,1
+test_blend_factor,pso,PSO/shaders,P2,pass,dxbc,1
+test_dual_source_blending_dxbc,pso,PSO/shaders,P2,pass,dxbc,0
+test_dual_source_blending_dxil,pso,PSO/shaders,P2,pass,dxil,1
+test_multisample_rendering,render_target,MSAA/resolve,P3,pass,dxbc,0
+test_multisample_resolve,copy,MSAA/resolve,P3,pass,dxbc,0
+test_multisample_resolve_formats,copy,MSAA/resolve,P3,pass,dxbc,0
+test_multisample_resolve_strongly_typed,copy,MSAA/resolve,P3,pass,dxbc,0
+test_sample_mask_dxbc,shaders,MSAA/resolve,P3,pass,dxbc,0
+test_sample_mask_dxil,shaders,MSAA/resolve,P3,pass,dxil,0
+test_coverage_dxbc,shaders,MSAA/resolve,P3,pass,dxbc,0
+test_coverage_dxil,shaders,MSAA/resolve,P3,pass,dxil,0
+test_shader_get_render_target_sample_count_dxbc,shaders,MSAA/resolve,P3,pass,dxbc,0
+test_shader_get_render_target_sample_count_dxil,shaders,MSAA/resolve,P3,pass,dxil,0
+test_shader_sample_position_dxbc,shaders,shader instructions,P3,pass,dxbc,0
+test_shader_sample_position_dxil,shaders,shader instructions,P3,pass,dxil,0
+test_shader_eval_attribute_dxbc,shaders,shader instructions,P3,pass,dxbc,0
+test_shader_eval_attribute_dxil,shaders,shader instructions,P3,pass,dxil,0
+test_primitive_restart,pso,PSO/shaders,P2,pass,dxbc,1
+test_index_buffer_edge_case_stream_output,streamout,stream output,P3,pass,dxbc,0
+test_vertex_shader_stream_output_dxbc,streamout,stream output,P3,pass,dxbc,0
+test_vertex_shader_stream_output_dxil,streamout,stream output,P3,pass,dxil,0
+test_primitive_restart_list_topology_stream_output,streamout,stream output,P3,fail,dxbc,0
+test_read_write_subresource,resource,resources/heaps,P2,pass,dxbc,1
+test_queue_wait,sync,device/queue/fence,P2,pass,dxbc,1
+test_graphics_compute_queue_synchronization,sync,device/queue/fence,P2,pass,dxbc,1
+test_early_depth_stencil_tests,depth_stencil,depth/stencil,P2,pass,dxbc,1
+test_conditional_rendering,command,command lists/draws,P2,pass,dxbc,1
+test_bufinfo_instruction_dxbc,shaders,shader instructions,P3,pass,dxbc,0
+test_bufinfo_instruction_dxil,shaders,shader instructions,P3,pass,dxil,0
+test_write_buffer_immediate,command,buffers/upload,P2,pass,dxbc,1
+test_register_space_sm51,shaders,shader instructions,P3,pass,dxbc,0
+test_register_space_dxil,shaders,shader instructions,P3,pass,dxil,0
+test_constant_buffer_sm51,shaders,constant buffers,P3,pass,dxbc,0
+test_constant_buffer_dxil,shaders,constant buffers,P3,pass,dxil,0
+test_bindless_srv_sm51,bindless,textures/samplers,P3,pass,dxbc,0
+test_bindless_srv_dxil,bindless,textures/samplers,P3,pass,dxil,0
+test_bindless_full_root_parameters_sm51,bindless,descriptor heaps/tables,P3,pass,dxbc,0
+test_bindless_samplers_sm51,bindless,textures/samplers,P3,pass,dxbc,0
+test_bindless_samplers_dxil,bindless,textures/samplers,P3,pass,dxil,0
+test_bindless_cbv_sm51,bindless,constant buffers,P3,pass,dxbc,0
+test_bindless_cbv_dxil,bindless,constant buffers,P3,pass,dxil,0
+test_bindless_uav_sm51,bindless,UAV/compute,P3,pass,dxbc,0
+test_bindless_uav_dxil,bindless,UAV/compute,P3,pass,dxil,0
+test_bindless_uav_counter_sm51,bindless,UAV/compute,P3,fail,dxbc,0
+test_bindless_uav_counter_dxil,bindless,UAV/compute,P3,fail,dxil,0
+test_bindless_bufinfo_sm51,bindless,descriptor heaps/tables,P3,pass,dxbc,0
+test_bindless_bufinfo_dxil,bindless,descriptor heaps/tables,P3,pass,dxil,0
+test_bindless_heap_sm66,bindless,descriptor heaps/tables,P3,pass,dxil,0
+test_bindless_heap_sm66_uav_counter,bindless,UAV/compute,P3,pass,dxil,0
+test_stencil_export_dxbc,depth_stencil,depth/stencil,P2,pass,dxbc,0
+test_stencil_export_dxil,depth_stencil,depth/stencil,P2,pass,dxil,1
+test_raytracing,raytracing,ray tracing,out,fail,dxil,0
+test_get_resource_tiling,sparse,tiled resources,out,fail,dxbc,0
+test_update_tile_mappings,sparse,tiled resources,out,pass,dxbc,0
+test_update_tile_mappings_remap_vmem,sparse,tiled resources,out,pass,dxbc,0
+test_update_tile_mappings_remap_smem,sparse,tiled resources,out,crash,dxbc,0
+test_sampler_border_color,descriptors,textures/samplers,P2,pass,dxbc,1
+test_copy_tiles,sparse,tiled resources,out,pass,dxbc,0
+test_buffer_feedback_instructions_sm51,sparse,tiled resources,out,pass,dxbc,0
+test_buffer_feedback_instructions_dxil,sparse,tiled resources,out,pass,dxil,0
+test_texture_feedback_instructions_sm51,sparse,tiled resources,out,pass,dxbc,0
+test_texture_feedback_instructions_dxil,sparse,tiled resources,out,pass,dxil,0
+test_buffer_feedback_edge_cases_sm51,sparse,tiled resources,out,pass,dxbc,0
+test_buffer_feedback_edge_cases_dxil,sparse,tiled resources,out,pass,dxil,0
+test_aliasing_barrier,command,barriers/aliasing,P3,pass,dxbc,0
+test_discard_resource,command,command lists/draws,P2,pass,dxbc,1
+test_clock_calibration,win32_exclusive,exclusive fullscreen,out,pass,dxbc,0
+test_open_heap_from_address,win32_exclusive,exclusive fullscreen,out,pass,dxbc,0
+test_get_cached_blob,pso_blob,PSO/shaders,P2,pass,dxbc,1
+test_pipeline_library,pso_blob,PSO/shaders,P2,pass,dxbc,1
+test_buffers_oob_behavior_dxbc,robustness,buffers/upload,P3,pass,dxbc,0
+test_buffers_oob_behavior_dxil,robustness,buffers/upload,P3,pass,dxil,0
+test_buffers_oob_behavior_vectorized_byte_address,robustness,buffers/upload,P3,pass,dxil,0
+test_buffers_oob_behavior_vectorized_structured_16bit,robustness,buffers/upload,P3,pass,dxil,0
+test_typed_buffers_many_objects_dxbc,descriptors,buffers/upload,P2,pass,dxbc,0
+test_typed_buffers_many_objects_dxil,descriptors,buffers/upload,P2,pass,dxil,1
+test_create_pipeline_with_null_root_signature,pso,PSO/shaders,P2,pass,dxbc,0
+test_undefined_read_typed_buffer_as_untyped_simple_dxbc,robustness,buffers/upload,P3,pass,dxbc,0
+test_undefined_read_typed_buffer_as_untyped_simple_dxil,robustness,buffers/upload,P3,pass,dxil,0
+test_undefined_structured_raw_alias_dxbc,robustness,barriers/aliasing,P3,pass,dxbc,0
+test_undefined_structured_raw_alias_dxil,robustness,barriers/aliasing,P3,fail,dxil,0
+test_undefined_structured_raw_read_typed_dxbc,robustness,robustness,P3,pass,dxbc,0
+test_undefined_structured_raw_read_typed_dxil,robustness,robustness,P3,pass,dxil,0
+test_undefined_typed_read_structured_raw_dxbc,robustness,robustness,P3,pass,dxbc,0
+test_undefined_typed_read_structured_raw_dxil,robustness,robustness,P3,pass,dxil,0
+test_undefined_descriptor_heap_mismatch_types,descriptors,descriptor heaps/tables,P2,pass,dxil,0
+test_virtual_queries,query,queries,P3,pass,dxbc,0
+test_vrs,vrs,variable rate shading,out,pass,dxbc,0
+test_vrs_dxil,vrs,variable rate shading,out,pass,dxil,0
+test_vrs_image,vrs,variable rate shading,out,pass,dxbc,0
+test_vrs_depth_write_dxbc,vrs,variable rate shading,out,pass,dxbc,0
+test_vrs_depth_write_dxil,vrs,variable rate shading,out,pass,dxil,0
+test_vrs_clip_distance,vrs,variable rate shading,out,pass,both,0
+test_vrs_sample_mask,vrs,variable rate shading,out,pass,both,0
+test_stress_suballocation,resource,resources/heaps,P2,pass,dxbc,0
+test_stress_suballocation_multithread,resource,resources/heaps,P2,pass,none,0
+test_stress_suballocation_rebar,resource,resources/heaps,P2,pass,none,0
+test_stress_fallback_render_target_allocation_device,resource,resources/heaps,P2,pass,none,0
+test_placed_image_alignment,resource,resources/heaps,P2,pass,none,0
+test_root_parameter_preservation,command,command lists/draws,P2,pass,dxbc,1
+test_cbv_hoisting_sm51,command,constant buffers,P2,pass,dxbc,0
+test_cbv_hoisting_dxil,command,constant buffers,P2,pass,dxil,1
+test_write_watch,win32_exclusive,exclusive fullscreen,out,pass,none,0
+test_conservative_rasterization_dxbc,command,command lists/draws,P2,pass,dxbc,0
+test_conservative_rasterization_dxil,command,command lists/draws,P2,pass,dxil,0
+test_root_signature_priority,root_signature,root signature,P2,pass,dxbc,1
+test_missing_bindings_root_signature,root_signature,root signature,P2,pass,dxbc,1
+test_mismatching_pso_stages,pso,PSO/shaders,P2,pass,dxbc,0
+test_null_descriptor_mismatch_type,robustness,robustness,P3,pass,dxbc,0
+test_vbv_stride_edge_cases,command,command lists/draws,P2,pass,dxbc,0
+test_view_min_lod,descriptors,descriptor heaps/tables,P2,pass,dxbc,1
+test_sv_barycentric,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_shader_fp16,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_shader_sm62_denorm,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_shader_sm64_packed,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_shader_sm66_packed,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_shader_sm65_wave_intrinsics,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_shader_sm66_wave_size,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_shader_sm66_quad_op_semantics,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_shader_sm66_compute_derivatives,sm_advanced,UAV/compute,P3,pass,dxil,0
+test_shader_sm66_64bit_atomics,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_shader_sm66_is_helper_lane,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_get_copyable_footprints_planar,resource,copies,P2,pass,none,0
+test_depth_stencil_test_no_dsv,render_target,render targets/blend,P2,pass,dxbc,1
+test_depth_stencil_layout_tracking,depth_stencil,depth/stencil,P2,pass,dxbc,1
+test_copy_buffer_to_depth_stencil,copy,copies,P2,pass,dxbc,1
+test_map_texture_validation,resource,textures/samplers,P2,pass,none,1
+test_read_write_subresource_2d,resource,resources/heaps,P2,pass,dxbc,1
+test_read_subresource_rt,resource,resources/heaps,P2,pass,none,1
+test_integer_blending_pipeline_state,pso,PSO/shaders,P2,pass,dxbc,1
+test_discard_resource_uav,command,UAV/compute,P2,pass,dxbc,1
+test_unbound_rtv_rendering,render_target,render targets/blend,P2,pass,dxbc,1
+test_raytracing_local_rs_static_sampler,raytracing,ray tracing,out,crash,none,0
+test_raytracing_local_rs_static_sampler_collection,raytracing,ray tracing,out,crash,none,0
+test_raytracing_object_assignment_ignore_default,raytracing,ray tracing,out,pass,none,0
+test_rayquery_root_desc,raytracing,ray tracing,out,pass,none,0
+test_rayquery_root_table,raytracing,ray tracing,out,crash,none,0
+test_raytracing_multi_global_rs,raytracing,ray tracing,out,pass,none,0
+test_typed_srv_uav_cast,descriptors,UAV/compute,P2,pass,none,1
+test_typed_srv_cast_clear,descriptors,textures/samplers,P2,pass,none,1
+test_aliasing_barrier_edge_cases,resource,barriers/aliasing,P3,pass,none,0
+test_mesh_shader_create_pipeline,mesh_shader,mesh shaders,out,pass,dxil,0
+test_mesh_shader_rendering,mesh_shader,mesh shaders,out,fail,dxil,0
+test_mesh_shader_execute_indirect,mesh_shader,mesh shaders,out,pass,dxil,0
+test_mesh_shader_execute_indirect_state,mesh_shader,mesh shaders,out,pass,dxil,0
+test_amplification_shader,mesh_shader,mesh shaders,out,pass,dxil,0
+test_amplification_shader_execute_indirect_state,mesh_shader,mesh shaders,out,pass,dxil,0
+test_advanced_cbv_layout,sm_advanced,constant buffers,P3,fail,dxil,0
+test_shader_waveop_maximal_convergence,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_uav_3d_sliced_view,descriptors,UAV/compute,P2,pass,dxbc,1
+test_pipeline_no_ps_nonzero_rts,pso,PSO/shaders,P2,pass,dxbc,1
+test_root_descriptor_offset_sign,descriptors,descriptor heaps/tables,P2,pass,dxil,1
+test_raytracing_no_global_root_signature,raytracing,ray tracing,out,pass,none,0
+test_raytracing_missing_required_objects,raytracing,ray tracing,out,pass,none,0
+test_raytracing_reject_duplicate_objects,raytracing,ray tracing,out,pass,none,0
+test_raytracing_embedded_subobjects,raytracing,ray tracing,out,pass,none,0
+test_raytracing_default_association_tiebreak,raytracing,ray tracing,out,pass,none,0
+test_raytracing_collection_identifiers,raytracing,ray tracing,out,pass,none,0
+test_raytracing_root_signature_from_subobject,raytracing,ray tracing,out,pass,dxil,0
+test_raytracing_deferred_compilation,raytracing,ray tracing,out,fail,none,0
+test_raytracing_mismatch_global_rs_link,raytracing,ray tracing,out,fail,none,0
+test_raytracing_null_rtas,raytracing,ray tracing,out,pass,none,0
+test_raytracing_opacity_micro_map,raytracing,ray tracing,out,pass,dxil,0
+test_raytracing_opacity_micro_map_ray_query,raytracing,ray tracing,out,pass,dxil,0
+test_raytracing_huge_dispatch,raytracing,ray tracing,out,pass,none,0
+test_fence_wait_robustness,sync,device/queue/fence,P2,pass,none,0
+test_fence_wait_robustness_shared,sync,device/queue/fence,P2,pass,none,0
+test_fence_wait_multiple,sync,device/queue/fence,P2,pass,none,1
+test_fence_wait_multiple_shared,sync,device/queue/fence,P2,pass,none,0
+test_root_signature_empty_blob,root_signature,root signature,P2,pass,dxbc,1
+test_sparse_buffer_memory_lifetime,sparse,tiled resources,out,pass,dxbc,0
+test_sparse_depth_stencil_rendering,sparse,tiled resources,out,pass,dxbc,0
+test_rendering_no_attachments_layers,render_target,render targets/blend,P2,pass,dxbc,1
+test_memory_model_uav_coherence_thread_group_dxbc,shaders,UAV/compute,P3,pass,dxbc,0
+test_memory_model_uav_coherence_thread_group_dxil,shaders,UAV/compute,P3,pass,dxil,0
+test_rasterizer_ordered_views_dxbc,rov,rasterizer ordered views,P3,fail,dxbc,0
+test_rasterizer_ordered_views_dxil,rov,rasterizer ordered views,P3,fail,dxil,0
+test_vtable_origins,device,device/queue/fence,P2,pass,none,1
+test_concurrent_signal_stress,sync,device/queue/fence,P2,pass,none,0
+test_uav_robustness_oob_structure_element_dxbc,descriptors,UAV/compute,P2,pass,dxbc,0
+test_uav_robustness_oob_structure_element_dxil,descriptors,UAV/compute,P2,pass,dxil,0
+test_denorm_behavior_dxbc,sm_advanced,shader model 6.x,P3,pass,dxbc,0
+test_denorm_behavior_dxil,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_fp16_rounding_behavior_sm62,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_fp16_rounding_behavior_legacy,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_dynamic_depth_stencil_write,depth_stencil,depth/stencil,P2,pass,dxbc,1
+test_reserved_resource_mapping,sparse,tiled resources,out,pass,none,0
+test_quad_vote_sm67_compute,sm_advanced,UAV/compute,P3,pass,dxil,0
+test_sm67_helper_lane_wave_ops,sm_advanced,shader model 6.x,P3,fail,dxil,0
+test_sm67_multi_sample_uav,sm_advanced,UAV/compute,P3,pass,dxil,0
+test_sm67_sample_cmp_level,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_sm67_dynamic_texture_offset,sm_advanced,textures/samplers,P3,pass,dxil,0
+test_sm67_raw_gather,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_sm67_integer_sampling,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_enhanced_barrier_castable_formats,enhanced_barriers,textures/samplers,P3,pass,dxbc,0
+test_enhanced_barrier_castable_formats_buffer,enhanced_barriers,textures/samplers,P3,pass,none,0
+test_enhanced_barrier_castable_formats_validation,enhanced_barriers,textures/samplers,P3,pass,none,0
+test_enhanced_barrier_castable_dsv,enhanced_barriers,barriers/aliasing,P3,pass,dxbc,0
+test_dstorage_decompression,dstorage,DirectStorage,out,pass,none,0
+test_uninit_root_parameters,command,command lists/draws,P2,pass,dxbc,0
+test_enhanced_barrier_buffer_transfer,enhanced_barriers,buffers/upload,P3,pass,none,0
+test_enhanced_barrier_global_direct_queue_smoke,enhanced_barriers,device/queue/fence,P3,pass,none,0
+test_enhanced_barrier_split_barrier,enhanced_barriers,barriers/aliasing,P3,pass,none,0
+test_enhanced_barrier_discard_behavior,enhanced_barriers,barriers/aliasing,P3,pass,none,0
+test_enhanced_barrier_subresource,enhanced_barriers,barriers/aliasing,P3,pass,none,0
+test_enhanced_barrier_self_copy,enhanced_barriers,copies,P3,pass,none,0
+test_instruction_msad_dxbc,misc,misc,P2,fail,dxbc,0
+test_instruction_msad_dxil,misc,misc,P2,fail,dxil,0
+test_depth_stencil_front_and_back,depth_stencil,depth/stencil,P2,pass,dxbc,1
+test_topology_triangle_fan,pso,PSO/shaders,P2,pass,dxbc,1
+test_sampler_non_normalized_coordinates,descriptors,textures/samplers,P2,pass,dxbc,1
+test_dynamic_depth_bias,pso,PSO/shaders,P2,pass,dxbc,1
+test_dynamic_index_strip_cut,pso,command lists/draws,P2,pass,dxbc,1
+test_depth_bias_behaviour,depth_stencil,depth/stencil,P2,pass,dxbc,1
+test_line_rasterization,pso,PSO/shaders,P2,pass,dxbc,1
+test_depth_bias_formats,depth_stencil,textures/samplers,P2,pass,dxbc,1
+test_sampler_feedback_resource_creation,sampler_feedback,sampler feedback,out,pass,none,0
+test_sampler_feedback_format_features,sampler_feedback,sampler feedback,out,pass,none,0
+test_sampler_feedback_min_mip_level,sampler_feedback,sampler feedback,out,pass,dxil,0
+test_sampler_feedback_min_mip_level_array,sampler_feedback,sampler feedback,out,pass,dxil,0
+test_sampler_feedback_decode_encode_min_mip,sampler_feedback,sampler feedback,out,pass,none,0
+test_sampler_feedback_decode_encode_mip_used,sampler_feedback,sampler feedback,out,pass,none,0
+test_sampler_feedback_mip_used_region_level,sampler_feedback,sampler feedback,out,pass,dxil,0
+test_sampler_feedback_grad,sampler_feedback,sampler feedback,out,pass,dxil,0
+test_sampler_feedback_implicit_lod,sampler_feedback,sampler feedback,out,pass,dxil,0
+test_sampler_feedback_implicit_lod_bias,sampler_feedback,sampler feedback,out,pass,dxil,0
+test_sampler_feedback_implicit_lod_aniso,sampler_feedback,sampler feedback,out,pass,dxil,0
+test_sampler_feedback_npot_used_region,sampler_feedback,sampler feedback,out,pass,dxil,0
+test_sampler_feedback_npot_min_mip_level,sampler_feedback,sampler feedback,out,pass,dxil,0
+test_coverage_export_atoc_dxbc,pso,MSAA/resolve,P3,pass,dxbc,0
+test_coverage_export_atoc_dxil,pso,MSAA/resolve,P3,pass,dxil,0
+test_renderpass_validation,render_target,render passes,P3,pass,none,0
+test_renderpass_rendering,render_target,render passes,P3,pass,dxbc,0
+test_renderpass_resolve_suspend_resume,render_target,MSAA/resolve,P3,crash,dxbc,0
+test_sampler_rounding,descriptors,textures/samplers,P2,pass,dxbc,1
+test_scissor_clamping,render_target,render targets/blend,P2,pass,dxbc,1
+test_mismatching_rtv_dsv_size,render_target,render targets/blend,P2,pass,dxbc,0
+test_view_instancing,pso,command lists/draws,P2,pass,dxil,1
+test_view_instancing_indirect_state,pso,indirect draws/dispatch,P3,pass,dxil,0
+test_shader_io_mismatch,pso,PSO/shaders,P2,pass,both,0
+test_workgraph_basic,workgraphs,work graphs,out,pass,dxil,0
+test_workgraph_broadcast_input,workgraphs,work graphs,out,pass,dxil,0
+test_workgraph_thread_input,workgraphs,work graphs,out,pass,dxil,0
+test_workgraph_coalesced_input,workgraphs,work graphs,out,pass,dxil,0
+test_workgraph_two_level_broadcast,workgraphs,work graphs,out,pass,dxil,0
+test_workgraph_two_level_empty,workgraphs,work graphs,out,pass,dxil,0
+test_workgraph_basic_recursion,workgraphs,work graphs,out,pass,dxil,0
+test_workgraph_cross_group_sharing,workgraphs,work graphs,out,pass,dxil,0
+test_workgraph_shared_inputs,workgraphs,work graphs,out,pass,dxil,0
+test_workgraph_local_root_signature,workgraphs,work graphs,out,pass,dxil,0
+test_sm68_draw_parameters,sm_advanced,command lists/draws,P3,pass,dxil,0
+test_sm68_wave_size_range,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_sm68_sample_cmp_bias_grad,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_planar_video_formats,resource,textures/samplers,P2,pass,dxbc,0
+test_vkd3d_dxvk_cmdbuf_interop,dxvk_interop_device,DXVK interop,out,pass,dxbc,0
+test_vkd3d_out_of_band_interop,dxvk_interop_device,DXVK interop,out,pass,none,0
+test_large_texel_buffer_view,resource,buffers/upload,P2,pass,dxbc,0
+test_destruction_notifier_callback,device,device/queue/fence,P2,pass,none,1
+test_destruction_notifier_interfaces,device,device/queue/fence,P2,pass,dxbc,1
+test_sparse_default_mapping,sparse,tiled resources,out,pass,dxil,0
+test_varying_nointerpolation_mixed_type_dxbc,shaders,shader instructions,P3,pass,dxbc,0
+test_varying_nointerpolation_mixed_type_dxil,shaders,shader instructions,P3,pass,dxil,0
+test_divergent_buffer_index_varying,bindless,buffers/upload,P3,pass,dxil,0
+test_gs_topology_mismatch_dxbc,pso,geometry shader,P3,pass,dxbc,0
+test_gs_topology_mismatch_dxil,pso,geometry shader,P3,pass,dxil,0
+test_sm67_helper_lane_only_wave_ops,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_srgb_unorm_mismatch_usage_aliasing,render_target,barriers/aliasing,P3,pass,dxbc,0
+test_large_heap,resource,resources/heaps,P2,pass,none,0
+test_wmma_matmul,sm_advanced,vendor extensions,out,fail,dxil,0
+test_wmma_fp8_fp32_conversions,sm_advanced,vendor extensions,out,fail,dxil,0
+test_wmma_fp32_fp8_conversions,sm_advanced,vendor extensions,out,fail,dxil,0
+test_wmma_fp32_fp8_special_conversions,sm_advanced,vendor extensions,out,fail,dxil,0
+test_wmma_matrix_length,sm_advanced,vendor extensions,out,fail,dxil,0
+test_wmma_extract_insert,sm_advanced,vendor extensions,out,pass,dxil,0
+test_wmma_lds_transpose,sm_advanced,vendor extensions,out,fail,dxil,0
+test_wmma_lds_layout,sm_advanced,vendor extensions,out,pass,dxil,0
+test_wmma_copy_transpose,sm_advanced,vendor extensions,out,fail,dxil,0
+test_wmma_alloca,sm_advanced,vendor extensions,out,fail,dxil,0
+test_wmma_multi_matmul,sm_advanced,vendor extensions,out,fail,dxil,0
+test_wmma_layout_assumptions,sm_advanced,vendor extensions,out,pass,dxil,0
+test_wmma_special_conversions,sm_advanced,vendor extensions,out,crash,dxil,0
+test_wmma_element_wise,sm_advanced,vendor extensions,out,pass,dxil,0
+test_ags_float8_conversion,sm_advanced,vendor extensions,out,fail,dxil,0
+test_tex2d_array_reinterpretation_sm51,descriptors,descriptor heaps/tables,P2,pass,dxbc,0
+test_tex2d_array_reinterpretation_dxil,descriptors,descriptor heaps/tables,P2,pass,dxil,1
+test_tex1d_array_reinterpretation_sm51,descriptors,descriptor heaps/tables,P2,pass,dxbc,0
+test_tex1d_array_reinterpretation_dxil,descriptors,descriptor heaps/tables,P2,pass,dxil,1
+test_rwtex2d_array_reinterpretation_sm51,descriptors,descriptor heaps/tables,P2,pass,dxbc,0
+test_rwtex2d_array_reinterpretation_dxil,descriptors,descriptor heaps/tables,P2,pass,dxil,1
+test_rwtex1d_array_reinterpretation_sm51,descriptors,descriptor heaps/tables,P2,pass,dxbc,0
+test_rwtex1d_array_reinterpretation_dxil,descriptors,descriptor heaps/tables,P2,pass,dxil,1
+test_heap_non_zeroed_behavior_stress,resource,resources/heaps,P2,pass,dxbc,0
+test_committed_non_zeroed_behavior_stress,resource,resources/heaps,P2,pass,dxbc,0
+test_vs_instance_input_nonuniform_workarounds,sm_advanced,command lists/draws,P3,pass,both,0
+test_rgb9e5_rendering,render_target,render targets/blend,P2,fail,dxbc,0
+test_derivative_hoisting_dxbc,shaders,shader instructions,P3,pass,dxbc,0
+test_derivative_hoisting_dxil,shaders,shader instructions,P3,pass,dxil,0
+test_null_descriptor_resinfo_dxbc,descriptors,descriptor heaps/tables,P2,pass,dxbc,0
+test_null_descriptor_resinfo_dxil,descriptors,descriptor heaps/tables,P2,pass,dxil,0
+test_root_signature_embedded,root_signature,root signature,P2,fail,dxbc,0
+test_tight_resource_alignment,resource,resources/heaps,P2,pass,none,1
+test_raytracing_acceleration_structure_validation,raytracing,ray tracing,out,fail,none,0
+test_placed_msaa_alignment_workaround,resource,MSAA/resolve,P3,pass,none,0
+test_placed_msaa_alignments,resource,MSAA/resolve,P3,pass,none,0
+test_custom_border_color_limits,descriptors,descriptor heaps/tables,P2,pass,dxbc,1
+test_custom_border_color_limits_compute,descriptors,UAV/compute,P2,pass,dxbc,1
+test_custom_border_color_srgb,descriptors,descriptor heaps/tables,P2,pass,dxbc,1
+test_large_buffer_descriptors,descriptors,buffers/upload,P2,pass,dxil,0
+test_uav_clear_exhaustive_descriptors,clear,UAV/compute,P2,pass,none,1
+test_resolve_image_exhaustive_descriptors,copy,MSAA/resolve,P3,pass,none,0
+test_root_constant_indexing_dxil,misc,constant buffers,P2,pass,dxil,1
+test_root_constant_indexing_dxbc,misc,constant buffers,P2,pass,dxbc,0
+test_nvx_cubin,sm_advanced,shader model 6.x,P3,pass,none,0
+test_use_before_alloc_stress,resource,resources/heaps,P2,pass,dxbc,0
+test_clear_uav_mismatch_heap,clear,UAV/compute,P2,pass,none,0
+test_copy_batch,copy,copies,P2,pass,none,1
+test_resolve_batch,copy,MSAA/resolve,P3,pass,none,0
+test_resolve_subresource_depth,copy,MSAA/resolve,P3,pass,dxbc,0
+test_copy_subresource_depth_stencil_batch,copy,copies,P2,pass,none,1
+test_unused_attachments_mix_and_match,render_target,render targets/blend,P2,pass,dxbc,1
+test_deferred_clears,clear,clears,P2,pass,dxbc,1
+test_deferred_clears_dsv_layout,clear,clears,P2,pass,dxbc,1
+test_render_pass_suspend_resume_opts_enabled,render_target,render passes,P3,pass,dxbc,0
+test_render_pass_suspend_resume_opts_inline_clears,render_target,render passes,P3,pass,dxbc,0
+test_render_pass_suspend_resume_opts_disabled,render_target,render passes,P3,pass,dxbc,0
+test_static_sampler_dynamic_index,descriptors,textures/samplers,P2,pass,dxil,1
+test_descriptor_range_validation,pso,PSO/shaders,P2,pass,dxil,1
+test_primitive_id_read_tess_geom,pso,PSO/shaders,P2,pass,dxbc,1
+test_buffer_rtv_dsv_usage,resource,buffers/upload,P2,pass,none,1
+test_graphics_queue_buffer,copy,device/queue/fence,P2,pass,none,1
+test_graphics_queue_buffer_image,copy,device/queue/fence,P2,pass,none,1
+test_graphics_queue_render_target,copy,device/queue/fence,P2,pass,none,1
+test_graphics_queue_depth_stencil,copy,device/queue/fence,P2,pass,none,1
+test_graphics_queue_render_target_msaa,copy,MSAA/resolve,P3,pass,none,0
+test_graphics_queue_depth_stencil_msaa,copy,MSAA/resolve,P3,fail,none,0
+test_compute_queue_buffer,copy,device/queue/fence,P2,pass,none,1
+test_compute_queue_buffer_image,copy,device/queue/fence,P2,pass,none,1
+test_compute_queue_render_target,copy,device/queue/fence,P2,pass,none,1
+test_compute_queue_depth_stencil,copy,device/queue/fence,P2,pass,none,1
+test_compute_queue_render_target_msaa,copy,MSAA/resolve,P3,pass,none,0
+test_compute_queue_depth_stencil_msaa,copy,MSAA/resolve,P3,fail,none,0
+test_copy_queue_buffer,copy,device/queue/fence,P2,pass,none,1
+test_copy_queue_buffer_image,copy,device/queue/fence,P2,pass,none,1
+test_copy_queue_render_target,copy,device/queue/fence,P2,pass,none,1
+test_copy_queue_depth_stencil,copy,device/queue/fence,P2,pass,none,1
+test_copy_queue_render_target_msaa,copy,MSAA/resolve,P3,fail,none,0
+test_copy_queue_depth_stencil_msaa,copy,MSAA/resolve,P3,fail,none,0
+test_sample_shading_coverage_mask,pso,MSAA/resolve,P3,fail,dxil,0
+test_render_target_support_validation,pso,PSO/shaders,P2,pass,dxbc,1
+test_descriptor_heap_broken_table_va,descriptors,descriptor heaps/tables,P2,fail,dxbc,0
+test_resource_retain_workaround,resource,resources/heaps,P2,pass,none,1
+test_byte_buffer_addressing_wrap,robustness,buffers/upload,P3,fail,dxil,0
+test_structured_buffer_addressing_wrap,robustness,buffers/upload,P3,pass,dxil,0
+test_fp_truncate_roundtrips,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_raytracing_create_root_signature_from_subobject,raytracing,ray tracing,out,pass,none,0
+test_misc_agility_sdk_feature_checks,device,device/queue/fence,P2,fail,none,0
+test_query_heap_cpu_resolve_timestamp,query,MSAA/resolve,P3,crash,none,0
+test_query_heap_cpu_resolve_occlusion,query,MSAA/resolve,P3,crash,dxbc,0
+test_buffer_descriptor_byte_offset,descriptors,buffers/upload,P2,pass,dxil,1
+test_raytracing_collection_handle_invariance,raytracing,ray tracing,out,fail,none,0
+test_copy_block_spam,copy,copies,P2,pass,none,1
+test_r16_texel_buffer_atomic,descriptors,buffers/upload,P2,pass,dxbc,1
+test_copy_texture_buffer_d24,copy,copies,P2,pass,dxbc,1
+test_sm69_fp16_isspecial,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_sm69_long_vector_storage,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_sm69_long_vector_intrinsics,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_sm69_long_vector_waveops,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_sm69_long_vector_load_store_heap_desc,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_sm69_long_vector_load_store_root_desc,sm_advanced,shader model 6.x,P3,pass,dxil,0
+test_shader_execution_reordering_basic,raytracing,ray tracing,out,pass,dxil,0
+test_shader_execution_reordering_trace,raytracing,ray tracing,out,pass,dxil,0
+test_shader_execution_reordering_ray_query,raytracing,ray tracing,out,pass,dxil,0
+test_descriptor_hoisting_root_descriptor,robustness,robustness,P3,pass,dxil,0
+test_uninitialized_pixel_output_dxbc,shaders,shader instructions,P3,fail,dxbc,0
+test_uninitialized_pixel_output_dxil,shaders,shader instructions,P3,fail,dxil,0
+test_conservative_ssbo_vectorization_dxbc_heap_desc,descriptors,descriptor heaps/tables,P2,crash,both,0
+test_conservative_ssbo_vectorization_dxbc_root_desc,descriptors,descriptor heaps/tables,P2,crash,both,0
+test_conservative_ssbo_vectorization_dxil_heap_desc,descriptors,descriptor heaps/tables,P2,crash,dxil,0
+test_conservative_ssbo_vectorization_dxil_root_desc,descriptors,descriptor heaps/tables,P2,crash,dxil,0
+test_misaligned_root_desc_dxbc,descriptors,descriptor heaps/tables,P2,pass,dxbc,0
+test_misaligned_root_desc_dxil,descriptors,descriptor heaps/tables,P2,pass,dxil,1
+test_descriptor_heap_rebind_invalidation,descriptors,descriptor heaps/tables,P2,pass,dxbc,0
+test_unusual_builtin_stage_io_dxbc,pso,PSO/shaders,P2,crash,dxbc,0
+test_unusual_builtin_stage_io_dxil,pso,PSO/shaders,P2,pass,dxil,1
+test_precise_mad_dxbc,shaders,shader instructions,P3,fail,dxbc,0
+test_precise_mad_dxil,shaders,shader instructions,P3,fail,dxil,0
+test_viewport_index_robustness_dxbc,render_target,command lists/draws,P2,pass,dxbc,0
+test_viewport_index_robustness_dxil,render_target,command lists/draws,P2,pass,dxil,0
