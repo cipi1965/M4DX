@@ -535,7 +535,16 @@ impl Encoder {
                     if let Some(cp) = unsafe { handles::compute_pipeline(c.handle) } {
                         it.compute = Some(cp);
                     } else {
-                        it.pipeline = unsafe { handles::pipeline(c.handle) };
+                        let p = unsafe { handles::pipeline(c.handle) };
+                        // Binding a different pipeline loads its rasterizer depth bias into the
+                        // depth-bias state (rebinding the same one keeps an RSSetDepthBias value),
+                        // as native drivers do (vkd3d-proton test_dynamic_depth_bias).
+                        if let Some(np) = &p {
+                            if !it.pipeline.as_ref().is_some_and(|o| Arc::ptr_eq(o, np)) {
+                                it.depth_bias = np.depth_bias;
+                            }
+                        }
+                        it.pipeline = p;
                     }
                 }
                 wire::M4DX_OP_SO_SET_TARGETS => {
@@ -1087,11 +1096,10 @@ impl Encoder {
                 }
                 wire::M4DX_OP_SET_DEPTH_BIAS => {
                     let c = read::<wire::m4dx_cmd_depth_bias>(rec)?;
+                    // Applies whatever the bound pipeline's flags say (as native drivers do).
                     it.depth_bias = (c.bias, c.slope, c.clamp);
-                    if let (Some(e), Some(p)) = (&it.enc, &it.pipeline) {
-                        if p.dynamic_depth_bias {
-                            e.setDepthBias_slopeScale_clamp(c.bias, c.slope, c.clamp);
-                        }
+                    if let Some(e) = &it.enc {
+                        e.setDepthBias_slopeScale_clamp(c.bias, c.slope, c.clamp);
                     }
                 }
                 wire::M4DX_OP_RESOLVE => {
@@ -1984,7 +1992,7 @@ impl Encoder {
         enc.setCullMode(p.cull);
         enc.setFrontFacingWinding(if p.front_ccw { MTLWinding::CounterClockwise } else { MTLWinding::Clockwise });
         enc.setTriangleFillMode(p.fill);
-        let bias = if p.dynamic_depth_bias { it.depth_bias } else { p.depth_bias };
+        let bias = it.depth_bias;
         enc.setDepthBias_slopeScale_clamp(bias.0, bias.1, bias.2);
         enc.setDepthClipMode(if p.depth_clip { MTLDepthClipMode::Clip } else { MTLDepthClipMode::Clamp });
         let b = it.blend_factor;
@@ -2094,7 +2102,7 @@ struct Interp {
     blend_factor: [f32; 4],
     /// Front and back stencil reference values.
     stencil_ref: (u32, u32),
-    /// RSSetDepthBias: (bias, slope scale, clamp) for pipelines with a dynamic depth bias.
+    /// Depth-bias state (bias, slope scale, clamp): the bound pipeline's, or RSSetDepthBias's.
     depth_bias: (f32, f32, f32),
     /// Occlusion queries: render passes count passed samples into the current segment's slot
     /// (buffer, offset, GPU address). Every Begin/EndQuery closes the segment and adds its count

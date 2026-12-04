@@ -287,8 +287,6 @@ pub struct Pipeline {
     pub front_ccw: bool,
     pub fill: MTLTriangleFillMode,
     pub depth_bias: (f32, f32, f32),
-    /// D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS: the bias comes from RSSetDepthBias.
-    pub dynamic_depth_bias: bool,
     pub depth_clip: bool,
     pub rootsig: Option<Arc<RootSig>>,
     pub needs_draw_params: bool,
@@ -972,7 +970,6 @@ impl Pipeline {
             front_ccw: p.front_ccw != 0,
             fill: if p.fill_mode == 2 { MTLTriangleFillMode::Lines } else { MTLTriangleFillMode::Fill },
             depth_bias: (p.depth_bias as f32, p.slope_scaled_depth_bias, p.depth_bias_clamp),
-            dynamic_depth_bias: p.flags & 0x4 != 0,
             depth_clip: p.depth_clip != 0,
             rootsig,
             needs_draw_params,
