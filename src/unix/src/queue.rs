@@ -462,10 +462,42 @@ impl Queue {
                 wire::M4DX_OP_EXECUTE_INDIRECT => {
                     let c = read::<wire::m4dx_cmd_execute_indirect>(rec)?;
                     let Some(args) = (unsafe { handles::buffer(c.args) }) else { return Err("bad indirect args") };
-                    if c.count_buffer != 0 {
-                        static ONCE: std::sync::Once = std::sync::Once::new();
-                        ONCE.call_once(|| eprintln!("m4dx: stub ExecuteIndirect with a count buffer (skipped)"));
-                    } else if c.kind == wire::M4DX_INDIRECT_DISPATCH {
+                    // (gpu address of the first record, record stride): the app's buffer, or with a count
+                    // buffer a scratch copy whose records beyond the GPU-side count draw nothing.
+                    let (mut base, mut stride) = (args.gpu_va + c.args_offset, c.stride as u64);
+                    if c.count_buffer != 0 && c.max_count > 0 {
+                        let Some(cnt) = (unsafe { handles::buffer(c.count_buffer) }) else { return Err("bad indirect count") };
+                        // Words per record, and the word that makes a record a no-op (instance or group count).
+                        let (rec, zero) = match c.kind {
+                            wire::M4DX_INDIRECT_DRAW => (4u32, 1u32),
+                            wire::M4DX_INDIRECT_DRAW_INDEXED => (5, 1),
+                            _ => (3, 0),
+                        };
+                        it.end_encoder();
+                        let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
+                        let Ok(k) = k else { return Err("indirect kernels") };
+                        let p = k.pipeline(&self.device, "indirect_clamp").ok_or("indirect kernel")?;
+                        let (buf, off) = st.upload.scratch(&self.device, c.max_count as u64 * rec as u64 * 4, done, retire).ok_or("scratch")?;
+                        let dst = buf.gpuAddress() + off;
+                        let mut a = Vec::with_capacity(40);
+                        a.extend_from_slice(&base.to_le_bytes());
+                        a.extend_from_slice(&dst.to_le_bytes());
+                        a.extend_from_slice(&(cnt.gpu_va + c.count_offset).to_le_bytes());
+                        for v in [c.stride / 4, rec, c.max_count, zero] {
+                            a.extend_from_slice(&v.to_le_bytes());
+                        }
+                        let (cpu, gpu) = st.upload.alloc(&self.device, a.len() as u64, done, retire).ok_or("upload ring")?;
+                        unsafe { std::ptr::copy_nonoverlapping(a.as_ptr(), cpu, a.len()) };
+                        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        full_barrier(ProtocolObject::from_ref(&*enc));
+                        enc.setComputePipelineState(&p);
+                        unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                        enc.setArgumentTable(Some(&self.table));
+                        enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: c.max_count as _, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
+                        enc.endEncoding();
+                        (base, stride) = (dst, rec as u64 * 4);
+                    }
+                    if c.kind == wire::M4DX_INDIRECT_DISPATCH {
                         it.end_encoder();
                         if let Some(p) = it.compute.clone() {
                             for i in 0..c.max_count as u64 {
@@ -474,7 +506,7 @@ impl Queue {
                                 enc.setComputePipelineState(&p.state);
                                 self.bind_root(&it, 1, &mut st.upload, done, retire)?;
                                 enc.setArgumentTable(Some(&self.table));
-                                unsafe { enc.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(args.gpu_va + c.args_offset + i * c.stride as u64, p.tg_size) };
+                                unsafe { enc.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(base + i * stride, p.tg_size) };
                                 enc.endEncoding();
                             }
                         }
@@ -482,7 +514,7 @@ impl Queue {
                         let enc = it.enc.as_ref().unwrap();
                         let ib = it.ib;
                         for i in 0..c.max_count as u64 {
-                            let at = args.gpu_va + c.args_offset + i * c.stride as u64;
+                            let at = base + i * stride;
                             if c.kind == wire::M4DX_INDIRECT_DRAW_INDEXED {
                                 let ty = if ib.format == 57 { MTLIndexType::UInt16 } else { MTLIndexType::UInt32 };
                                 unsafe { enc.drawIndexedPrimitives_indexType_indexBuffer_indexBufferLength_indirectBuffer(it.prim(), ty, ib.gpu_va, ib.size as _, at) };
