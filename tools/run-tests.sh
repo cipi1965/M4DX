@@ -24,6 +24,7 @@ check triangletest  "$RUN" "$T/triangletest.exe" "Z:$ROOT/tests/triangle"
 [ -f "$HOME/Developer/toolchains/dxilconv-x86_64/libdxilconv.dylib" ] && check triangle-dxbc  "$RUN" "$T/triangletest.exe" "Z:$ROOT/tests/triangle" d3dcompile
 check quadtest      "$RUN" "$T/quadtest.exe" "Z:$ROOT/tests/quad"
 check computetest   "$RUN" "$T/computetest.exe" "Z:$ROOT/tests/compute"
+check synctest      "$RUN" "$T/synctest.exe" "Z:$ROOT/tests/sync"
 check depthtest     "$RUN" "$T/depthtest.exe" "Z:$ROOT/tests/triangle"
 check heapstest     "$RUN" "$T/heapstest.exe"
 check misctest      "$RUN" "$T/misctest.exe" "Z:$ROOT/tests/compute"
