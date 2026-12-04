@@ -1,8 +1,8 @@
 # vkd3d-proton: why the remaining natively-passing tests fail
 
-Hand-written companion to the generated `vkd3d_triage.md`. Run: the destruction-notifier PR on top of main @ a0b9135, M5 Max, macOS 27.2.1,
-CrossOver 26.3 (`tests/results/vkd3d_m5max_2026-12-04-dnotify.csv`): 526/599, **473 of the 529 natively-passing**.
-For each of the 56 left: what was found, and whether it looks fixable here. "Investigated" means someone looked at
+Hand-written companion to the generated `vkd3d_triage.md`. Run: the pipeline-library PR on top of main @ 2616c8d, M5 Max, macOS 27.2.1,
+CrossOver 26.3 (`tests/results/vkd3d_m5max_2026-12-04-plib.csv`): 528/599, **475 of the 529 natively-passing**.
+For each of the 54 left: what was found, and whether it looks fixable here. "Investigated" means someone looked at
 the failure; "not investigated" means only the first failure line is known. Update this when a test is fixed or
 looked into.
 
@@ -45,7 +45,6 @@ looked into.
 | test | what's missing |
 |---|---|
 | `test_format_support` | NV12 returns E_FAIL on purpose: reporting it makes `test_planar_video_formats` create NV12 (planar) resources, which M4DX doesn't support yet. |
-| `test_pipeline_library` (crash), `test_destruction_notifier_interfaces` (only its pipeline-library check) | `CreatePipelineLibrary` returns DXGI_ERROR_UNSUPPORTED (games fall back). A library needs native's refcount semantics (a stored PSO outlives its last public reference) and desc validation on load. |
 | `test_primitive_id_read_tess_geom` | Stream output after an *application* GS (only the generated pass-through GS has SO). |
 | `test_execute_indirect_state_predication` | Predication of state-changing ExecuteIndirect. |
 

@@ -531,3 +531,30 @@ struct Stub_ID3D12CommandSignature : public ID3D12CommandSignature {
 protected:
     m4dx::PrivateData private_data_;
 };
+
+struct Stub_ID3D12PipelineLibrary1 : public ID3D12PipelineLibrary1 {
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *data_size, void *data) override
+        { return private_data_.get(guid, data_size, data); }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT data_size, const void *data) override
+        { return private_data_.set(guid, data_size, data); }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown *data) override
+        { return private_data_.set_interface(guid, data); }
+    HRESULT STDMETHODCALLTYPE SetName(const WCHAR *name) override
+        { return private_data_.set_name(name); }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **device) override
+        { M4DX_STUB("ID3D12DeviceChild::GetDevice"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE StorePipeline(const WCHAR *name, ID3D12PipelineState *pipeline) override
+        { M4DX_STUB("ID3D12PipelineLibrary::StorePipeline"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE LoadGraphicsPipeline(const WCHAR *name, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **pipeline_state) override
+        { M4DX_STUB("ID3D12PipelineLibrary::LoadGraphicsPipeline"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE LoadComputePipeline(const WCHAR *name, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc, REFIID riid, void **pipeline_state) override
+        { M4DX_STUB("ID3D12PipelineLibrary::LoadComputePipeline"); return E_NOTIMPL; }
+    SIZE_T STDMETHODCALLTYPE GetSerializedSize() override
+        { M4DX_STUB("ID3D12PipelineLibrary::GetSerializedSize"); return {}; }
+    HRESULT STDMETHODCALLTYPE Serialize(void *data, SIZE_T data_size_in_bytes) override
+        { M4DX_STUB("ID3D12PipelineLibrary::Serialize"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE LoadPipeline(const WCHAR *name, const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID riid, void **pipeline_state) override
+        { M4DX_STUB("ID3D12PipelineLibrary1::LoadPipeline"); return E_NOTIMPL; }
+protected:
+    m4dx::PrivateData private_data_;
+};
