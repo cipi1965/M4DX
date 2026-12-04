@@ -222,13 +222,13 @@ impl Queue {
 
     pub fn submit(&self, lists: &[wire::m4dx_cmd_list]) -> Result<(), &'static str> {
         let mut st = self.lock();
-        let cb = self.begin(&mut st).ok_or("no command buffer")?;
+        let mut cb = self.begin(&mut st).ok_or("no command buffer")?;
         for list in lists {
             if list.data == 0 || list.size == 0 {
                 continue;
             }
             let bytes = unsafe { std::slice::from_raw_parts(list.data as *const u8, list.size as usize) };
-            self.encode_stream(&mut st, &cb, bytes)?;
+            cb = self.encode_stream(&mut st, cb, bytes)?;
         }
         self.end_and_commit(&mut st, &cb);
         let verify = std::env::var_os("M4DX_VERIFY_COPIES").is_some();
@@ -245,10 +245,17 @@ impl Queue {
         Ok(())
     }
 
-    fn encode_stream(&self, st: &mut QueueState, cb: &ProtocolObject<dyn MTL4CommandBuffer>, mut bytes: &[u8]) -> Result<(), &'static str> {
+    /// Encodes one command list into `cur`. Returns the command buffer to continue in: SetPredication
+    /// commits what came before and starts a new one.
+    fn encode_stream(
+        &self,
+        st: &mut QueueState,
+        mut cur: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+        mut bytes: &[u8],
+    ) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
         let mut it = Interp::default();
         st.upload.cur = None;
-        let (done, retire) = (st.timeline.signaledValue(), st.next_value + 1);
+        let (mut done, mut retire) = (st.timeline.signaledValue(), st.next_value + 1);
         while bytes.len() >= size_of::<wire::m4dx_cmd_header>() {
             let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const _) };
             let size = h.size as usize;
@@ -256,7 +263,30 @@ impl Queue {
                 return Err("corrupt command stream");
             }
             let rec = &bytes[..size];
+            // Predicated commands D3D12 skips while the predicate holds.
+            if it.predicate_skip && h.flags as u32 & wire::M4DX_CMD_UNPREDICATED == 0 && predicated(h.op as u32) {
+                bytes = &bytes[size..];
+                continue;
+            }
+            let cb: &ProtocolObject<dyn MTL4CommandBuffer> = &cur;
+            let mut predicate: Option<(*const u64, u32)> = None;
             match h.op as u32 {
+                wire::M4DX_OP_SET_PREDICATION => {
+                    let c = read::<wire::m4dx_cmd_set_predication>(rec)?;
+                    it.end_encoder();
+                    it.predicate_skip = false;
+                    if c.buffer != 0 {
+                        let Some(b) = (unsafe { handles::buffer(c.buffer) }) else { return Err("bad predication buffer") };
+                        // The predicate is GPU data: copy it out, run everything so far, then read it.
+                        let (cpu, _) = st.upload.alloc(&self.device, 8, done, retire).ok_or("upload ring")?;
+                        let (chunk, off) = st.upload.last();
+                        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        full_barrier(ProtocolObject::from_ref(&*enc));
+                        unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&b.mtl, c.offset as _, &chunk, off as _, 8) };
+                        enc.endEncoding();
+                        predicate = Some((cpu as *const u64, c.op));
+                    }
+                }
                 wire::M4DX_OP_CLEAR_RTV => {
                     it.end_encoder();
                     let c = read::<wire::m4dx_cmd_clear_rtv>(rec)?;
@@ -827,10 +857,22 @@ impl Queue {
                 wire::M4DX_OP_BARRIER | wire::M4DX_OP_NOP => {}
                 _ => return Err("unknown command"),
             }
+            if let Some((ptr, op)) = predicate {
+                // Slow path: one GPU round trip per SetPredication (logged once).
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| eprintln!("m4dx: SetPredication waits for the GPU (slow path)"));
+                self.end_and_commit(st, &cur);
+                self.wait_idle(st);
+                let v = unsafe { std::ptr::read_volatile(ptr) };
+                // D3D12_PREDICATION_OP_EQUAL_ZERO (0) skips when the value is 0; NOT_EQUAL_ZERO (1) when it isn't.
+                it.predicate_skip = if op == 0 { v == 0 } else { v != 0 };
+                cur = self.begin(st).ok_or("no command buffer")?;
+                (done, retire) = (st.timeline.signaledValue(), st.next_value + 1);
+            }
             bytes = &bytes[size..];
         }
         it.end_encoder();
-        Ok(())
+        Ok(cur)
     }
 
     fn encode_clear_rtv(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, c: &wire::m4dx_cmd_clear_rtv) {
@@ -1162,6 +1204,8 @@ struct Interp {
     visibility: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u64)>,
     /// Root arguments: [graphics, compute].
     root: [RootState; 2],
+    /// SetPredication's condition holds: predicated commands are skipped.
+    predicate_skip: bool,
 }
 
 /// A root signature and the CPU copy of its top-level argument buffer.
@@ -1225,6 +1269,25 @@ fn set_layer(att: &MTLRenderPassColorAttachmentDescriptor, t: &crate::device::Te
     } else {
         att.setSlice(layer as _);
     }
+}
+
+/// Commands SetPredication applies to (D3D12: draws, dispatches, ExecuteIndirect, clears, copies, resolves).
+fn predicated(op: u32) -> bool {
+    matches!(
+        op,
+        wire::M4DX_OP_DRAW
+            | wire::M4DX_OP_DRAW_INDEXED
+            | wire::M4DX_OP_DISPATCH
+            | wire::M4DX_OP_EXECUTE_INDIRECT
+            | wire::M4DX_OP_CLEAR_RTV
+            | wire::M4DX_OP_CLEAR_DSV
+            | wire::M4DX_OP_CLEAR_UAV
+            | wire::M4DX_OP_COPY_BUFFER
+            | wire::M4DX_OP_COPY_BUFFER_TO_TEXTURE
+            | wire::M4DX_OP_COPY_TEXTURE_TO_BUFFER
+            | wire::M4DX_OP_COPY_TEXTURE
+            | wire::M4DX_OP_RESOLVE
+    )
 }
 
 /// Like sub_ok, for render-target layers (3D textures have one per depth plane of the mip).
