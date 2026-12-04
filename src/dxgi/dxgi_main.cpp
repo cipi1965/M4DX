@@ -6,6 +6,8 @@
 #include <windows.h>
 #include <dxgi1_6.h>
 #include <d3d12.h>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <vector>
@@ -113,6 +115,7 @@ public:
         HRESULT hr = call(M4DX_CALL_SWAPCHAIN_PRESENT, &p) ? DXGI_STATUS_OCCLUDED : S_OK;
         current_ = (current_ + 1) % (UINT)buffers_.size();
         present_count_++;
+        throttle();
         return hr;
     }
     HRESULT STDMETHODCALLTYPE Present1(UINT sync_interval, UINT flags, const DXGI_PRESENT_PARAMETERS *) override
@@ -230,8 +233,80 @@ public:
         return cs == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ? S_OK : E_INVALIDARG;
     }
     HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE, UINT, void *) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT *l) override { *l = 3; return S_OK; }
+    /* Frame latency: how many presented frames may still be running on the GPU. Waitable swapchains
+     * (DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, default 1) hand the app a semaphore with
+     * that many slots, one given back as each presented frame retires; the others (default 3)
+     * block in Present instead. */
+    HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT n) override
+    {
+        if (!n || n > DXGI_MAX_SWAP_CHAIN_BUFFERS)
+            return DXGI_ERROR_INVALID_CALL;
+        AcquireSRWLockExclusive(&latency_lock_);
+        if (waitable_ && n > max_latency_)
+            ReleaseSemaphore(waitable_, (LONG)(n - max_latency_), nullptr);
+        max_latency_ = n; /* a smaller value takes effect as the extra slots are used up */
+        ReleaseSRWLockExclusive(&latency_lock_);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT *l) override
+    {
+        if (!l)
+            return DXGI_ERROR_INVALID_CALL;
+        *l = max_latency_;
+        return S_OK;
+    }
+    HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override
+    {
+        HANDLE h = nullptr;
+        if (waitable_) /* the app closes what it gets */
+            DuplicateHandle(GetCurrentProcess(), waitable_, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        return h;
+    }
+
+private:
+    /* After a present: signal its number on the queue; then either let the retire thread hand the
+     * slot back (waitable) or wait here until at most max_latency_ frames are in flight. */
+    void throttle()
+    {
+        if (!frame_fence_)
+            return;
+        UINT64 n = ++presented_;
+        queue_->Signal(frame_fence_, n);
+        if (waitable_) {
+            SetEvent(kick_);
+            return;
+        }
+        if (n > max_latency_ && frame_fence_->GetCompletedValue() < n - max_latency_)
+            frame_fence_->SetEventOnCompletion(n - max_latency_, nullptr); /* blocks */
+    }
+    static DWORD WINAPI retire_thread(void *arg)
+    {
+        auto *sc = static_cast<SwapChain *>(arg);
+        HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        UINT64 retired = 0;
+        while (!sc->stop_) {
+            if (retired >= sc->presented_) {
+                WaitForSingleObject(sc->kick_, 100);
+                continue;
+            }
+            if (sc->frame_fence_->GetCompletedValue() <= retired) {
+                sc->frame_fence_->SetEventOnCompletion(retired + 1, done);
+                if (WaitForSingleObject(done, 100) != WAIT_OBJECT_0)
+                    continue;
+            }
+            retired++;
+            ReleaseSemaphore(sc->waitable_, 1, nullptr);
+        }
+        CloseHandle(done);
+        return 0;
+    }
+
+    ID3D12Fence *frame_fence_ = nullptr;
+    std::atomic<UINT64> presented_{ 0 };
+    UINT max_latency_ = 3;
+    SRWLOCK latency_lock_ = SRWLOCK_INIT;
+    HANDLE waitable_ = nullptr, kick_ = nullptr, retire_ = nullptr;
+    std::atomic<bool> stop_{ false };
 
 protected:
     void *query(REFIID riid) override
@@ -436,9 +511,34 @@ SwapChain::SwapChain(Factory *f, ID3D12CommandQueue *queue, HWND hwnd, const DXG
     factory_->AddRef();
     queue_->AddRef();
     device_->AddRef();
+    /* M4DX_FRAME_LATENCY=0: no throttling at all (the old behaviour, for A/B runs). */
+    const char *knob = std::getenv("M4DX_FRAME_LATENCY");
+    ID3D12Device *dev = nullptr;
+    if (!(knob && !std::strcmp(knob, "0")) && SUCCEEDED(queue_->GetDevice(__uuidof(ID3D12Device), (void **)&dev))) {
+        dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&frame_fence_);
+        dev->Release();
+    }
+    if (frame_fence_ && (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
+        max_latency_ = 1;
+        waitable_ = CreateSemaphoreW(nullptr, 1, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
+        kick_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        retire_ = CreateThread(nullptr, 0, retire_thread, this, 0, nullptr);
+    }
 }
 SwapChain::~SwapChain()
 {
+    if (retire_) {
+        stop_ = true;
+        SetEvent(kick_);
+        WaitForSingleObject(retire_, INFINITE);
+        CloseHandle(retire_);
+    }
+    if (kick_)
+        CloseHandle(kick_);
+    if (waitable_)
+        CloseHandle(waitable_);
+    if (frame_fence_)
+        frame_fence_->Release();
     for (auto *b : buffers_)
         b->Release();
     release_handle(sc_);
