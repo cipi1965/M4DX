@@ -673,8 +673,14 @@ impl Encoder {
                     }
                 }
                 wire::M4DX_OP_SET_RENDER_TARGETS => {
-                    it.end_encoder();
-                    it.rts = Some(read::<wire::m4dx_cmd_set_render_targets>(rec)?);
+                    let c = read::<wire::m4dx_cmd_set_render_targets>(rec)?;
+                    // Rebinding the same views (engines often do, around each batch) keeps the open
+                    // pass: a pass break costs a render encoder and a tile store/load.
+                    let same = it.rts.as_ref().is_some_and(|r| struct_bytes(r) == struct_bytes(&c));
+                    if !same {
+                        it.end_encoder();
+                        it.rts = Some(c);
+                    }
                 }
                 wire::M4DX_OP_SET_PIPELINE => {
                     let c = read::<wire::m4dx_cmd_set_handle>(rec)?;
@@ -2480,6 +2486,11 @@ impl QueryOps {
             std::ptr::copy_nonoverlapping(self.n.to_le_bytes().as_ptr(), self.cpu.add(8), 4);
         }
     }
+}
+
+/// The bytes of a plain wire struct (for equality of records read from the stream).
+fn struct_bytes<T: Copy>(v: &T) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v as *const T as *const u8, size_of::<T>()) }
 }
 
 /// Per-command-list state of the reference interpreter.
