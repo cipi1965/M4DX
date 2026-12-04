@@ -1582,6 +1582,13 @@ public:
         list->Reset(alloc, initial); /* a new list is open, with the initial PSO set */
         return return_interface(list, riid, out);
     }
+    HRESULT STDMETHODCALLTYPE EnumerateMetaCommands(UINT *count, D3D12_META_COMMAND_DESC *) override
+    {
+        if (!count)
+            return E_INVALIDARG;
+        *count = 0; /* no meta commands */
+        return S_OK;
+    }
     /* ---- ID3D12Device1-5 ---- */
     HRESULT STDMETHODCALLTYPE CreateCommandList1(UINT, D3D12_COMMAND_LIST_TYPE type, D3D12_COMMAND_LIST_FLAGS, REFIID riid, void **out) override
     {
@@ -2510,6 +2517,16 @@ public:
         }
         case D3D12_FEATURE_D3D12_OPTIONS2: case D3D12_FEATURE_D3D12_OPTIONS3: case D3D12_FEATURE_D3D12_OPTIONS4:
         case D3D12_FEATURE_D3D12_OPTIONS5: case D3D12_FEATURE_D3D12_OPTIONS6: case D3D12_FEATURE_D3D12_OPTIONS7:
+        case D3D12_FEATURE_D3D12_OPTIONS19: {
+            /* No RASTERIZER_DESC2 line modes or aniso-with-point-mip; heap limits as on Windows. */
+            M4DX_FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS19);
+            *f = {};
+            f->SupportedSampleCountsWithNoOutputs = 0x1;
+            f->MaxSamplerDescriptorHeapSize = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
+            f->MaxSamplerDescriptorHeapSizeWithStaticSamplers = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
+            f->MaxViewDescriptorHeapSize = D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_2;
+            return S_OK;
+        }
         case D3D12_FEATURE_D3D12_OPTIONS8: case D3D12_FEATURE_D3D12_OPTIONS9: case D3D12_FEATURE_D3D12_OPTIONS10:
         case D3D12_FEATURE_D3D12_OPTIONS11: case D3D12_FEATURE_D3D12_OPTIONS12: case D3D12_FEATURE_D3D12_OPTIONS13:
             /* Everything optional off (no raytracing, VRS, mesh shaders, sampler feedback, ...) for now. */
