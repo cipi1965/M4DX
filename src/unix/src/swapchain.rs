@@ -209,7 +209,7 @@ impl Swapchain {
                         .unwrap_or((back.width, back.height));
                     crate::device::debug_dump_textures(&dir, w, h);
                 }
-                if std::env::var_os("M4DX_VERIFY_COPIES").is_some() {
+                if crate::env_flags::verify_copies() {
                     crate::queue::recheck_copies();
                 }
                 let path = std::env::var("M4DX_CAPTURE_PATH").unwrap_or_else(|_| "/tmp/m4dx-capture.bmp".into());

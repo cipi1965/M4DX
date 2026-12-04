@@ -758,7 +758,7 @@ impl BufferView {
         let align = (buffer.device.mtl.minimumTextureBufferAlignmentForPixelFormat(fmt) as u64).max(1);
         let aligned = offset / align * align;
         let pad = offset - aligned;
-        if std::env::var_os("M4DX_TRACE").is_some() {
+        if crate::env_flags::trace() {
             eprintln!("m4dx: buffer view fmt {fmt:?} offset {offset} align {align} -> view at {aligned}, pad {pad} bytes, {elements} elements");
         }
         if pad % elem != 0 {

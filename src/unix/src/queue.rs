@@ -329,8 +329,8 @@ impl Queue {
             cb = r?;
         }
         self.end_and_commit(&mut st, &cb);
-        let verify = std::env::var_os("M4DX_VERIFY_COPIES").is_some();
-        if verify || std::env::var_os("M4DX_SYNC").is_some() {
+        let verify = crate::env_flags::verify_copies();
+        if verify || crate::env_flags::sync() {
             self.wait_idle(&st);
         }
         if verify {
@@ -1296,13 +1296,13 @@ impl Encoder {
                         bytes = &bytes[size..];
                         continue;
                     }
-                    if std::env::var_os("M4DX_TRACE").is_some() {
+                    if crate::env_flags::trace() {
                         eprintln!(
                             "m4dx: copy b2t src={:x} off={} pitch={} rows={} size={}x{}x{} -> tex={:x} {:?} mip={} slice={} at {},{},{} buflen={}",
                             c.src, c.src_offset, c.row_pitch, c.rows_per_image, c.w, c.hgt, c.d, c.dst, t.mtl.pixelFormat(), c.mip, c.slice, c.x, c.y, c.z, s.mtl.length()
                         );
                     }
-                    if std::env::var_os("M4DX_VERIFY_COPIES").is_some() {
+                    if crate::env_flags::verify_copies() {
                         let len = c.row_pitch as usize * c.rows_per_image.max(1) as usize;
                         if c.src_offset as usize + len <= s.mtl.length() as usize {
                             let src = unsafe { std::slice::from_raw_parts((s.mtl.contents().as_ptr() as *const u8).add(c.src_offset as usize), len) };
@@ -1620,7 +1620,7 @@ impl Encoder {
     fn encode_dispatch(
         &self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64, c: &wire::m4dx_cmd_dispatch,
     ) -> Result<(), &'static str> {
-        if std::env::var_os("M4DX_TRACE").is_some() {
+        if crate::env_flags::trace() {
             eprintln!("m4dx: dispatch {}x{}x{} cs={:016x}", c.x, c.y, c.z, it.compute.as_ref().map_or(0, |p| p.hash));
         }
         let Some(p) = it.compute.clone() else { return Ok(()) };
@@ -1692,7 +1692,7 @@ impl Encoder {
         if let Some(mem) = d.object_tg_memory {
             unsafe { enc.setObjectThreadgroupMemoryLength_atIndex(mem as _, 0) };
         }
-        if std::env::var_os("M4DX_TRACE").is_some() {
+        if crate::env_flags::trace() {
             eprintln!("m4dx: emulated draw {prim:?} count {count} x{instances}: {d:?}");
         }
         enc.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
@@ -1993,7 +1993,7 @@ impl Encoder {
         if p.skip {
             return false;
         }
-        if std::env::var_os("M4DX_TRACE").is_some() {
+        if crate::env_flags::trace() {
             if let Some(rts) = &it.rts {
                 let bound: Vec<(u32, u32)> = (0..rts.count.min(8) as usize).map(|i| (rts.rt[i].format, unsafe { handles::texture(rts.rt[i].texture) }.map_or(0, |t| t.dxgi_format))).collect();
                 let want = &p.rt_formats[..bound.len()];
