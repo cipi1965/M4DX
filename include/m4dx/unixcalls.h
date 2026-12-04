@@ -560,13 +560,15 @@ struct m4dx_cmd_barrier {
     uint64_t texture;
     uint32_t state_before, state_after; /* D3D12_RESOURCE_STATES */
 };
+#define M4DX_COPY_ONE_PLANE 0x10000u
 struct m4dx_cmd_copy_texture {
     struct m4dx_cmd_header h;
     uint64_t src, dst;          /* unix texture handles */
     uint32_t src_mip, src_slice, sx, sy, sz;
     uint32_t dst_mip, dst_slice, dx, dy, dz;
     uint32_t w, hgt, d;         /* 0 = the whole source subresource */
-    uint32_t planes;            /* source plane | destination plane << 8 (depth-stencil: 0 depth, 1 stencil) */
+    uint32_t planes;            /* source plane | destination plane << 8 (depth-stencil: 0 depth, 1 stencil);
+                                   M4DX_COPY_ONE_PLANE: only those planes (CopyTextureRegion), else every plane (CopyResource) */
 };
 /* EndQuery: writes one query result into the query heap's buffer (resolved with COPY_BUFFER). */
 #define M4DX_QUERY_TIMESTAMP 1u     /* u64 nanoseconds (GetTimestampFrequency = 1 GHz) */
