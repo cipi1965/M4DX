@@ -413,14 +413,13 @@ impl Queue {
                 }
                 wire::M4DX_OP_COPY_TEXTURE_TO_BUFFER => {
                     let c = read::<wire::m4dx_cmd_copy_buffer_to_texture>(rec)?;
-                    it.end_encoder();
+                    it.end_render();
                     let (Some(t), Some(b)) = (unsafe { handles::texture(c.dst) }, unsafe { handles::buffer(c.src) }) else { return Err("bad copy texture->buffer") };
                     if !sub_ok(&t, c.mip, c.slice) {
                         bytes = &bytes[size..];
                         continue;
                     }
-                    let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
-                    it.sync.transfer(ProtocolObject::from_ref(&*enc));
+                    let enc = self.transfer_encoder(cb, &mut it)?;
                     unsafe {
                         enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
                             &t.mtl,
@@ -435,7 +434,6 @@ impl Queue {
                             plane_option(&t, c.plane),
                         )
                     };
-                    enc.endEncoding();
                     // D24 depth is stored as float32 (Apple GPUs have no 24-bit depth): convert the
                     // copied texels to D3D's UNORM24-in-32-bits.
                     if c.plane == 0 && matches!(t.dxgi_format, 44 | 45) {
@@ -448,8 +446,7 @@ impl Queue {
                             args.extend_from_slice(&(c.row_pitch * c.rows_per_image.max(1) / 4).to_le_bytes());
                             let (cpu, gpu) = st.upload.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
                             unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
-                            let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
-                            it.sync.transfer(ProtocolObject::from_ref(&*enc));
+                            let enc = self.transfer_encoder(cb, &mut it)?;
                             enc.setComputePipelineState(&p);
                             unsafe { self.table.setAddress_atIndex(gpu, 0) };
                             enc.setArgumentTable(Some(&self.table));
@@ -457,7 +454,6 @@ impl Queue {
                                 MTLSize { width: c.w as _, height: c.hgt.max(1) as _, depth: c.d.max(1) as _ },
                                 MTLSize { width: 8, height: 8, depth: 1 },
                             );
-                            enc.endEncoding();
                         }
                     }
                 }
@@ -901,16 +897,14 @@ impl Queue {
                 }
                 wire::M4DX_OP_COPY_BUFFER => {
                     let c = read::<wire::m4dx_cmd_copy_buffer>(rec)?;
-                    it.end_encoder();
+                    it.end_render();
                     let (Some(d), Some(s)) = (unsafe { handles::buffer(c.dst) }, unsafe { handles::buffer(c.src) }) else { return Err("bad copy buffer") };
-                    let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
-                    it.sync.transfer(ProtocolObject::from_ref(&*enc));
+                    let enc = self.transfer_encoder(cb, &mut it)?;
                     unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&s.mtl, c.src_offset as _, &d.mtl, c.dst_offset as _, c.size as _) };
-                    enc.endEncoding();
                 }
                 wire::M4DX_OP_COPY_BUFFER_TO_TEXTURE => {
                     let c = read::<wire::m4dx_cmd_copy_buffer_to_texture>(rec)?;
-                    it.end_encoder();
+                    it.end_render();
                     let (Some(t), Some(s)) = (unsafe { handles::texture(c.dst) }, unsafe { handles::buffer(c.src) }) else { return Err("bad copy texture") };
                     if !sub_ok(&t, c.mip, c.slice) {
                         bytes = &bytes[size..];
@@ -929,8 +923,7 @@ impl Queue {
                             VERIFY.lock().unwrap().push((t.clone(), src.to_vec(), c));
                         }
                     }
-                    let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
-                    it.sync.transfer(ProtocolObject::from_ref(&*enc));
+                    let enc = self.transfer_encoder(cb, &mut it)?;
                     if c.plane == 0 && matches!(t.dxgi_format, 44 | 45) {
                         static ONCE: std::sync::Once = std::sync::Once::new();
                         ONCE.call_once(|| eprintln!("m4dx: stub upload to D24 depth (UNORM24 not converted to float)"));
@@ -949,7 +942,6 @@ impl Queue {
                             plane_option(&t, c.plane),
                         )
                     };
-                    enc.endEncoding();
                 }
                 // Barriers are hints; hazards are tracked by the layer (P5). The reference
                 // interpreter puts a full queue barrier in front of every encoder instead.
@@ -1323,6 +1315,21 @@ impl Queue {
             self.table.setAddress_atIndex(gpu, 3);
         }
         Ok(())
+    }
+
+    /// A compute encoder for a copy (or a copy's fix-up kernel): the open one of consecutive
+    /// dispatches/copies, or a new one. Copies stay fully ordered (Sync::transfer); between work in
+    /// one encoder that takes an encoder barrier as well, not a new encoder.
+    fn transfer_encoder(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp) -> Result<Retained<ProtocolObject<dyn MTL4ComputeCommandEncoder>>, &'static str> {
+        if let Some(e) = &it.cenc {
+            let e = e.clone();
+            it.sync.transfer_continue(ProtocolObject::from_ref(&*e));
+            return Ok(e);
+        }
+        let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+        it.sync.transfer(ProtocolObject::from_ref(&*e));
+        it.cenc = Some(e.clone());
+        Ok(e)
     }
 
     /// An emulated draw (prepare_draw done), plus stream output's bookkeeping. SV_PrimitiveID
@@ -1839,7 +1846,8 @@ impl Sync {
         if Sync::full() || self.pending.is_some() {
             let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
             if barrier_mode() != 2 {
-                enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Dispatch, MTLStages::Dispatch, vis);
+                // Blit too: copies share the encoder (transfer_encoder).
+                enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Dispatch | MTLStages::Blit, MTLStages::Dispatch, vis);
             }
         }
         self.emit(enc);
@@ -1850,6 +1858,18 @@ impl Sync {
     /// and then use the data without one, and drivers tolerate it. They aren't the hot path.
     fn transfer(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
         self.internal(enc);
+    }
+
+    /// `transfer` for a copy following other work in the same compute encoder.
+    fn transfer_continue(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
+        if barrier_mode() != 2 {
+            let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
+            let stages = MTLStages::Dispatch | MTLStages::Blit;
+            enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(stages, stages, vis);
+        }
+        barrier(enc, MTLStages::All, MTLStages::All);
+        self.attachments.clear();
+        self.pending = Some((MTLStages::All, MTLStages::All));
     }
 
     /// A render pass writing `attachments` (texture handles).
