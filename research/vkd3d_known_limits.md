@@ -32,6 +32,11 @@ looked into.
 | `test_unknown_dsv_format` | Would need per-depth-format pipeline variants. |
 | `test_static_sampler_dynamic_index` | A native quirk (the first static sampler wins). |
 | `test_descriptor_heap_rebind_invalidation` | Undefined behaviour (heap rebind); native-specific result. |
+| `test_view_instancing` (crash) | MSC 4.0b3 rejects `dx.op.viewID` ("unsupported instruction"), so even a shader that reads `SV_ViewID` without view instancing (ViewID = 0) fails to convert; the test then crashes on the missing PSO. A fix would rewrite the DXIL (viewID -> 0) before MSC. |
+| `test_{rw,}tex1d_array_reinterpretation_{sm51,dxil}` | Metal 1D textures have no mip levels (M4DX keeps level 0 of a mipmapped 1D texture, so views of other levels fail). MSC maps HLSL 1D textures to Metal `texture1d`, so height-1 2D textures can't stand in without shader changes. |
+| `test_coverage_export_atoc_{dxbc,dxil}` | Test 9 only: exported coverage 0x2 with alpha-to-coverage on; Metal's alpha-to-coverage sample pattern differs from native's (0 samples left instead of 1). |
+| `test_unusual_builtin_stage_io_dxil` | MSC converts it, but Metal's AGX compiler fails the mesh (GS emulation) pipeline: "Failed to materializeAll" (code 3). |
+| `test_buffers_oob_behavior_{dxbc,dxil}`, `test_buffers_oob_behavior_vectorized_byte_address` | Structured buffers are bounded correctly; *raw* (byte-address) stores at or past the view's size (16 bytes here, passed correctly in the descriptor) still land. Points at MSC's bounds check for byte-address buffers (`IRCompatibilityFlagBoundsCheck` is on). |
 
 ## Not supported yet (investigated)
 | test | what's missing |
@@ -42,12 +47,11 @@ looked into.
 | `test_execute_indirect_state_predication` | Predication of state-changing ExecuteIndirect. |
 
 ## Not investigated yet
-`test_coverage_{dxbc,dxil}`, `test_coverage_export_atoc_{dxbc,dxil}`, `test_line_rasterization`,
+`test_line_rasterization`,
 `test_sampler_rounding`, `test_fp16_rounding_behavior_legacy`, `test_shader_sm62_denorm`,
 `test_shader_sm66_compute_derivatives`, `test_shader_sm66_is_helper_lane`, `test_derivative_hoisting_{dxbc,dxil}`,
-`test_{rw,}tex1d_array_reinterpretation_{sm51,dxil}`, `test_buffers_oob_behavior_{dxbc,dxil}`,
-`test_buffers_oob_behavior_vectorized_byte_address`, `test_undefined_*` (5, undefined-behaviour tests),
-`test_uav_clear_exhaustive_descriptors`, `test_unusual_builtin_stage_io_dxil`, `test_view_instancing` (crash),
+`test_undefined_*` (5, undefined-behaviour tests),
+`test_uav_clear_exhaustive_descriptors`,
 `test_open_heap_from_address` (crash; `OpenExistingHeapFromAddress`), `test_write_watch` (Wine write watches),
 `test_fence_wait_robustness_shared` (crash; shared fence handles), `test_destruction_notifier_callback` (crash).
 Most look like shader-conversion (MSC) or Wine-side gaps.
