@@ -2664,8 +2664,26 @@ public:
             p.width = p.height = 4;
             p.depth_or_array = p.mip_levels = p.sample_count = 1;
             p.heap = M4DX_HEAP_DEFAULT;
-            if (call(M4DX_CALL_ALLOCATION_INFO, &p))
-                return E_FAIL;
+            if (call(M4DX_CALL_ALLOCATION_INFO, &p)) {
+                /* No Metal texture format. D3D12 still answers S_OK for every format the feature level requires
+                   (test_format_support); E_FAIL only for optional / unspecified ones (YUV, palette, ASTC, ...). */
+                switch (fmt) {
+                case DXGI_FORMAT_AYUV: case DXGI_FORMAT_Y410: case DXGI_FORMAT_Y416: case DXGI_FORMAT_P010: case DXGI_FORMAT_P016:
+                case DXGI_FORMAT_Y210: case DXGI_FORMAT_Y216: case DXGI_FORMAT_NV11: case DXGI_FORMAT_AI44: case DXGI_FORMAT_IA44:
+                case DXGI_FORMAT_P8: case DXGI_FORMAT_A8P8: case DXGI_FORMAT_R1_UNORM: case DXGI_FORMAT_P208: case DXGI_FORMAT_V208:
+                case DXGI_FORMAT_V408: case (DXGI_FORMAT)189: case (DXGI_FORMAT)190: /* SAMPLER_FEEDBACK_MIN_MIP / MIP_REGION_USED */
+                case DXGI_FORMAT_R8G8_B8G8_UNORM: case DXGI_FORMAT_G8R8_G8B8_UNORM: case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
+                case DXGI_FORMAT_420_OPAQUE: case DXGI_FORMAT_YUY2:
+                    return E_FAIL;
+                default:
+                    if (fmt >= (DXGI_FORMAT)0x85 && fmt <= (DXGI_FORMAT)0xbc) /* undocumented ASTC range */
+                        return E_FAIL;
+                    break;
+                }
+                if (fmt >= DXGI_FORMAT_R32G32B32_TYPELESS && fmt <= DXGI_FORMAT_R32G32B32_SINT)
+                    f->Support1 = D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER; /* no RGB32 textures in Metal */
+                return S_OK;
+            }
             bool depth = fmt == DXGI_FORMAT_D32_FLOAT || fmt == DXGI_FORMAT_D16_UNORM || fmt == DXGI_FORMAT_D24_UNORM_S8_UINT ||
                          fmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
             bool bc = fmt >= DXGI_FORMAT_BC1_TYPELESS && fmt <= DXGI_FORMAT_BC5_SNORM || fmt >= DXGI_FORMAT_BC6H_TYPELESS && fmt <= DXGI_FORMAT_BC7_UNORM_SRGB;
