@@ -475,7 +475,17 @@ impl Encoder {
         // watchdog in one command buffer (MTL4CommandQueueError timeout): split them between encoders.
         const RECORDS_PER_CB: u32 = 8192;
         let mut records = 0u32;
+        // M4DX_STATS: CPU time per opcode, from one record's start to the next.
+        let timing = crate::stats::enabled();
+        let mut op_start: Option<(u32, std::time::Instant)> = None;
         while bytes.len() >= size_of::<wire::m4dx_cmd_header>() {
+            if timing {
+                let now = std::time::Instant::now();
+                if let Some((op, t)) = op_start {
+                    crate::stats::op_time(op, (now - t).as_nanos() as u64);
+                }
+                op_start = Some((unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const wire::m4dx_cmd_header) }.op as u32, now));
+            }
             records += 1;
             if records >= RECORDS_PER_CB && it.enc.is_none() {
                 it.end_compute();
@@ -1400,8 +1410,15 @@ impl Encoder {
             }
             bytes = &bytes[size..];
         }
+        if let Some((op, t)) = op_start {
+            crate::stats::op_time(op, t.elapsed().as_nanos() as u64);
+        }
         it.op = crate::stats::PASS_END_LIST;
+        let t = timing.then(std::time::Instant::now);
         it.end_encoder();
+        if let Some(t) = t {
+            crate::stats::op_time(crate::stats::OP_LIST_END, t.elapsed().as_nanos() as u64);
+        }
         Ok(cur)
     }
 
@@ -1978,7 +1995,11 @@ impl Encoder {
             unsafe { rp.setVisibilityResultBuffer(Some(b)) };
             rp.setVisibilityResultType(MTLVisibilityResultType::Accumulate);
         }
+        let t = crate::stats::enabled().then(std::time::Instant::now);
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return false };
+        if let Some(t) = t {
+            crate::stats::op_time(crate::stats::OP_RENDER_OPEN, t.elapsed().as_nanos() as u64);
+        }
         it.sync.pass(ProtocolObject::from_ref(&*enc), &attachments(it.rts.as_ref()));
         if let Some((_, off, _)) = &it.visibility {
             unsafe { enc.setVisibilityResultMode_offset(MTLVisibilityResultMode::Counting, *off as _) };
@@ -2199,15 +2220,23 @@ impl Interp {
     fn end_render(&mut self) {
         if let Some(e) = self.enc.take() {
             crate::stats::pass_end(self.op);
+            let t = crate::stats::enabled().then(std::time::Instant::now);
             self.sync.end(ProtocolObject::from_ref(&*e), Sync::RENDER);
             e.endEncoding();
+            if let Some(t) = t {
+                crate::stats::op_time(crate::stats::OP_ENCODER_END, t.elapsed().as_nanos() as u64);
+            }
         }
     }
 
     fn end_compute(&mut self) {
         if let Some(e) = self.cenc.take() {
+            let t = crate::stats::enabled().then(std::time::Instant::now);
             self.sync.end(ProtocolObject::from_ref(&*e), Sync::COMPUTE);
             e.endEncoding();
+            if let Some(t) = t {
+                crate::stats::op_time(crate::stats::OP_ENCODER_END, t.elapsed().as_nanos() as u64);
+            }
         }
     }
 }

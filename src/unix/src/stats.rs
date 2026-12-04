@@ -91,7 +91,41 @@ fn report(t0: &Instant) {
             line += &format!(" {}={}", pass_end_name(i as u32), n);
         }
     }
+    // CPU time inside submit by opcode (inclusive of encoder opens/ends they trigger), then the
+    // Metal encoder opens/ends on their own (already included in the opcodes' time).
+    let mut ops: Vec<(u64, u64, usize)> =
+        OP_NS.iter().zip(OP_N.iter()).enumerate().map(|(i, (t, c))| (t.swap(0, Relaxed), c.swap(0, Relaxed), i)).filter(|e| e.1 > 0).collect();
+    if !ops.is_empty() {
+        ops.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        line += " | op_ms";
+        for (ns, n, i) in ops {
+            let name = match i as u32 {
+                OP_RENDER_OPEN => "(render_open)".to_string(),
+                OP_ENCODER_END => "(encoder_end)".to_string(),
+                OP_LIST_END => "list_end".to_string(),
+                op => pass_end_name(op),
+            };
+            line += &format!(" {}={:.1}/{}", name, ns as f64 / 1e6, n);
+        }
+    }
     eprintln!("{line}");
+}
+
+/// Pseudo-opcodes for op_time: a render encoder created, an encoder ended (both nested in an
+/// opcode's time), and the list's final encoder end.
+pub const OP_RENDER_OPEN: u32 = 59;
+pub const OP_ENCODER_END: u32 = 60;
+pub const OP_LIST_END: u32 = 61;
+static OP_NS: [AtomicU64; 64] = [ZERO_N; 64];
+static OP_N: [AtomicU64; 64] = [ZERO_N; 64];
+
+/// Adds `ns` of CPU time to an opcode (an M4DX_OP_* or OP_*).
+pub fn op_time(op: u32, ns: u64) {
+    if enabled() {
+        let i = op.min(63) as usize;
+        OP_NS[i].fetch_add(ns, Relaxed);
+        OP_N[i].fetch_add(1, Relaxed);
+    }
 }
 
 /// Reasons beside opcodes: a draw whose pipeline/RT set needs other attachments; end of the list.
@@ -118,7 +152,8 @@ fn pass_end_name(op: u32) -> String {
         M4DX_OP_CLEAR_DSV => "clear_dsv",
         M4DX_OP_SET_RENDER_TARGETS => "set_rts",
         M4DX_OP_SET_PIPELINE => "set_pipeline",
-        M4DX_OP_DRAW | M4DX_OP_DRAW_INDEXED => "draw",
+        M4DX_OP_DRAW => "draw",
+        M4DX_OP_DRAW_INDEXED => "draw_indexed",
         M4DX_OP_DISPATCH => "dispatch",
         M4DX_OP_COPY_BUFFER => "copy_buffer",
         M4DX_OP_COPY_BUFFER_TO_TEXTURE => "copy_b2t",
@@ -131,6 +166,19 @@ fn pass_end_name(op: u32) -> String {
         M4DX_OP_WRITE_IMMEDIATE => "write_immediate",
         M4DX_OP_SET_PREDICATION => "predication",
         M4DX_OP_SO_SET_TARGETS => "so_targets",
+        M4DX_OP_SET_VIEWPORTS => "set_viewports",
+        M4DX_OP_SET_SCISSORS => "set_scissors",
+        M4DX_OP_SET_TOPOLOGY => "set_topology",
+        M4DX_OP_SET_VERTEX_BUFFERS => "set_vbs",
+        M4DX_OP_SET_ROOT_SIGNATURE => "set_root_sig",
+        M4DX_OP_SET_DESCRIPTOR_HEAPS => "set_heaps",
+        M4DX_OP_SET_ROOT_TABLE => "root_table",
+        M4DX_OP_SET_ROOT_DESCRIPTOR => "root_desc",
+        M4DX_OP_SET_ROOT_CONSTANTS => "root_consts",
+        M4DX_OP_SET_INDEX_BUFFER => "set_ib",
+        M4DX_OP_SET_BLEND_FACTOR => "blend_factor",
+        M4DX_OP_SET_STENCIL_REF | M4DX_OP_SET_STENCIL_REFS => "stencil_ref",
+        M4DX_OP_SET_DEPTH_BIAS => "depth_bias",
         _ => return format!("op{op}"),
     };
     n.to_string()
