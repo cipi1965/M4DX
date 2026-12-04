@@ -7,6 +7,7 @@
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
@@ -438,6 +439,12 @@ unsafe impl std::marker::Sync for Allocator {}
 unsafe impl Send for Allocator {}
 
 /// M4DX_ENCODE_AT_SUBMIT=1 turns encoding at Close off (ALLOCATOR_CREATE fails, the PE side keeps 0).
+/// `M4DX_QUERY_IN_PASS=0`: every occlusion Begin/EndQuery ends the render pass (the old path), for A/B runs.
+fn no_query_in_pass() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_QUERY_IN_PASS").is_ok_and(|v| v == "0"))
+}
+
 pub fn encode_at_submit() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_ENCODE_AT_SUBMIT").is_ok_and(|v| v == "1"))
@@ -916,8 +923,16 @@ impl Encoder {
                 }
                 wire::M4DX_OP_WRITE_QUERY => {
                     let c = read::<wire::m4dx_cmd_write_query>(rec)?;
-                    it.end_encoder();
                     let Some(dst) = (unsafe { handles::buffer(c.buffer) }) else { return Err("bad query heap") };
+                    let occl = matches!(c.kind, wire::M4DX_QUERY_OCCLUSION_BEGIN | wire::M4DX_QUERY_OCCLUSION_END | wire::M4DX_QUERY_BINARY_END);
+                    if occl {
+                        it.occlusion_seen = true;
+                        if !no_query_in_pass() && self.occlusion_in_pass(cb, &mut it, up, done, retire, &c, dst.gpu_va + c.offset) {
+                            bytes = &bytes[size..];
+                            continue;
+                        }
+                    }
+                    it.end_encoder();
                     if c.kind == wire::M4DX_QUERY_SO_BEGIN || c.kind == wire::M4DX_QUERY_SO_END {
                         // BeginQuery snapshots the list's SO counters into the slot; EndQuery stores
                         // counters minus that snapshot.
@@ -1876,11 +1891,94 @@ impl Encoder {
             it.visibility = None;
             return Ok(());
         }
-        let (cpu, gpu) = up.alloc(&self.device, 8, done, retire).ok_or("upload ring")?;
-        unsafe { std::ptr::write_bytes(cpu, 0, 8) };
-        let (chunk, off) = up.last();
-        it.visibility = Some((chunk, off as u64, gpu));
+        if it.vis_free() == 0 {
+            self.new_vis_region(it, up, done, retire)?;
+        }
+        it.visibility = it.vis_slot();
         Ok(())
+    }
+
+    /// A fresh region of zeroed segment slots.
+    fn new_vis_region(&self, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64) -> Result<(), &'static str> {
+        let (cpu, gpu) = up.alloc(&self.device, VIS_SLOTS * 8, done, retire).ok_or("upload ring")?;
+        unsafe { std::ptr::write_bytes(cpu, 0, (VIS_SLOTS * 8) as usize) };
+        let (chunk, off) = up.last();
+        it.vis_region = Some((chunk, off, gpu, 0));
+        Ok(())
+    }
+
+    /// Before a render pass of a list that uses occlusion queries: make sure the region has room
+    /// for Begin/EndQuery inside the pass. A segment still open in a full region is closed and
+    /// continued in a new one (no encoder is open here).
+    fn prepare_pass_visibility(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64) -> Result<(), &'static str> {
+        if !it.occlusion_seen || it.vis_free() >= 8 {
+            return Ok(());
+        }
+        if it.visibility.is_some() {
+            self.close_occlusion_segment(cb, it, up, done, retire)?;
+            self.new_vis_region(it, up, done, retire)?;
+            self.open_occlusion_segment(it, up, done, retire)
+        } else {
+            self.new_vis_region(it, up, done, retire)
+        }
+    }
+
+    /// Begin/EndQuery of an occlusion query inside an open render pass whose visibility buffer is
+    /// the region: switch the counting offset and defer the slot arithmetic. False if it can't
+    /// (no region attached, region or op list full): the caller ends the pass instead.
+    fn occlusion_in_pass(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64, c: &wire::m4dx_cmd_write_query, slot: u64) -> bool {
+        if it.enc.is_none() || !it.pass_vis || it.vis_free() == 0 {
+            return false;
+        }
+        let active_after = match c.kind {
+            wire::M4DX_QUERY_OCCLUSION_BEGIN => it.occlusion.len() + !it.occlusion.contains(&slot) as usize,
+            _ => it.occlusion.iter().filter(|&&q| q != slot).count(),
+        };
+        // Ops this call adds: one add per active query, plus a zero or a bool.
+        let need = it.occlusion.len() as u32 + 1;
+        if it.qops.as_ref().map_or(0, |q| q.n) + need > QOPS_CAP {
+            return false;
+        }
+        if it.qops.is_none() {
+            let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
+            let Ok(k) = k else { return false };
+            let Some(pso) = k.pipeline(&self.device, "query_ops") else { return false };
+            let bytes = 16 + 24 * QOPS_CAP as u64;
+            let Some((cpu, gpu)) = up.alloc(&self.device, bytes, done, retire) else { return false };
+            unsafe {
+                std::ptr::copy_nonoverlapping((gpu + 16).to_le_bytes().as_ptr(), cpu, 8);
+                std::ptr::write_bytes(cpu.add(8), 0, 8);
+            }
+            it.qops = Some(QueryOps { cb: cb.retain(), pso, table: self.table.0.clone(), cpu, gpu, n: 0 });
+        }
+        let q = it.qops.as_mut().unwrap();
+        if let Some((_, _, seg)) = it.visibility.take() {
+            for &a in &it.occlusion {
+                q.push(1, 8, seg, a);
+            }
+        }
+        match c.kind {
+            wire::M4DX_QUERY_OCCLUSION_BEGIN => {
+                q.push(0, (c.size.clamp(8, 256) & !7) as u32, slot, 0);
+                if !it.occlusion.contains(&slot) {
+                    it.occlusion.push(slot);
+                }
+            }
+            _ => {
+                it.occlusion.retain(|&a| a != slot);
+                if c.kind == wire::M4DX_QUERY_BINARY_END {
+                    q.push(2, 8, slot, 0);
+                }
+            }
+        }
+        if active_after > 0 {
+            it.visibility = it.vis_slot();
+            let off = it.visibility.as_ref().unwrap().1;
+            unsafe { it.enc.as_ref().unwrap().setVisibilityResultMode_offset(MTLVisibilityResultMode::Counting, off as _) };
+        } else {
+            unsafe { it.enc.as_ref().unwrap().setVisibilityResultMode_offset(MTLVisibilityResultMode::Disabled, 0) };
+        }
+        true
     }
 
     /// Stream-output pipelines: the top-level argument buffer in the derived root signature's
@@ -2114,7 +2212,10 @@ impl Encoder {
         if layers != u32::MAX && layers > 1 {
             rp.setRenderTargetArrayLength(layers as _);
         }
-        if let Some((b, ..)) = &it.visibility {
+        // The segment's buffer is the region's; a list that has seen occlusion queries attaches
+        // the region even with none active, so a BeginQuery inside the pass needn't end it.
+        let vis = it.visibility.as_ref().map(|v| v.0.clone()).or_else(|| it.occlusion_seen.then(|| it.vis_region.as_ref().map(|r| r.0.clone())).flatten());
+        if let Some(b) = &vis {
             unsafe { rp.setVisibilityResultBuffer(Some(b)) };
             rp.setVisibilityResultType(MTLVisibilityResultType::Accumulate);
         }
@@ -2127,6 +2228,11 @@ impl Encoder {
         if let Some((_, off, _)) = &it.visibility {
             unsafe { enc.setVisibilityResultMode_offset(MTLVisibilityResultMode::Counting, *off as _) };
         }
+        // In-pass Begin/EndQuery needs the attached buffer to be the current region's.
+        it.pass_vis = match (&vis, &it.vis_region) {
+            (Some(b), Some(r)) => std::ptr::eq(&**b, &*r.0),
+            _ => false,
+        };
         it.rt_size = (w, h);
         it.pass_mask = mask as u16 | (placeholders as u16) << 8;
         it.enc = Some(enc);
@@ -2156,6 +2262,9 @@ impl Encoder {
         }
         if it.enc.is_none() {
             it.end_compute();
+            if self.prepare_pass_visibility(cb, it, up, done, retire).is_err() {
+                return false;
+            }
         }
         if it.enc.is_none() && !self.begin_render(cb, it) {
             return false;
@@ -2258,6 +2367,37 @@ impl Encoder {
     }
 }
 
+/// Occlusion segment slots per visibility region (8 bytes each).
+const VIS_SLOTS: u64 = 128;
+/// Deferred occlusion operations per render pass (clear.rs `query_ops`; 24 bytes each).
+const QOPS_CAP: u32 = 128;
+
+/// Occlusion-query work recorded while a render pass stays open, run by `query_ops` when the
+/// pass ends: a 16-byte header (ops address, count) followed by the ops, in upload memory.
+struct QueryOps {
+    cb: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+    pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    table: Retained<ProtocolObject<dyn MTL4ArgumentTable>>,
+    cpu: *mut u8,
+    gpu: u64,
+    n: u32,
+}
+
+impl QueryOps {
+    fn push(&mut self, kind: u32, size: u32, a: u64, b: u64) {
+        let mut op = [0u8; 24];
+        op[..4].copy_from_slice(&kind.to_le_bytes());
+        op[4..8].copy_from_slice(&size.to_le_bytes());
+        op[8..16].copy_from_slice(&a.to_le_bytes());
+        op[16..].copy_from_slice(&b.to_le_bytes());
+        unsafe {
+            std::ptr::copy_nonoverlapping(op.as_ptr(), self.cpu.add(16 + 24 * self.n as usize), 24);
+            self.n += 1;
+            std::ptr::copy_nonoverlapping(self.n.to_le_bytes().as_ptr(), self.cpu.add(8), 4);
+        }
+    }
+}
+
 /// Per-command-list state of the reference interpreter.
 #[derive(Default)]
 struct Interp {
@@ -2287,6 +2427,14 @@ struct Interp {
     /// to each query active during it (`occlusion`, slot addresses), so queries may overlap.
     visibility: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u64, u64)>,
     occlusion: Vec<u64>,
+    /// Zeroed segment slots (buffer, offset, GPU address, slots used of VIS_SLOTS) that segments
+    /// are taken from. Once the list has seen an occlusion query (`occlusion_seen`), every render
+    /// pass gets the region as its visibility buffer (`pass_vis`), so Begin/EndQuery inside the
+    /// pass only move the counting offset and defer their compute work to `qops`.
+    vis_region: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u64, u64, u64)>,
+    occlusion_seen: bool,
+    pass_vis: bool,
+    qops: Option<QueryOps>,
     /// Root arguments: [graphics, compute].
     root: [RootState; 2],
     /// SetPredication's condition holds: predicated commands are skipped.
@@ -2346,10 +2494,37 @@ impl Interp {
             let t = crate::stats::enabled().then(std::time::Instant::now);
             self.sync.end(ProtocolObject::from_ref(&*e), Sync::RENDER);
             e.endEncoding();
+            self.pass_vis = false;
+            // Occlusion work recorded inside the pass: one 1-thread kernel, right after it.
+            if let Some(q) = self.qops.take() {
+                if let Some(enc) = q.cb.computeCommandEncoder() {
+                    self.sync.internal(ProtocolObject::from_ref(&*enc));
+                    enc.setComputePipelineState(&q.pso);
+                    unsafe { q.table.setAddress_atIndex(q.gpu, 0) };
+                    enc.setArgumentTable(Some(&q.table));
+                    enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
+                    enc.endEncoding();
+                }
+            }
             if let Some(t) = t {
                 crate::stats::op_time(crate::stats::OP_ENCODER_END, t.elapsed().as_nanos() as u64);
             }
         }
+    }
+
+    /// The next zeroed segment slot of the region, if it has one left: (buffer, offset, GPU address).
+    fn vis_slot(&mut self) -> Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u64, u64)> {
+        let (b, off, gpu, used) = self.vis_region.as_mut()?;
+        if *used >= VIS_SLOTS {
+            return None;
+        }
+        let r = (b.clone(), *off + *used * 8, *gpu + *used * 8);
+        *used += 1;
+        Some(r)
+    }
+
+    fn vis_free(&self) -> u64 {
+        self.vis_region.as_ref().map_or(0, |r| VIS_SLOTS - r.3)
     }
 
     fn end_compute(&mut self) {
