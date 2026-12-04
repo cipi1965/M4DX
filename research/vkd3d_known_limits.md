@@ -50,8 +50,7 @@ looked into.
 
 ## Not investigated yet
 `test_sampler_rounding`, `test_fp16_rounding_behavior_legacy`,
-`test_undefined_*` (5, undefined-behaviour tests),
-
+`test_undefined_*` (5, undefined-behaviour tests).
 Most look like shader-conversion (MSC) or Wine-side gaps.
 
 ## Flaky
