@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""export_ir.py <scene>_deps.json out.ir
+"""export_ir.py <scene>_deps.json out.ir [tile_fusion_candidates.csv tile_fusion_shaders.csv]
 
 Turns a frame from the HZD PIX analysis (HZD-pcshaders/pc-shaders/perframe/<scene>_deps.json, built by the Windows
 worker's tools/deps.py from a PIX capture exported to C++) into the planner prototype's text IR. The IR stands in for what
@@ -12,6 +12,7 @@ the PE side will record from real D3D12 command lists: one line per item, in GPU
   N <id> <kind> <queue> <ecl> <list> <ndraws>                      command node (render pass / dispatch / copy / clear / discard)
   A <id> <r|w> <res> <via> <stage> <mip_lo> <mip_hi>               access (mip -1 -1 = whole resource)
   B <id> <type> <res>                                              D3D12 barrier before the node (transition / uav / aliasing)
+  F <id> <res>                                                     the node's pixel shader reads <res> only at its own pixel
 """
 import json, re, sys
 
@@ -55,6 +56,16 @@ for s in d['submits']:
                 lo, hi = mip(a)
                 out.write(f"A {n['id']} {rw} {a['res']} {a['via']} {a.get('stage') or 'none'} {lo} {hi}\n")
     ecl_idx += 1
+# optional: own-pixel reads from shader analysis (research/data/tile_fusion_candidates.csv + tile_fusion_shaders.csv)
+if len(sys.argv) > 4:
+    import csv
+    own = {r['key'] for r in csv.DictReader(open(sys.argv[4])) if r['verdict'] == 'OWN_PIXEL'}
+    nf = 0
+    for r in csv.DictReader(open(sys.argv[3])):
+        if r['scene'] == d['scene'] and r['b_shaders'] in own:
+            out.write(f"F {r['pass_b']} {r['sampled_res']}\n")
+            nf += 1
+    print(f"{d['scene']}: {nf} own-pixel reads", file=sys.stderr)
 left = sum(len(v) for k, v in nodes_by_ecl.items() if k >= ecl_idx)
 if left:
     print(f"warning: {left} nodes in ECLs without a submit record", file=sys.stderr)

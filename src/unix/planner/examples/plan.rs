@@ -47,6 +47,7 @@ fn main() {
         ("straight", &c.straight),
         ("plan", &c.planned),
         ("reorder", &c.reordered),
+        ("fused", &c.fused),
     ] {
         let s = summarize(p, &model);
         println!(

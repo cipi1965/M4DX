@@ -50,3 +50,16 @@ For each resource: size, mip count, and bytes per texel (for the load/store cost
 
 The PE side already knows all of this when it records `OMSetRenderTargets`, root bindings, draws, and the `ResourceBarrier` states.
 The binding-to-access mapping (which SRVs a draw reads) comes from root signatures and descriptor tables at draw time.
+
+## Tile fusion (Options::FUSED, IR `F` lines)
+A render pass whose pixel shader reads the open pass's colour target only at its own pixel joins that pass. It reads
+the target from tile memory (framebuffer fetch), and its own targets become extra attachments: same size, at most 8
+colours, one depth, and none touched earlier in the pass. Shader verdicts come from #12 (22 shaders: 3 own-pixel).
+`tools/planner/export_ir.py frame_deps.json out.ir research/data/tile_fusion_candidates.csv research/data/tile_fusion_shaders.csv`
+emits the `F` lines.
+
+On the 5 HZD frames, 4–5 own-pixel reads give **2 fusions per frame**. The other reads fail the attachment or size rules
+after reorder. That's −2 encoders and −40 µs on the M2 Pro (−12 µs on the M5 Max), about 1% of the planned overhead.
+On HZD this lever is small, which matches #12. It stays in, behind an option, for games with more own-pixel post chains.
+The 25 "unsure" pairs (own-pixel only for some SRV slots) need the bound register at run time. The layer will know it
+at draw time, but the PIX-derived IR doesn't.
