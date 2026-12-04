@@ -998,10 +998,70 @@ private:
 
 /* ---------------------------------------------------------------- fence */
 
+/* Shared fences (CreateSharedHandle / OpenSharedHandle, same process only): every opened handle is
+ * a sibling Fence object over the same unix fence. `objects` counts the Fence objects plus the
+ * handles (never closed as far as we can tell: Wine doesn't tell us), `live` the siblings that
+ * still have public references; the unix fence is signalled to UINT64_MAX when `live` drops to 0. */
+struct FenceShare { int objects, live; };
+/* objects: Fence objects + open handles; a handle found closed when the last sibling goes is dropped. */
+static std::unordered_map<uint64_t, FenceShare> g_fence_shares;
+static std::unordered_map<HANDLE, uint64_t> g_fence_handles; /* the app's handle -> unix fence */
+static std::unordered_map<HANDLE, uint64_t> g_fence_handle_refs; /* our duplicate of each -> unix fence */
+static SRWLOCK g_share_lock = SRWLOCK_INIT;
+
+/* Whether the app still has a handle to the object behind our duplicate `mine` (handle values are
+ * reused, so the app's own value can't be checked). */
+static bool app_handle_open(HANDLE mine)
+{
+    using NtQueryObjectFn = LONG(WINAPI *)(HANDLE, int, void *, ULONG, ULONG *);
+    static auto query = reinterpret_cast<NtQueryObjectFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryObject"));
+    ULONG info[16] = {}; /* OBJECT_BASIC_INFORMATION: Attributes, GrantedAccess, HandleCount, ... */
+    if (!query || query(mine, 0 /* ObjectBasicInformation */, info, sizeof(info), nullptr) < 0)
+        return true; /* can't tell: keep the fence */
+    return info[2] > 1;
+}
+
 class Fence final : public ComObject<Stub_ID3D12Fence>, public IM4DXUnixObject {
 public:
-    Fence(Device *dev, uint64_t h) : device_(dev), fence_(h) {}
-    ~Fence() override { release_handle(fence_); }
+    Fence(Device *dev, uint64_t h, bool sibling = false) : device_(dev), fence_(h), shared_(sibling)
+    {
+        if (sibling) {
+            AcquireSRWLockExclusive(&g_share_lock);
+            auto &e = g_fence_shares[h];
+            e.objects++;
+            e.live++;
+            ReleaseSRWLockExclusive(&g_share_lock);
+        }
+    }
+    ~Fence() override
+    {
+        bool last = true;
+        AcquireSRWLockExclusive(&g_share_lock);
+        if (shared_) {
+            auto it = g_fence_shares.find(fence_);
+            last = !--it->second.objects;
+            if (last)
+                g_fence_shares.erase(it);
+        }
+        ReleaseSRWLockExclusive(&g_share_lock);
+        if (last)
+            release_handle(fence_);
+    }
+    /* CreateSharedHandle: from now on this fence's unix object is shared; the handle holds a reference. */
+    void share_handle(HANDLE h)
+    {
+        AcquireSRWLockExclusive(&g_share_lock);
+        if (!shared_) {
+            shared_ = true;
+            g_fence_shares[fence_] = { 1, public_ ? 1 : 0 };
+        }
+        g_fence_shares[fence_].objects++;
+        g_fence_handles[h] = fence_;
+        HANDLE mine = nullptr;
+        if (DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &mine, 0, FALSE, DUPLICATE_SAME_ACCESS))
+            g_fence_handle_refs[mine] = fence_;
+        ReleaseSRWLockExclusive(&g_share_lock);
+    }
 
     /* The app's references (public_) and ours (total_ counts both): SetEventOnCompletion threads
      * keep the unix fence alive without changing what Release returns. When the last public
@@ -1016,7 +1076,33 @@ public:
     ULONG STDMETHODCALLTYPE Release() override
     {
         ULONG r = --public_;
+        bool last = true;
         if (!r) {
+            AcquireSRWLockExclusive(&g_share_lock);
+            if (shared_ && (last = !--g_fence_shares[fence_].live)) {
+                /* An open shared handle keeps the fence alive too (as the kernel object does on
+                 * Windows); closed ones are forgotten here, the only time we can notice them. */
+                for (auto it = g_fence_handle_refs.begin(); it != g_fence_handle_refs.end();) {
+                    if (it->second != fence_) {
+                        ++it;
+                    } else if (app_handle_open(it->first)) {
+                        last = false;
+                        ++it;
+                    } else {
+                        CloseHandle(it->first);
+                        g_fence_shares[fence_].objects--;
+                        it = g_fence_handle_refs.erase(it);
+                    }
+                }
+                if (last) /* the app's handle values are dead (or reused by now) */
+                    for (auto it = g_fence_handles.begin(); it != g_fence_handles.end();)
+                        it = it->second == fence_ ? g_fence_handles.erase(it) : std::next(it);
+            }
+            ReleaseSRWLockExclusive(&g_share_lock);
+        }
+        if (!r && !last) {
+            device_.reset(); /* a sibling still holds the fence: its waiters keep waiting */
+        } else if (!r) {
             m4dx_queue_fence_params p = { 0, fence_, UINT64_MAX };
             call(M4DX_CALL_QUEUE_SIGNAL, &p);
             fire_waiters(UINT64_MAX);
@@ -1178,6 +1264,7 @@ private:
 
     DeviceRef device_;
     uint64_t fence_;
+    bool shared_; /* under g_share_lock */
     std::atomic<ULONG> public_{ 1 }, total_{ 1 };
     SRWLOCK lock_ = SRWLOCK_INIT;
     std::vector<std::shared_ptr<Waiter>> waiters_;
@@ -3266,6 +3353,41 @@ public:
         ret->SizeInBytes = (size + align - 1) / align * align;
         ret->Alignment = align;
         return ret;
+    }
+    /* Shared handles: fences only, within this process (another process can't open our unix fence).
+     * The HANDLE is an unnamed event used as a token. */
+    HRESULT STDMETHODCALLTYPE CreateSharedHandle(ID3D12DeviceChild *object, const SECURITY_ATTRIBUTES *attributes, DWORD, const WCHAR *name, HANDLE *handle) override
+    {
+        if (!object || !handle)
+            return E_INVALIDARG;
+        ID3D12Fence *f = nullptr;
+        if (name || FAILED(object->QueryInterface(__uuidof(ID3D12Fence), (void **)&f))) {
+            M4DX_STUB("CreateSharedHandle: only unnamed fences are shared");
+            return E_NOTIMPL;
+        }
+        HANDLE h = CreateEventW(const_cast<SECURITY_ATTRIBUTES *>(attributes), TRUE, FALSE, nullptr);
+        if (!h) {
+            f->Release();
+            return E_OUTOFMEMORY;
+        }
+        static_cast<Fence *>(f)->share_handle(h);
+        f->Release();
+        *handle = h;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OpenSharedHandle(HANDLE handle, REFIID riid, void **out) override
+    {
+        if (out)
+            *out = nullptr;
+        AcquireSRWLockShared(&g_share_lock);
+        auto it = g_fence_handles.find(handle);
+        uint64_t h = it == g_fence_handles.end() ? 0 : it->second;
+        ReleaseSRWLockShared(&g_share_lock);
+        if (!h) {
+            M4DX_STUB("OpenSharedHandle: not a fence shared by this process");
+            return E_INVALIDARG;
+        }
+        return return_interface(new Fence(this, h, true), riid, out);
     }
     HRESULT STDMETHODCALLTYPE CreateFence(UINT64 initial, D3D12_FENCE_FLAGS, REFIID riid, void **out) override
     {
