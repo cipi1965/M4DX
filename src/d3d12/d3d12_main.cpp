@@ -1339,6 +1339,10 @@ public:
     }
     void STDMETHODCALLTYPE Dispatch(UINT x, UINT y, UINT z) override
     {
+        /* Over the per-dimension limit in Y or Z the dispatch is dropped; X isn't checked by native
+         * drivers (vkd3d-proton test_dispatch_huge_groups). */
+        if (y > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION || z > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION)
+            return;
         m4dx_cmd_dispatch c = {};
         c.x = x; c.y = y; c.z = z;
         append(M4DX_OP_DISPATCH, &c, sizeof(c));
