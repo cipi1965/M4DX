@@ -1,8 +1,8 @@
 # vkd3d-proton: why the remaining natively-passing tests fail
 
-Hand-written companion to the generated `vkd3d_triage.md`. Run: the host-heap PR on top of main @ 045923f, M5 Max, macOS 27.2.1,
-CrossOver 26.3 (`tests/results/vkd3d_m5max_2026-12-04-hostheap.csv`): 530/599, **477 of the 529 natively-passing**.
-For each of the 52 left: what was found, and whether it looks fixable here. "Investigated" means someone looked at
+Hand-written companion to the generated `vkd3d_triage.md`. Run: the write-watch PR on top of main @ bd8c337, M5 Max, macOS 27.2.1,
+CrossOver 26.3 (`tests/results/vkd3d_m5max_2026-12-04-wwatch.csv`): 531/599, **478 of the 529 natively-passing**.
+For each of the 51 left: what was found, and whether it looks fixable here. "Investigated" means someone looked at
 the failure; "not investigated" means only the first failure line is known. Update this when a test is fixed or
 looked into.
 
@@ -50,8 +50,7 @@ looked into.
 
 ## Not investigated yet
 `test_sampler_rounding`, `test_fp16_rounding_behavior_legacy`,
-`test_undefined_*` (5, undefined-behaviour tests),
-`test_write_watch` (Wine write watches).
+`test_undefined_*` (5, undefined-behaviour tests).
 Most look like shader-conversion (MSC) or Wine-side gaps.
 
 ## Flaky

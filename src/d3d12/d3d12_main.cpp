@@ -442,7 +442,14 @@ public:
         if (!desc_.Properties.VisibleNodeMask) desc_.Properties.VisibleNodeMask = 1;
         if (!desc_.Alignment) desc_.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     }
-    ~Heap() override { release_handle(handle_); }
+    ~Heap() override
+    {
+        release_handle(handle_);
+        if (owned_)
+            VirtualFree(owned_, 0, MEM_RELEASE);
+    }
+    /* Memory this heap wraps and frees (write-watch committed buffers). */
+    void own_allocation(void *p) { owned_ = p; }
     /* Placed resources keep the heap alive with an internal reference that the app's refcount
      * doesn't show (as on Windows). total_ counts both kinds. */
     ULONG STDMETHODCALLTYPE AddRef() override
@@ -488,6 +495,7 @@ protected:
 private:
     DeviceRef device_;
     uint64_t handle_;
+    void *owned_ = nullptr;
     D3D12_HEAP_DESC desc_;
     std::atomic<ULONG> public_{1}, total_{1};
 };
@@ -3179,7 +3187,26 @@ public:
         if (FAILED(hr))
             return hr;
         Resource *r;
-        hr = create_resource(heap_kind(heap), nullptr, 0, *desc, &r);
+        if (flags & D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH) {
+            /* GetWriteWatch / ResetWriteWatch on the mapped pointer: the buffer lives in Win32 memory
+             * allocated with MEM_WRITE_WATCH, wrapped as a host heap (CPU-visible buffers only). */
+            if (heap_kind(heap) == M4DX_HEAP_DEFAULT || desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+                return E_INVALIDARG;
+            SIZE_T size = (SIZE_T)((desc->Width + 0xffff) & ~(UINT64)0xffff);
+            void *mem = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+            if (!mem)
+                return E_OUTOFMEMORY;
+            ID3D12Heap *wh = nullptr;
+            if (FAILED(OpenExistingHeapFromAddress(mem, __uuidof(ID3D12Heap), (void **)&wh))) {
+                VirtualFree(mem, 0, MEM_RELEASE);
+                return E_OUTOFMEMORY;
+            }
+            static_cast<Heap *>(wh)->own_allocation(mem);
+            hr = create_resource(M4DX_HEAP_READBACK, static_cast<Heap *>(wh), 0, *desc, &r);
+            wh->Release(); /* the resource keeps it (and the memory) alive */
+        } else {
+            hr = create_resource(heap_kind(heap), nullptr, 0, *desc, &r);
+        }
         if (FAILED(hr))
             return hr;
         D3D12_HEAP_PROPERTIES p = *heap;
