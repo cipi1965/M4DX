@@ -1,0 +1,57 @@
+# vkd3d-proton: why the remaining natively-passing tests fail
+
+Hand-written companion to the generated `vkd3d_triage.md`. Run: main @ 0cbe3ce (#110), M5 Max, macOS 27.2.1,
+CrossOver 26.3 (`tests/results/vkd3d_m5max_2026-12-04-0cbe3ce.csv`): 519/599, **466 of the 529 natively-passing**.
+For each of the 63 left: what was found, and whether it looks fixable here. "Investigated" means someone looked at
+the failure; "not investigated" means only the first failure line is known. Update this when a test is fixed or
+looked into.
+
+## Fixed by an open PR
+| test | PR |
+|---|---|
+| `test_resource_retain_workaround` | #107 (deferred resource release; waiting for an HZD popcheck) |
+
+## Metal or MSC limits (investigated)
+| test | reason |
+|---|---|
+| `test_sampler_border_color`, `test_custom_border_color_limits{,_compute}`, `test_custom_border_color_srgb` | Metal has only three border colours (transparent black, opaque black, opaque white); no custom colours. |
+| `test_combined_clip_and_cull_distances_{dxbc,dxil}` | Metal has clip distances but no cull distances. |
+| `test_view_min_lod` | Test 6+: `Load` below `ResourceMinLODClamp` must return 0. `IRCompatibilityFlagTextureMinLODClamp` is on, but MSC applies the clamp to sampling only. |
+| `test_bindless_heap_sm66` | Typed buffer views (`Buffer<>`/`RWBuffer<>`) whose first element isn't 16-byte aligned: Metal texture-buffer views must start on 16-byte boundaries and MSC 4.0b3 doesn't apply our padding (`buffer_descriptor`), so they read/write the element below. |
+| `test_suballocate_small_textures_size` | Asks for D3D12's 4 KiB small-resource alignment; Apple GPU heaps align textures to at least 16 KiB. |
+| `test_clear_unordered_access_view_image` | Test 21 only: a uint clear of RGB9E5 must store the raw bits (shared exponent 4, mantissas 1/2/3); Metal encodes the floats with its own exponent choice. Would need an R32Uint alias view of the texture. |
+| `test_depth_stencil_sampling` | Test 3 (D16): comparison precision; would need D16 stored as float. |
+| `test_depth_bias_formats` | D24 depth bias: Metal applies the bias at float depth scale. |
+| `test_primitive_restart` | 16-bit strips: Metal always restarts at the all-ones index of the index type. |
+| `test_shader_get_render_target_sample_count_{dxbc,dxil}` | `GetRenderTargetSampleCount`: MSC rejects the shader. |
+| `test_sample_instructions` | Test 23: hardware LOD from gradients differs. |
+| `test_query_pipeline_statistics` | No per-stage counters in Metal. |
+| `test_large_texel_buffer_view` | Metal's texture-buffer size limit. |
+| `test_vs_instance_input_nonuniform_workarounds` | Instanced stream output: values are right but in another order (slots come from an atomic counter; the GS emulation can't see the instance). |
+| `test_typed_buffers_many_objects_{dxbc,dxil}` | Passes (262k checks) but takes 110 s alone vs 0.9 s native: one Metal texture-buffer view per distinct typed descriptor (18 M objects). Needs a different descriptor design. |
+| `test_unknown_dsv_format` | Would need per-depth-format pipeline variants. |
+| `test_static_sampler_dynamic_index` | A native quirk (the first static sampler wins). |
+| `test_descriptor_heap_rebind_invalidation` | Undefined behaviour (heap rebind); native-specific result. |
+
+## Not supported yet (investigated)
+| test | what's missing |
+|---|---|
+| `test_format_support` | NV12 returns E_FAIL on purpose: reporting it makes `test_planar_video_formats` create NV12 (planar) resources, which M4DX doesn't support yet. |
+| `test_pipeline_library` (crash), `test_destruction_notifier_interfaces` | `CreatePipelineLibrary` returns DXGI_ERROR_UNSUPPORTED (games fall back). A library needs native's refcount semantics (a stored PSO outlives its last public reference) and desc validation on load. |
+| `test_primitive_id_read_tess_geom` | Stream output after an *application* GS (only the generated pass-through GS has SO). |
+| `test_execute_indirect_state_predication` | Predication of state-changing ExecuteIndirect. |
+
+## Not investigated yet
+`test_coverage_{dxbc,dxil}`, `test_coverage_export_atoc_{dxbc,dxil}`, `test_line_rasterization`,
+`test_sampler_rounding`, `test_fp16_rounding_behavior_legacy`, `test_shader_sm62_denorm`,
+`test_shader_sm66_compute_derivatives`, `test_shader_sm66_is_helper_lane`, `test_derivative_hoisting_{dxbc,dxil}`,
+`test_{rw,}tex1d_array_reinterpretation_{sm51,dxil}`, `test_buffers_oob_behavior_{dxbc,dxil}`,
+`test_buffers_oob_behavior_vectorized_byte_address`, `test_undefined_*` (5, undefined-behaviour tests),
+`test_uav_clear_exhaustive_descriptors`, `test_unusual_builtin_stage_io_dxil`, `test_view_instancing` (crash),
+`test_open_heap_from_address` (crash; `OpenExistingHeapFromAddress`), `test_write_watch` (Wine write watches),
+`test_fence_wait_robustness_shared` (crash; shared fence handles), `test_destruction_notifier_callback` (crash).
+Most look like shader-conversion (MSC) or Wine-side gaps.
+
+## Flaky
+`test_sdk_configuration*`, `test_device_factory*`: one or two of the *first* tests in a parallel run time out at
+random (start-of-run load); they pass alone.
