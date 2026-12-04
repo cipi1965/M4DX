@@ -44,6 +44,53 @@ struct RootSigSource {
     flags: u32,
 }
 
+impl RootSigSource {
+    /// D3D12 fails a PSO whose shader binds a sized array the root signature doesn't hold in one
+    /// range, root descriptor or static sampler, even when neighbouring ranges cover the rest
+    /// (vkd3d-proton test_descriptor_range_validation, test_static_sampler_dynamic_index).
+    /// Unsized arrays aren't checked (D3D12 doesn't either), nor bindings the root signature
+    /// doesn't cover at all.
+    fn check_bindings(&self, code: &[u8]) -> Result<(), String> {
+        use crate::sig::Class;
+        let Some(bindings) = crate::sig::bindings(code) else { return Ok(()) };
+        // (class, space, first, last) of everything the root signature holds.
+        let mut held: Vec<(Class, u32, u32, u32)> = Vec::new();
+        for p in &self.params {
+            let single = |c| (c, p.space, p.shader_register, p.shader_register);
+            match p.type_ {
+                0 => {
+                    for r in self.ranges.iter().skip(p.first_range as usize).take(p.range_count as usize) {
+                        let class = match r.type_ {
+                            0 => Class::Srv,
+                            1 => Class::Uav,
+                            2 => Class::Cbv,
+                            _ => Class::Sampler,
+                        };
+                        let last = if r.count == u32::MAX { u32::MAX } else { r.base_register.saturating_add(r.count.max(1) - 1) };
+                        held.push((class, r.space, r.base_register, last));
+                    }
+                }
+                1 | 2 => held.push(single(Class::Cbv)),
+                3 => held.push(single(Class::Srv)),
+                4 => held.push(single(Class::Uav)),
+                _ => {}
+            }
+        }
+        for s in &self.samplers {
+            held.push((Class::Sampler, s.space, s.shader_register, s.shader_register));
+        }
+        for b in bindings.iter().filter(|b| b.upper != u32::MAX && b.upper > b.lower) {
+            let same = |h: &&(Class, u32, u32, u32)| h.0 == b.class && h.1 == b.space;
+            let starts = held.iter().filter(same).any(|h| h.2 <= b.lower && b.lower <= h.3);
+            let whole = held.iter().filter(same).any(|h| h.2 <= b.lower && b.upper <= h.3);
+            if starts && !whole {
+                return Err(format!("{:?} registers {}..={} (space {}) span several root signature entries", b.class, b.lower, b.upper, b.space));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// MSC lays the top-level argument buffer out in root-parameter order: a descriptor table or a
 /// root descriptor is one 8-byte GPU address (8-byte aligned), 32-bit constants are packed
 /// 4-byte values. With static samplers, one more 8-byte slot follows all parameters: the GPU
@@ -566,6 +613,11 @@ impl Pipeline {
         // D3D12 fails PSOs whose stages don't link (on the application's shaders, before stream
         // output adds its own GS).
         crate::sig::check_pipeline(vs_code, slice(p.hs, p.hs_size as u32), slice(p.ds, p.ds_size as u32), gs_code, ps_code)?;
+        if let Some(rs) = &rootsig {
+            for code in [vs_code, slice(p.hs, p.hs_size as u32), slice(p.ds, p.ds_size as u32), gs_code, ps_code] {
+                rs.src.check_bindings(code)?;
+            }
+        }
         // Stream output: a generated pass-through GS (so.rs) and a root signature with its UAVs.
         let so_entries: &[wire::m4dx_so_entry] = slice(p.so_entries, p.so_entry_count);
         let so_unsupported = !so_entries.is_empty() && (!gs_code.is_empty() || p.hs_size != 0 || !(1..=3).contains(&p.topology_type));
@@ -917,6 +969,9 @@ impl ComputePipeline {
         let code: &[u8] = slice(p.cs, p.cs_size as u32);
         if code.is_empty() {
             return Err("no compute shader".into());
+        }
+        if let Some(rs) = &rootsig {
+            rs.src.check_bindings(code)?;
         }
         let cs = convert(device, code, rootsig.as_deref(), 0, false)?;
         let f = cs.lib.newFunctionWithName(&NSString::from_str(&cs.entry)).ok_or("compute entry point missing")?;
