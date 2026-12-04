@@ -1,29 +1,120 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! DXGI_FORMAT -> MTLPixelFormat.
-use objc2_metal::MTLPixelFormat;
+//!
+//! TYPELESS formats map to one member of their family; views reinterpret them
+//! (`MTLTextureUsagePixelFormatView`). Depth resources are created in a Metal depth format even when
+//! the app made them TYPELESS, and their colour-typed SRVs read the depth texture directly.
+use objc2_metal::MTLPixelFormat as F;
 
-pub fn mtl_format(dxgi: u32) -> Option<MTLPixelFormat> {
+pub fn mtl_format(dxgi: u32) -> Option<F> {
     Some(match dxgi {
-        2 => MTLPixelFormat::RGBA32Float,         // R32G32B32A32_FLOAT
-        10 => MTLPixelFormat::RGBA16Float,        // R16G16B16A16_FLOAT
-        24 => MTLPixelFormat::RGB10A2Unorm,       // R10G10B10A2_UNORM
-        26 => MTLPixelFormat::RG11B10Float,       // R11G11B10_FLOAT
-        28 => MTLPixelFormat::RGBA8Unorm,         // R8G8B8A8_UNORM
-        29 => MTLPixelFormat::RGBA8Unorm_sRGB,    // R8G8B8A8_UNORM_SRGB
-        40 => MTLPixelFormat::Depth32Float,       // D32_FLOAT
-        45 => MTLPixelFormat::Depth32Float_Stencil8, // D24_UNORM_S8_UINT: no D24S8 on Apple GPUs
-        87 => MTLPixelFormat::BGRA8Unorm,         // B8G8R8A8_UNORM
-        91 => MTLPixelFormat::BGRA8Unorm_sRGB,    // B8G8R8A8_UNORM_SRGB
+        1 | 2 => F::RGBA32Float,
+        3 => F::RGBA32Uint,
+        4 => F::RGBA32Sint,
+        9 | 10 => F::RGBA16Float,
+        11 => F::RGBA16Unorm,
+        12 => F::RGBA16Uint,
+        13 => F::RGBA16Snorm,
+        14 => F::RGBA16Sint,
+        15 | 16 => F::RG32Float,
+        17 => F::RG32Uint,
+        18 => F::RG32Sint,
+        19 | 20 => F::Depth32Float_Stencil8, // R32G8X24_TYPELESS / D32_FLOAT_S8X24_UINT
+        21 => F::Depth32Float,               // R32_FLOAT_X8X24_TYPELESS (depth view)
+        22 => F::X32_Stencil8,               // X32_TYPELESS_G8X24_UINT (stencil view)
+        23 | 24 => F::RGB10A2Unorm,
+        25 => F::RGB10A2Uint,
+        26 => F::RG11B10Float,
+        27 | 28 => F::RGBA8Unorm,
+        29 => F::RGBA8Unorm_sRGB,
+        30 => F::RGBA8Uint,
+        31 => F::RGBA8Snorm,
+        32 => F::RGBA8Sint,
+        33 | 34 => F::RG16Float,
+        35 => F::RG16Unorm,
+        36 => F::RG16Uint,
+        37 => F::RG16Snorm,
+        38 => F::RG16Sint,
+        39 | 41 => F::R32Float,
+        40 => F::Depth32Float,
+        42 => F::R32Uint,
+        43 => F::R32Sint,
+        44 | 45 => F::Depth32Float_Stencil8, // no D24S8 on Apple GPUs
+        46 => F::Depth32Float,               // R24_UNORM_X8_TYPELESS (depth view)
+        47 => F::X32_Stencil8,               // X24_TYPELESS_G8_UINT (stencil view)
+        48 | 49 => F::RG8Unorm,
+        50 => F::RG8Uint,
+        51 => F::RG8Snorm,
+        52 => F::RG8Sint,
+        53 | 54 => F::R16Float,
+        55 => F::Depth16Unorm,
+        56 => F::R16Unorm,
+        57 => F::R16Uint,
+        58 => F::R16Snorm,
+        59 => F::R16Sint,
+        60 | 61 => F::R8Unorm,
+        62 => F::R8Uint,
+        63 => F::R8Snorm,
+        64 => F::R8Sint,
+        65 => F::A8Unorm,
+        67 => F::RGB9E5Float,
+        70 | 71 => F::BC1_RGBA,
+        72 => F::BC1_RGBA_sRGB,
+        73 | 74 => F::BC2_RGBA,
+        75 => F::BC2_RGBA_sRGB,
+        76 | 77 => F::BC3_RGBA,
+        78 => F::BC3_RGBA_sRGB,
+        79 | 80 => F::BC4_RUnorm,
+        81 => F::BC4_RSnorm,
+        82 | 83 => F::BC5_RGUnorm,
+        84 => F::BC5_RGSnorm,
+        85 => F::B5G6R5Unorm,
+        86 => F::BGR5A1Unorm,
+        87 | 88 | 90 | 92 => F::BGRA8Unorm, // X8 variants: alpha ignored by the app
+        91 | 93 => F::BGRA8Unorm_sRGB,
+        94 | 95 => F::BC6H_RGBUfloat,
+        96 => F::BC6H_RGBFloat,
+        97 | 98 => F::BC7_RGBAUnorm,
+        99 => F::BC7_RGBAUnorm_sRGB,
+        115 => F::ABGR4Unorm,
         _ => return None,
     })
 }
 
+/// Format to create a texture in. TYPELESS resources that allow depth-stencil use become depth.
+pub fn texture_format(dxgi: u32, depth_stencil: bool) -> Option<F> {
+    if depth_stencil {
+        match dxgi {
+            39 => return Some(F::Depth32Float),             // R32_TYPELESS
+            53 => return Some(F::Depth16Unorm),             // R16_TYPELESS
+            44 | 19 => return Some(F::Depth32Float_Stencil8), // R24G8 / R32G8X24 TYPELESS
+            _ => {}
+        }
+    }
+    mtl_format(dxgi)
+}
+
+pub fn is_depth(f: F) -> bool {
+    matches!(f, F::Depth32Float | F::Depth16Unorm | F::Depth32Float_Stencil8 | F::X32_Stencil8)
+}
+
+/// Format of a view of a texture created as `base`. Colour views of depth textures read depth.
+pub fn view_format(base: F, dxgi: u32) -> Option<F> {
+    if is_depth(base) {
+        return Some(match dxgi {
+            22 | 47 => F::X32_Stencil8,
+            _ => base,
+        });
+    }
+    mtl_format(dxgi)
+}
+
 /// CAMetalLayer only accepts a few formats; pick the drawable format for a DXGI back buffer format.
-pub fn drawable_format(dxgi: u32) -> MTLPixelFormat {
+pub fn drawable_format(dxgi: u32) -> F {
     match dxgi {
-        10 => MTLPixelFormat::RGBA16Float,
-        24 => MTLPixelFormat::RGB10A2Unorm,
-        29 | 91 => MTLPixelFormat::BGRA8Unorm_sRGB,
-        _ => MTLPixelFormat::BGRA8Unorm,
+        10 => F::RGBA16Float,
+        24 => F::RGB10A2Unorm,
+        29 | 91 => F::BGRA8Unorm_sRGB,
+        _ => F::BGRA8Unorm,
     }
 }

@@ -145,6 +145,38 @@ static TexelInfo texel_info(DXGI_FORMAT f)
 
 /* ---------------------------------------------------------------- resources */
 
+class Heap final : public ComObject<Stub_ID3D12Heap> {
+public:
+    Heap(Device *dev, uint64_t h, const D3D12_HEAP_DESC &d) : device_(dev), handle_(h), desc_(d) {}
+    ~Heap() override { release_handle(handle_); }
+    uint64_t handle() const { return handle_; }
+    uint32_t kind() const
+    {
+        auto t = desc_.Properties.Type;
+        if (t == D3D12_HEAP_TYPE_UPLOAD) return M4DX_HEAP_UPLOAD;
+        if (t == D3D12_HEAP_TYPE_READBACK) return M4DX_HEAP_READBACK;
+        if (t == D3D12_HEAP_TYPE_CUSTOM && desc_.Properties.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK) return M4DX_HEAP_READBACK;
+        if (t == D3D12_HEAP_TYPE_CUSTOM && desc_.Properties.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE) return M4DX_HEAP_UPLOAD;
+        return M4DX_HEAP_DEFAULT;
+    }
+    D3D12_HEAP_DESC *STDMETHODCALLTYPE GetDesc(D3D12_HEAP_DESC *ret) override { *ret = desc_; return ret; }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override;
+
+protected:
+    void *query(REFIID riid) override
+    {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
+            riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12Heap))
+            return static_cast<ID3D12Heap *>(this);
+        return nullptr;
+    }
+
+private:
+    Device *device_;
+    uint64_t handle_;
+    D3D12_HEAP_DESC desc_;
+};
+
 class Resource final : public ComObject<Stub_ID3D12Resource>, public IM4DXUnixObject {
 public:
     /* Texture (handle is a unix texture). */
@@ -157,17 +189,24 @@ public:
         for (auto &v : views_)
             release_handle(v.handle);
         release_handle(texture_);
+        if (heap_)
+            heap_->Release(); /* after the resource: the unix side also keeps the MTLHeap alive */
+    }
+    void set_heap(Heap *h)
+    {
+        heap_ = h;
+        h->AddRef();
     }
 
     /* Resource ID of a texture view (the texture itself when the view covers all of it). Views
      * live as long as the resource, like the descriptors that point at them may. */
-    uint64_t view_id(uint32_t format, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, bool is_array)
+    uint64_t view_id(uint32_t format, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, uint32_t view_type)
     {
         AcquireSRWLockExclusive(&lock_);
         uint64_t id = 0;
         for (auto &v : views_)
             if (v.format == format && v.first_mip == first_mip && v.mips == mips && v.first_slice == first_slice && v.slices == slices &&
-                v.is_array == is_array)
+                v.view_type == view_type)
                 id = v.id;
         if (!id) {
             m4dx_view_create_params p = {};
@@ -177,9 +216,9 @@ public:
             p.mip_count = mips;
             p.first_slice = first_slice;
             p.slice_count = slices;
-            p.is_array = is_array;
+            p.view_type = view_type;
             if (!call(M4DX_CALL_VIEW_CREATE, &p)) {
-                views_.push_back({ format, first_mip, mips, first_slice, slices, is_array, p.view, p.resource_id });
+                views_.push_back({ format, first_mip, mips, first_slice, slices, view_type, p.view, p.resource_id });
                 id = p.resource_id;
             } else {
                 M4DX_LOG("texture view format %u mips %u+%u slices %u+%u not supported", format, first_mip, mips, first_slice, slices);
@@ -232,7 +271,8 @@ private:
     D3D12_RESOURCE_DESC desc_;
     uint64_t gpu_va_ = 0;
     uint64_t cpu_ = 0;
-    struct View { uint32_t format, first_mip, mips, first_slice, slices; bool is_array; uint64_t handle, id; };
+    Heap *heap_ = nullptr;
+    struct View { uint32_t format, first_mip, mips, first_slice, slices, view_type; uint64_t handle, id; };
     std::vector<View> views_;
     SRWLOCK lock_ = SRWLOCK_INIT;
 };
@@ -553,41 +593,79 @@ public:
     }
     void STDMETHODCALLTYPE CopyResource(ID3D12Resource *dst, ID3D12Resource *src) override
     {
-        auto *d = static_cast<Resource *>(dst);
-        if (!d || !src || !d->is_buffer() || !static_cast<Resource *>(src)->is_buffer()) {
-            M4DX_STUB("CopyResource on textures");
+        auto *d = static_cast<Resource *>(dst), *sr = static_cast<Resource *>(src);
+        if (!d || !sr)
+            return;
+        if (d->is_buffer()) {
+            CopyBufferRegion(dst, 0, src, 0, d->desc().Width);
             return;
         }
-        CopyBufferRegion(dst, 0, src, 0, d->desc().Width);
+        /* Every subresource, whole. */
+        const auto &dd = d->desc();
+        UINT layers = dd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : dd.DepthOrArraySize;
+        for (UINT a = 0; a < layers; a++)
+            for (UINT m = 0; m < dd.MipLevels; m++) {
+                m4dx_cmd_copy_texture c = {};
+                c.src = sr->texture();
+                c.dst = d->texture();
+                c.src_mip = c.dst_mip = m;
+                c.src_slice = c.dst_slice = a;
+                append(M4DX_OP_COPY_TEXTURE, &c, sizeof(c));
+            }
     }
     void STDMETHODCALLTYPE CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION *dst, UINT x, UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION *src, const D3D12_BOX *box) override
     {
-        if (dst->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX || src->Type != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
-            M4DX_STUB("CopyTextureRegion other than buffer -> texture");
+        bool dst_tex = dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, src_tex = src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        if (dst_tex && src_tex) {
+            auto *st = static_cast<Resource *>(src->pResource), *dt = static_cast<Resource *>(dst->pResource);
+            m4dx_cmd_copy_texture c = {};
+            c.src = st->texture();
+            c.dst = dt->texture();
+            subresource(st->desc(), src->SubresourceIndex, &c.src_mip, &c.src_slice);
+            subresource(dt->desc(), dst->SubresourceIndex, &c.dst_mip, &c.dst_slice);
+            c.dx = x; c.dy = y; c.dz = z;
+            if (box) {
+                c.sx = box->left; c.sy = box->top; c.sz = box->front;
+                c.w = box->right - box->left; c.hgt = box->bottom - box->top; c.d = box->back - box->front;
+            }
+            append(M4DX_OP_COPY_TEXTURE, &c, sizeof(c));
             return;
         }
-        auto *t = static_cast<Resource *>(dst->pResource);
-        const auto &fp = src->PlacedFootprint;
-        uint32_t mips = t->desc().MipLevels ? t->desc().MipLevels : 1;
+        if (dst_tex == src_tex) {
+            M4DX_STUB("CopyTextureRegion buffer -> buffer");
+            return;
+        }
+        /* One side is a placed footprint in a buffer. */
+        const D3D12_TEXTURE_COPY_LOCATION *tl = dst_tex ? dst : src, *bl = dst_tex ? src : dst;
+        auto *t = static_cast<Resource *>(tl->pResource);
+        const auto &fp = bl->PlacedFootprint;
         TexelInfo ti = texel_info(fp.Footprint.Format);
         m4dx_cmd_copy_buffer_to_texture c = {};
-        c.src = unix_handle_of(src->pResource);
+        c.src = unix_handle_of(bl->pResource);
         c.src_offset = fp.Offset;
         c.row_pitch = fp.Footprint.RowPitch;
         c.rows_per_image = (fp.Footprint.Height + ti.block - 1) / ti.block;
         c.dst = t->texture();
-        c.mip = dst->SubresourceIndex % mips;
-        c.slice = dst->SubresourceIndex / mips;
-        c.x = x; c.y = y; c.z = z;
+        subresource(t->desc(), tl->SubresourceIndex, &c.mip, &c.slice);
         c.w = fp.Footprint.Width; c.hgt = fp.Footprint.Height; c.d = fp.Footprint.Depth;
-        if (box) {
-            c.src_offset += (uint64_t)box->front * c.row_pitch * c.rows_per_image + (uint64_t)(box->top / ti.block) * c.row_pitch +
-                            (uint64_t)(box->left / ti.block) * ti.bytes;
-            c.w = box->right - box->left;
-            c.hgt = box->bottom - box->top;
-            c.d = box->back - box->front;
+        if (dst_tex) {
+            /* buffer -> texture at (x, y, z); the box selects part of the footprint */
+            c.x = x; c.y = y; c.z = z;
+            if (box) {
+                c.src_offset += (uint64_t)box->front * c.row_pitch * c.rows_per_image + (uint64_t)(box->top / ti.block) * c.row_pitch +
+                                (uint64_t)(box->left / ti.block) * ti.bytes;
+                c.w = box->right - box->left; c.hgt = box->bottom - box->top; c.d = box->back - box->front;
+            }
+            append(M4DX_OP_COPY_BUFFER_TO_TEXTURE, &c, sizeof(c));
+        } else {
+            /* texture box -> buffer footprint at (x, y, z) */
+            c.src_offset += (uint64_t)z * c.row_pitch * c.rows_per_image + (uint64_t)(y / ti.block) * c.row_pitch + (uint64_t)(x / ti.block) * ti.bytes;
+            if (box) {
+                c.x = box->left; c.y = box->top; c.z = box->front;
+                c.w = box->right - box->left; c.hgt = box->bottom - box->top; c.d = box->back - box->front;
+            }
+            append(M4DX_OP_COPY_TEXTURE_TO_BUFFER, &c, sizeof(c));
         }
-        append(M4DX_OP_COPY_BUFFER_TO_TEXTURE, &c, sizeof(c));
     }
     void STDMETHODCALLTYPE SetPipelineState(ID3D12PipelineState *pso) override
     {
@@ -649,6 +727,12 @@ protected:
     }
 
 private:
+    static void subresource(const D3D12_RESOURCE_DESC &d, UINT index, uint32_t *mip, uint32_t *slice)
+    {
+        UINT mips = d.MipLevels ? d.MipLevels : 1;
+        *mip = index % mips;
+        *slice = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 0 : (index / mips) % (d.DepthOrArraySize ? d.DepthOrArraySize : 1);
+    }
     void set_root_signature(ID3D12RootSignature *rs, uint32_t compute)
     {
         m4dx_cmd_root_handle c = {};
@@ -891,32 +975,30 @@ public:
             return;
         }
         uint32_t fmt = desc && desc->Format ? desc->Format : r->desc().Format;
-        uint32_t first_mip = 0, mips = 0, first_slice = 0, slices = 0;
+        uint32_t first_mip = 0, mips = 0, first_slice = 0, slices = 0, vt = 0;
         float min_lod = 0.0f;
-        bool is_array = r->desc().DepthOrArraySize > 1;
         if (desc) {
             switch (desc->ViewDimension) {
-            case D3D12_SRV_DIMENSION_TEXTURE2D:
-                first_mip = desc->Texture2D.MostDetailedMip;
-                mips = desc->Texture2D.MipLevels == UINT(-1) ? 0 : desc->Texture2D.MipLevels;
-                min_lod = desc->Texture2D.ResourceMinLODClamp;
-                slices = 1;
-                is_array = false;
-                break;
+#define M4DX_MIPS(x) first_mip = x.MostDetailedMip; mips = x.MipLevels == UINT(-1) ? 0 : x.MipLevels; min_lod = x.ResourceMinLODClamp
+            case D3D12_SRV_DIMENSION_TEXTURE1D: M4DX_MIPS(desc->Texture1D); slices = 1; vt = M4DX_VIEW_1D; break;
+            case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
+                M4DX_MIPS(desc->Texture1DArray); first_slice = desc->Texture1DArray.FirstArraySlice; slices = desc->Texture1DArray.ArraySize; vt = M4DX_VIEW_1D_ARRAY; break;
+            case D3D12_SRV_DIMENSION_TEXTURE2D: M4DX_MIPS(desc->Texture2D); slices = 1; vt = M4DX_VIEW_2D; break;
             case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
-                first_mip = desc->Texture2DArray.MostDetailedMip;
-                mips = desc->Texture2DArray.MipLevels == UINT(-1) ? 0 : desc->Texture2DArray.MipLevels;
-                first_slice = desc->Texture2DArray.FirstArraySlice;
-                slices = desc->Texture2DArray.ArraySize;
-                min_lod = desc->Texture2DArray.ResourceMinLODClamp;
-                is_array = true;
-                break;
+                M4DX_MIPS(desc->Texture2DArray); first_slice = desc->Texture2DArray.FirstArraySlice; slices = desc->Texture2DArray.ArraySize; vt = M4DX_VIEW_2D_ARRAY; break;
+            case D3D12_SRV_DIMENSION_TEXTURE3D: M4DX_MIPS(desc->Texture3D); vt = M4DX_VIEW_3D; break;
+            case D3D12_SRV_DIMENSION_TEXTURECUBE: M4DX_MIPS(desc->TextureCube); slices = 6; vt = M4DX_VIEW_CUBE; break;
+            case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY:
+                M4DX_MIPS(desc->TextureCubeArray); first_slice = desc->TextureCubeArray.First2DArrayFace; slices = desc->TextureCubeArray.NumCubes * 6;
+                vt = M4DX_VIEW_CUBE_ARRAY; break;
+            case D3D12_SRV_DIMENSION_TEXTURE2DMS: slices = 1; vt = M4DX_VIEW_2D_MS; break;
+#undef M4DX_MIPS
             default:
-                M4DX_STUB("SRV dimension other than 2D / 2D array");
+                M4DX_STUB("SRV dimension (MS array, raytracing)");
                 return;
             }
         }
-        texture_descriptor(e, r, fmt, first_mip, mips, first_slice, slices, is_array, min_lod);
+        texture_descriptor(e, r, fmt, first_mip, mips, first_slice, slices, vt, min_lod);
     }
     void STDMETHODCALLTYPE CreateUnorderedAccessView(ID3D12Resource *resource, ID3D12Resource *counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
     {
@@ -935,23 +1017,29 @@ public:
             return;
         }
         uint32_t fmt = desc && desc->Format ? desc->Format : r->desc().Format;
-        uint32_t mip = 0, first_slice = 0, slices = 1;
-        bool is_array = r->desc().DepthOrArraySize > 1;
+        uint32_t mip = 0, first_slice = 0, slices = 1, vt = 0;
         if (desc) {
             switch (desc->ViewDimension) {
-            case D3D12_UAV_DIMENSION_TEXTURE2D: mip = desc->Texture2D.MipSlice; is_array = false; break;
+            case D3D12_UAV_DIMENSION_TEXTURE1D: mip = desc->Texture1D.MipSlice; vt = M4DX_VIEW_1D; break;
+            case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
+                mip = desc->Texture1DArray.MipSlice; first_slice = desc->Texture1DArray.FirstArraySlice; slices = desc->Texture1DArray.ArraySize;
+                vt = M4DX_VIEW_1D_ARRAY; break;
+            case D3D12_UAV_DIMENSION_TEXTURE2D: mip = desc->Texture2D.MipSlice; vt = M4DX_VIEW_2D; break;
             case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
-                mip = desc->Texture2DArray.MipSlice;
-                first_slice = desc->Texture2DArray.FirstArraySlice;
-                slices = desc->Texture2DArray.ArraySize;
-                is_array = true;
+                mip = desc->Texture2DArray.MipSlice; first_slice = desc->Texture2DArray.FirstArraySlice; slices = desc->Texture2DArray.ArraySize;
+                vt = M4DX_VIEW_2D_ARRAY; break;
+            case D3D12_UAV_DIMENSION_TEXTURE3D:
+                mip = desc->Texture3D.MipSlice; vt = M4DX_VIEW_3D;
+                if (desc->Texture3D.FirstWSlice || (desc->Texture3D.WSize != UINT(-1) && desc->Texture3D.WSize != (r->desc().DepthOrArraySize >> mip)))
+                    M4DX_STUB("3D UAV with a W-slice range (binds all slices)");
+                slices = 0;
                 break;
             default:
-                M4DX_STUB("UAV dimension other than 2D / 2D array");
+                M4DX_STUB("UAV dimension");
                 return;
             }
         }
-        texture_descriptor(e, r, fmt, mip, 1, first_slice, slices, is_array, 0.0f);
+        texture_descriptor(e, r, fmt, mip, 1, first_slice, slices, vt, 0.0f);
     }
     void STDMETHODCALLTYPE CreateSampler(const D3D12_SAMPLER_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
     {
@@ -1176,39 +1264,62 @@ public:
     HRESULT STDMETHODCALLTYPE CreateCommittedResource(const D3D12_HEAP_PROPERTIES *heap, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES,
                                                       const D3D12_CLEAR_VALUE *, REFIID riid, void **out) override
     {
-        if (desc && desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-            m4dx_buffer_create_params b = {};
-            b.device = device_;
-            b.size = desc->Width;
-            D3D12_HEAP_TYPE ht = heap ? heap->Type : D3D12_HEAP_TYPE_DEFAULT;
-            if (ht == D3D12_HEAP_TYPE_CUSTOM && heap->CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE)
-                ht = D3D12_HEAP_TYPE_UPLOAD;
-            b.heap = ht == D3D12_HEAP_TYPE_UPLOAD ? M4DX_HEAP_UPLOAD : ht == D3D12_HEAP_TYPE_READBACK ? M4DX_HEAP_READBACK : M4DX_HEAP_DEFAULT;
-            if (call(M4DX_CALL_BUFFER_CREATE, &b))
-                return E_OUTOFMEMORY;
-            return return_interface(new Resource(this, b, *desc), riid, out);
-        }
-        if (!desc || desc->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
-            M4DX_STUB("CreateCommittedResource: only buffers and 2D textures so far");
-            return E_NOTIMPL;
-        }
-        m4dx_texture_create_params p = {};
-        p.device = device_;
-        p.width = (uint32_t)desc->Width;
-        p.height = desc->Height;
-        p.dxgi_format = desc->Format;
-        p.mip_levels = desc->MipLevels;
-        p.array_size = desc->DepthOrArraySize;
-        if (!p.mip_levels) { /* 0 = full chain */
-            uint32_t m = p.width > p.height ? p.width : p.height;
-            while (m) { p.mip_levels++; m >>= 1; }
-        }
-        if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) p.flags |= M4DX_TEXTURE_RENDER_TARGET;
-        if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) p.flags |= M4DX_TEXTURE_DEPTH_STENCIL;
-        if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) p.flags |= M4DX_TEXTURE_UNORDERED;
-        if (call(M4DX_CALL_TEXTURE_CREATE, &p))
+        if (!desc)
             return E_INVALIDARG;
-        return return_interface(new Resource(this, p.texture, *desc), riid, out);
+        Resource *r;
+        HRESULT hr = create_resource(heap_kind(heap), nullptr, 0, *desc, &r);
+        return FAILED(hr) ? hr : return_interface(r, riid, out);
+    }
+    HRESULT STDMETHODCALLTYPE CreateHeap(const D3D12_HEAP_DESC *desc, REFIID riid, void **out) override
+    {
+        if (!desc || !desc->SizeInBytes)
+            return E_INVALIDARG;
+        m4dx_heap_create_params p = {};
+        p.device = device_;
+        p.size = desc->SizeInBytes;
+        p.heap = heap_kind(&desc->Properties);
+        if (call(M4DX_CALL_HEAP_CREATE, &p))
+            return E_OUTOFMEMORY;
+        return return_interface(new Heap(this, p.out_heap, *desc), riid, out);
+    }
+    HRESULT STDMETHODCALLTYPE CreatePlacedResource(ID3D12Heap *heap, UINT64 offset, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES,
+                                                   const D3D12_CLEAR_VALUE *, REFIID riid, void **out) override
+    {
+        if (!heap || !desc)
+            return E_INVALIDARG;
+        auto *h = static_cast<Heap *>(heap);
+        Resource *r;
+        HRESULT hr = create_resource(h->kind(), h, offset, *desc, &r);
+        return FAILED(hr) ? hr : return_interface(r, riid, out);
+    }
+    D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE GetResourceAllocationInfo(D3D12_RESOURCE_ALLOCATION_INFO *ret, UINT, UINT count, const D3D12_RESOURCE_DESC *descs) override
+    {
+        UINT64 size = 0, align = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        for (UINT i = 0; i < count; i++) {
+            D3D12_RESOURCE_DESC d = normalized(descs[i]);
+            m4dx_allocation_info_params p = {};
+            p.device = device_;
+            p.dimension = d.Dimension;
+            p.dxgi_format = d.Format;
+            p.width = d.Width;
+            p.height = d.Height;
+            p.depth_or_array = d.DepthOrArraySize;
+            p.mip_levels = d.MipLevels;
+            p.sample_count = d.SampleDesc.Count;
+            p.flags = texture_flags(d.Flags);
+            p.heap = M4DX_HEAP_DEFAULT;
+            if (call(M4DX_CALL_ALLOCATION_INFO, &p)) {
+                ret->SizeInBytes = UINT64_MAX;
+                ret->Alignment = 0;
+                return ret;
+            }
+            if (p.alignment > align)
+                align = p.alignment;
+            size = (size + p.alignment - 1) / p.alignment * p.alignment + p.size;
+        }
+        ret->SizeInBytes = (size + align - 1) / align * align;
+        ret->Alignment = align;
+        return ret;
     }
     HRESULT STDMETHODCALLTYPE CreateFence(UINT64 initial, D3D12_FENCE_FLAGS, REFIID riid, void **out) override
     {
@@ -1261,6 +1372,82 @@ protected:
     }
 
 private:
+    static uint32_t heap_kind(const D3D12_HEAP_PROPERTIES *heap)
+    {
+        D3D12_HEAP_TYPE ht = heap ? heap->Type : D3D12_HEAP_TYPE_DEFAULT;
+        if (ht == D3D12_HEAP_TYPE_CUSTOM) {
+            if (heap->CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK)
+                return M4DX_HEAP_READBACK;
+            if (heap->CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE)
+                return M4DX_HEAP_UPLOAD;
+            return M4DX_HEAP_DEFAULT;
+        }
+        return ht == D3D12_HEAP_TYPE_UPLOAD ? M4DX_HEAP_UPLOAD : ht == D3D12_HEAP_TYPE_READBACK ? M4DX_HEAP_READBACK : M4DX_HEAP_DEFAULT;
+    }
+    static uint32_t texture_flags(D3D12_RESOURCE_FLAGS f)
+    {
+        uint32_t r = 0;
+        if (f & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) r |= M4DX_TEXTURE_RENDER_TARGET;
+        if (f & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) r |= M4DX_TEXTURE_DEPTH_STENCIL;
+        if (f & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) r |= M4DX_TEXTURE_UNORDERED;
+        return r;
+    }
+    /* Fills the defaults D3D12 lets apps leave at 0 (full mip chain, 1 sample, array size 1). */
+    static D3D12_RESOURCE_DESC normalized(D3D12_RESOURCE_DESC d)
+    {
+        if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+            return d;
+        if (!d.DepthOrArraySize)
+            d.DepthOrArraySize = 1;
+        if (!d.SampleDesc.Count)
+            d.SampleDesc.Count = 1;
+        if (!d.MipLevels) {
+            UINT64 m = d.Width;
+            if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D && d.Height > m) m = d.Height;
+            if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && d.DepthOrArraySize > m) m = d.DepthOrArraySize;
+            while (m) { d.MipLevels++; m >>= 1; }
+        }
+        return d;
+    }
+    HRESULT create_resource(uint32_t kind, Heap *heap, UINT64 offset, const D3D12_RESOURCE_DESC &in, Resource **out)
+    {
+        D3D12_RESOURCE_DESC desc = normalized(in);
+        if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            m4dx_buffer_create_params b = {};
+            b.device = device_;
+            b.size = desc.Width;
+            b.heap = kind;
+            b.placed_heap = heap ? heap->handle() : 0;
+            b.heap_offset = offset;
+            if (call(M4DX_CALL_BUFFER_CREATE, &b))
+                return E_OUTOFMEMORY;
+            *out = new Resource(this, b, desc);
+        } else {
+            if (desc.Dimension < D3D12_RESOURCE_DIMENSION_TEXTURE1D || desc.Dimension > D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+                return E_INVALIDARG;
+            m4dx_texture_create_params p = {};
+            p.device = device_;
+            p.width = (uint32_t)desc.Width;
+            p.height = desc.Height;
+            p.dxgi_format = desc.Format;
+            p.mip_levels = desc.MipLevels;
+            p.array_size = desc.DepthOrArraySize;
+            p.dimension = desc.Dimension;
+            p.sample_count = desc.SampleDesc.Count;
+            p.flags = texture_flags(desc.Flags);
+            p.heap = heap ? heap->handle() : 0;
+            p.heap_offset = offset;
+            if (call(M4DX_CALL_TEXTURE_CREATE, &p)) {
+                M4DX_LOG("texture creation failed: dim %d %ux%ux%u fmt %d mips %u samples %u", (int)desc.Dimension, p.width, p.height,
+                         p.array_size, (int)desc.Format, p.mip_levels, p.sample_count);
+                return E_INVALIDARG;
+            }
+            *out = new Resource(this, p.texture, desc);
+        }
+        if (heap)
+            (*out)->set_heap(heap);
+        return S_OK;
+    }
     static void buffer_descriptor(GpuDescriptor *e, Resource *r, DXGI_FORMAT fmt, UINT64 first, UINT n, UINT stride, bool raw)
     {
         if (fmt != DXGI_FORMAT_UNKNOWN && !raw) {
@@ -1270,9 +1457,9 @@ private:
         UINT elem = raw ? 4 : stride;
         *e = { r->GetGPUVirtualAddress() + first * elem, 0, (uint64_t)n * elem };
     }
-    static void texture_descriptor(GpuDescriptor *e, Resource *r, uint32_t fmt, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, bool is_array, float min_lod)
+    static void texture_descriptor(GpuDescriptor *e, Resource *r, uint32_t fmt, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, uint32_t view_type, float min_lod)
     {
-        uint64_t id = r->view_id(fmt, first_mip, mips, first_slice, slices, is_array);
+        uint64_t id = r->view_id(fmt, first_mip, mips, first_slice, slices, view_type);
         uint32_t lod;
         std::memcpy(&lod, &min_lod, 4);
         *e = { 0, id, lod };
@@ -1305,6 +1492,7 @@ M4DX_GETDEVICE(CommandList)
 M4DX_GETDEVICE(CommandQueue)
 M4DX_GETDEVICE(RootSignature)
 M4DX_GETDEVICE(PipelineState)
+M4DX_GETDEVICE(Heap)
 
 } // namespace
 
