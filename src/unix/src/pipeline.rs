@@ -395,7 +395,8 @@ macro_rules! set_attachments {
                     | (if b.write_mask & 4 != 0 { MTLColorWriteMask::Blue.0 } else { 0 })
                     | (if b.write_mask & 8 != 0 { MTLColorWriteMask::Alpha.0 } else { 0 }),
             ));
-            if b.enable != 0 {
+            // Metal rejects blending on integer formats; D3D12 ignores it on RTs the PS doesn't write.
+            if b.enable != 0 && crate::formats::component_kind(fmt) == 'f' {
                 ca.setBlendingEnabled(true);
                 ca.setSourceRGBBlendFactor(blend_factor(b.src));
                 ca.setDestinationRGBBlendFactor(blend_factor(b.dst));
