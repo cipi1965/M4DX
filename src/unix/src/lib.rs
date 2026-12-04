@@ -452,4 +452,29 @@ pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] =
     allocation_info,
     buffer_view_create,
     swapchain_resize,
+    texture_rw,
 ];
+
+/// ID3D12Resource::Write/ReadFromSubresource on a shared-storage texture. The caller (the app)
+/// is responsible for the GPU not using the texture meanwhile, as in D3D12.
+unsafe extern "C" fn texture_rw(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_texture_rw_params| {
+        let Some(t) = (unsafe { handles::texture(p.texture) }) else { return STATUS_INVALID_HANDLE };
+        if t.mtl.storageMode() != objc2_metal::MTLStorageMode::Shared || p.data == 0 {
+            return STATUS_NOT_SUPPORTED;
+        }
+        let region = objc2_metal::MTLRegion {
+            origin: objc2_metal::MTLOrigin { x: p.x as _, y: p.y as _, z: p.z as _ },
+            size: objc2_metal::MTLSize { width: p.w.max(1) as _, height: p.h.max(1) as _, depth: p.d.max(1) as _ },
+        };
+        let data = std::ptr::NonNull::new(p.data as *mut c_void).unwrap();
+        unsafe {
+            if p.write != 0 {
+                t.mtl.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(region, p.mip as _, p.slice as _, data, p.row_pitch as _, p.depth_pitch as _);
+            } else {
+                t.mtl.getBytes_bytesPerRow_bytesPerImage_fromRegion_mipmapLevel_slice(data, p.row_pitch as _, p.depth_pitch as _, region, p.mip as _, p.slice as _);
+            }
+        }
+        STATUS_SUCCESS
+    })
+}

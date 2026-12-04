@@ -290,8 +290,18 @@ impl Texture {
                 unsafe { h.mtl.newTextureWithDescriptor_offset(&desc, off as usize) }?
             }
             None => {
-                desc.setStorageMode(MTLStorageMode::Private);
-                let t = device.mtl.newTextureWithDescriptor(&desc)?;
+                // Textures in CPU-visible custom heaps are shared, so Read/WriteToSubresource can use
+                // replaceRegion/getBytes (not possible for depth or MSAA: those stay private).
+                let cpu = s.flags & wire::M4DX_TEXTURE_CPU_ACCESS != 0;
+                desc.setStorageMode(if cpu { MTLStorageMode::Shared } else { MTLStorageMode::Private });
+                let t = match device.mtl.newTextureWithDescriptor(&desc) {
+                    Some(t) => t,
+                    None if cpu => {
+                        desc.setStorageMode(MTLStorageMode::Private);
+                        device.mtl.newTextureWithDescriptor(&desc)?
+                    }
+                    None => return None,
+                };
                 device.add_resident(ProtocolObject::from_ref(&*t));
                 t
             }
