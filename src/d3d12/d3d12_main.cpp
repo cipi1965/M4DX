@@ -2674,6 +2674,7 @@ public:
                 case DXGI_FORMAT_V408: case (DXGI_FORMAT)189: case (DXGI_FORMAT)190: /* SAMPLER_FEEDBACK_MIN_MIP / MIP_REGION_USED */
                 case DXGI_FORMAT_R8G8_B8G8_UNORM: case DXGI_FORMAT_G8R8_G8B8_UNORM: case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
                 case DXGI_FORMAT_420_OPAQUE: case DXGI_FORMAT_YUY2:
+                case DXGI_FORMAT_NV12: /* planar video: no NV12 resources yet (test_planar_video_formats would create them) */
                     return E_FAIL;
                 default:
                     if (fmt >= (DXGI_FORMAT)0x85 && fmt <= (DXGI_FORMAT)0xbc) /* undocumented ASTC range */
