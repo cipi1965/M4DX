@@ -42,6 +42,14 @@ public:
     ~DeviceRef() { if (d_) device_release(d_); }
     Device *operator->() const { return d_; }
     operator Device *() const { return d_; }
+    /* Drops the reference early (the object outlives its last public reference). */
+    void reset()
+    {
+        Device *d = d_;
+        d_ = nullptr;
+        if (d)
+            device_release(d);
+    }
 
 private:
     Device *d_;
@@ -676,6 +684,9 @@ public:
             m4dx_queue_fence_params p = { 0, fence_, UINT64_MAX };
             call(M4DX_CALL_QUEUE_SIGNAL, &p);
             fire_waiters(UINT64_MAX);
+            /* Waiter threads and the waiting list may keep the fence a moment longer; the app
+             * sees the device reference go now, as on Windows. */
+            device_.reset();
         }
         internal_release();
         return r;
@@ -684,6 +695,14 @@ public:
     uint64_t STDMETHODCALLTYPE UnixHandle() override { return fence_; }
 
     UINT64 STDMETHODCALLTYPE GetCompletedValue() override
+    {
+        UINT64 v = completed();
+        /* Reaching a value here must also set the events of fences signalled before it. */
+        if (g_waiting_count.load(std::memory_order_relaxed))
+            fire_all();
+        return v;
+    }
+    UINT64 completed()
     {
         m4dx_fence_get_params p = { fence_, 0 };
         call(M4DX_CALL_FENCE_GET, &p);
@@ -703,6 +722,8 @@ public:
         if (!event) {
             m4dx_fence_wait_params p = { fence_, value, 0xffffffffu, 0 };
             call(M4DX_CALL_FENCE_WAIT, &p);
+            if (g_waiting_count.load(std::memory_order_relaxed))
+                fire_all();
             return S_OK;
         }
         if (GetCompletedValue() >= value) {
@@ -717,6 +738,7 @@ public:
         AcquireSRWLockExclusive(&lock_);
         waiters_.push_back(w);
         ReleaseSRWLockExclusive(&lock_);
+        register_waiting();
         ++total_;
         struct Ctx { Fence *self; std::shared_ptr<Waiter> w; };
         auto *ctx = new Ctx{ this, w };
@@ -724,7 +746,7 @@ public:
             auto *c = static_cast<Ctx *>(arg);
             m4dx_fence_wait_params p = { c->self->fence_, c->w->value, 0xffffffffu, 0 };
             call(M4DX_CALL_FENCE_WAIT, &p);
-            c->self->fire_waiters(c->self->GetCompletedValue());
+            Fence::fire_all();
             c->self->internal_release();
             delete c;
             return 0;
@@ -778,12 +800,56 @@ private:
             delete this;
     }
 
+    /* Every fence with pending event waiters, each holding a reference. A waiter thread that wakes
+     * fires the reached events of all of them, not just its own fence's: on Windows events are set
+     * in GPU signal order, and apps (and vkd3d-proton's wait_queue_idle) wait on one fence and then
+     * expect an event of another fence, signalled earlier on the same queue, to be set already. */
+    static SRWLOCK g_wait_lock;
+    static std::vector<Fence *> g_waiting;
+    static std::atomic<size_t> g_waiting_count;
+    void register_waiting()
+    {
+        AcquireSRWLockExclusive(&g_wait_lock);
+        if (std::find(g_waiting.begin(), g_waiting.end(), this) == g_waiting.end()) {
+            ++total_;
+            g_waiting.push_back(this);
+            g_waiting_count = g_waiting.size();
+        }
+        ReleaseSRWLockExclusive(&g_wait_lock);
+    }
+    static void fire_all()
+    {
+        std::vector<Fence *> drop;
+        AcquireSRWLockExclusive(&g_wait_lock);
+        for (size_t i = 0; i < g_waiting.size();) {
+            Fence *f = g_waiting[i];
+            f->fire_waiters(f->completed());
+            AcquireSRWLockShared(&f->lock_);
+            bool empty = f->waiters_.empty();
+            ReleaseSRWLockShared(&f->lock_);
+            if (empty) {
+                drop.push_back(f);
+                g_waiting.erase(g_waiting.begin() + i);
+            } else {
+                i++;
+            }
+        }
+        g_waiting_count = g_waiting.size();
+        ReleaseSRWLockExclusive(&g_wait_lock);
+        for (Fence *f : drop)
+            f->internal_release();
+    }
+
     DeviceRef device_;
     uint64_t fence_;
     std::atomic<ULONG> public_{ 1 }, total_{ 1 };
     SRWLOCK lock_ = SRWLOCK_INIT;
     std::vector<std::shared_ptr<Waiter>> waiters_;
 };
+
+SRWLOCK Fence::g_wait_lock = SRWLOCK_INIT;
+std::vector<Fence *> Fence::g_waiting;
+std::atomic<size_t> Fence::g_waiting_count{ 0 };
 
 static uint64_t unix_handle_of(IUnknown *obj)
 {
