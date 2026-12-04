@@ -382,7 +382,7 @@ public:
         for (auto &v : views_)
             release_handle(v.handle);
         for (auto &v : bviews_)
-            release_handle(v.handle);
+            release_handle(v.second.handle);
         release_handle(texture_);
         if (heap_)
             heap_->internal_release(); /* after the resource: the unix side also keeps the MTLHeap alive */
@@ -446,12 +446,12 @@ public:
     {
         AcquireSRWLockExclusive(&lock_);
         bool ok = false;
-        for (auto &v : bviews_)
-            if (v.offset == offset && v.elements == elements && v.format == (uint32_t)fmt && v.writable == writable) {
-                *id = v.id;
-                *pad = v.pad;
-                ok = true;
-            }
+        const BufferViewKey key = { offset, elements, (uint32_t)fmt, writable };
+        if (auto it = bviews_.find(key); it != bviews_.end()) {
+            *id = it->second.id;
+            *pad = it->second.pad;
+            ok = true;
+        }
         if (!ok) {
             m4dx_buffer_view_create_params p = {};
             p.buffer = texture_;
@@ -460,7 +460,7 @@ public:
             p.dxgi_format = fmt;
             p.writable = writable;
             if (!call(M4DX_CALL_BUFFER_VIEW_CREATE, &p)) {
-                bviews_.push_back({ offset, elements, (uint32_t)fmt, writable, p.view, p.resource_id, p.pad_elements });
+                bviews_.emplace(key, BufferView{ p.view, p.resource_id, p.pad_elements });
                 *id = p.resource_id;
                 *pad = p.pad_elements;
                 ok = true;
@@ -568,8 +568,24 @@ private:
     D3D12_HEAP_PROPERTIES heap_props_ = { D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
     D3D12_HEAP_FLAGS heap_flags_ = D3D12_HEAP_FLAG_NONE;
     struct View { uint32_t format, first_mip, mips, first_slice, slices, view_type, swizzle; uint64_t handle, id; };
-    struct BufferView { uint64_t offset; uint32_t elements, format; bool writable; uint64_t handle, id; uint32_t pad; };
-    std::vector<BufferView> bviews_;
+    /* Typed buffer views by (offset, elements, format, writable): a hash map, as apps create up to
+     * millions of views of one buffer (vkd3d-proton test_typed_buffers_many_objects). */
+    struct BufferViewKey {
+        uint64_t offset;
+        uint32_t elements, format;
+        bool writable;
+        bool operator==(const BufferViewKey &o) const { return offset == o.offset && elements == o.elements && format == o.format && writable == o.writable; }
+    };
+    struct BufferViewKeyHash {
+        size_t operator()(const BufferViewKey &k) const
+        {
+            uint64_t h = k.offset * 0x9e3779b97f4a7c15ull;
+            h ^= ((uint64_t)k.elements << 32 | k.format << 1 | k.writable) + 0x7f4a7c159e3779b9ull + (h << 6) + (h >> 2);
+            return (size_t)h;
+        }
+    };
+    struct BufferView { uint64_t handle, id; uint32_t pad; };
+    std::unordered_map<BufferViewKey, BufferView, BufferViewKeyHash> bviews_;
     std::vector<View> views_;
     SRWLOCK lock_ = SRWLOCK_INIT;
 };
