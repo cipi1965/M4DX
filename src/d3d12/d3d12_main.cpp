@@ -1495,6 +1495,11 @@ private:
     D3D12_COMMAND_LIST_TYPE type_;
     std::vector<uint8_t> stream_;
     bool recording_ = true;
+
+public:
+    bool is_recording() const { return recording_; }
+
+private:
     /* While recording. Not a COM reference: D3D12 lists don't AddRef their allocator (test_create_command_list
        checks the allocator's refcount); the allocator clears this if it is destroyed first. */
     CommandAllocator *alloc_ = nullptr;
@@ -1520,6 +1525,8 @@ CommandAllocator::~CommandAllocator()
 
 /* ---------------------------------------------------------------- queue */
 
+static void device_removed(Device *dev, HRESULT reason);
+
 class CommandQueue final : public ComObject<Stub_ID3D12CommandQueue>, public IM4DXUnixObject {
 public:
     CommandQueue(Device *dev, uint64_t h, const D3D12_COMMAND_QUEUE_DESC &d);
@@ -1532,6 +1539,13 @@ public:
 
     void STDMETHODCALLTYPE ExecuteCommandLists(UINT count, ID3D12CommandList *const *lists) override
     {
+        /* D3D12: executing a list that is still recording removes the device (reason DXGI_ERROR_INVALID_CALL). */
+        for (UINT i = 0; i < count; i++)
+            if (static_cast<CommandList *>(static_cast<ID3D12GraphicsCommandList *>(lists[i]))->is_recording()) {
+                M4DX_LOG("ExecuteCommandLists: list %u is still recording; device removed", i);
+                device_removed(device_, DXGI_ERROR_INVALID_CALL);
+                return;
+            }
         std::vector<m4dx_cmd_list> cl(count);
         for (UINT i = 0; i < count; i++) {
             auto *list = static_cast<CommandList *>(static_cast<ID3D12GraphicsCommandList *>(lists[i]));
@@ -1652,11 +1666,16 @@ public:
     uint64_t STDMETHODCALLTYPE UnixHandle() override { return device_; }
 
     UINT STDMETHODCALLTYPE GetNodeCount() override { return 1; }
-    HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() override { return removed_reason_; }
+    HRESULT removed_reason_ = S_OK; /* set once by an invalid call that removes the device */
     LUID *STDMETHODCALLTYPE GetAdapterLuid(LUID *ret) override { ret->LowPart = 0x4d344458; ret->HighPart = 0; return ret; }
 
     HRESULT STDMETHODCALLTYPE CreateCommandQueue(const D3D12_COMMAND_QUEUE_DESC *desc, REFIID riid, void **out) override
     {
+        if (out)
+            *out = nullptr;
+        if (FAILED(removed_reason_))
+            return DXGI_ERROR_DEVICE_REMOVED;
         if (!desc)
             return E_INVALIDARG;
         m4dx_queue_create_params p = { device_, (uint32_t)desc->Type, 0, 0 };
@@ -2426,6 +2445,8 @@ public:
             *out = nullptr;
         if (!desc || !heap)
             return E_INVALIDARG;
+        if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+            return E_INVALIDARG; /* D3D12 allows ALLOW_RENDER_TARGET on buffers, but not ALLOW_DEPTH_STENCIL */
         HRESULT hr = validate_heap_properties(*heap, flags);
         if (FAILED(hr))
             return hr;
@@ -2540,6 +2561,8 @@ public:
         if (out)
             *out = nullptr;
         if (!heap || !desc)
+            return E_INVALIDARG;
+        if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
             return E_INVALIDARG;
         auto *h = static_cast<Heap *>(heap);
         D3D12_HEAP_DESC hd;
@@ -3110,6 +3133,12 @@ private:
     std::vector<Sampler> samplers_;
     SRWLOCK sampler_lock_ = SRWLOCK_INIT;
 };
+
+static void device_removed(Device *dev, HRESULT reason)
+{
+    if (SUCCEEDED(dev->removed_reason_))
+        dev->removed_reason_ = reason;
+}
 
 CommandQueue::CommandQueue(Device *dev, uint64_t h, const D3D12_COMMAND_QUEUE_DESC &d) : device_(dev), queue_(h), desc_(d)
 {
