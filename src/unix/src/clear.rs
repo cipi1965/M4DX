@@ -51,7 +51,13 @@ fn source() -> String {
          struct D24Args { device uint *p; uint pitch; uint image; };\n\
          kernel void d24_from_f32(constant D24Args &a [[buffer(0)]], uint3 g [[thread_position_in_grid]]) {\n\
              device uint *q = a.p + g.z * a.image + g.y * a.pitch + g.x;\n\
-             *q = uint(clamp(as_type<float>(*q), 0.0f, 1.0f) * 16777215.0f + 0.5f);\n\
+             float f = clamp(as_type<float>(*q), 0.0f, 1.0f);\n\
+             *q = uint(rint(fma(f, 16777216.0f, -f))); /* f * 16777215, rounded once */\n\
+         }\n\
+         struct F32Args { device const uint *src; device uint *dst; uint pitch; uint image; };\n\
+         kernel void f32_from_d24(constant F32Args &a [[buffer(0)]], uint3 g [[thread_position_in_grid]]) {\n\
+             uint i = g.z * a.image + g.y * a.pitch + g.x;\n\
+             a.dst[i] = as_type<uint>(precise::divide(float(a.src[i] & 0xffffffu), 16777215.0f));\n\
          }\n",
     );
     for (ts, t) in TYPES {
