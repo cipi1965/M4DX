@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 11u
+#define M4DX_WIRE_VERSION 12u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -43,6 +43,7 @@ enum m4dx_unix_call {
     M4DX_CALL_ALLOCATION_INFO,
     M4DX_CALL_BUFFER_VIEW_CREATE,
     M4DX_CALL_SWAPCHAIN_RESIZE,
+    M4DX_CALL_TEXTURE_RW,
     M4DX_CALL_COUNT
 };
 
@@ -95,6 +96,19 @@ struct m4dx_texture_create_params {
 #define M4DX_TEXTURE_RENDER_TARGET   0x1u
 #define M4DX_TEXTURE_UNORDERED       0x2u
 #define M4DX_TEXTURE_DEPTH_STENCIL   0x4u
+#define M4DX_TEXTURE_CPU_ACCESS      0x8u /* custom heap with a CPU page property: shared storage (Read/WriteToSubresource) */
+
+/* M4DX_CALL_TEXTURE_RW: ID3D12Resource::WriteToSubresource / ReadFromSubresource on a texture
+ * created with M4DX_TEXTURE_CPU_ACCESS. `data` is a PE pointer; pitches are in bytes. */
+struct m4dx_texture_rw_params {
+    uint64_t texture;           /* in */
+    uint64_t data;              /* in: source (write) or destination (read) */
+    uint32_t row_pitch, depth_pitch;
+    uint32_t mip, slice;
+    uint32_t x, y, z, w, h, d;  /* in: box */
+    uint32_t write;             /* in: 1 = write to the texture, 0 = read from it */
+    uint32_t pad;
+};
 
 /* M4DX_CALL_SWAPCHAIN_CREATE: also creates the back buffers (our own textures). */
 #define M4DX_MAX_BACK_BUFFERS 16
@@ -427,6 +441,8 @@ struct m4dx_cmd_copy_buffer_to_texture {
     uint64_t dst;               /* unix texture handle */
     uint32_t mip, slice;
     uint32_t x, y, z, w, hgt, d;
+    uint32_t plane;             /* depth-stencil textures: 0 depth, 1 stencil */
+    uint32_t pad;
 };
 struct m4dx_cmd_set_handle {
     struct m4dx_cmd_header h;
@@ -479,7 +495,7 @@ struct m4dx_cmd_copy_texture {
     uint32_t src_mip, src_slice, sx, sy, sz;
     uint32_t dst_mip, dst_slice, dx, dy, dz;
     uint32_t w, hgt, d;         /* 0 = the whole source subresource */
-    uint32_t pad;
+    uint32_t planes;            /* source plane | destination plane << 8 (depth-stencil: 0 depth, 1 stencil) */
 };
 /* EndQuery: writes one query result into the query heap's buffer (resolved with COPY_BUFFER). */
 #define M4DX_QUERY_TIMESTAMP 1u     /* u64 nanoseconds (GetTimestampFrequency = 1 GHz) */

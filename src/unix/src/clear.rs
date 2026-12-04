@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! Built-in compute kernels for ClearUnorderedAccessView{Uint,Float}.
+//! Built-in compute kernels for ClearUnorderedAccessView{Uint,Float} (and D24 depth conversion for copies).
 //!
 //! Textures are reached by `gpuResourceID` through a small argument buffer (no extra view objects);
 //! one kernel per (component type, texture type).
@@ -25,7 +25,12 @@ fn source() -> String {
     let mut s = String::from(
         "#include <metal_stdlib>\nusing namespace metal;\n\
          struct BufArgs { device uint *p; uint n; uint v; };\n\
-         kernel void clear_buffer(constant BufArgs &a [[buffer(0)]], uint i [[thread_position_in_grid]]) { if (i < a.n) a.p[i] = a.v; }\n",
+         kernel void clear_buffer(constant BufArgs &a [[buffer(0)]], uint i [[thread_position_in_grid]]) { if (i < a.n) a.p[i] = a.v; }\n\
+         struct D24Args { device uint *p; uint pitch; uint image; };\n\
+         kernel void d24_from_f32(constant D24Args &a [[buffer(0)]], uint3 g [[thread_position_in_grid]]) {\n\
+             device uint *q = a.p + g.z * a.image + g.y * a.pitch + g.x;\n\
+             *q = uint(clamp(as_type<float>(*q), 0.0f, 1.0f) * 16777215.0f + 0.5f);\n\
+         }\n",
     );
     for (ts, t) in TYPES {
         for (ds, tex, coord) in DIMS {

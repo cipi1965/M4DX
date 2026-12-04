@@ -37,6 +37,15 @@ pub struct QueueState {
 const UPLOAD_CHUNK: u64 = 1 << 20;
 
 /// Debug (M4DX_VERIFY_COPIES): a buffer-to-texture copy with a snapshot of its source bytes.
+/// Blit option selecting one plane of a combined depth-stencil texture (none for other formats).
+fn plane_option(t: &crate::device::Texture, plane: u32) -> MTLBlitOption {
+    if t.mtl.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
+        if plane == 1 { MTLBlitOption::StencilFromDepthStencil } else { MTLBlitOption::DepthFromDepthStencil }
+    } else {
+        MTLBlitOption::None
+    }
+}
+
 type VerifyEntry = (Arc<crate::device::Texture>, Vec<u8>, wire::m4dx_cmd_copy_buffer_to_texture);
 /// Copies recorded in the current submit, checked once it completes.
 static VERIFY: Mutex<Vec<VerifyEntry>> = Mutex::new(Vec::new());
@@ -77,6 +86,8 @@ struct UploadRing {
     cur: Option<usize>,
     off: u64,
     last_off: u64,
+    /// Scratch buffers larger than a chunk, kept until the GPU passed their timeline value.
+    big: Vec<(Buffer, u64)>,
 }
 
 impl UploadRing {
@@ -111,6 +122,31 @@ impl UploadRing {
     fn last(&self) -> (Retained<ProtocolObject<dyn MTLBuffer>>, u64) {
         (self.chunks[self.cur.unwrap()].0.mtl.0.clone(), self.last_off)
     }
+
+    /// GPU scratch memory for staged copies: (buffer, offset), valid for the command buffer being recorded.
+    fn scratch(&mut self, device: &Arc<Device>, size: u64, done: u64, retire: u64) -> Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u64)> {
+        if size <= UPLOAD_CHUNK {
+            self.alloc(device, size, done, retire)?;
+            return Some(self.last());
+        }
+        self.big.retain(|(_, r)| *r > done);
+        let b = Buffer::create(device, size.next_multiple_of(4096), wire::M4DX_HEAP_DEFAULT)?;
+        let m = b.mtl.0.clone();
+        self.big.push((b, retire));
+        Some((m, 0))
+    }
+}
+
+/// Bytes per texel of one plane of a texture, for staging copies through a buffer.
+fn plane_bpp(t: &crate::device::Texture, plane: u32) -> Option<usize> {
+    let f = t.mtl.pixelFormat();
+    Some(match f {
+        MTLPixelFormat::Depth32Float_Stencil8 => if plane == 1 { 1 } else { 4 },
+        MTLPixelFormat::Depth32Float => 4,
+        MTLPixelFormat::Depth16Unorm => 2,
+        MTLPixelFormat::Stencil8 | MTLPixelFormat::X32_Stencil8 => 1,
+        _ => crate::formats::bytes_per_element(f)? as usize,
+    })
 }
 
 impl Queue {
@@ -277,7 +313,7 @@ impl Queue {
                     let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                     full_barrier(ProtocolObject::from_ref(&*enc));
                     unsafe {
-                        enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                        enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
                             &t.mtl,
                             c.slice as _,
                             c.mip as _,
@@ -287,9 +323,34 @@ impl Queue {
                             c.src_offset as _,
                             c.row_pitch as _,
                             (c.row_pitch as u64 * c.rows_per_image.max(1) as u64) as _,
+                            plane_option(&t, c.plane),
                         )
                     };
                     enc.endEncoding();
+                    // D24 depth is stored as float32 (Apple GPUs have no 24-bit depth): convert the
+                    // copied texels to D3D's UNORM24-in-32-bits.
+                    if c.plane == 0 && matches!(t.dxgi_format, 44 | 45) {
+                        let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
+                        if let Ok(k) = k {
+                            let p = k.pipeline(&self.device, "d24_from_f32").ok_or("d24 kernel")?;
+                            let mut args = Vec::with_capacity(16);
+                            args.extend_from_slice(&(b.gpu_va + c.src_offset).to_le_bytes());
+                            args.extend_from_slice(&(c.row_pitch / 4).to_le_bytes());
+                            args.extend_from_slice(&(c.row_pitch * c.rows_per_image.max(1) / 4).to_le_bytes());
+                            let (cpu, gpu) = st.upload.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
+                            unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
+                            let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                            full_barrier(ProtocolObject::from_ref(&*enc));
+                            enc.setComputePipelineState(&p);
+                            unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                            enc.setArgumentTable(Some(&self.table));
+                            enc.dispatchThreads_threadsPerThreadgroup(
+                                MTLSize { width: c.w as _, height: c.hgt.max(1) as _, depth: c.d.max(1) as _ },
+                                MTLSize { width: 8, height: 8, depth: 1 },
+                            );
+                            enc.endEncoding();
+                        }
+                    }
                 }
                 wire::M4DX_OP_COPY_TEXTURE => {
                     let c = read::<wire::m4dx_cmd_copy_texture>(rec)?;
@@ -304,6 +365,39 @@ impl Queue {
                     } else {
                         (c.w, c.hgt.max(1), c.d.max(1))
                     };
+                    let (sp, dp) = (c.planes & 0xff, (c.planes >> 8) & 0xff);
+                    let depth_involved = crate::formats::is_depth(s.mtl.pixelFormat()) || crate::formats::is_depth(d.mtl.pixelFormat());
+                    if depth_involved && (s.mtl.pixelFormat() != d.mtl.pixelFormat() || sp != dp) {
+                        // Depth/stencil plane <-> colour texture: Metal only copies between identical
+                        // formats, so stage through a buffer with plane-selecting blit options.
+                        let Some(bpp) = plane_bpp(&s, sp) else {
+                            bytes = &bytes[size..];
+                            continue;
+                        };
+                        let pitch = w as usize * bpp;
+                        let image = pitch * h as usize;
+                        let (buf, off) = st.upload.scratch(&self.device, (image * dd as usize) as u64, done, retire).ok_or("scratch")?;
+                        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        full_barrier(ProtocolObject::from_ref(&*enc));
+                        unsafe {
+                            enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
+                                &s.mtl, c.src_slice as _, c.src_mip as _, MTLOrigin { x: c.sx as _, y: c.sy as _, z: c.sz as _ },
+                                MTLSize { width: w as _, height: h as _, depth: dd as _ }, &buf, off as _, pitch, image, plane_option(&s, sp),
+                            );
+                        }
+                        enc.endEncoding();
+                        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        full_barrier(ProtocolObject::from_ref(&*enc));
+                        unsafe {
+                            enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
+                                &buf, off as _, pitch, image, MTLSize { width: w as _, height: h as _, depth: dd as _ }, &d.mtl, c.dst_slice as _,
+                                c.dst_mip as _, MTLOrigin { x: c.dx as _, y: c.dy as _, z: c.dz as _ }, plane_option(&d, dp),
+                            );
+                        }
+                        enc.endEncoding();
+                        bytes = &bytes[size..];
+                        continue;
+                    }
                     let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                     full_barrier(ProtocolObject::from_ref(&*enc));
                     unsafe {
@@ -510,8 +604,12 @@ impl Queue {
                     }
                     let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                     full_barrier(ProtocolObject::from_ref(&*enc));
+                    if c.plane == 0 && matches!(t.dxgi_format, 44 | 45) {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| eprintln!("m4dx: stub upload to D24 depth (UNORM24 not converted to float)"));
+                    }
                     unsafe {
-                        enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                        enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
                             &s.mtl,
                             c.src_offset as _,
                             c.row_pitch as _,
@@ -521,6 +619,7 @@ impl Queue {
                             c.slice as _,
                             c.mip as _,
                             MTLOrigin { x: c.x as _, y: c.y as _, z: c.z as _ },
+                            plane_option(&t, c.plane),
                         )
                     };
                     enc.endEncoding();
@@ -538,11 +637,14 @@ impl Queue {
 
     fn encode_clear_rtv(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, c: &wire::m4dx_cmd_clear_rtv) {
         let Some(tex) = (unsafe { handles::texture(c.texture) }) else { return };
+        if !rt_ok(&tex, c.mip, c.slice) {
+            return;
+        }
         let rp = MTL4RenderPassDescriptor::new();
         let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(0) };
         att.setTexture(Some(&tex.attachment(c.dxgi_format)));
         att.setLevel(c.mip as _);
-        att.setSlice(c.slice as _);
+        set_layer(&att, &tex, c.slice);
         att.setLoadAction(MTLLoadAction::Clear);
         att.setStoreAction(MTLStoreAction::Store);
         att.setClearColor(MTLClearColor { red: c.rgba[0] as f64, green: c.rgba[1] as f64, blue: c.rgba[2] as f64, alpha: c.rgba[3] as f64 });
@@ -570,7 +672,7 @@ impl Queue {
             _ => return Ok(()),
         };
         let Some(tex) = (unsafe { handles::texture(handle) }) else { return Ok(()) };
-        if !sub_ok(&tex, mip, slice) {
+        if !rt_ok(&tex, mip, slice) {
             return Ok(());
         }
         let (w, h) = ((tex.width >> mip).max(1) as i32, (tex.height >> mip).max(1) as i32);
@@ -586,7 +688,7 @@ impl Queue {
             let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(0) };
             att.setTexture(Some(&att_tex));
             att.setLevel(mip as _);
-            att.setSlice(slice as _);
+            set_layer(&att, &tex, slice);
             att.setLoadAction(MTLLoadAction::Load);
             att.setStoreAction(MTLStoreAction::Store);
             let p = rc.pipeline(&self.device, fmt, MTLPixelFormat::Invalid, MTLPixelFormat::Invalid, samples).ok_or("rect clear pipeline")?;
@@ -634,6 +736,9 @@ impl Queue {
 
     fn encode_clear_dsv(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, c: &wire::m4dx_cmd_clear_dsv) {
         let Some(tex) = (unsafe { handles::texture(c.texture) }) else { return };
+        if !sub_ok(&tex, c.mip, c.slice) {
+            return;
+        }
         let rp = MTL4RenderPassDescriptor::new();
         let has_stencil = tex.mtl.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8;
         let da = rp.depthAttachment();
@@ -713,7 +818,7 @@ impl Queue {
             let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(i) };
             att.setTexture(Some(&tex.attachment(v.format)));
             att.setLevel(v.mip as _);
-            att.setSlice(v.slice as _);
+            set_layer(&att, &tex, v.slice);
             att.setLoadAction(MTLLoadAction::Load);
             att.setStoreAction(MTLStoreAction::Store);
             w = w.min(tex.width >> v.mip);
@@ -891,6 +996,20 @@ fn timestamp_ns() -> u64 {
 /// Metal asserts on out-of-range copies; D3D12 calls them undefined. Skip them instead.
 fn sub_ok(t: &crate::device::Texture, mip: u32, slice: u32) -> bool {
     mip < t.mips && slice < t.mtl.arrayLength() as u32
+}
+
+/// Selects an RTV's layer on a colour attachment: an array slice, or a depth plane of a 3D texture.
+fn set_layer(att: &MTLRenderPassColorAttachmentDescriptor, t: &crate::device::Texture, layer: u32) {
+    if t.ty == MTLTextureType::Type3D {
+        att.setDepthPlane(layer as _);
+    } else {
+        att.setSlice(layer as _);
+    }
+}
+
+/// Like sub_ok, for render-target layers (3D textures have one per depth plane of the mip).
+fn rt_ok(t: &crate::device::Texture, mip: u32, layer: u32) -> bool {
+    if t.ty == MTLTextureType::Type3D { mip < t.mips && layer < (t.depth >> mip).max(1) } else { sub_ok(t, mip, layer) }
 }
 
 /// Reads a record that may be shorter than `T` (variable-length tail); the rest is zero.

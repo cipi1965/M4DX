@@ -33,8 +33,9 @@ struct Descriptor {
     uint64_t texture;   /* unix handle; borrowed from the resource */
     uint32_t format;    /* DXGI_FORMAT of the view */
     uint32_t mip;
-    uint32_t slice;
-    uint32_t type;      /* 0 empty, 1 RTV */
+    uint32_t slice;     /* first array slice (or W slice of a 3D texture) */
+    uint16_t type;      /* 0 empty, 1 RTV, 2 DSV */
+    uint16_t slices;    /* slices the view covers (clears touch each one; draws use the first) */
 };
 
 /* Shader-visible descriptor: MSC's IRDescriptorTableEntry (research/p2.md). CBV/SRV/UAV and sampler
@@ -306,6 +307,8 @@ public:
 
     HRESULT STDMETHODCALLTYPE Map(UINT sub, const D3D12_RANGE *, void **data) override
     {
+        if (!cpu_ && cpu_texture_ && !data)
+            return S_OK; /* textures in CPU-visible custom heaps: Map(nullptr) before Read/WriteToSubresource */
         if (!cpu_) {
             M4DX_LOG("Map on a resource without CPU access");
             return E_INVALIDARG;
@@ -315,6 +318,16 @@ public:
         return S_OK;
     }
     void STDMETHODCALLTYPE Unmap(UINT, const D3D12_RANGE *) override {}
+
+    HRESULT STDMETHODCALLTYPE WriteToSubresource(UINT sub, const D3D12_BOX *box, const void *src, UINT row_pitch, UINT depth_pitch) override
+    {
+        return texture_rw(sub, box, const_cast<void *>(src), row_pitch, depth_pitch, 1);
+    }
+    HRESULT STDMETHODCALLTYPE ReadFromSubresource(void *dst, UINT row_pitch, UINT depth_pitch, UINT sub, const D3D12_BOX *box) override
+    {
+        return texture_rw(sub, box, dst, row_pitch, depth_pitch, 0);
+    }
+    void set_cpu_texture() { cpu_texture_ = true; }
 
     /* IUnknown appears twice (two bases); forward both to ComObject. */
     ULONG STDMETHODCALLTYPE AddRef() override { return ComObject::AddRef(); }
@@ -328,6 +341,41 @@ public:
 
     uint64_t texture() const { return texture_; }
     const D3D12_RESOURCE_DESC &desc() const { return desc_; }
+
+    HRESULT texture_rw(UINT sub, const D3D12_BOX *box, void *data, UINT row_pitch, UINT depth_pitch, uint32_t write)
+    {
+        if (!cpu_texture_ || !data)
+            return E_INVALIDARG;
+        UINT mips = desc_.MipLevels ? desc_.MipLevels : 1;
+        UINT layers = desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : (desc_.DepthOrArraySize ? desc_.DepthOrArraySize : 1);
+        m4dx_texture_rw_params p = {};
+        p.texture = texture_;
+        p.data = (uint64_t)(uintptr_t)data;
+        p.row_pitch = row_pitch;
+        p.depth_pitch = depth_pitch;
+        p.mip = sub % mips;
+        p.slice = (sub / mips) % layers;
+        p.write = write;
+        auto dim = [](UINT64 v, UINT mip) { return (uint32_t)(v >> mip ? v >> mip : 1); };
+        uint32_t w = dim(desc_.Width, p.mip);
+        uint32_t h = desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? 1 : dim(desc_.Height, p.mip);
+        uint32_t d = desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? dim(desc_.DepthOrArraySize, p.mip) : 1;
+        if (box) {
+            /* Out-of-range or inverted boxes are invalid; an empty box inside the subresource is a no-op. */
+            if (box->right < box->left || box->bottom < box->top || box->back < box->front || box->right > w || box->bottom > h || box->back > d)
+                return E_INVALIDARG;
+            UINT b = texel_info(desc_.Format).block; /* block-compressed: block-aligned, or ending at the edge */
+            if (b > 1 && (box->left % b || box->top % b || (box->right % b && box->right != w) || (box->bottom % b && box->bottom != h)))
+                return E_INVALIDARG;
+            if (box->right == box->left || box->bottom == box->top || box->back == box->front)
+                return S_OK;
+            p.x = box->left; p.y = box->top; p.z = box->front;
+            p.w = box->right - box->left; p.h = box->bottom - box->top; p.d = box->back - box->front;
+        } else {
+            p.w = w; p.h = h; p.d = d;
+        }
+        return call(M4DX_CALL_TEXTURE_RW, &p) ? E_INVALIDARG : S_OK;
+    }
 
 protected:
     void *query(REFIID riid) override
@@ -346,6 +394,7 @@ private:
     D3D12_RESOURCE_DESC desc_;
     uint64_t gpu_va_ = 0;
     uint64_t cpu_ = 0;
+    bool cpu_texture_ = false;
     Heap *heap_ = nullptr;
     D3D12_HEAP_PROPERTIES heap_props_ = { D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
     D3D12_HEAP_FLAGS heap_flags_ = D3D12_HEAP_FLAG_NONE;
@@ -615,13 +664,16 @@ public:
         c.slice = d->slice;
         if (!rects)
             rect_count = 0;
-        for (UINT i = 0; i < rect_count; i++) {
-            c.has_rect = 1;
-            c.rect = { rects[i].left, rects[i].top, rects[i].right, rects[i].bottom };
-            append(M4DX_OP_CLEAR_RTV, &c, sizeof(c));
+        for (UINT s = 0; s < (d->slices ? d->slices : 1u); s++) {
+            c.slice = d->slice + s;
+            for (UINT i = 0; i < rect_count; i++) {
+                c.has_rect = 1;
+                c.rect = { rects[i].left, rects[i].top, rects[i].right, rects[i].bottom };
+                append(M4DX_OP_CLEAR_RTV, &c, sizeof(c));
+            }
+            if (!rect_count)
+                append(M4DX_OP_CLEAR_RTV, &c, sizeof(c));
         }
-        if (!rect_count)
-            append(M4DX_OP_CLEAR_RTV, &c, sizeof(c));
     }
     void STDMETHODCALLTYPE ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE dsv, D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil, UINT rect_count, const D3D12_RECT *rects) override
     {
@@ -637,13 +689,16 @@ public:
         c.slice = d->slice;
         if (!rects)
             rect_count = 0;
-        for (UINT i = 0; i < rect_count; i++) {
-            c.has_rect = 1;
-            c.rect = { rects[i].left, rects[i].top, rects[i].right, rects[i].bottom };
-            append(M4DX_OP_CLEAR_DSV, &c, sizeof(c));
+        for (UINT s = 0; s < (d->slices ? d->slices : 1u); s++) {
+            c.slice = d->slice + s;
+            for (UINT i = 0; i < rect_count; i++) {
+                c.has_rect = 1;
+                c.rect = { rects[i].left, rects[i].top, rects[i].right, rects[i].bottom };
+                append(M4DX_OP_CLEAR_DSV, &c, sizeof(c));
+            }
+            if (!rect_count)
+                append(M4DX_OP_CLEAR_DSV, &c, sizeof(c));
         }
-        if (!rect_count)
-            append(M4DX_OP_CLEAR_DSV, &c, sizeof(c));
     }
     void STDMETHODCALLTYPE ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource *res, const UINT values[4],
                                                         UINT rects, const D3D12_RECT *) override
@@ -868,8 +923,10 @@ public:
             m4dx_cmd_copy_texture c = {};
             c.src = st->texture();
             c.dst = dt->texture();
-            subresource(st->desc(), src->SubresourceIndex, &c.src_mip, &c.src_slice);
-            subresource(dt->desc(), dst->SubresourceIndex, &c.dst_mip, &c.dst_slice);
+            uint32_t sp, dp;
+            subresource(st->desc(), src->SubresourceIndex, &c.src_mip, &c.src_slice, &sp);
+            subresource(dt->desc(), dst->SubresourceIndex, &c.dst_mip, &c.dst_slice, &dp);
+            c.planes = sp | dp << 8;
             c.dx = x; c.dy = y; c.dz = z;
             if (box) {
                 c.sx = box->left; c.sy = box->top; c.sz = box->front;
@@ -893,7 +950,7 @@ public:
         c.row_pitch = fp.Footprint.RowPitch;
         c.rows_per_image = (fp.Footprint.Height + ti.block - 1) / ti.block;
         c.dst = t->texture();
-        subresource(t->desc(), tl->SubresourceIndex, &c.mip, &c.slice);
+        subresource(t->desc(), tl->SubresourceIndex, &c.mip, &c.slice, &c.plane);
         c.w = fp.Footprint.Width; c.hgt = fp.Footprint.Height; c.d = fp.Footprint.Depth;
         if (dst_tex) {
             /* buffer -> texture at (x, y, z); the box selects part of the footprint */
@@ -1017,11 +1074,14 @@ private:
         (void)res;
         append(M4DX_OP_CLEAR_UAV, &c, sizeof(c));
     }
-    static void subresource(const D3D12_RESOURCE_DESC &d, UINT index, uint32_t *mip, uint32_t *slice)
+    static void subresource(const D3D12_RESOURCE_DESC &d, UINT index, uint32_t *mip, uint32_t *slice, uint32_t *plane = nullptr)
     {
         UINT mips = d.MipLevels ? d.MipLevels : 1;
+        UINT layers = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : (d.DepthOrArraySize ? d.DepthOrArraySize : 1);
         *mip = index % mips;
-        *slice = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 0 : (index / mips) % (d.DepthOrArraySize ? d.DepthOrArraySize : 1);
+        *slice = (index / mips) % layers;
+        if (plane)
+            *plane = index / (mips * layers);
     }
     void set_root_signature(ID3D12RootSignature *rs, uint32_t compute)
     {
@@ -1401,10 +1461,20 @@ public:
     {
         UINT64 off = base, end = base;
         UINT mips = desc->MipLevels ? desc->MipLevels : 1;
+        UINT layers = desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : (desc->DepthOrArraySize ? desc->DepthOrArraySize : 1);
         bool buffer = desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
-        TexelInfo ti = texel_info(desc->Format);
+        DXGI_FORMAT plane_fmt[2] = { desc->Format, desc->Format };
+        if (desc->Format == DXGI_FORMAT_D24_UNORM_S8_UINT || desc->Format == DXGI_FORMAT_R24G8_TYPELESS) {
+            plane_fmt[0] = DXGI_FORMAT_R24G8_TYPELESS; /* depth: UNORM24 in 32 bits */
+            plane_fmt[1] = DXGI_FORMAT_R8_TYPELESS;
+        } else if (desc->Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT || desc->Format == DXGI_FORMAT_R32G8X24_TYPELESS) {
+            plane_fmt[0] = DXGI_FORMAT_R32_TYPELESS;
+            plane_fmt[1] = DXGI_FORMAT_R8_TYPELESS;
+        }
         for (UINT i = 0; i < count; i++) {
             UINT sub = first + i, mip = sub % mips;
+            DXGI_FORMAT fmt = plane_fmt[sub / (mips * layers) ? 1 : 0];
+            TexelInfo ti = texel_info(fmt);
             UINT w = buffer ? (UINT)desc->Width : (UINT)(desc->Width >> mip ? desc->Width >> mip : 1);
             UINT h = buffer ? 1 : (desc->Height >> mip ? desc->Height >> mip : 1);
             UINT d = desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? (desc->DepthOrArraySize >> mip ? desc->DepthOrArraySize >> mip : 1) : 1;
@@ -1416,7 +1486,7 @@ public:
                 off = base;
             if (layouts) {
                 layouts[i].Offset = off;
-                layouts[i].Footprint = { buffer ? DXGI_FORMAT_UNKNOWN : desc->Format, w, h, d, pitch };
+                layouts[i].Footprint = { buffer ? DXGI_FORMAT_UNKNOWN : fmt, w, h, d, pitch };
             }
             if (rows) rows[i] = bh;
             if (row_sizes) row_sizes[i] = row;
@@ -1437,9 +1507,40 @@ public:
         auto *r = static_cast<Resource *>(resource);
         d->texture = r->texture();
         d->format = desc && desc->Format != DXGI_FORMAT_UNKNOWN ? desc->Format : r->desc().Format;
-        if (desc && desc->ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D)
-            d->mip = desc->Texture2D.MipSlice;
+        d->slices = whole_slices(r->desc(), 0);
+        if (desc) {
+            switch (desc->ViewDimension) {
+            case D3D12_DSV_DIMENSION_TEXTURE1D: d->mip = desc->Texture1D.MipSlice; d->slices = 1; break;
+            case D3D12_DSV_DIMENSION_TEXTURE1DARRAY:
+                set_range(d, r->desc(), desc->Texture1DArray.MipSlice, desc->Texture1DArray.FirstArraySlice, desc->Texture1DArray.ArraySize);
+                break;
+            case D3D12_DSV_DIMENSION_TEXTURE2D: d->mip = desc->Texture2D.MipSlice; d->slices = 1; break;
+            case D3D12_DSV_DIMENSION_TEXTURE2DARRAY:
+                set_range(d, r->desc(), desc->Texture2DArray.MipSlice, desc->Texture2DArray.FirstArraySlice, desc->Texture2DArray.ArraySize);
+                break;
+            case D3D12_DSV_DIMENSION_TEXTURE2DMS: d->slices = 1; break;
+            case D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY:
+                set_range(d, r->desc(), 0, desc->Texture2DMSArray.FirstArraySlice, desc->Texture2DMSArray.ArraySize);
+                break;
+            default: break;
+            }
+        }
         d->type = 2;
+    }
+    /* Slices a whole-resource RTV/DSV covers at `mip` (array layers, or the 3D depth of the mip). */
+    static uint16_t whole_slices(const D3D12_RESOURCE_DESC &rd, UINT mip)
+    {
+        UINT n = rd.DepthOrArraySize ? rd.DepthOrArraySize : 1;
+        if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+            n = n >> mip ? n >> mip : 1;
+        return (uint16_t)n;
+    }
+    static void set_range(Descriptor *d, const D3D12_RESOURCE_DESC &rd, UINT mip, UINT first, UINT count)
+    {
+        UINT total = whole_slices(rd, mip);
+        d->mip = mip;
+        d->slice = first;
+        d->slices = (uint16_t)(first >= total ? 0 : (count == ~0u || first + count > total ? total - first : count));
     }
     HRESULT STDMETHODCALLTYPE CreateRootSignature(UINT, const void *code, SIZE_T size, REFIID riid, void **out) override
     {
@@ -1559,8 +1660,27 @@ public:
         auto *r = static_cast<Resource *>(resource);
         d->texture = r->texture();
         d->format = desc && desc->Format != DXGI_FORMAT_UNKNOWN ? desc->Format : r->desc().Format;
-        if (desc && desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D)
-            d->mip = desc->Texture2D.MipSlice;
+        d->slices = whole_slices(r->desc(), 0);
+        if (desc) {
+            switch (desc->ViewDimension) {
+            case D3D12_RTV_DIMENSION_TEXTURE1D: d->mip = desc->Texture1D.MipSlice; d->slices = 1; break;
+            case D3D12_RTV_DIMENSION_TEXTURE1DARRAY:
+                set_range(d, r->desc(), desc->Texture1DArray.MipSlice, desc->Texture1DArray.FirstArraySlice, desc->Texture1DArray.ArraySize);
+                break;
+            case D3D12_RTV_DIMENSION_TEXTURE2D: d->mip = desc->Texture2D.MipSlice; d->slices = 1; break;
+            case D3D12_RTV_DIMENSION_TEXTURE2DARRAY:
+                set_range(d, r->desc(), desc->Texture2DArray.MipSlice, desc->Texture2DArray.FirstArraySlice, desc->Texture2DArray.ArraySize);
+                break;
+            case D3D12_RTV_DIMENSION_TEXTURE2DMS: d->slices = 1; break;
+            case D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY:
+                set_range(d, r->desc(), 0, desc->Texture2DMSArray.FirstArraySlice, desc->Texture2DMSArray.ArraySize);
+                break;
+            case D3D12_RTV_DIMENSION_TEXTURE3D:
+                set_range(d, r->desc(), desc->Texture3D.MipSlice, desc->Texture3D.FirstWSlice, desc->Texture3D.WSize);
+                break;
+            default: break;
+            }
+        }
         d->type = 1;
     }
     HRESULT STDMETHODCALLTYPE CreateCommittedResource(const D3D12_HEAP_PROPERTIES *heap, D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES,
@@ -1927,6 +2047,8 @@ private:
             p.dimension = desc.Dimension;
             p.sample_count = desc.SampleDesc.Count;
             p.flags = texture_flags(desc.Flags);
+            if (kind != M4DX_HEAP_DEFAULT && !heap)
+                p.flags |= M4DX_TEXTURE_CPU_ACCESS;
             p.heap = heap ? heap->handle() : 0;
             p.heap_offset = offset;
             if (call(M4DX_CALL_TEXTURE_CREATE, &p)) {
@@ -1935,6 +2057,8 @@ private:
                 return E_INVALIDARG;
             }
             *out = new Resource(this, p.texture, desc);
+            if (p.flags & M4DX_TEXTURE_CPU_ACCESS)
+                (*out)->set_cpu_texture();
         }
         if (heap)
             (*out)->set_heap(heap);
