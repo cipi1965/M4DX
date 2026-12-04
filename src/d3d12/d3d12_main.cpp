@@ -21,6 +21,7 @@
 #include "rootsig.h"
 #include "null_ps.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include "stubs_d3d12.h"
 
@@ -100,6 +101,94 @@ static uint32_t clear_comp(DXGI_FORMAT f)
         return M4DX_CLEAR_SINT;
     default:
         return M4DX_CLEAR_FLOAT;
+    }
+}
+
+/* float16 bits -> float. */
+static float half_to_float(uint32_t h)
+{
+    uint32_t s = (h >> 15) & 1, e = (h >> 10) & 0x1f, m = h & 0x3ff;
+    float v = e == 0 ? std::ldexp((float)m, -24) : e == 31 ? (m ? NAN : INFINITY) : std::ldexp((float)(m | 0x400), (int)e - 25);
+    return s ? -v : v;
+}
+/* Unsigned small float (5-bit exponent, `mb` mantissa bits) -> float. */
+static float ufloat_to_float(uint32_t v, int mb)
+{
+    uint32_t e = (v >> mb) & 0x1f, m = v & ((1u << mb) - 1);
+    if (e == 31)
+        return m ? NAN : INFINITY;
+    return e == 0 ? std::ldexp((float)m, -14 - mb) : std::ldexp((float)(m | (1u << mb)), (int)e - 15 - mb);
+}
+static uint32_t float_bits(float f)
+{
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return u;
+}
+/* ClearUnorderedAccessViewUint values, per D3D12: raw bits truncated to each channel. `v` holds
+ * them on entry and what the clear kernel writes (integers, or float bits) on exit. */
+static void uav_raw_bits(DXGI_FORMAT f, uint32_t comp, uint32_t v[4])
+{
+    auto unorm = [&](const int bits[4]) {
+        for (int i = 0; i < 4; i++)
+            v[i] = float_bits(bits[i] ? (float)(v[i] & ((1u << bits[i]) - 1)) / (float)((1u << bits[i]) - 1) : 0.0f);
+    };
+    auto snorm = [&](int bits) {
+        for (int i = 0; i < 4; i++) {
+            int32_t x = (int32_t)(v[i] << (32 - bits)) >> (32 - bits);
+            float m = (float)((1 << (bits - 1)) - 1);
+            v[i] = float_bits(x < -(int32_t)m ? -1.0f : (float)x / m);
+        }
+    };
+    static const int b8[4] = { 8, 8, 8, 8 }, b16[4] = { 16, 16, 16, 16 }, b1010102[4] = { 10, 10, 10, 2 }, a8[4] = { 0, 0, 0, 8 };
+    switch (f) {
+    case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8X8_UNORM:
+        unorm(b8); return;
+    case DXGI_FORMAT_A8_UNORM:
+        unorm(a8); return;
+    case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16B16A16_UNORM:
+        unorm(b16); return;
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+        unorm(b1010102); return;
+    case DXGI_FORMAT_R8_SNORM: case DXGI_FORMAT_R8G8_SNORM: case DXGI_FORMAT_R8G8B8A8_SNORM:
+        snorm(8); return;
+    case DXGI_FORMAT_R16_SNORM: case DXGI_FORMAT_R16G16_SNORM: case DXGI_FORMAT_R16G16B16A16_SNORM:
+        snorm(16); return;
+    case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        for (int i = 0; i < 4; i++)
+            v[i] = float_bits(half_to_float(v[i] & 0xffff));
+        return;
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+        v[0] = float_bits(ufloat_to_float(v[0] & 0x7ff, 6));
+        v[1] = float_bits(ufloat_to_float(v[1] & 0x7ff, 6));
+        v[2] = float_bits(ufloat_to_float(v[2] & 0x3ff, 5));
+        return;
+    default:
+        break;
+    }
+    if (comp != M4DX_CLEAR_UINT && comp != M4DX_CLEAR_SINT)
+        return;
+    int bits[4] = { 32, 32, 32, 32 };
+    switch (f) {
+    case DXGI_FORMAT_R8_UINT: case DXGI_FORMAT_R8G8_UINT: case DXGI_FORMAT_R8G8B8A8_UINT:
+    case DXGI_FORMAT_R8_SINT: case DXGI_FORMAT_R8G8_SINT: case DXGI_FORMAT_R8G8B8A8_SINT:
+        for (int &b : bits) b = 8;
+        break;
+    case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R16G16_UINT: case DXGI_FORMAT_R16G16B16A16_UINT:
+    case DXGI_FORMAT_R16_SINT: case DXGI_FORMAT_R16G16_SINT: case DXGI_FORMAT_R16G16B16A16_SINT:
+        for (int &b : bits) b = 16;
+        break;
+    case DXGI_FORMAT_R10G10B10A2_UINT:
+        bits[0] = bits[1] = bits[2] = 10; bits[3] = 2;
+        break;
+    default:
+        return;
+    }
+    for (int i = 0; i < 4; i++) {
+        v[i] &= (1u << bits[i]) - 1;
+        if (comp == M4DX_CLEAR_SINT) /* sign-extend so Metal stores the same bits */
+            v[i] = (uint32_t)((int32_t)(v[i] << (32 - bits[i])) >> (32 - bits[i]));
     }
 }
 
@@ -1108,14 +1197,14 @@ public:
         }
     }
     void STDMETHODCALLTYPE ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource *res, const UINT values[4],
-                                                        UINT rects, const D3D12_RECT *) override
+                                                        UINT rects, const D3D12_RECT *rect_list) override
     {
-        clear_uav(cpu, res, values, false, rects);
+        clear_uav(cpu, res, values, false, rects, rect_list);
     }
     void STDMETHODCALLTYPE ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource *res, const FLOAT values[4],
-                                                         UINT rects, const D3D12_RECT *) override
+                                                         UINT rects, const D3D12_RECT *rect_list) override
     {
-        clear_uav(cpu, res, values, true, rects);
+        clear_uav(cpu, res, values, true, rects, rect_list);
     }
     void STDMETHODCALLTYPE BeginQuery(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT index) override
     {
@@ -1492,10 +1581,10 @@ protected:
     }
 
 private:
-    void clear_uav(D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource *res, const void *values, bool is_float, UINT rects)
+    void clear_uav(D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource *res, const void *values, bool is_float, UINT rects, const D3D12_RECT *rect_list)
     {
-        if (rects)
-            M4DX_STUB("ClearUnorderedAccessView with rects (clears the whole view)");
+        if (!rect_list)
+            rects = 0;
         const auto *e = reinterpret_cast<const GpuDescriptor *>(cpu.ptr);
         UavInfo info = {};
         AcquireSRWLockShared(&g_uav_lock);
@@ -1519,6 +1608,11 @@ private:
             else
                 c.values[i] = u[i];
         }
+        /* The uint API writes raw bits, truncated to each channel: integer formats keep the low bits
+         * (Metal would saturate), other formats get the float those bits decode to, which their
+         * view then stores back as the same bits. */
+        if (info.texture && !is_float)
+            uav_raw_bits((DXGI_FORMAT)info.format, c.comp, c.values);
         if (info.texture) {
             c.texture = info.texture;
             c.view_id = e->texture_view_id;
@@ -1533,7 +1627,18 @@ private:
             c.buffer_size = e->metadata & 0xffffffffu;
         }
         (void)res;
-        append(M4DX_OP_CLEAR_UAV, &c, sizeof(c));
+        if (!info.texture || !rects) {
+            append(M4DX_OP_CLEAR_UAV, &c, sizeof(c));
+            return;
+        }
+        for (UINT r = 0; r < rects; r++) {
+            const D3D12_RECT &rc = rect_list[r];
+            if (rc.right <= rc.left || rc.bottom <= rc.top)
+                continue;
+            c.x = rc.left; c.y = rc.top;
+            c.rect_w = rc.right - rc.left; c.rect_h = rc.bottom - rc.top;
+            append(M4DX_OP_CLEAR_UAV, &c, sizeof(c));
+        }
     }
     static void subresource(const D3D12_RESOURCE_DESC &d, UINT index, uint32_t *mip, uint32_t *slice, uint32_t *plane = nullptr)
     {
