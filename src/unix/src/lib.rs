@@ -194,12 +194,22 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_queue_fence_params| {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
         if p.queue == 0 {
-            f.event.setSignaledValue(p.value);
+            f.cpu_signal(p.value);
             return STATUS_SUCCESS;
         }
         let Some(q) = (unsafe { handles::queue(p.queue) }) else { return STATUS_INVALID_HANDLE };
-        let _st = q.lock(); // keep ordering with submissions
-        q.mtl.signalEvent_value(objc2::runtime::ProtocolObject::from_ref(&*f.event.0), p.value);
+        let st = q.lock(); // keep ordering with submissions
+        let ev = f.event();
+        if p.value < ev.signaledValue() {
+            // A GPU rewind: Metal can't lower an event, so let the queue's earlier work finish and
+            // rewind on the CPU (rare: tests, and apps that reuse fences from 0).
+            if !q.wait_idle(&st) {
+                log("queue Signal with a lower fence value: the queue didn't go idle within 5 s");
+            }
+            f.cpu_signal(p.value);
+            return STATUS_SUCCESS;
+        }
+        q.mtl.signalEvent_value(objc2::runtime::ProtocolObject::from_ref(&*ev), p.value);
         STATUS_SUCCESS
     })
 }
@@ -209,7 +219,7 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
         let Some(q) = (unsafe { handles::queue(p.queue) }) else { return STATUS_INVALID_HANDLE };
         let _st = q.lock();
-        q.mtl.waitForEvent_value(objc2::runtime::ProtocolObject::from_ref(&*f.event.0), p.value);
+        q.mtl.waitForEvent_value(objc2::runtime::ProtocolObject::from_ref(&*f.event()), p.value);
         STATUS_SUCCESS
     })
 }
@@ -217,7 +227,7 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
 unsafe extern "C" fn fence_get(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_fence_get_params| {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
-        p.value = f.event.signaledValue();
+        p.value = f.event().signaledValue();
         STATUS_SUCCESS
     })
 }
@@ -226,7 +236,16 @@ unsafe extern "C" fn fence_wait(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_fence_wait_params| {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
         let ms = if p.timeout_ms == u32::MAX { u64::MAX } else { p.timeout_ms as u64 };
-        p.reached = f.event.waitUntilSignaledValue_timeoutMS(p.value, ms) as u32;
+        // A rewind during the wait swaps the event (and releases the old one): wait again on the new one.
+        loop {
+            let e = f.event();
+            let reached = e.waitUntilSignaledValue_timeoutMS(p.value, ms);
+            let current = f.event();
+            if !reached || std::ptr::eq(&*e, &*current) || current.signaledValue() >= p.value {
+                p.reached = (reached && current.signaledValue() >= p.value) as u32;
+                break;
+            }
+        }
         if p.reached != 0 { STATUS_SUCCESS } else { STATUS_TIMEOUT }
     })
 }
