@@ -750,6 +750,22 @@ impl Encoder {
                             continue;
                         }
                         wire::M4DX_QUERY_OCCLUSION_BEGIN => it.visibility = Some((dst.mtl.0.clone(), c.offset)),
+                        wire::M4DX_QUERY_TIMESTAMP => {
+                            let ts = self.device.timestamps.get_or_init(|| crate::timestamps::Timestamps::new(&self.device));
+                            match ts {
+                                Ok(ts) => {
+                                    it.end_encoder();
+                                    ts.write(cb, dst.gpu_va + c.offset)?;
+                                    it.sync.need(MTLStages::Blit, MTLStages::All);
+                                    bytes = &bytes[size..];
+                                    continue;
+                                }
+                                Err(e) => {
+                                    static ONCE: std::sync::Once = std::sync::Once::new();
+                                    ONCE.call_once(|| eprintln!("m4dx: GPU timestamps unavailable ({e}); query timestamps are CPU encode time"));
+                                }
+                            }
+                        }
                         _ => {}
                     }
                     let size = c.size.clamp(8, 256) as usize;

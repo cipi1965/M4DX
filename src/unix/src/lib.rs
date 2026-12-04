@@ -26,6 +26,7 @@ pub mod sig;
 pub mod so;
 pub mod stats;
 pub mod swapchain;
+pub mod timestamps;
 
 pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/unixcalls.rs"));
@@ -80,8 +81,20 @@ unsafe extern "C" fn device_create(args: *mut c_void) -> NTSTATUS {
         let Some(d) = device::Device::create() else { return STATUS_NOT_SUPPORTED };
         p.metal4 = d.mtl.supportsFamily(MTLGPUFamily::Metal4) as u32;
         p.dedicated_video_memory = d.mtl.recommendedMaxWorkingSetSize();
+        p.timestamp_frequency = d.mtl.queryTimestampFrequency();
         copy_name(&mut p.name, &d.mtl.name().to_string());
         p.device = handles::into_handle(Object::Device(Arc::new(d)));
+        STATUS_SUCCESS
+    })
+}
+
+unsafe extern "C" fn gpu_timestamp(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_gpu_timestamp_params| {
+        let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
+        let (mut cpu, mut gpu) = (0u64, 0u64);
+        unsafe { dev.mtl.sampleTimestamps_gpuTimestamp(std::ptr::NonNull::from(&mut cpu), std::ptr::NonNull::from(&mut gpu)) };
+        // sampleTimestamps reports nanoseconds; counter-heap timestamps tick at queryTimestampFrequency.
+        p.gpu = (gpu as u128 * dev.mtl.queryTimestampFrequency() as u128 / 1_000_000_000) as u64;
         STATUS_SUCCESS
     })
 }
@@ -487,6 +500,7 @@ pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] =
     allocator_reset,
     list_encode,
     list_release,
+    gpu_timestamp,
 ];
 
 // Wire v20, encode at Close (perf plan item A). Placeholders until the unix side lands: allocator_create and

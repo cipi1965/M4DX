@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 20u
+#define M4DX_WIRE_VERSION 21u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -48,6 +48,7 @@ enum m4dx_unix_call {
     M4DX_CALL_ALLOCATOR_RESET,
     M4DX_CALL_LIST_ENCODE,
     M4DX_CALL_LIST_RELEASE,
+    M4DX_CALL_GPU_TIMESTAMP,
     M4DX_CALL_COUNT
 };
 
@@ -67,6 +68,13 @@ struct m4dx_device_create_params {
     uint32_t metal4;            /* out */
     uint32_t pad;
     char name[128];             /* out */
+    uint64_t timestamp_frequency; /* out: GPU timestamp ticks per second (query timestamps) */
+};
+
+/* M4DX_CALL_GPU_TIMESTAMP: the GPU timestamp now (clock calibration). */
+struct m4dx_gpu_timestamp_params {
+    uint64_t device;
+    uint64_t gpu;               /* out */
 };
 
 /* M4DX_CALL_OBJECT_RELEASE: any handle. */
