@@ -130,6 +130,8 @@ pub struct Pipeline {
     pub skip: bool,
     /// DXGI formats of the colour targets (debug checks).
     pub rt_formats: [u32; 8],
+    /// Raster sample count (render passes without attachments take it from the pipeline).
+    pub sample_count: u32,
 }
 
 struct Stage {
@@ -456,6 +458,7 @@ impl Pipeline {
             needs_draw_params,
             skip,
             rt_formats: std::array::from_fn(|i| if i < p.rt_count as usize { p.rt_formats[i] } else { 0 }),
+            sample_count: p.sample_count.max(1),
         })
     }
 }

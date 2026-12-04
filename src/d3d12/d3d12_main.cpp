@@ -1849,8 +1849,18 @@ public:
     }
     D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE GetResourceAllocationInfo(D3D12_RESOURCE_ALLOCATION_INFO *ret, UINT, UINT count, const D3D12_RESOURCE_DESC *descs) override
     {
+        if (!count) {
+            ret->SizeInBytes = 0;
+            ret->Alignment = 1;
+            return ret;
+        }
         UINT64 size = 0, align = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
         for (UINT i = 0; i < count; i++) {
+            if (!alignment_ok(descs[i])) {
+                ret->SizeInBytes = UINT64_MAX;
+                ret->Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+                return ret;
+            }
             D3D12_RESOURCE_DESC d = normalized(descs[i]);
             m4dx_allocation_info_params p = {};
             p.device = device_;
@@ -2112,6 +2122,27 @@ private:
     }
     /* Heap properties the runtime accepts on a cache-coherent UMA device: no GPU upload heap (not
      * reported), and no L1 pool (UMA has only L0). */
+    /* Whether the requested placement alignment is allowed: buffers take 0 or 64 KiB; textures
+     * also 4 MiB, and the small alignments (4 KiB, 64 KiB for MSAA) only when the most-detailed
+     * mip fits in 64 KiB (4 MiB for MSAA) and the texture isn't a render target or depth-stencil. */
+    static bool alignment_ok(const D3D12_RESOURCE_DESC &d)
+    {
+        UINT64 a = d.Alignment;
+        if (!a || a == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
+            return true;
+        if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+            return false;
+        bool msaa = d.SampleDesc.Count > 1;
+        if (a == D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT)
+            return true;
+        if (a != (msaa ? D3D12_SMALL_MSAA_RESOURCE_PLACEMENT_ALIGNMENT : D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT))
+            return false;
+        TexelInfo ti = texel_info(d.Format);
+        UINT64 b = ti.block ? ti.block : 1, w = (d.Width + b - 1) / b, h = (d.Height + b - 1) / b;
+        UINT64 bytes = w * h * (ti.bytes ? ti.bytes : 4) * (msaa ? d.SampleDesc.Count : 1); /* one subresource */
+        UINT64 limit = msaa ? D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        return bytes <= limit && (msaa || !(d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)));
+    }
     static bool cpu_visible(const D3D12_HEAP_PROPERTIES &p)
     {
         if (p.Type == D3D12_HEAP_TYPE_CUSTOM)
@@ -2169,17 +2200,9 @@ private:
                 return E_INVALIDARG;
             if (texel_info(d.Format).block > 1 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
                 return E_INVALIDARG;
-            if (d.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT || d.Alignment == D3D12_SMALL_MSAA_RESOURCE_PLACEMENT_ALIGNMENT) {
-                /* Small placement alignment only for textures whose most-detailed mip fits in 64 KiB
-                 * (4 MiB for MSAA), and never for render targets or depth-stencil. */
-                TexelInfo ti = texel_info(d.Format);
-                UINT64 b = ti.block ? ti.block : 1, w = (d.Width + b - 1) / b, h = (d.Height + b - 1) / b;
-                UINT64 bytes = w * h * (ti.bytes ? ti.bytes : 4) * (d.DepthOrArraySize ? d.DepthOrArraySize : 1) * (d.SampleDesc.Count ? d.SampleDesc.Count : 1);
-                UINT64 limit = d.SampleDesc.Count > 1 ? D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-                if (bytes > limit || (d.SampleDesc.Count <= 1 && (d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))))
-                    return E_INVALIDARG;
-            }
         }
+        if (!alignment_ok(d))
+            return E_INVALIDARG;
         /* A write state can't be combined with any other state. */
         const D3D12_RESOURCE_STATES write = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_DEPTH_WRITE |
                                             D3D12_RESOURCE_STATE_STREAM_OUT | D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST;
