@@ -156,7 +156,15 @@ impl RootSig {
             pStaticSamplers: ir_samplers.as_mut_ptr(),
             Flags: p.flags as _,
         };
-        let ir = msc::get()?.root_signature(&desc)?;
+        let hash = {
+            fn raw<T>(v: &[T]) -> &[u8] {
+                unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+            }
+            let mut h = crate::shader_cache::Fnv128::new();
+            h.field(raw(params)).field(raw(ranges)).field(raw(samplers)).field(&p.flags.to_le_bytes());
+            h.finish() as u64
+        };
+        let ir = msc::get()?.root_signature(&desc, hash)?;
         let (offsets, slot, tlab_size) = tlab_layout(params, !samplers.is_empty());
         let (mut static_table, mut buffer, mut states) = (None, None, Vec::new());
         if let Some(slot) = slot {
