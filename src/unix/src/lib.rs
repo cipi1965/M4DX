@@ -232,6 +232,7 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
         }
         q.flush_for_signal(&mut st);
         q.mtl.signalEvent_value(objc2::runtime::ProtocolObject::from_ref(&*ev), p.value);
+        f.note_gpu_signal(&ev, p.value);
         STATUS_SUCCESS
     })
 }
