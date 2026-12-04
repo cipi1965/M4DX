@@ -484,7 +484,10 @@ pub struct View {
 }
 
 impl View {
-    pub fn create(tex: &std::sync::Arc<Texture>, dxgi_format: u32, first_mip: u32, mip_count: u32, first_slice: u32, slice_count: u32, view_type: u32) -> Option<View> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        tex: &std::sync::Arc<Texture>, dxgi_format: u32, first_mip: u32, mip_count: u32, first_slice: u32, slice_count: u32, view_type: u32, swizzle: u32,
+    ) -> Option<View> {
         let fmt = crate::formats::view_format(tex.mtl.pixelFormat(), dxgi_format)?;
         let layers = tex.mtl.arrayLength() as u32 * if matches!(tex.ty, MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray) { 6 } else { 1 };
         if first_mip >= tex.mips || first_slice >= layers.max(1) {
@@ -493,16 +496,43 @@ impl View {
         let mips = if mip_count == 0 { tex.mips - first_mip } else { mip_count.min(tex.mips - first_mip) };
         let slices = if slice_count == 0 { layers - first_slice } else { slice_count.min(layers - first_slice) };
         let ty = view_mtl_type(view_type).unwrap_or(tex.ty);
-        let v = unsafe {
-            tex.mtl.newTextureViewWithPixelFormat_textureType_levels_slices(
-                fmt,
-                ty,
-                objc2_foundation::NSRange::new(first_mip as usize, mips.max(1) as usize),
-                objc2_foundation::NSRange::new(first_slice as usize, slices.max(1) as usize),
-            )
-        }?;
+        let levels = objc2_foundation::NSRange::new(first_mip as usize, mips.max(1) as usize);
+        let layers = objc2_foundation::NSRange::new(first_slice as usize, slices.max(1) as usize);
+        if let Some(sw) = view_swizzle(dxgi_format, swizzle) {
+            if let Some(v) = unsafe { tex.mtl.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(fmt, ty, levels, layers, sw) } {
+                return Some(View { texture: tex.clone(), mtl: Mtl(v) });
+            }
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("m4dx: texture view swizzle unsupported for {fmt:?} (ignored)"));
+        }
+        let v = unsafe { tex.mtl.newTextureViewWithPixelFormat_textureType_levels_slices(fmt, ty, levels, layers) }?;
         Some(View { texture: tex.clone(), mtl: Mtl(v) })
     }
+}
+
+/// The Metal swizzle of an SRV's D3D12 Shader4ComponentMapping (0 = the default mapping), or None
+/// for the identity. Each component takes 3 bits: 0-3 a memory component, 4 zero, 5 one. The
+/// stencil planes (X24_TYPELESS_G8_UINT, X32_TYPELESS_G8X24_UINT) hold stencil in D3D12's G, but
+/// Metal's X32_Stencil8 views return it in red, so they always need one.
+pub fn view_swizzle(dxgi_format: u32, mapping: u32) -> Option<MTLTextureSwizzleChannels> {
+    const DEFAULT: u32 = 0x1688;
+    let mapping = if mapping == 0 { DEFAULT } else { mapping };
+    let stencil = matches!(dxgi_format, 22 | 47);
+    if mapping == DEFAULT && !stencil {
+        return None;
+    }
+    let channel = |c: u32| -> MTLTextureSwizzle {
+        match ((mapping >> (3 * c)) & 7, stencil) {
+            (0, false) => MTLTextureSwizzle::Red,
+            (1, false) => MTLTextureSwizzle::Green,
+            (2, false) => MTLTextureSwizzle::Blue,
+            (3, false) => MTLTextureSwizzle::Alpha,
+            (1, true) => MTLTextureSwizzle::Red,
+            (3, true) | (5, _) => MTLTextureSwizzle::One,
+            _ => MTLTextureSwizzle::Zero,
+        }
+    };
+    Some(MTLTextureSwizzleChannels { red: channel(0), green: channel(1), blue: channel(2), alpha: channel(3) })
 }
 
 /// An MTLSamplerState created for argument buffers (D3D12 sampler descriptor).
