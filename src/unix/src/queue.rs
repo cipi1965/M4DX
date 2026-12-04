@@ -123,6 +123,11 @@ impl Queue {
         self.mtl.signalEvent_value(ProtocolObject::from_ref(&*st.timeline.0), st.next_value);
     }
 
+    /// Blocks until everything committed so far has completed.
+    pub fn wait_idle(&self, st: &QueueState) -> bool {
+        st.timeline.waitUntilSignaledValue_timeoutMS(st.next_value, 5000)
+    }
+
     pub fn submit(&self, lists: &[wire::m4dx_cmd_list]) -> Result<(), &'static str> {
         let mut st = self.lock();
         let cb = self.begin(&mut st).ok_or("no command buffer")?;

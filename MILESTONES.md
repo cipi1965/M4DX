@@ -63,3 +63,10 @@ Reproduce: `tools/build.sh && tools/install-bottle.sh && tools/run-in-bottle.sh 
 - Textures: 1D (Metal has no 1D mips, so only level 0 is kept, with a log line), 2D, 3D, arrays, MSAA. Views: 1D/2D/3D/cube/cube array/2D MS. Out-of-range copies and views are skipped instead of tripping Metal's assertions.
 - Copies: buffer↔texture (placed footprints, boxes), texture→texture regions, `CopyResource` on textures. All 4096 texels verified after upload → A → B (+ boxed copy) → C (CopyResource) → readback.
 - Full DXGI format table: TYPELESS families, BC1–7, packed formats. Typeless depth resources are created as Metal depth formats, and their colour SRVs (R32_FLOAT, R24_X8) read the depth texture.
+
+## P2 milestone: Microsoft's D3D12 HelloWorld samples run (2026-12-04)
+**Result: PASS** on M5 Max / macOS 27.2.1 / CrossOver 26.3. Unmodified upstream logic, built from source with llvm-mingw by `tools/build-samples.sh`, shaders compiled to DXIL with DXC:
+HelloWindow, **HelloTriangle, HelloTexture, HelloConstBuffers, HelloFrameBuffering, HelloBundles** all render correctly, checked against frame captures. No stubs are hit.
+- The build patches *copies* of the sources only for the mingw ABI: `p->GetDesc()`-style aggregate returns become `M4DX_AGG(p, GetDesc)`, plus `_uuidof`, char8_t, and a WRL `FileHandle` shim. The binaries match what MSVC would produce at the D3D12 boundary.
+- New: `ExecuteBundle` (bundles are inlined streams), DXGI `IDXGIFactory7`/`IDXGIAdapter4`/`IDXGISwapChain4` (`EnumAdapterByGpuPreference`, `CheckFeatureSupport`), and broad `ID3D12Device::CheckFeatureSupport` (options 0–13, architecture, format support, root signature 1.1, SM 6.6, MSAA levels).
+- Debug: `M4DX_CAPTURE_FRAME=N M4DX_CAPTURE_PATH=x.bmp` writes the back buffer of presented frame N. `tools/check-capture.py` checks pixels, and `tools/run-tests.sh` runs the samples when they're built.

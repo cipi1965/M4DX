@@ -80,6 +80,7 @@ struct PresentState {
     pipeline: Mtl<ProtocolObject<dyn MTLRenderPipelineState>>,
     table: Mtl<ProtocolObject<dyn MTL4ArgumentTable>>,
     display_sync: bool,
+    frame: u64,
 }
 
 impl Swapchain {
@@ -139,7 +140,7 @@ impl Swapchain {
             back_buffers,
             layer: Mtl(layer),
             metal_view: view as usize,
-            present: Mutex::new(PresentState { pipeline: Mtl(pipeline), table: Mtl(table), display_sync: true }),
+            present: Mutex::new(PresentState { pipeline: Mtl(pipeline), table: Mtl(table), display_sync: true, frame: 0 }),
         })
     }
 
@@ -150,6 +151,22 @@ impl Swapchain {
         if ps.display_sync != want_sync {
             self.layer.setDisplaySyncEnabled(want_sync);
             ps.display_sync = want_sync;
+        }
+        ps.frame += 1;
+        if let Some(n) = capture_frame() {
+            if ps.frame == n {
+                let st = self.queue.lock();
+                self.queue.wait_idle(&st);
+                drop(st);
+                let path = std::env::var("M4DX_CAPTURE_PATH").unwrap_or_else(|_| "/tmp/m4dx-capture.bmp".into());
+                match self.queue.device.debug_read_image(back) {
+                    Some(px) => match crate::device::write_bmp(&path, back.width, back.height, &px) {
+                        Ok(()) => eprintln!("m4dx: captured frame {n} to {path}"),
+                        Err(e) => eprintln!("m4dx: capture to {path} failed: {e}"),
+                    },
+                    None => eprintln!("m4dx: capture readback failed"),
+                }
+            }
         }
         let drawable = self.layer.nextDrawable().ok_or("no drawable")?;
         let as_drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
@@ -185,3 +202,10 @@ impl Drop for Swapchain {
     }
 }
 
+
+/// M4DX_CAPTURE_FRAME=N writes the back buffer presented as frame N (1-based) to
+/// M4DX_CAPTURE_PATH (a macOS path, BMP), for checking real apps without screenshots.
+fn capture_frame() -> Option<u64> {
+    static F: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("M4DX_CAPTURE_FRAME").ok().and_then(|v| v.parse().ok()))
+}

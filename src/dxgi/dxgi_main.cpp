@@ -4,7 +4,7 @@
  * D3D12 command queues on a CAMetalLayer.
  */
 #include <windows.h>
-#include <dxgi1_4.h>
+#include <dxgi1_6.h>
 #include <d3d12.h>
 #include <cstring>
 #include <cwchar>
@@ -22,7 +22,7 @@ class Factory;
 
 /* ---------------------------------------------------------------- adapter */
 
-class Adapter final : public ComObject<Stub_IDXGIAdapter3> {
+class Adapter final : public ComObject<Stub_IDXGIAdapter4> {
 public:
     explicit Adapter(Factory *f);
     ~Adapter() override;
@@ -58,6 +58,19 @@ public:
         d->AdapterLuid.LowPart = 0x4d344458;
         return S_OK;
     }
+    HRESULT STDMETHODCALLTYPE GetDesc3(DXGI_ADAPTER_DESC3 *d) override
+    {
+        DXGI_ADAPTER_DESC2 d2;
+        GetDesc2(&d2);
+        std::memset(d, 0, sizeof(*d));
+        std::memcpy(d->Description, d2.Description, sizeof(d->Description));
+        d->VendorId = d2.VendorId;
+        d->DeviceId = d2.DeviceId;
+        d->DedicatedVideoMemory = d2.DedicatedVideoMemory;
+        d->SharedSystemMemory = d2.SharedSystemMemory;
+        d->AdapterLuid = d2.AdapterLuid;
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE CheckInterfaceSupport(REFGUID, LARGE_INTEGER *) override { return DXGI_ERROR_UNSUPPORTED; }
     HRESULT STDMETHODCALLTYPE QueryVideoMemoryInfo(UINT, DXGI_MEMORY_SEGMENT_GROUP, DXGI_QUERY_VIDEO_MEMORY_INFO *info) override
     {
@@ -70,8 +83,9 @@ protected:
     void *query(REFIID riid) override
     {
         if (riid == __uuidof(IUnknown) || riid == __uuidof(IDXGIObject) || riid == __uuidof(IDXGIAdapter) ||
-            riid == __uuidof(IDXGIAdapter1) || riid == __uuidof(IDXGIAdapter2) || riid == __uuidof(IDXGIAdapter3))
-            return static_cast<IDXGIAdapter3 *>(this);
+            riid == __uuidof(IDXGIAdapter1) || riid == __uuidof(IDXGIAdapter2) || riid == __uuidof(IDXGIAdapter3) ||
+            riid == __uuidof(IDXGIAdapter4))
+            return static_cast<IDXGIAdapter4 *>(this);
         return nullptr;
     }
 
@@ -83,7 +97,7 @@ private:
 
 /* ---------------------------------------------------------------- swapchain */
 
-class SwapChain final : public ComObject<Stub_IDXGISwapChain3> {
+class SwapChain final : public ComObject<Stub_IDXGISwapChain4> {
 public:
     SwapChain(Factory *f, ID3D12CommandQueue *queue, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1 &desc, uint64_t sc,
               std::vector<ID3D12Resource *> buffers);
@@ -156,6 +170,7 @@ public:
     {
         return cs == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ? S_OK : E_INVALIDARG;
     }
+    HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE, UINT, void *) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT *l) override { *l = 3; return S_OK; }
 
@@ -164,7 +179,7 @@ protected:
     {
         if (riid == __uuidof(IUnknown) || riid == __uuidof(IDXGIObject) || riid == __uuidof(IDXGIDeviceSubObject) ||
             riid == __uuidof(IDXGISwapChain) || riid == __uuidof(IDXGISwapChain1) || riid == __uuidof(IDXGISwapChain2) ||
-            riid == __uuidof(IDXGISwapChain3))
+            riid == __uuidof(IDXGISwapChain3) || riid == __uuidof(IDXGISwapChain4))
             return static_cast<IDXGISwapChain3 *>(this);
         return nullptr;
     }
@@ -182,7 +197,7 @@ private:
 
 /* ---------------------------------------------------------------- factory */
 
-class Factory final : public ComObject<Stub_IDXGIFactory4> {
+class Factory final : public ComObject<Stub_IDXGIFactory7> {
 public:
     explicit Factory(UINT flags) : flags_(flags) {}
 
@@ -209,6 +224,29 @@ public:
         if (out) *out = nullptr;
         return DXGI_ERROR_UNSUPPORTED;
     }
+    HRESULT STDMETHODCALLTYPE EnumAdapterByGpuPreference(UINT i, DXGI_GPU_PREFERENCE, REFIID riid, void **out) override
+    {
+        if (!out)
+            return E_INVALIDARG;
+        *out = nullptr;
+        if (i != 0)
+            return DXGI_ERROR_NOT_FOUND;
+        return return_interface(new Adapter(this), riid, out);
+    }
+    HRESULT STDMETHODCALLTYPE CheckFeatureSupport(DXGI_FEATURE feature, void *data, UINT size) override
+    {
+        if (feature == DXGI_FEATURE_PRESENT_ALLOW_TEARING && size == sizeof(BOOL)) {
+            *static_cast<BOOL *>(data) = FALSE; /* CAMetalLayer presents are vsynced or not per layer */
+            return S_OK;
+        }
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+    HRESULT STDMETHODCALLTYPE RegisterAdaptersChangedEvent(HANDLE, DWORD *cookie) override
+    {
+        if (cookie) *cookie = 1;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE UnregisterAdaptersChangedEvent(DWORD) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE MakeWindowAssociation(HWND w, UINT) override { assoc_ = w; return S_OK; }
     HRESULT STDMETHODCALLTYPE GetWindowAssociation(HWND *w) override { *w = assoc_; return S_OK; }
     WINBOOL STDMETHODCALLTYPE IsCurrent() override { return TRUE; }
@@ -258,8 +296,9 @@ protected:
     {
         if (riid == __uuidof(IUnknown) || riid == __uuidof(IDXGIObject) || riid == __uuidof(IDXGIFactory) ||
             riid == __uuidof(IDXGIFactory1) || riid == __uuidof(IDXGIFactory2) || riid == __uuidof(IDXGIFactory3) ||
-            riid == __uuidof(IDXGIFactory4))
-            return static_cast<IDXGIFactory4 *>(this);
+            riid == __uuidof(IDXGIFactory4) || riid == __uuidof(IDXGIFactory5) || riid == __uuidof(IDXGIFactory6) ||
+            riid == __uuidof(IDXGIFactory7))
+            return static_cast<IDXGIFactory7 *>(this);
         return nullptr;
     }
 
