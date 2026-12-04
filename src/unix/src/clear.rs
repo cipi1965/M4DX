@@ -26,6 +26,8 @@ fn source() -> String {
         "#include <metal_stdlib>\nusing namespace metal;\n\
          struct BufArgs { device uint *p; uint n; uint v; };\n\
          kernel void clear_buffer(constant BufArgs &a [[buffer(0)]], uint i [[thread_position_in_grid]]) { if (i < a.n) a.p[i] = a.v; }\n\
+         struct QueryArgs { device ulong *p; };\n\
+         kernel void query_bool(constant QueryArgs &a [[buffer(0)]]) { *a.p = *a.p != 0 ? 1 : 0; }\n\
          struct D24Args { device uint *p; uint pitch; uint image; };\n\
          kernel void d24_from_f32(constant D24Args &a [[buffer(0)]], uint3 g [[thread_position_in_grid]]) {\n\
              device uint *q = a.p + g.z * a.image + g.y * a.pitch + g.x;\n\
