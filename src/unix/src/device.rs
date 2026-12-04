@@ -8,6 +8,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 
 
+use crate::formats::mtl_format;
 use crate::wire;
 
 /// Metal objects used here are thread-safe for the way the layer uses them
@@ -68,9 +69,19 @@ impl Device {
 
     /// Debug hook: reads mip 0 / slice 0 of an 8-bit RGBA/BGRA texture as RGBA rows (waits for the
     /// GPU). The caller must already have waited for the GPU work that wrote the texture.
+    /// Reads mip 0 of a 2D texture back as 8-bit RGBA (decoding 10-bit and half-float formats).
     pub fn debug_read_image(&self, tex: &Texture) -> Option<Vec<u8>> {
         let (w, h) = (tex.width as usize, tex.height as usize);
-        let buf = self.mtl.newBufferWithLength_options(w * h * 4, MTLResourceOptions::StorageModeShared)?;
+        let f = tex.mtl.pixelFormat();
+        let bpp = if f == MTLPixelFormat::RGBA16Float { 8 } else { 4 };
+        let raw = self.debug_read_region(tex, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 }, MTLSize { width: w, height: h, depth: 1 }, w * bpp, h)?;
+        Some(rgba8_from(f, &raw))
+    }
+
+    /// Debug only: copies a region of one subresource into a fresh shared buffer and returns its bytes.
+    pub fn debug_read_region(&self, tex: &Texture, mip: u32, slice: u32, origin: MTLOrigin, size: MTLSize, pitch: usize, rows: usize) -> Option<Vec<u8>> {
+        let len = pitch * rows * size.depth.max(1);
+        let buf = self.mtl.newBufferWithLength_options(len.max(16), MTLResourceOptions::StorageModeShared)?;
         let queue = self.mtl.newMTL4CommandQueue()?;
         queue.addResidencySet(&self.residency);
         self.add_resident(ProtocolObject::from_ref(&*buf));
@@ -82,8 +93,7 @@ impl Device {
         let enc = cb.computeCommandEncoder()?;
         unsafe {
             enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
-                &tex.mtl, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 }, MTLSize { width: w, height: h, depth: 1 },
-                &buf, 0, w * 4, w * h * 4,
+                &tex.mtl, slice as _, mip as _, origin, size, &buf, 0, pitch, pitch * rows,
             );
         }
         enc.endEncoding();
@@ -96,11 +106,7 @@ impl Device {
         if !ok {
             return None;
         }
-        let mut px = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr() as *const u8, w * h * 4) }.to_vec();
-        if matches!(tex.dxgi_format, 87 | 91) {
-            px.chunks_exact_mut(4).for_each(|c| c.swap(0, 2));
-        }
-        Some(px)
+        Some(unsafe { std::slice::from_raw_parts(buf.contents().as_ptr() as *const u8, len) }.to_vec())
     }
 
     /// Test hook: copies one texel to a shared buffer on a private queue and waits for it.
@@ -174,6 +180,8 @@ pub struct Texture {
     pub ty: MTLTextureType,
     /// Placed textures keep their heap alive and aren't individually in the residency set.
     pub heap: Option<std::sync::Arc<Heap>>,
+    /// Views used as render targets in another format (RTV format != resource format), by format.
+    pub rt_views: std::sync::Mutex<Vec<(MTLPixelFormat, Mtl<ProtocolObject<dyn MTLTexture>>)>>,
 }
 
 /// A texture's shape, from D3D12_RESOURCE_DESC.
@@ -196,7 +204,11 @@ impl TexShape {
 
     /// A Metal descriptor for this shape (storage mode left to the caller).
     pub fn descriptor(&self) -> Option<(Retained<MTLTextureDescriptor>, MTLTextureType, u32, u32)> {
-        let fmt = crate::formats::texture_format(self.dxgi_format, self.flags & wire::M4DX_TEXTURE_DEPTH_STENCIL != 0)?;
+        let mut fmt = crate::formats::texture_format(self.dxgi_format, self.flags & wire::M4DX_TEXTURE_DEPTH_STENCIL != 0)?;
+        // Typeless R32 UAV textures: base them on R32Uint so atomics work (float views stay possible).
+        if self.flags & wire::M4DX_TEXTURE_UNORDERED != 0 && self.dxgi_format == 39 && fmt == MTLPixelFormat::R32Float {
+            fmt = MTLPixelFormat::R32Uint;
+        }
         let n = self.depth_or_array.max(1);
         let samples = self.samples.max(1);
         let (ty, array, depth) = match self.dimension {
@@ -227,6 +239,9 @@ impl TexShape {
         }
         if self.flags & wire::M4DX_TEXTURE_UNORDERED != 0 {
             usage |= MTLTextureUsage::ShaderWrite;
+            if matches!(fmt, MTLPixelFormat::R32Uint | MTLPixelFormat::R32Sint) {
+                usage |= MTLTextureUsage::ShaderAtomic;
+            }
         }
         // Views with another format of the same size class (D3D12 typeless families) need this.
         usage |= MTLTextureUsage::PixelFormatView;
@@ -237,6 +252,26 @@ impl TexShape {
 }
 
 impl Texture {
+    /// The texture to attach for a render-target view in `dxgi_format`: the texture itself, or a
+    /// cached view of it when the RTV reinterprets the format (e.g. an sRGB RTV of a UNORM resource).
+    pub fn attachment(&self, dxgi_format: u32) -> Retained<ProtocolObject<dyn MTLTexture>> {
+        let base = self.mtl.pixelFormat();
+        let Some(fmt) = crate::formats::mtl_format(dxgi_format).filter(|f| *f != base && !crate::formats::is_depth(base)) else {
+            return self.mtl.0.clone();
+        };
+        let mut views = self.rt_views.lock().unwrap();
+        if let Some((_, v)) = views.iter().find(|(f, _)| *f == fmt) {
+            return v.0.clone();
+        }
+        match self.mtl.newTextureViewWithPixelFormat(fmt) {
+            Some(v) => {
+                views.push((fmt, Mtl(v.clone())));
+                v
+            }
+            None => self.mtl.0.clone(),
+        }
+    }
+
     pub fn create(device: &std::sync::Arc<Device>, w: u32, h: u32, dxgi_format: u32, flags: u32, mips: u32, array: u32) -> Option<Texture> {
         let mut s = TexShape::simple_2d(w, h, dxgi_format, flags);
         s.mips = mips;
@@ -272,6 +307,7 @@ impl Texture {
             depth,
             ty,
             heap: heap.map(|(h, _)| h.clone()),
+            rt_views: Default::default(),
         })
     }
 }
@@ -471,4 +507,149 @@ pub fn write_bmp(path: &str, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()>
         out.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
     }
     std::fs::write(path, out)
+}
+
+/// A texture-buffer view of a buffer range (typed buffer views, UAV counters).
+pub struct BufferView {
+    pub buffer: std::sync::Arc<Buffer>,
+    pub mtl: Mtl<ProtocolObject<dyn MTLTexture>>,
+}
+
+impl BufferView {
+    /// Returns the view and the padding (in elements) between its start and `offset`.
+    pub fn create(buffer: &std::sync::Arc<Buffer>, offset: u64, elements: u32, dxgi_format: u32, writable: bool) -> Option<(BufferView, u32)> {
+        let fmt = mtl_format(dxgi_format)?;
+        let elem = crate::formats::bytes_per_element(fmt)? as u64;
+        // Metal needs aligned views: align down and report the padding (MSC applies it to UAV counters;
+        // for typed views it doesn't, see buffer_descriptor on the PE side).
+        let align = (buffer.device.mtl.minimumTextureBufferAlignmentForPixelFormat(fmt) as u64).max(1);
+        let aligned = offset / align * align;
+        let pad = offset - aligned;
+        if std::env::var_os("M4DX_TRACE").is_some() {
+            eprintln!("m4dx: buffer view fmt {fmt:?} offset {offset} align {align} -> view at {aligned}, pad {pad} bytes, {elements} elements");
+        }
+        if pad % elem != 0 {
+            return None;
+        }
+        let pad_elems = (pad / elem) as u32;
+        let width = elements as u64 + pad_elems as u64;
+        if aligned + width * elem > buffer.mtl.length() as u64 {
+            return None;
+        }
+        let mut usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView;
+        if writable {
+            usage |= MTLTextureUsage::ShaderWrite;
+            if matches!(fmt, MTLPixelFormat::R32Uint | MTLPixelFormat::R32Sint) {
+                usage |= MTLTextureUsage::ShaderAtomic; // InterlockedAdd on typed R32 UAVs and counters
+            }
+        }
+        let d = unsafe {
+            MTLTextureDescriptor::textureBufferDescriptorWithPixelFormat_width_resourceOptions_usage(fmt, width as usize, buffer.mtl.resourceOptions(), usage)
+        };
+        let t = buffer.mtl.newTextureWithDescriptor_offset_bytesPerRow(&d, aligned as usize, (width * elem) as usize)?;
+        Some((BufferView { buffer: buffer.clone(), mtl: Mtl(t) }, pad_elems))
+    }
+}
+
+/// Debug (M4DX_DUMP_TEXTURES): every texture created, so the capture hook can dump them.
+pub static LIVE_TEXTURES: std::sync::Mutex<Vec<std::sync::Weak<Texture>>> = std::sync::Mutex::new(Vec::new());
+
+fn half_to_f32(h: u16) -> f32 {
+    let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 31) as u32, (h & 1023) as u32);
+    let v = if e == 0 { m as f32 / 1024.0 / 16384.0 } else if e == 31 { f32::INFINITY } else { (1.0 + m as f32 / 1024.0) * 2f32.powi(e as i32 - 15) };
+    if s != 0 { -v } else { v }
+}
+
+fn small_float(bits: u32, mbits: u32) -> f32 {
+    let (e, m) = (bits >> mbits, bits & ((1 << mbits) - 1));
+    if e == 0 { m as f32 / (1 << mbits) as f32 * 2f32.powi(-14) } else { (1.0 + m as f32 / (1 << mbits) as f32) * 2f32.powi(e as i32 - 15) }
+}
+
+fn r11g11b10(p: u32) -> [f32; 3] {
+    [small_float(p & 0x7ff, 6), small_float((p >> 11) & 0x7ff, 6), small_float(p >> 22, 5)]
+}
+
+/// Writes every live 2D texture of size w x h (mip 0, slice 0) to `dir` as BMP, for formats it can decode.
+pub fn debug_dump_textures(dir: &str, w: u32, h: u32) {
+    let live: Vec<_> = LIVE_TEXTURES.lock().unwrap().iter().filter_map(|t| t.upgrade()).collect();
+    let to8 = |v: f32| (v.max(0.0).min(1.0).powf(1.0 / 2.2) * 255.0 + 0.5) as u8;
+    for (i, t) in live.iter().enumerate() {
+        if t.width != w || t.height != h || t.ty != MTLTextureType::Type2D {
+            continue;
+        }
+        let f = t.mtl.pixelFormat();
+        let bpp = match f {
+            MTLPixelFormat::RGBA16Float => 8,
+            MTLPixelFormat::RGBA8Unorm | MTLPixelFormat::RGBA8Unorm_sRGB | MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::BGRA8Unorm_sRGB
+            | MTLPixelFormat::RG11B10Float | MTLPixelFormat::RGB10A2Unorm | MTLPixelFormat::R32Uint | MTLPixelFormat::R32Float
+            | MTLPixelFormat::RG16Float => 4,
+            MTLPixelFormat::R16Float => 2,
+            MTLPixelFormat::R8Unorm => 1,
+            _ => continue,
+        };
+        let (wu, hu) = (w as usize, h as usize);
+        let size = MTLSize { width: wu, height: hu, depth: 1 };
+        let Some(raw) = t.device.debug_read_region(t, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 }, size, wu * bpp, hu) else { continue };
+        let mut px = Vec::with_capacity(wu * hu * 4);
+        for p in raw.chunks_exact(bpp) {
+            let u32le = |o: usize| u32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]]);
+            let h16 = |o: usize| half_to_f32(u16::from_le_bytes([p[o], p[o + 1]]));
+            let rgba: [u8; 4] = match f {
+                MTLPixelFormat::RGBA8Unorm | MTLPixelFormat::RGBA8Unorm_sRGB => [p[0], p[1], p[2], 255],
+                MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::BGRA8Unorm_sRGB => [p[2], p[1], p[0], 255],
+                MTLPixelFormat::RG11B10Float | MTLPixelFormat::R32Uint => {
+                    let c = r11g11b10(u32le(0));
+                    [to8(c[0]), to8(c[1]), to8(c[2]), 255]
+                }
+                MTLPixelFormat::RGB10A2Unorm => {
+                    let v = u32le(0);
+                    [((v & 1023) >> 2) as u8, (((v >> 10) & 1023) >> 2) as u8, (((v >> 20) & 1023) >> 2) as u8, 255]
+                }
+                MTLPixelFormat::RGBA16Float => [to8(h16(0)), to8(h16(2)), to8(h16(4)), 255],
+                MTLPixelFormat::RG16Float => [to8(h16(0).abs() * 8.0), to8(h16(2).abs() * 8.0), 0, 255],
+                MTLPixelFormat::R32Float => {
+                    let g = to8(f32::from_bits(u32le(0)));
+                    [g, g, g, 255]
+                }
+                MTLPixelFormat::R16Float => {
+                    let g = to8(h16(0));
+                    [g, g, g, 255]
+                }
+                _ => [p[0], p[0], p[0], 255],
+            };
+            px.extend_from_slice(&rgba);
+        }
+        let path = format!("{dir}/tex{i:03}_dxgi{}.bmp", t.dxgi_format);
+        match write_bmp(&path, w, h, &px) {
+            Ok(()) => eprintln!("m4dx: dumped {path}"),
+            Err(e) => eprintln!("m4dx: dump {path}: {e}"),
+        }
+    }
+}
+
+/// Converts raw texels of a colour format to 8-bit RGBA for debug images. Formats without a
+/// decoder are passed through as 4-byte texels.
+pub fn rgba8_from(f: MTLPixelFormat, raw: &[u8]) -> Vec<u8> {
+    let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let srgb8 = |v: f32| to8(if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.max(0.0).powf(1.0 / 2.4) - 0.055 });
+    match f {
+        MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::BGRA8Unorm_sRGB => raw.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect(),
+        MTLPixelFormat::RGB10A2Unorm | MTLPixelFormat::BGR10A2Unorm => raw
+            .chunks_exact(4)
+            .flat_map(|p| {
+                let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                let c = |i: u32| ((v >> (10 * i)) & 1023) as f32 / 1023.0;
+                let (r, g, b) = if f == MTLPixelFormat::BGR10A2Unorm { (c(2), c(1), c(0)) } else { (c(0), c(1), c(2)) };
+                [to8(r), to8(g), to8(b), ((v >> 30) * 85) as u8]
+            })
+            .collect(),
+        MTLPixelFormat::RGBA16Float => raw
+            .chunks_exact(8)
+            .flat_map(|p| {
+                let h = |o: usize| half_to_f32(u16::from_le_bytes([p[o], p[o + 1]]));
+                [srgb8(h(0)), srgb8(h(2)), srgb8(h(4)), to8(h(6))]
+            })
+            .collect(),
+        _ => raw.to_vec(),
+    }
 }

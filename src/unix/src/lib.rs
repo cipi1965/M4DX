@@ -118,7 +118,11 @@ unsafe extern "C" fn texture_create(args: *mut c_void) -> NTSTATUS {
             return STATUS_NOT_SUPPORTED;
         };
         p.resource_id = t.mtl.gpuResourceID().to_raw();
-        p.texture = handles::into_handle(Object::Texture(Arc::new(t)));
+        let t = Arc::new(t);
+        if std::env::var_os("M4DX_DUMP_TEXTURES").is_some() {
+            device::LIVE_TEXTURES.lock().unwrap().push(Arc::downgrade(&t));
+        }
+        p.texture = handles::into_handle(Object::Texture(t));
         STATUS_SUCCESS
     })
 }
@@ -131,7 +135,7 @@ unsafe extern "C" fn swapchain_create(args: *mut c_void) -> NTSTATUS {
         }
         match swapchain::Swapchain::create(&q, p.hwnd, p.width, p.height, p.dxgi_format, p.buffer_count) {
             Ok(sc) => {
-                for (i, bb) in sc.back_buffers.iter().enumerate() {
+                for (i, bb) in sc.back_buffers.lock().unwrap().iter().enumerate() {
                     p.back_buffers[i] = handles::into_handle(Object::Texture(bb.clone()));
                 }
                 p.swapchain = handles::into_handle(Object::Swapchain(Arc::new(sc)));
@@ -382,6 +386,45 @@ unsafe extern "C" fn allocation_info(args: *mut c_void) -> NTSTATUS {
     })
 }
 
+unsafe extern "C" fn buffer_view_create(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_buffer_view_create_params| {
+        let Some(b) = (unsafe { handles::buffer(p.buffer) }) else { return STATUS_INVALID_HANDLE };
+        let Some((v, pad)) = device::BufferView::create(&b, p.offset, p.elements, p.dxgi_format, p.writable != 0) else {
+            return STATUS_NOT_SUPPORTED;
+        };
+        p.pad_elements = pad;
+        p.resource_id = v.mtl.gpuResourceID().to_raw();
+        p.view = handles::into_handle(Object::BufferView(Arc::new(v)));
+        STATUS_SUCCESS
+    })
+}
+
+unsafe extern "C" fn swapchain_resize(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_swapchain_resize_params| {
+        let Some(sc) = (unsafe { handles::swapchain(p.swapchain) }) else { return STATUS_INVALID_HANDLE };
+        if p.buffer_count == 0 || p.buffer_count as usize > p.back_buffers.len() {
+            return STATUS_INVALID_PARAMETER;
+        }
+        // D3D12 apps drain their queues before ResizeBuffers; wait anyway, the old buffers die now.
+        {
+            let st = sc.queue.lock();
+            sc.queue.wait_idle(&st);
+        }
+        match sc.resize(p.width, p.height, p.dxgi_format, p.buffer_count) {
+            Ok(bufs) => {
+                for (i, bb) in bufs.iter().enumerate() {
+                    p.back_buffers[i] = handles::into_handle(Object::Texture(bb.clone()));
+                }
+                STATUS_SUCCESS
+            }
+            Err(e) => {
+                log(&format!("swapchain_resize: {e}"));
+                STATUS_UNSUCCESSFUL
+            }
+        }
+    })
+}
+
 /// Wine's unix call table. Order must match `enum m4dx_unix_call` in unixcalls.h.
 #[unsafe(no_mangle)]
 pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] = [
@@ -407,4 +450,6 @@ pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] =
     pipeline_create_compute,
     heap_create,
     allocation_info,
+    buffer_view_create,
+    swapchain_resize,
 ];

@@ -119,6 +119,10 @@ pub struct Pipeline {
     pub depth_clip: bool,
     pub rootsig: Option<Arc<RootSig>>,
     pub needs_draw_params: bool,
+    /// M4DX_SKIP_SHADERS names one of its shaders.
+    pub skip: bool,
+    /// DXGI formats of the colour targets (debug checks).
+    pub rt_formats: [u32; 8],
 }
 
 struct Stage {
@@ -126,9 +130,39 @@ struct Stage {
     entry: String,
     reflection: serde_json::Value,
     tg_size: [u32; 3],
+    hash: u64,
+}
+
+/// Debugging aid: M4DX_SKIP_SHADERS=hash,hash,... drops draws and dispatches using those shaders.
+fn skipped(hash: u64) -> bool {
+    static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        std::env::var("M4DX_SKIP_SHADERS").unwrap_or_default().split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect()
+    })
+    .contains(&hash)
+}
+
+/// FNV-1a of the application's shader bytecode: the name used by M4DX_SHADER_DUMP/REPLACE.
+fn shader_hash(code: &[u8]) -> u64 {
+    code.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
 }
 
 fn convert(device: &Device, code: &[u8], rootsig: Option<&RootSig>) -> Result<Stage, String> {
+    // Debugging aids: M4DX_SHADER_DUMP=dir writes every shader as <hash>.bin; M4DX_SHADER_REPLACE=dir
+    // uses <hash>.bin from there instead of the application's bytecode when it exists.
+    let hash = shader_hash(code);
+    if let Some(dir) = std::env::var_os("M4DX_SHADER_DUMP") {
+        let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{hash:016x}.bin")), code);
+    }
+    let replaced;
+    let code = match std::env::var_os("M4DX_SHADER_REPLACE").and_then(|d| std::fs::read(std::path::Path::new(&d).join(format!("{hash:016x}.bin"))).ok()) {
+        Some(r) => {
+            eprintln!("m4dx: shader {hash:016x} replaced");
+            replaced = r;
+            &replaced[..]
+        }
+        None => code,
+    };
     // SM 4/5 (FXC) bytecode goes through dxilconv first; MSC only takes DXIL.
     let converted;
     let code = if crate::dxilconv::is_dxbc_bytecode(code) {
@@ -141,32 +175,57 @@ fn convert(device: &Device, code: &[u8], rootsig: Option<&RootSig>) -> Result<St
     let data = dispatch2::DispatchData::from_bytes(&c.metallib);
     let lib = device.mtl.newLibraryWithData_error(&data).map_err(|e| format!("newLibraryWithData: {e:?}"))?;
     if std::env::var_os("M4DX_DUMP_REFLECTION").is_some() {
-        eprintln!("m4dx: reflection {}: {}", c.entry_point, c.reflection_json);
+        eprintln!("m4dx: reflection {hash:016x} {}: {}", c.entry_point, c.reflection_json);
     }
     let reflection = serde_json::from_str(&c.reflection_json).unwrap_or(serde_json::Value::Null);
-    Ok(Stage { lib, entry: c.entry_point, reflection, tg_size: c.tg_size })
+    Ok(Stage { lib, entry: c.entry_point, reflection, tg_size: c.tg_size, hash })
 }
 
 fn vertex_format(dxgi: u32) -> Option<MTLVertexFormat> {
+    use MTLVertexFormat as V;
     Some(match dxgi {
-        2 => MTLVertexFormat::Float4,          // R32G32B32A32_FLOAT
-        3 => MTLVertexFormat::UInt4,           // R32G32B32A32_UINT
-        6 => MTLVertexFormat::Float3,          // R32G32B32_FLOAT
-        7 => MTLVertexFormat::UInt3,
-        10 => MTLVertexFormat::Half4,          // R16G16B16A16_FLOAT
-        11 => MTLVertexFormat::UShort4Normalized,
-        13 => MTLVertexFormat::Short4Normalized,
-        16 => MTLVertexFormat::Float2,         // R32G32_FLOAT
-        17 => MTLVertexFormat::UInt2,
-        24 => MTLVertexFormat::UInt1010102Normalized, // R10G10B10A2_UNORM
-        28 => MTLVertexFormat::UChar4Normalized,      // R8G8B8A8_UNORM
-        30 => MTLVertexFormat::UChar4,                // R8G8B8A8_UINT
-        31 => MTLVertexFormat::Char4Normalized,       // R8G8B8A8_SNORM
-        34 => MTLVertexFormat::Half2,                 // R16G16_FLOAT
-        35 => MTLVertexFormat::UShort2Normalized,
-        41 => MTLVertexFormat::Float,                 // R32_FLOAT
-        42 => MTLVertexFormat::UInt,                  // R32_UINT
-        87 => MTLVertexFormat::UChar4Normalized_BGRA, // B8G8R8A8_UNORM
+        2 => V::Float4,              // R32G32B32A32_FLOAT
+        3 => V::UInt4,
+        4 => V::Int4,
+        6 => V::Float3,              // R32G32B32_FLOAT
+        7 => V::UInt3,
+        8 => V::Int3,
+        10 => V::Half4,              // R16G16B16A16_FLOAT
+        11 => V::UShort4Normalized,
+        12 => V::UShort4,            // R16G16B16A16_UINT
+        13 => V::Short4Normalized,
+        14 => V::Short4,
+        16 => V::Float2,             // R32G32_FLOAT
+        17 => V::UInt2,
+        18 => V::Int2,
+        24 => V::UInt1010102Normalized, // R10G10B10A2_UNORM
+        26 => V::FloatRG11B10,       // R11G11B10_FLOAT
+        28 => V::UChar4Normalized,   // R8G8B8A8_UNORM
+        30 => V::UChar4,             // R8G8B8A8_UINT
+        31 => V::Char4Normalized,    // R8G8B8A8_SNORM
+        32 => V::Char4,
+        34 => V::Half2,              // R16G16_FLOAT
+        35 => V::UShort2Normalized,
+        36 => V::UShort2,
+        37 => V::Short2Normalized,
+        38 => V::Short2,
+        41 => V::Float,              // R32_FLOAT
+        42 => V::UInt,               // R32_UINT
+        43 => V::Int,
+        49 => V::UChar2Normalized,   // R8G8_UNORM
+        50 => V::UChar2,
+        51 => V::Char2Normalized,
+        52 => V::Char2,
+        54 => V::Half,               // R16_FLOAT
+        56 => V::UShortNormalized,
+        57 => V::UShort,
+        58 => V::ShortNormalized,
+        59 => V::Short,
+        61 => V::UCharNormalized,    // R8_UNORM
+        62 => V::UChar,
+        63 => V::CharNormalized,
+        64 => V::Char,
+        87 | 88 => V::UChar4Normalized_BGRA, // B8G8R8A8_UNORM / B8G8R8X8
         _ => return None,
     })
 }
@@ -243,6 +302,7 @@ impl Pipeline {
         }
         let vs = convert(device, vs_code, rootsig.as_deref())?;
         let ps = if ps_code.is_empty() { None } else { Some(convert(device, ps_code, rootsig.as_deref())?) };
+        let skip = skipped(vs.hash) || ps.as_ref().is_some_and(|p| skipped(p.hash));
 
         let d = MTLRenderPipelineDescriptor::new();
         let vfn = vs.lib.newFunctionWithName(&NSString::from_str(&vs.entry)).ok_or("vertex entry point missing")?;
@@ -306,7 +366,8 @@ impl Pipeline {
                 ca.setAlphaBlendOperation(blend_op(b.op_alpha));
             }
         }
-        let depth_fmt = mtl_format(p.dsv_format);
+        // Depth-aware mapping (typeless R32 -> Depth32Float...); a non-depth DSVFormat is ignored.
+        let depth_fmt = crate::formats::texture_format(p.dsv_format, true).filter(|f| crate::formats::is_depth(*f));
         if let Some(f) = depth_fmt {
             d.setDepthAttachmentPixelFormat(f);
             if has_stencil(f) {
@@ -362,6 +423,8 @@ impl Pipeline {
             depth_clip: p.depth_clip != 0,
             rootsig,
             needs_draw_params,
+            skip,
+            rt_formats: std::array::from_fn(|i| if i < p.rt_count as usize { p.rt_formats[i] } else { 0 }),
         })
     }
 }
@@ -377,6 +440,8 @@ pub struct ComputePipeline {
     pub state: Mtl<ProtocolObject<dyn MTLComputePipelineState>>,
     pub tg_size: MTLSize,
     pub rootsig: Option<Arc<RootSig>>,
+    pub hash: u64,
+    pub skip: bool,
 }
 
 impl ComputePipeline {
@@ -393,6 +458,8 @@ impl ComputePipeline {
             state: Mtl(state),
             tg_size: MTLSize { width: x.max(1) as _, height: y.max(1) as _, depth: z.max(1) as _ },
             rootsig,
+            hash: cs.hash,
+            skip: skipped(cs.hash),
         })
     }
 }

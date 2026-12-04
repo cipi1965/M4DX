@@ -100,7 +100,7 @@ private:
 class SwapChain final : public ComObject<Stub_IDXGISwapChain4> {
 public:
     SwapChain(Factory *f, ID3D12CommandQueue *queue, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1 &desc, uint64_t sc,
-              std::vector<ID3D12Resource *> buffers);
+              std::vector<ID3D12Resource *> buffers, IM4DXDevice *device);
     ~SwapChain() override;
 
     HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void **out) override;
@@ -126,6 +126,65 @@ public:
         return buffers_[idx]->QueryInterface(riid, out);
     }
     UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return current_; }
+    HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags) override
+    {
+        /* The app must have released every back buffer reference (DXGI rule); ours go now. */
+        for (auto *b : buffers_)
+            if (b->AddRef() > 2) {
+                b->Release();
+                M4DX_LOG("ResizeBuffers: back buffers still referenced by the app");
+                return DXGI_ERROR_INVALID_CALL;
+            } else {
+                b->Release();
+            }
+        if (!count) count = (UINT)buffers_.size();
+        if (fmt == DXGI_FORMAT_UNKNOWN) fmt = desc_.Format;
+        if (!w || !h) {
+            RECT rc;
+            GetClientRect(hwnd_, &rc);
+            if (!w) w = rc.right - rc.left;
+            if (!h) h = rc.bottom - rc.top;
+        }
+        if (count > M4DX_MAX_BACK_BUFFERS)
+            return DXGI_ERROR_INVALID_CALL;
+        m4dx_swapchain_resize_params p = {};
+        p.swapchain = sc_;
+        p.width = w ? w : 1;
+        p.height = h ? h : 1;
+        p.dxgi_format = fmt;
+        p.buffer_count = count;
+        if (call(M4DX_CALL_SWAPCHAIN_RESIZE, &p))
+            return DXGI_ERROR_INVALID_CALL;
+        for (auto *b : buffers_)
+            b->Release();
+        buffers_.clear();
+        desc_.Width = p.width;
+        desc_.Height = p.height;
+        desc_.Format = fmt;
+        desc_.BufferCount = count;
+        desc_.Flags = flags;
+        D3D12_RESOURCE_DESC rd = {};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = p.width;
+        rd.Height = p.height;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.Format = fmt;
+        rd.SampleDesc.Count = 1;
+        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        for (UINT i = 0; i < count; i++) {
+            ID3D12Resource *r = nullptr;
+            device_->WrapTexture(p.back_buffers[i], &rd, &r);
+            buffers_.push_back(r);
+        }
+        current_ = 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags, const UINT *, IUnknown *const *) override
+    {
+        return ResizeBuffers(count, w, h, fmt, flags);
+    }
+    HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC *) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC *d) override
     {
         std::memset(d, 0, sizeof(*d));
@@ -193,6 +252,7 @@ private:
     std::vector<ID3D12Resource *> buffers_;
     UINT current_ = 0;
     UINT present_count_ = 0;
+    IM4DXDevice *device_;
 };
 
 /* ---------------------------------------------------------------- factory */
@@ -345,7 +405,7 @@ private:
             }
             DXGI_SWAP_CHAIN_DESC1 dd = d;
             dd.BufferCount = p.buffer_count;
-            *out = new SwapChain(this, queue, hwnd, dd, p.swapchain, std::move(buffers));
+            *out = new SwapChain(this, queue, hwnd, dd, p.swapchain, std::move(buffers), mdev);
         }
         mdev->Release();
         dev->Release();
@@ -370,17 +430,19 @@ Adapter::~Adapter() { factory_->Release(); }
 HRESULT STDMETHODCALLTYPE Adapter::GetParent(REFIID riid, void **out) { return factory_->QueryInterface(riid, out); }
 
 SwapChain::SwapChain(Factory *f, ID3D12CommandQueue *queue, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1 &desc, uint64_t sc,
-                     std::vector<ID3D12Resource *> buffers)
-    : factory_(f), queue_(queue), hwnd_(hwnd), desc_(desc), sc_(sc), buffers_(std::move(buffers))
+                     std::vector<ID3D12Resource *> buffers, IM4DXDevice *device)
+    : factory_(f), queue_(queue), hwnd_(hwnd), desc_(desc), sc_(sc), buffers_(std::move(buffers)), device_(device)
 {
     factory_->AddRef();
     queue_->AddRef();
+    device_->AddRef();
 }
 SwapChain::~SwapChain()
 {
     for (auto *b : buffers_)
         b->Release();
     release_handle(sc_);
+    device_->Release();
     queue_->Release();
     factory_->Release();
 }

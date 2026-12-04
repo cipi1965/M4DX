@@ -214,6 +214,8 @@ public:
     {
         for (auto &v : views_)
             release_handle(v.handle);
+        for (auto &v : bviews_)
+            release_handle(v.handle);
         release_handle(texture_);
         if (heap_)
             heap_->Release(); /* after the resource: the unix side also keeps the MTLHeap alive */
@@ -271,6 +273,37 @@ public:
     }
     bool is_buffer() const { return desc_.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER; }
 
+    /* Cached texture-buffer view of [offset, offset + elements) (typed views, UAV counters). */
+    bool buffer_view(uint64_t offset, uint32_t elements, DXGI_FORMAT fmt, bool writable, uint64_t *id, uint32_t *pad)
+    {
+        AcquireSRWLockExclusive(&lock_);
+        bool ok = false;
+        for (auto &v : bviews_)
+            if (v.offset == offset && v.elements == elements && v.format == (uint32_t)fmt && v.writable == writable) {
+                *id = v.id;
+                *pad = v.pad;
+                ok = true;
+            }
+        if (!ok) {
+            m4dx_buffer_view_create_params p = {};
+            p.buffer = texture_;
+            p.offset = offset;
+            p.elements = elements;
+            p.dxgi_format = fmt;
+            p.writable = writable;
+            if (!call(M4DX_CALL_BUFFER_VIEW_CREATE, &p)) {
+                bviews_.push_back({ offset, elements, (uint32_t)fmt, writable, p.view, p.resource_id, p.pad_elements });
+                *id = p.resource_id;
+                *pad = p.pad_elements;
+                ok = true;
+            } else {
+                M4DX_LOG("buffer view format %d offset %llu x%u not supported", (int)fmt, (unsigned long long)offset, elements);
+            }
+        }
+        ReleaseSRWLockExclusive(&lock_);
+        return ok;
+    }
+
     HRESULT STDMETHODCALLTYPE Map(UINT sub, const D3D12_RANGE *, void **data) override
     {
         if (!cpu_) {
@@ -317,6 +350,8 @@ private:
     D3D12_HEAP_PROPERTIES heap_props_ = { D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
     D3D12_HEAP_FLAGS heap_flags_ = D3D12_HEAP_FLAG_NONE;
     struct View { uint32_t format, first_mip, mips, first_slice, slices, view_type; uint64_t handle, id; };
+    struct BufferView { uint64_t offset; uint32_t elements, format; bool writable; uint64_t handle, id; uint32_t pad; };
+    std::vector<BufferView> bviews_;
     std::vector<View> views_;
     SRWLOCK lock_ = SRWLOCK_INIT;
 };
@@ -1249,14 +1284,13 @@ public:
         *e = {};
         if (!resource)
             return;
-        if (counter)
-            M4DX_STUB("UAV counters");
         auto *r = static_cast<Resource *>(resource);
         if (r->is_buffer()) {
             if (!desc || desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER)
                 return;
             buffer_descriptor(e, r, desc->Format, desc->Buffer.FirstElement, desc->Buffer.NumElements, desc->Buffer.StructureByteStride,
-                              desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW);
+                              desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW, true, static_cast<Resource *>(counter),
+                              desc->Buffer.CounterOffsetInBytes);
             AcquireSRWLockExclusive(&g_uav_lock);
             g_uavs[handle.ptr] = { 0, (uint32_t)desc->Format, 0, 0, 0, 0 };
             ReleaseSRWLockExclusive(&g_uav_lock);
@@ -1708,7 +1742,22 @@ public:
                                D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE |
                                D3D12_FORMAT_SUPPORT1_DISPLAY | D3D12_FORMAT_SUPPORT1_BUFFER;
             if (!depth && !bc)
-                f->Support2 = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+                f->Support2 = D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+            /* Typed UAV loads are Metal read_write textures, which only exist for these formats (tier 2).
+             * Claiming more (MiniEngine's R11G11B10 scene colour) makes engines read garbage instead of
+             * taking their packed-R32_UINT fallback. */
+            switch (fmt) {
+            case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT:
+            case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R16G16B16A16_SINT:
+            case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UINT: case DXGI_FORMAT_R8G8B8A8_SINT:
+            case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_SINT:
+            case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R16_SINT:
+            case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_UINT: case DXGI_FORMAT_R8_SINT:
+                f->Support2 |= D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD;
+                break;
+            default:
+                break;
+            }
             return S_OK;
         }
         case D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS: {
@@ -1879,14 +1928,28 @@ private:
             (*out)->set_heap(heap);
         return S_OK;
     }
-    static void buffer_descriptor(GpuDescriptor *e, Resource *r, DXGI_FORMAT fmt, UINT64 first, UINT n, UINT stride, bool raw)
+    /* Buffer SRV/UAV in MSC's format: GPU address + length; typed views and UAV counters add a
+     * texture-buffer view (textureViewID) whose element padding goes in metadata bits 32+. */
+    static void buffer_descriptor(GpuDescriptor *e, Resource *r, DXGI_FORMAT fmt, UINT64 first, UINT n, UINT stride, bool raw, bool writable = false,
+                                  Resource *counter = nullptr, UINT64 counter_offset = 0)
     {
-        if (fmt != DXGI_FORMAT_UNKNOWN && !raw) {
-            M4DX_STUB("typed buffer views");
-            return;
+        bool typed = fmt != DXGI_FORMAT_UNKNOWN && !raw;
+        UINT elem = raw ? 4 : typed ? texel_info(fmt).bytes : stride;
+        uint64_t offset = first * elem, size = (uint64_t)n * elem;
+        uint64_t id = 0;
+        uint32_t pad = 0;
+        if (typed) {
+            /* Metal places texture-buffer views on 16-byte boundaries and MSC 4.0b3 doesn't apply the
+             * padding to typed loads/stores, so an unaligned first element reads from the aligned start. */
+            if (offset % 16)
+                M4DX_STUB("typed buffer view with a non-16-byte-aligned first element (reads from the aligned start)");
+            if (!r->buffer_view(offset, n, fmt, writable, &id, &pad))
+                return;
+        } else if (counter) {
+            if (!counter->buffer_view(counter_offset, 1, DXGI_FORMAT_R32_UINT, true, &id, &pad))
+                return;
         }
-        UINT elem = raw ? 4 : stride;
-        *e = { r->GetGPUVirtualAddress() + first * elem, 0, (uint64_t)n * elem };
+        *e = { r->GetGPUVirtualAddress() + offset, id, (size & 0xffffffffu) | ((uint64_t)(pad & 0xff) << 32) | ((uint64_t)typed << 63) };
     }
     static void texture_descriptor(GpuDescriptor *e, Resource *r, uint32_t fmt, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, uint32_t view_type, float min_lod)
     {

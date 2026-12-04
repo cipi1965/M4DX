@@ -118,3 +118,28 @@ pub fn drawable_format(dxgi: u32) -> F {
         _ => F::BGRA8Unorm,
     }
 }
+
+/// Bytes per element for the formats usable in texture buffers.
+pub fn bytes_per_element(f: F) -> Option<u32> {
+    Some(match f {
+        F::RGBA32Float | F::RGBA32Uint | F::RGBA32Sint => 16,
+        F::RGBA16Float | F::RGBA16Unorm | F::RGBA16Uint | F::RGBA16Snorm | F::RGBA16Sint | F::RG32Float | F::RG32Uint | F::RG32Sint => 8,
+        F::RGB10A2Unorm | F::RGB10A2Uint | F::RG11B10Float | F::RGBA8Unorm | F::RGBA8Unorm_sRGB | F::RGBA8Uint | F::RGBA8Snorm
+        | F::RGBA8Sint | F::RG16Float | F::RG16Unorm | F::RG16Uint | F::RG16Snorm | F::RG16Sint | F::R32Float | F::R32Uint
+        | F::R32Sint | F::BGRA8Unorm | F::BGRA8Unorm_sRGB | F::RGB9E5Float => 4,
+        F::RG8Unorm | F::RG8Uint | F::RG8Snorm | F::RG8Sint | F::R16Float | F::R16Unorm | F::R16Uint | F::R16Snorm | F::R16Sint
+        | F::B5G6R5Unorm | F::BGR5A1Unorm | F::ABGR4Unorm => 2,
+        F::R8Unorm | F::R8Uint | F::R8Snorm | F::R8Sint | F::A8Unorm => 1,
+        _ => return None,
+    })
+}
+
+/// (block width in pixels, bytes per block) for block-compressed formats.
+pub fn block_info(f: F) -> Option<(u32, u32)> {
+    Some(match f {
+        F::BC1_RGBA | F::BC1_RGBA_sRGB | F::BC4_RUnorm | F::BC4_RSnorm => (4, 8),
+        F::BC2_RGBA | F::BC2_RGBA_sRGB | F::BC3_RGBA | F::BC3_RGBA_sRGB | F::BC5_RGUnorm | F::BC5_RGSnorm | F::BC6H_RGBUfloat
+        | F::BC6H_RGBFloat | F::BC7_RGBAUnorm | F::BC7_RGBAUnorm_sRGB => (4, 16),
+        _ => return None,
+    })
+}
