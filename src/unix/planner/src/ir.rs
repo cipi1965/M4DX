@@ -11,6 +11,7 @@
 //! N <id> <kind> <queue> <ecl> <list> <ndraws>                      node: render / dispatch / copy / copybuf / clear_* / discard
 //! A <id> <r|w> <res> <via> <stage> <mip_lo> <mip_hi>               access of node <id> (mips -1 -1 = whole resource)
 //! B <id> <type> <res>                                              D3D12 barrier before node <id>: transition / uav / aliasing
+//! F <id> <res>                                                     node <id>'s pixel shader reads <res> only at its own pixel
 //! ```
 
 use std::collections::HashMap;
@@ -153,6 +154,9 @@ pub struct Node {
     pub accesses: Vec<Access>,
     /// Resources with a D3D12 aliasing barrier right before this node.
     pub aliasing: Vec<u32>,
+    /// Resources this node's pixel shader reads only at its own pixel (from shader analysis): candidates for
+    /// tile fusion with the pass that rendered them.
+    pub own_pixel: Vec<u32>,
     /// Planning window: queue ops (signal / wait / present) separate windows; nothing is merged or moved across them.
     pub window: u32,
 }
@@ -248,6 +252,7 @@ pub fn parse(text: &str) -> Result<Frame, String> {
                     draws: field(&mut it, ln, "draws")?,
                     accesses: Vec::new(),
                     aliasing: Vec::new(),
+                    own_pixel: Vec::new(),
                     window,
                 };
                 index.insert(id, f.nodes.len());
@@ -287,6 +292,14 @@ pub fn parse(text: &str) -> Result<Frame, String> {
                 if ty == "aliasing" {
                     f.nodes[n].aliasing.push(res);
                 }
+            }
+            "F" => {
+                let id: u32 = field(&mut it, ln, "node id")?;
+                let res: u32 = field(&mut it, ln, "resource")?;
+                let n = *index
+                    .get(&id)
+                    .ok_or_else(|| format!("line {ln}: own-pixel read for unknown node {id}"))?;
+                f.nodes[n].own_pixel.push(res);
             }
             t => return Err(format!("line {ln}: unknown tag {t}")),
         }

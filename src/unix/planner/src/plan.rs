@@ -49,6 +49,8 @@ pub struct Encoder {
     pub vertex_barriers: u32,
     /// Barriers between dispatches inside a compute encoder.
     pub compute_barriers: u32,
+    /// Passes fused into this one through tile memory (Options::fuse).
+    pub fused: u32,
     pub lists: BTreeSet<String>,
     /// (producer encoder, stage to wait before), after transitive reduction.
     pub waits: Vec<(usize, Stage)>,
@@ -72,6 +74,9 @@ pub struct Options {
     pub infer_load_store: bool,
     /// Linear wait chain (every encoder waits for the previous one) instead of minimal waits.
     pub chain: bool,
+    /// Tile fusion: a pass whose pixel shader reads the open pass's target only at its own pixel joins that pass and
+    /// reads the target from tile memory (framebuffer fetch); its own targets become extra attachments.
+    pub fuse: bool,
 }
 
 impl Options {
@@ -81,13 +86,83 @@ impl Options {
         fold_clears: false,
         infer_load_store: false,
         chain: true,
+        fuse: false,
     };
     pub const FULL: Options = Options {
         merge: true,
         fold_clears: true,
         infer_load_store: true,
         chain: false,
+        fuse: false,
     };
+    /// FULL plus tile fusion.
+    pub const FUSED: Options = Options {
+        fuse: true,
+        ..Options::FULL
+    };
+}
+
+/// Tile fusion check for render node `i` against the open render encoder `enc` (nodes `members`). Every dependency
+/// on the encoder must be either legal inside one pass (`can_merge`) or an own-pixel read of one of its colour targets.
+/// The node's targets must have the encoder's size, not be touched by the encoder's nodes, not add a second depth
+/// target, and keep the pass within 8 colour attachments. Returns (new attachments, vertex barriers).
+fn fusable(
+    f: &Frame,
+    i: usize,
+    enc: &Encoder,
+    in_edges: &[&Edge],
+    members: &HashSet<usize>,
+) -> Option<(Vec<(u32, u32, bool)>, u32)> {
+    let node = &f.nodes[i];
+    let target_res: HashSet<u32> = enc
+        .attachments
+        .iter()
+        .filter(|a| !a.depth)
+        .map(|a| a.res)
+        .collect();
+    let is_fusion_edge = |e: &&Edge| {
+        e.kind == EdgeKind::Raw
+            && members.contains(&e.from)
+            && e.consumer_via == Via::Srv
+            && e.consumer_stage == Stage::Fragment
+            && e.producer_via == Via::Rtv
+            && target_res.contains(&e.res)
+            && node.own_pixel.contains(&e.res)
+    };
+    if !in_edges.iter().any(is_fusion_edge) {
+        return None;
+    }
+    let rest: Vec<&Edge> = in_edges
+        .iter()
+        .filter(|e| !is_fusion_edge(e))
+        .copied()
+        .collect();
+    let vb = can_merge(&rest, members)?;
+    let size = |res: u32, mip: u32| {
+        f.resources
+            .get(&res)
+            .map(|r| ((r.width >> mip).max(1), (r.height >> mip).max(1)))
+    };
+    let pass_size = enc.attachments.first().and_then(|a| size(a.res, a.mip))?;
+    let have: HashSet<(u32, u32)> = enc.attachments.iter().map(|a| (a.res, a.mip)).collect();
+    let mut new = Vec::new();
+    for (res, mip, depth) in attachments_of(f, i) {
+        if have.contains(&(res, mip)) {
+            continue;
+        }
+        if size(res, mip) != Some(pass_size)
+            || (depth && enc.attachments.iter().any(|a| a.depth))
+            || members
+                .iter()
+                .any(|&m| f.nodes[m].accesses.iter().any(|a| a.res == res))
+        {
+            return None;
+        }
+        new.push((res, mip, depth));
+    }
+    let colours =
+        enc.attachments.iter().filter(|a| !a.depth).count() + new.iter().filter(|a| !a.2).count();
+    (colours <= 8).then_some((new, vb))
 }
 
 /// (resource, mip, is_depth) of every attachment a node writes, sorted.
@@ -232,6 +307,28 @@ pub fn build(f: &Frame, order: &[usize], edges: &[Edge], opt: Options) -> Plan {
                     {
                         p.encoders[e].vertex_barriers += vb;
                         join = Some(e);
+                    } else if opt.fuse
+                        && let Some((new, vb)) =
+                            fusable(f, i, &p.encoders[e], &in_edges[i], &members[&e])
+                    {
+                        for (res, mip, depth) in new {
+                            let load = if pending_clear.remove(&(res, mip)) {
+                                LoadAction::Clear
+                            } else {
+                                LoadAction::Load
+                            };
+                            p.encoders[e].attachments.push(Attachment {
+                                res,
+                                mip,
+                                depth,
+                                load,
+                                store: true,
+                                bytes: attachment_bytes(f, res, mip),
+                            });
+                        }
+                        p.encoders[e].vertex_barriers += vb;
+                        p.encoders[e].fused += 1;
+                        join = Some(e);
                     }
                 }
                 EncoderType::Compute | EncoderType::OtherQueue => {
@@ -288,6 +385,7 @@ pub fn build(f: &Frame, order: &[usize], edges: &[Edge], opt: Options) -> Plan {
                     draws: 0,
                     vertex_barriers: 0,
                     compute_barriers: 0,
+                    fused: 0,
                     lists: BTreeSet::new(),
                     waits: Vec::new(),
                 });

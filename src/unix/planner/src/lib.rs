@@ -21,6 +21,8 @@ pub struct Comparison {
     pub straight: Plan,
     pub planned: Plan,
     pub reordered: Plan,
+    /// Reordered plus tile fusion (needs own-pixel reads in the frame: IR `F` lines).
+    pub fused: Plan,
     pub edges: Vec<Edge>,
     pub moves: usize,
 }
@@ -38,10 +40,13 @@ pub fn plan_frame(f: &Frame) -> Comparison {
     plan::synchronize(f, &edges, &mut planned, false);
     let mut reordered = plan::build(f, &reordered_order, &edges, Options::FULL);
     plan::synchronize(f, &edges, &mut reordered, false);
+    let mut fused = plan::build(f, &reordered_order, &edges, Options::FUSED);
+    plan::synchronize(f, &edges, &mut fused, false);
     Comparison {
         straight,
         planned,
         reordered,
+        fused,
         edges,
         moves,
     }

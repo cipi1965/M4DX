@@ -182,3 +182,20 @@ fn hzd_frames_when_available() {
     }
     assert!(n > 0, "no .ir files in {dir}");
 }
+
+#[test]
+fn own_pixel_pass_fuses_through_tile_memory() {
+    // pass 1 renders target 1; pass 2 (one full-screen draw) reads it only at its own pixel and writes target 5
+    let body = "N 1 render 1 0 L0 10\nA 1 w 1 rtv om 0 0\n\
+                N 2 render 1 0 L0 1\nA 2 r 1 srv ps -1 -1\nA 2 w 5 rtv om 0 0\n\
+                N 3 render 1 0 L0 1\nA 3 r 5 srv ps -1 -1\nA 3 w 1 rtv om 0 0\n";
+    let c = plan_frame(&frame(body));
+    assert_eq!(c.fused.encoders.len(), 3, "no F line: no fusion");
+    let c = plan_frame(&frame(&format!("{body}F 2 1\n")));
+    assert_eq!(c.fused.encoders.len(), 2);
+    assert_eq!(c.fused.encoders[0].fused, 1);
+    assert_eq!(c.fused.encoders[0].attachments.len(), 2);
+    assert!(c.fused.violations.is_empty());
+    // a neighbourhood read (no F line for node 3) still splits
+    assert_eq!(c.fused.encoders[1].nodes, vec![2]);
+}
