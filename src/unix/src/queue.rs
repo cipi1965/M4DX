@@ -239,7 +239,14 @@ impl Queue {
         let mut ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(*c)).collect();
         // GPU-side failures (faults, invalid resources) are otherwise silent: log the first ones.
         let opts = MTL4CommitOptions::new();
-        let handler = block2::RcBlock::new(|fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
+        let qp = self as *const Self as usize;
+        let ncb = cbs.len();
+        let tc = if crate::flog() { crate::fnow() } else { -1.0 };
+        let handler = block2::RcBlock::new(move |fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
+            if tc >= 0.0 {
+                let f = unsafe { fb.as_ref() };
+                eprintln!("FLOG {:.3} gpu qp={:#x} n={} s={:.6} e={:.6}", tc, qp, ncb, f.GPUStartTime(), f.GPUEndTime());
+            }
             static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if let Some(e) = unsafe { fb.as_ref() }.error() {
                 if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
@@ -2850,12 +2857,19 @@ pub fn full_barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
 /// barrier before every encoder, as before P5).
 fn barrier_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("M4DX_BARRIERS").as_deref() {
+    // TEMP (debug branch): M4DX_BARRIERS_AFTER=<s> applies M4DX_BARRIERS only after that many seconds.
+    static AFTER: std::sync::OnceLock<Option<std::time::Instant>> = std::sync::OnceLock::new();
+    let m = *MODE.get_or_init(|| match std::env::var("M4DX_BARRIERS").as_deref() {
         Ok("none") => 2,
         Ok("novis") => 1,
         Ok("always") => 3,
         _ => 0,
-    })
+    });
+    let after = AFTER.get_or_init(|| std::env::var("M4DX_BARRIERS_AFTER").ok().and_then(|v| v.parse::<u64>().ok()).map(|s| std::time::Instant::now() + std::time::Duration::from_secs(s)));
+    match after {
+        Some(t) if std::time::Instant::now() < *t => 0,
+        _ => m,
+    }
 }
 
 /// A queue barrier. Measurement switch M4DX_BARRIERS: `full` (default), `novis` (same ordering, no

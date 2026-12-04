@@ -211,7 +211,7 @@ unsafe extern "C" fn queue_submit(args: *mut c_void) -> NTSTATUS {
         } else {
             unsafe { std::slice::from_raw_parts(p.lists as *const wire::m4dx_cmd_list, p.count as usize) }
         };
-        if flog() { eprintln!("FLOG {:.3} submit q={:x} n={}", fnow(), p.queue, lists.len()); }
+        if flog() { eprintln!("FLOG {:.3} submit q={:x} n={} qp={:p}", fnow(), p.queue, lists.len(), &*q as *const _); }
         match stats::timed(stats::SUBMIT, || q.submit(lists)) {
             Ok(()) => STATUS_SUCCESS,
             Err(e) => {
@@ -261,13 +261,19 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
 }
 
 /// TEMP (fence-chain investigation, not for merging): M4DX_FENCE_LOG=1 logs fence waits and signals with times.
-fn flog() -> bool {
+pub(crate) fn flog() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_FENCE_LOG").is_ok())
 }
-fn fnow() -> f64 {
+pub(crate) fn fnow() -> f64 {
     static B: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    B.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1e3
+    let first = B.get().is_none();
+    let v = B.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1e3;
+    if first {
+        unsafe extern "C" { fn CACurrentMediaTime() -> f64; }
+        eprintln!("FLOG 0.000 base host={:.6}", unsafe { CACurrentMediaTime() });
+    }
+    v
 }
 
 unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
