@@ -42,6 +42,14 @@ public:
     ~DeviceRef() { if (d_) device_release(d_); }
     Device *operator->() const { return d_; }
     operator Device *() const { return d_; }
+    /* Drops the reference early (the object outlives its last public reference). */
+    void reset()
+    {
+        Device *d = d_;
+        d_ = nullptr;
+        if (d)
+            device_release(d);
+    }
 
 private:
     Device *d_;
@@ -676,6 +684,9 @@ public:
             m4dx_queue_fence_params p = { 0, fence_, UINT64_MAX };
             call(M4DX_CALL_QUEUE_SIGNAL, &p);
             fire_waiters(UINT64_MAX);
+            /* Waiter threads and the waiting list may keep the fence a moment longer; the app
+             * sees the device reference go now, as on Windows. */
+            device_.reset();
         }
         internal_release();
         return r;
