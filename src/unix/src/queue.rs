@@ -607,7 +607,13 @@ impl Encoder {
                 if let Some((op, t)) = op_start {
                     crate::stats::op_time(op, (now - t).as_nanos() as u64);
                 }
-                op_start = Some((unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const wire::m4dx_cmd_header) }.op as u32, now));
+                let mut op = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const wire::m4dx_cmd_header) }.op as u32;
+                // Queries by kind (timestamp / occlusion begin-end / ...): different costs and meaning.
+                if op == wire::M4DX_OP_WRITE_QUERY && bytes.len() >= size_of::<wire::m4dx_cmd_write_query>() {
+                    let q: wire::m4dx_cmd_write_query = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const _) };
+                    op = crate::stats::OP_QUERY_KIND + q.kind.min(15);
+                }
+                op_start = Some((op, now));
             }
             records += 1;
             if records >= RECORDS_PER_CB && it.enc.is_none() {
