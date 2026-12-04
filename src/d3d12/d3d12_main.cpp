@@ -777,7 +777,7 @@ private:
     [[maybe_unused]] D3D12_COMMAND_LIST_TYPE type_;
 };
 
-class CommandList final : public ComObject<Stub_ID3D12GraphicsCommandList4> {
+class CommandList final : public ComObject<Stub_ID3D12GraphicsCommandList7> {
 public:
     CommandList(Device *dev, D3D12_COMMAND_LIST_TYPE t) : device_(dev), type_(t) {}
 
@@ -821,6 +821,11 @@ public:
             c.value = params[i].Value;
             append(M4DX_OP_WRITE_IMMEDIATE, &c, sizeof(c));
         }
+    }
+    void STDMETHODCALLTYPE SetProtectedResourceSession(ID3D12ProtectedResourceSession *session) override
+    {
+        if (session)
+            M4DX_STUB("ID3D12GraphicsCommandList3::SetProtectedResourceSession(non-null)");
     }
     void STDMETHODCALLTYPE SetViewInstanceMask(UINT mask) override
     {
@@ -1292,8 +1297,9 @@ protected:
     {
         if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
             riid == __uuidof(ID3D12CommandList) || riid == __uuidof(ID3D12GraphicsCommandList) || riid == __uuidof(ID3D12GraphicsCommandList1) ||
-            riid == __uuidof(ID3D12GraphicsCommandList2) || riid == __uuidof(ID3D12GraphicsCommandList3) || riid == __uuidof(ID3D12GraphicsCommandList4))
-            return static_cast<ID3D12GraphicsCommandList4 *>(this);
+            riid == __uuidof(ID3D12GraphicsCommandList2) || riid == __uuidof(ID3D12GraphicsCommandList3) || riid == __uuidof(ID3D12GraphicsCommandList4) ||
+            riid == __uuidof(ID3D12GraphicsCommandList5) || riid == __uuidof(ID3D12GraphicsCommandList6) || riid == __uuidof(ID3D12GraphicsCommandList7))
+            return static_cast<ID3D12GraphicsCommandList7 *>(this);
         return nullptr;
     }
 
@@ -1544,7 +1550,7 @@ static bool create_unix_rootsig(uint64_t device, const RootSignatureData &rs, ui
 
 /* ---------------------------------------------------------------- device */
 
-class Device final : public ComObject<Stub_ID3D12Device5>, public IM4DXDevice, public IM4DXUnixObject {
+class Device final : public ComObject<Stub_ID3D12Device10>, public IM4DXDevice, public IM4DXUnixObject {
 public:
     Device(const m4dx_device_create_params &p) : device_(p.device) {}
     ~Device() override
@@ -2565,12 +2571,90 @@ public:
         return S_OK;
     }
 
+    /* ---- ID3D12Device1..10 additions on top of #47 ---- */
+
+    /* Residency is managed by the layer (one Metal residency set per device). */
+    HRESULT STDMETHODCALLTYPE MakeResident(UINT, ID3D12Pageable *const *) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE Evict(UINT, ID3D12Pageable *const *) override { return S_OK; }
+    D3D12_DRIVER_MATCHING_IDENTIFIER_STATUS STDMETHODCALLTYPE CheckDriverMatchingIdentifier(D3D12_SERIALIZED_DATA_TYPE, const D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER *) override
+    {
+        return D3D12_DRIVER_MATCHING_IDENTIFIER_UNRECOGNIZED; /* the stub's 0 would mean COMPATIBLE_WITH_DEVICE */
+    }
+    HRESULT STDMETHODCALLTYPE SetBackgroundProcessingMode(D3D12_BACKGROUND_PROCESSING_MODE, D3D12_MEASUREMENTS_ACTION, HANDLE event, WINBOOL *further) override
+    {
+        if (further)
+            *further = FALSE;
+        if (event)
+            SetEvent(event);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE CreateCommandQueue1(const D3D12_COMMAND_QUEUE_DESC *desc, REFIID, REFIID riid, void **out) override
+    {
+        return CreateCommandQueue(desc, riid, out);
+    }
+    HRESULT STDMETHODCALLTYPE CreateCommittedResource2(const D3D12_HEAP_PROPERTIES *heap, D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC1 *desc, D3D12_RESOURCE_STATES state,
+                                                       const D3D12_CLEAR_VALUE *clear, ID3D12ProtectedResourceSession *session, REFIID riid, void **out) override
+    {
+        if (!desc)
+            return E_INVALIDARG;
+        D3D12_RESOURCE_DESC d = desc0(*desc);
+        return CreateCommittedResource1(heap, flags, &d, state, clear, session, riid, out);
+    }
+    HRESULT STDMETHODCALLTYPE CreateReservedResource1(const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE *clear,
+                                                      ID3D12ProtectedResourceSession *session, REFIID riid, void **out) override
+    {
+        if (session)
+            return E_INVALIDARG; /* no protected sessions */
+        return CreateReservedResource(desc, state, clear, riid, out);
+    }
+    HRESULT STDMETHODCALLTYPE CreatePlacedResource1(ID3D12Heap *heap, UINT64 offset, const D3D12_RESOURCE_DESC1 *desc, D3D12_RESOURCE_STATES state,
+                                                    const D3D12_CLEAR_VALUE *clear, REFIID riid, void **out) override
+    {
+        if (!desc)
+            return E_INVALIDARG;
+        D3D12_RESOURCE_DESC d = desc0(*desc);
+        return CreatePlacedResource(heap, offset, &d, state, clear, riid, out);
+    }
+    D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE GetResourceAllocationInfo2(D3D12_RESOURCE_ALLOCATION_INFO *ret, UINT mask, UINT count, const D3D12_RESOURCE_DESC1 *descs,
+                                                                                 D3D12_RESOURCE_ALLOCATION_INFO1 *infos) override
+    {
+        std::vector<D3D12_RESOURCE_DESC> d(count);
+        for (UINT i = 0; i < count; i++)
+            d[i] = desc0(descs[i]);
+        return GetResourceAllocationInfo1(ret, mask, count, d.data(), infos);
+    }
+    void STDMETHODCALLTYPE GetCopyableFootprints1(const D3D12_RESOURCE_DESC1 *desc, UINT first, UINT count, UINT64 base, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layouts,
+                                                  UINT *rows, UINT64 *row_size, UINT64 *total) override
+    {
+        D3D12_RESOURCE_DESC d = desc0(*desc);
+        GetCopyableFootprints(&d, first, count, base, layouts, rows, row_size, total);
+    }
+
+    /* D3D12_RESOURCE_DESC1 = D3D12_RESOURCE_DESC + SamplerFeedbackMipRegion (sampler feedback is off). */
+    static D3D12_RESOURCE_DESC desc0(const D3D12_RESOURCE_DESC1 &d1)
+    {
+        D3D12_RESOURCE_DESC d;
+        d.Dimension = d1.Dimension;
+        d.Alignment = d1.Alignment;
+        d.Width = d1.Width;
+        d.Height = d1.Height;
+        d.DepthOrArraySize = d1.DepthOrArraySize;
+        d.MipLevels = d1.MipLevels;
+        d.Format = d1.Format;
+        d.SampleDesc = d1.SampleDesc;
+        d.Layout = d1.Layout;
+        d.Flags = d1.Flags;
+        return d;
+    }
+
 protected:
     void *query(REFIID riid) override
     {
         if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12Device) || riid == __uuidof(ID3D12Device1) ||
-            riid == __uuidof(ID3D12Device2) || riid == __uuidof(ID3D12Device3) || riid == __uuidof(ID3D12Device4) || riid == __uuidof(ID3D12Device5))
-            return static_cast<ID3D12Device5 *>(this);
+            riid == __uuidof(ID3D12Device2) || riid == __uuidof(ID3D12Device3) || riid == __uuidof(ID3D12Device4) || riid == __uuidof(ID3D12Device5) ||
+            riid == __uuidof(ID3D12Device6) || riid == __uuidof(ID3D12Device7) || riid == __uuidof(ID3D12Device8) || riid == __uuidof(ID3D12Device9) ||
+            riid == __uuidof(ID3D12Device10))
+            return static_cast<ID3D12Device10 *>(this);
         if (riid == __uuidof(IM4DXDevice))
             return static_cast<IM4DXDevice *>(this);
         if (riid == __uuidof(IM4DXUnixObject))
