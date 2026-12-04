@@ -22,6 +22,7 @@ pub mod pipeline;
 pub mod queue;
 pub mod resolve;
 pub mod shader_cache;
+pub mod sig;
 pub mod so;
 pub mod stats;
 pub mod swapchain;

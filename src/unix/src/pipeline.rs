@@ -317,6 +317,26 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     Ok(Stage { lib, entry: c.entry_point, reflection, tg_size: c.tg_size, hash, stage_in, vs_output_size: c.vs_output_size, gs: c.gs, hs: c.hs, ds: c.ds })
 }
 
+/// A 32-bit-per-component vertex format read as the shader input's component type (1 uint,
+/// 2 int, 3 float): the same bits, as D3D12 hands them over. Other formats stay as they are.
+fn retype_vertex_format(f: MTLVertexFormat, component_type: u32) -> MTLVertexFormat {
+    use MTLVertexFormat as V;
+    let n = match f {
+        V::Float | V::UInt | V::Int => 0,
+        V::Float2 | V::UInt2 | V::Int2 => 1,
+        V::Float3 | V::UInt3 | V::Int3 => 2,
+        V::Float4 | V::UInt4 | V::Int4 => 3,
+        _ => return f,
+    };
+    let table = match component_type {
+        1 => [V::UInt, V::UInt2, V::UInt3, V::UInt4],
+        2 => [V::Int, V::Int2, V::Int3, V::Int4],
+        3 => [V::Float, V::Float2, V::Float3, V::Float4],
+        _ => return f,
+    };
+    table[n]
+}
+
 fn vertex_format(dxgi: u32) -> Option<MTLVertexFormat> {
     use MTLVertexFormat as V;
     Some(match dxgi {
@@ -432,7 +452,7 @@ fn has_stencil(f: MTLPixelFormat) -> bool {
 /// Colour/depth attachments, sample count and alpha-to-coverage: the same on a vertex
 /// (MTLRenderPipelineDescriptor) and a mesh (MTLMeshRenderPipelineDescriptor) pipeline.
 macro_rules! set_attachments {
-    ($d:expr, $p:expr, $rts:expr, $dual:expr, $renderable:expr, $depth_fmt:expr) => {{
+    ($d:expr, $p:expr, $blend:expr, $rts:expr, $dual:expr, $renderable:expr, $depth_fmt:expr) => {{
         let (d, p) = ($d, $p);
         for i in 0..$rts {
             // Formats that can't be render targets (block-compressed) are accepted by D3D12 and ignored.
@@ -442,7 +462,7 @@ macro_rules! set_attachments {
             }
             let ca = unsafe { d.colorAttachments().objectAtIndexedSubscript(i) };
             ca.setPixelFormat(fmt);
-            let b = &p.blend[i];
+            let b = &$blend[i];
             ca.setWriteMask(MTLColorWriteMask(
                 (if b.write_mask & 1 != 0 { MTLColorWriteMask::Red.0 } else { 0 })
                     | (if b.write_mask & 2 != 0 { MTLColorWriteMask::Green.0 } else { 0 })
@@ -543,6 +563,9 @@ impl Pipeline {
         let vs_code: &[u8] = slice(p.vs, p.vs_size as u32);
         let ps_code: &[u8] = slice(p.ps, p.ps_size as u32);
         let mut gs_code: &[u8] = slice(p.gs, p.gs_size as u32);
+        // D3D12 fails PSOs whose stages don't link (on the application's shaders, before stream
+        // output adds its own GS).
+        crate::sig::check_pipeline(vs_code, slice(p.hs, p.hs_size as u32), slice(p.ds, p.ds_size as u32), gs_code, ps_code)?;
         // Stream output: a generated pass-through GS (so.rs) and a root signature with its UAVs.
         let so_entries: &[wire::m4dx_so_entry] = slice(p.so_entries, p.so_entry_count);
         let so_unsupported = !so_entries.is_empty() && (!gs_code.is_empty() || p.hs_size != 0 || !(1..=3).contains(&p.topology_type));
@@ -606,10 +629,23 @@ impl Pipeline {
             .filter(|&i| mtl_format(p.rt_formats[i]).is_some_and(|f| crate::formats::component_kind(f) != 'f'))
             .fold(0u8, |m, i| m | 1 << i);
         let dual_source = p.blend[0].enable != 0 && [p.blend[0].src, p.blend[0].dst, p.blend[0].src_alpha, p.blend[0].dst_alpha].iter().any(|f| (16..=19).contains(f));
+        let mut src1_undefined = false;
         let ps = if ps_code.is_empty() {
             None
         } else {
-            Some(convert_with(device, ps_code, rootsig.as_deref(), &msc::Options { int_rt_mask, dual_source, emulation, stage_in: None })?)
+            let o = msc::Options { int_rt_mask, dual_source, emulation, stage_in: None };
+            match convert_with(device, ps_code, rootsig.as_deref(), &o) {
+                // MSC only forces dual-source blending on shaders writing SV_Target0/1. D3D12 also
+                // accepts a PS writing more targets when only RT 0 is bound (vkd3d
+                // test_dual_source_blending); the second source is then undefined.
+                Err(e) if dual_source && e.contains("dual-source") => {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| eprintln!("m4dx: {e} (converting without it; the second blend source is undefined)"));
+                    src1_undefined = true;
+                    Some(convert_with(device, ps_code, rootsig.as_deref(), &msc::Options { dual_source: false, ..o })?)
+                }
+                r => Some(r?),
+            }
         };
         let other = |code: &[u8]| -> Result<Option<Stage>, String> {
             if code.is_empty() { Ok(None) } else { convert_with(device, code, rootsig.as_deref(), &msc::Options { emulation, ..Default::default() }).map(Some) }
@@ -647,6 +683,17 @@ impl Pipeline {
         // (and dropped from the Metal pipeline); blending SRC1 into an RT other than 0 is not.
         let ps_rts = ps.as_ref().and_then(|p| p.reflection["state"]["num_render_targets"].as_u64()).unwrap_or(8) as usize;
         let dual = src1(&p.blend[0]);
+        // Without a second source output, Metal rejects SRC1 blend factors: use the first source.
+        let mut blend = p.blend;
+        if src1_undefined {
+            for b in blend.iter_mut() {
+                for f in [&mut b.src, &mut b.dst, &mut b.src_alpha, &mut b.dst_alpha] {
+                    if (16..=19).contains(f) {
+                        *f -= 13; // D3D12_BLEND_SRC1_COLOR.. -> D3D12_BLEND_SRC_COLOR..
+                    }
+                }
+            }
+        }
         if dual && (1..rts.min(ps_rts)).any(|i| renderable(i).is_some()) {
             return Err("dual-source blending with more than one render target".into());
         }
@@ -734,7 +781,7 @@ impl Pipeline {
                     gs_instance_count: gi.instance_count.max(1),
                 })
             };
-            set_attachments!(&d, p, rts, dual, renderable, depth_fmt);
+            set_attachments!(&d, p, blend, rts, dual, renderable, depth_fmt);
             let state = device
                 .mtl
                 .newRenderPipelineStateWithMeshDescriptor_options_reflection_error(&d, MTLPipelineOption::None, None)
@@ -755,6 +802,7 @@ impl Pipeline {
             // Vertex fetch: match D3D12 input elements to MSC's reflected attribute indices by name.
             if let Some(attrs) = state["vertex_inputs"].as_array() {
                 let vd = MTLVertexDescriptor::new();
+                let vs_inputs = crate::sig::parse(vs_code, crate::sig::Kind::Input).unwrap_or_default();
                 for a in attrs {
                     let name = a["name"].as_str().unwrap_or("");
                     let index = a["index"].as_u64().unwrap_or(0) as usize;
@@ -765,6 +813,9 @@ impl Pipeline {
                         return Err(format!("input slot {} beyond {}", e.slot, MAX_VERTEX_BUFFERS));
                     }
                     let fmt = vertex_format(e.format).ok_or_else(|| format!("vertex format {} unsupported", e.format))?;
+                    // D3D12 doesn't check the format's type against the shader's; Metal does.
+                    let ty = vs_inputs.iter().find(|s| format!("{}{}", s.name, s.index).eq_ignore_ascii_case(name)).map(|s| s.component_type);
+                    let fmt = ty.map_or(fmt, |t| retype_vertex_format(fmt, t));
                     let buffer = VERTEX_BUFFER_BASE + e.slot as usize;
                     let att = unsafe { vd.attributes().objectAtIndexedSubscript(STAGE_IN_ATTRIBUTE_BASE + index) };
                     att.setFormat(fmt);
@@ -784,7 +835,7 @@ impl Pipeline {
                 }
                 d.setVertexDescriptor(Some(&vd));
             }
-            set_attachments!(&d, p, rts, dual, renderable, depth_fmt);
+            set_attachments!(&d, p, blend, rts, dual, renderable, depth_fmt);
             unsafe {
                 d.setInputPrimitiveTopology(match p.topology_type {
                     1 => MTLPrimitiveTopologyClass::Point,

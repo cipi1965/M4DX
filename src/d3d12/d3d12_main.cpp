@@ -2309,6 +2309,16 @@ public:
             if (b.RenderTarget[i].LogicOpEnable && b.IndependentBlendEnable)
                 return false; /* logic ops need IndependentBlendEnable = FALSE */
         }
+        /* Dual-source blending (SRC1 factors on RT 0) blends only RT 0: with independent blending,
+           another RT may not enable blending (vkd3d test_dual_source_blending). */
+        auto src1 = [](D3D12_BLEND f) {
+            return f == D3D12_BLEND_SRC1_COLOR || f == D3D12_BLEND_INV_SRC1_COLOR || f == D3D12_BLEND_SRC1_ALPHA || f == D3D12_BLEND_INV_SRC1_ALPHA;
+        };
+        const D3D12_RENDER_TARGET_BLEND_DESC &r0 = b.RenderTarget[0];
+        if (b.IndependentBlendEnable && r0.BlendEnable && (src1(r0.SrcBlend) || src1(r0.DestBlend) || src1(r0.SrcBlendAlpha) || src1(r0.DestBlendAlpha)))
+            for (UINT i = 1; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
+                if (b.RenderTarget[i].BlendEnable)
+                    return false;
         if (d->StreamOutput.NumEntries) {
             auto *rs = static_cast<RootSignature *>(d->pRootSignature);
             if (!rs || !(rs->flags() & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT))
