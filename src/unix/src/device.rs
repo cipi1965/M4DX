@@ -31,6 +31,7 @@ pub struct Device {
     debug: Mutex<Option<DebugQueue>>,
     /// Built-in clear kernels, compiled on first use.
     pub clear: std::sync::OnceLock<Result<crate::clear::Kernels, String>>,
+    pub rect_clear: std::sync::OnceLock<Result<crate::clear::RectClears, String>>,
 }
 
 struct DebugQueue {
@@ -47,7 +48,7 @@ impl Device {
         let desc = MTLResidencySetDescriptor::new();
         unsafe { desc.setInitialCapacity(1024) };
         let residency = mtl.newResidencySetWithDescriptor_error(&desc).ok()?;
-        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), debug: Mutex::new(None), clear: std::sync::OnceLock::new() })
+        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new() })
     }
 
     pub fn add_resident(&self, alloc: &ProtocolObject<dyn MTLAllocation>) {
