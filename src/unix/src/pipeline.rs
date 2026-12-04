@@ -537,10 +537,12 @@ impl Pipeline {
         let mut gs_code: &[u8] = slice(p.gs, p.gs_size as u32);
         // Stream output: a generated pass-through GS (so.rs) and a root signature with its UAVs.
         let so_entries: &[wire::m4dx_so_entry] = slice(p.so_entries, p.so_entry_count);
-        let so_unsupported = !so_entries.is_empty() && (!gs_code.is_empty() || p.hs_size != 0);
+        let so_unsupported = !so_entries.is_empty() && (!gs_code.is_empty() || p.hs_size != 0 || !(1..=3).contains(&p.topology_type));
         if so_unsupported {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| eprintln!("m4dx: stream output from a GS or tessellation pipeline is not supported yet (ignored)"));
+            ONCE.call_once(|| {
+                eprintln!("m4dx: stream output from a GS or tessellation pipeline, or with an undefined topology type, is not supported yet (ignored)")
+            });
         }
         let (so_gs, so_state, rootsig) = if so_entries.is_empty() || so_unsupported {
             (None, None, rootsig)
