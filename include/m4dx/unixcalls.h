@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 16u
+#define M4DX_WIRE_VERSION 17u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -314,7 +314,7 @@ struct m4dx_input_element {
     uint32_t offset;            /* resolved AlignedByteOffset */
     uint32_t per_instance;      /* 1 = per-instance data */
     uint32_t step_rate;         /* InstanceDataStepRate */
-    uint32_t pad;
+    uint32_t semantic_index;    /* SemanticIndex (semantic = name + this index, in decimal) */
 };
 struct m4dx_blend_rt {
     uint32_t enable;
@@ -325,6 +325,7 @@ struct m4dx_pipeline_create_graphics_params {
     uint64_t device;            /* in */
     uint64_t rootsig;           /* in: 0 = use the root signature embedded in the shaders */
     uint64_t vs, vs_size, ps, ps_size; /* in: shader containers (DXIL) */
+    uint64_t gs, gs_size, hs, hs_size, ds, ds_size; /* in: optional stages; any of them makes an emulated (mesh) pipeline */
     uint64_t input;             /* in: struct m4dx_input_element[input_count] */
     uint32_t input_count;
     uint32_t topology_type;     /* D3D12_PRIMITIVE_TOPOLOGY_TYPE */
@@ -471,7 +472,8 @@ struct m4dx_cmd_set_u32 {
 };
 struct m4dx_rt_view {
     uint64_t texture;
-    uint32_t format, mip, slice, pad;
+    uint32_t format, mip, slice;
+    uint32_t slices;            /* layers the view covers from `slice` (>1: layered rendering via SV_RenderTargetArrayIndex) */
 };
 struct m4dx_cmd_set_render_targets {
     struct m4dx_cmd_header h;

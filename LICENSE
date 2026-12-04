@@ -15,4 +15,8 @@ The project was LGPL-2.1-or-later until 2026-12-04; every contribution up to
 then was made under "or later" terms, which allow this move to version 3
 (needed to combine Apple's Apache-2.0 metal_irconverter_runtime.h code).
 
+src/unix/src/gsemu.rs is a port of that header and stays under the Apache
+License 2.0 (Copyright 2023-2025 Apple Inc.); its text is in
+LICENSES/Apache-2.0.txt. The combined work is LGPL-3.0-or-later.
+
 SPDX-License-Identifier: LGPL-3.0-or-later

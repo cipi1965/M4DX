@@ -14,6 +14,7 @@ pub mod clear;
 pub mod device;
 pub mod dxilconv;
 pub mod formats;
+pub mod gsemu;
 pub mod handles;
 pub mod msc;
 pub mod pipeline;

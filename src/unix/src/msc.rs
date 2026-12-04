@@ -63,6 +63,49 @@ pub struct Converted {
     pub reflection_json: String,
     /// Compute shaders: threads per threadgroup ([numthreads]).
     pub tg_size: [u32; 3],
+    /// Geometry/tessellation emulation only: the synthesized stage-in function (vertex shaders).
+    pub stage_in: Option<Vec<u8>>,
+    /// Vertex shaders: size of one output vertex (the GS/HS input stride under emulation).
+    pub vs_output_size: u32,
+    pub gs: Option<GsInfo>,
+    pub hs: Option<HsInfo>,
+    pub ds: Option<DsInfo>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GsInfo {
+    pub input_primitive: u32,
+    pub max_input_primitives_per_mesh_threadgroup: u32,
+    pub instance_count: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HsInfo {
+    pub max_patches_per_object_threadgroup: u32,
+    pub max_object_threads_per_patch: u32,
+    pub input_control_point_count: u32,
+    pub output_control_point_count: u32,
+    pub tessellator_output_primitive: u32,
+    pub max_tessellation_factor: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DsInfo {
+    pub max_input_prims_per_mesh_threadgroup: u32,
+    pub input_control_point_count: u32,
+}
+
+/// Conversion options beyond the root signature.
+#[derive(Default)]
+pub struct Options<'a> {
+    /// Pixel shaders: render targets with integer formats.
+    pub int_rt_mask: u8,
+    pub dual_source: bool,
+    /// Geometry/tessellation emulation: Some(IRInputTopology of the pipeline). Every stage of an
+    /// emulated pipeline is compiled with it.
+    pub emulation: Option<u32>,
+    /// Vertex shaders under emulation: the input layout to synthesize the stage-in function from.
+    pub stage_in: Option<&'a IRVersionedInputLayoutDescriptor>,
 }
 
 /// Owns an IRRootSignature built from a descriptor.
@@ -103,6 +146,10 @@ impl Msc {
 
     /// Converts one DXIL shader. `root_sig` = None uses the root signature embedded in the DXIL, if any.
     pub fn convert(&self, dxil: &[u8], root_sig: Option<&RootSignature>, int_rt_mask: u8, dual_source: bool) -> Result<Converted, String> {
+        self.convert_with(dxil, root_sig, &Options { int_rt_mask, dual_source, ..Default::default() })
+    }
+
+    pub fn convert_with(&self, dxil: &[u8], root_sig: Option<&RootSignature>, o: &Options) -> Result<Converted, String> {
         let l = &self.lib;
         unsafe {
             let compiler = l.IRCompilerCreate();
@@ -123,9 +170,16 @@ impl Msc {
             );
             l.IRCompilerSetCompatibilityFlags(compiler, flags as _);
             // Pixel shaders: render targets with integer formats (MSC bitcasts float outputs to them).
-            l.IRCompilerSetIntRTMask(compiler, int_rt_mask);
-            if dual_source {
+            l.IRCompilerSetIntRTMask(compiler, o.int_rt_mask);
+            if o.dual_source {
                 l.IRCompilerSetDualSourceBlendingConfiguration(compiler, IRDualSourceBlendingConfigurationForceEnabled);
+            }
+            if let Some(topology) = o.emulation {
+                l.IRCompilerEnableGeometryAndTessellationEmulation(compiler, true);
+                l.IRCompilerSetInputTopology(compiler, topology as _);
+                if o.stage_in.is_some() {
+                    l.IRCompilerSetStageInGenerationMode(compiler, IRStageInCodeGenerationModeUseSeparateStageInFunction);
+                }
             }
             let input = l.IRObjectCreateFromDXIL(dxil.as_ptr(), dxil.len(), IRBytecodeOwnershipNone);
             let mut err: *mut IRError = std::ptr::null_mut();
@@ -134,43 +188,122 @@ impl Msc {
                 Err(self.error_string(err))
             } else {
                 let stage = l.IRObjectGetMetalIRShaderStage(out);
-                let lib = l.IRMetalLibBinaryCreate();
-                let ok = l.IRObjectGetMetalLibBinary(out, stage, lib);
-                let mut metallib = Vec::new();
-                if ok {
-                    let n = l.IRMetalLibGetBytecodeSize(lib);
-                    metallib.resize(n, 0);
-                    l.IRMetalLibGetBytecode(lib, metallib.as_mut_ptr());
-                }
-                l.IRMetalLibBinaryDestroy(lib);
+                let metallib = self.metallib(out, stage);
                 let refl = l.IRShaderReflectionCreate();
-                let (mut entry_point, mut reflection_json) = (String::new(), String::new());
-                let mut tg_size = [1u32; 3];
+                let mut c = Converted {
+                    metallib: metallib.clone().unwrap_or_default(),
+                    stage,
+                    entry_point: String::new(),
+                    reflection_json: String::new(),
+                    tg_size: [1; 3],
+                    stage_in: None,
+                    vs_output_size: 0,
+                    gs: None,
+                    hs: None,
+                    ds: None,
+                };
+                let mut stage_in_err = None;
                 if l.IRObjectGetReflection(out, stage, refl) {
                     let ep = l.IRShaderReflectionGetEntryPointFunctionName(refl);
                     if !ep.is_null() {
-                        entry_point = CStr::from_ptr(ep).to_string_lossy().into_owned();
+                        c.entry_point = CStr::from_ptr(ep).to_string_lossy().into_owned();
                     }
                     if stage == IRShaderStageCompute {
                         let mut cs: IRVersionedCSInfo = std::mem::zeroed();
                         if l.IRShaderReflectionCopyComputeInfo(refl, IRReflectionVersion_1_0, &mut cs) {
-                            tg_size = cs.__bindgen_anon_1.info_1_0.tg_size;
+                            c.tg_size = cs.__bindgen_anon_1.info_1_0.tg_size;
                             l.IRShaderReflectionReleaseComputeInfo(&mut cs);
+                        }
+                    }
+                    if stage == IRShaderStageVertex {
+                        let mut vs: IRVersionedVSInfo = std::mem::zeroed();
+                        if l.IRShaderReflectionCopyVertexInfo(refl, IRReflectionVersion_1_0, &mut vs) {
+                            c.vs_output_size = vs.__bindgen_anon_1.info_1_0.vertex_output_size_in_bytes;
+                            l.IRShaderReflectionReleaseVertexInfo(&mut vs);
+                        }
+                        if let Some(layout) = o.stage_in {
+                            let bin = l.IRMetalLibBinaryCreate();
+                            if l.IRMetalLibSynthesizeStageInFunction(compiler, refl, layout, bin) {
+                                let n = l.IRMetalLibGetBytecodeSize(bin);
+                                let mut v = vec![0u8; n];
+                                l.IRMetalLibGetBytecode(bin, v.as_mut_ptr());
+                                c.stage_in = Some(v);
+                            } else {
+                                stage_in_err = Some("stage-in function synthesis failed");
+                            }
+                            l.IRMetalLibBinaryDestroy(bin);
+                        }
+                    }
+                    if stage == IRShaderStageGeometry {
+                        let mut gs: IRVersionedGSInfo = std::mem::zeroed();
+                        if l.IRShaderReflectionCopyGeometryInfo(refl, IRReflectionVersion_1_0, &mut gs) {
+                            let g = &gs.__bindgen_anon_1.info_1_0;
+                            c.gs = Some(GsInfo {
+                                input_primitive: g.input_primitive as u32,
+                                max_input_primitives_per_mesh_threadgroup: g.max_input_primitives_per_mesh_threadgroup,
+                                instance_count: g.instance_count,
+                            });
+                            l.IRShaderReflectionReleaseGeometryInfo(&mut gs);
+                        }
+                    }
+                    if stage == IRShaderStageHull {
+                        let mut hs: IRVersionedHSInfo = std::mem::zeroed();
+                        if l.IRShaderReflectionCopyHullInfo(refl, IRReflectionVersion_1_0, &mut hs) {
+                            let h = &hs.__bindgen_anon_1.info_1_0;
+                            c.hs = Some(HsInfo {
+                                max_patches_per_object_threadgroup: h.max_patches_per_object_threadgroup,
+                                max_object_threads_per_patch: h.max_object_threads_per_patch,
+                                input_control_point_count: h.input_control_point_count,
+                                output_control_point_count: h.output_control_point_count,
+                                tessellator_output_primitive: h.tessellator_output_primitive as u32,
+                                max_tessellation_factor: h.max_tessellation_factor,
+                            });
+                            l.IRShaderReflectionReleaseHullInfo(&mut hs);
+                        }
+                    }
+                    if stage == IRShaderStageDomain {
+                        let mut ds: IRVersionedDSInfo = std::mem::zeroed();
+                        if l.IRShaderReflectionCopyDomainInfo(refl, IRReflectionVersion_1_0, &mut ds) {
+                            let d = &ds.__bindgen_anon_1.info_1_0;
+                            c.ds = Some(DsInfo {
+                                max_input_prims_per_mesh_threadgroup: d.max_input_prims_per_mesh_threadgroup,
+                                input_control_point_count: d.input_control_point_count,
+                            });
+                            l.IRShaderReflectionReleaseDomainInfo(&mut ds);
                         }
                     }
                     let js = l.IRShaderReflectionCopyJSONString(refl);
                     if !js.is_null() {
-                        reflection_json = CStr::from_ptr(js).to_string_lossy().into_owned();
+                        c.reflection_json = CStr::from_ptr(js).to_string_lossy().into_owned();
                         l.IRShaderReflectionFreeString(js);
                     }
                 }
                 l.IRShaderReflectionDestroy(refl);
                 l.IRObjectDestroy(out);
-                if ok { Ok(Converted { metallib, stage, entry_point, reflection_json, tg_size }) } else { Err("no metallib produced".into()) }
+                match (metallib, stage_in_err) {
+                    (None, _) => Err("no metallib produced".into()),
+                    (_, Some(e)) => Err(e.into()),
+                    _ => Ok(c),
+                }
             };
             l.IRObjectDestroy(input);
             l.IRCompilerDestroy(compiler);
             result
+        }
+    }
+
+    unsafe fn metallib(&self, obj: *mut IRObject, stage: IRShaderStage) -> Option<Vec<u8>> {
+        let l = &self.lib;
+        unsafe {
+            let lib = l.IRMetalLibBinaryCreate();
+            let ok = l.IRObjectGetMetalLibBinary(obj, stage, lib);
+            let mut v = Vec::new();
+            if ok {
+                v.resize(l.IRMetalLibGetBytecodeSize(lib), 0);
+                l.IRMetalLibGetBytecode(lib, v.as_mut_ptr());
+            }
+            l.IRMetalLibBinaryDestroy(lib);
+            ok.then_some(v)
         }
     }
 }
