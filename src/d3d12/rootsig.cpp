@@ -83,7 +83,7 @@ void dxbc_checksum(const uint8_t *dxbc, size_t size, uint32_t out[4])
         std::memset(p, 0, padding);
         std::memcpy(w, ctx.in, 64);
         md5_transform(ctx.buf, w);
-        std::memset(ctx.in, 0, 56);
+        std::memset(ctx.in, 0, 64); /* the length block: native zeroes it all (bytes 56-59 included) */
     } else {
         std::memmove(&ctx.in[4], ctx.in, count);
         std::memset(p + 4, 0, padding - 4);

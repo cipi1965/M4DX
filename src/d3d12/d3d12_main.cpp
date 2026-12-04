@@ -2184,6 +2184,26 @@ public:
                 return E_FAIL;
             return E_INVALIDARG;
         }
+        /* D3D12 runtime rules: at most 64 DWORDs of root arguments (table 1, root descriptor 2, constant 1 each), and
+           sampler ranges can't share a table with CBV/SRV/UAV ranges. */
+        UINT cost = 0;
+        for (size_t i = 0; i < data.params.size(); i++) {
+            const D3D12_ROOT_PARAMETER1 &rp = data.params[i];
+            if (rp.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+                cost += 1;
+                bool samplers = false, views = false;
+                for (const D3D12_DESCRIPTOR_RANGE1 &r : data.ranges[i])
+                    (r.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER ? samplers : views) = true;
+                if (samplers && views)
+                    return E_INVALIDARG;
+            } else if (rp.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+                cost += rp.Constants.Num32BitValues;
+            } else {
+                cost += 2;
+            }
+        }
+        if (cost > D3D12_MAX_ROOT_COST)
+            return E_INVALIDARG;
         uint64_t h = 0;
         if (!create_unix_rootsig(device_, data, &h))
             return E_INVALIDARG;
