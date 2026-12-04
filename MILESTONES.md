@@ -70,3 +70,6 @@ HelloWindow, **HelloTriangle, HelloTexture, HelloConstBuffers, HelloFrameBufferi
 - The build patches *copies* of the sources only for the mingw ABI: `p->GetDesc()`-style aggregate returns become `M4DX_AGG(p, GetDesc)`, plus `_uuidof`, char8_t, and a WRL `FileHandle` shim. The binaries match what MSVC would produce at the D3D12 boundary.
 - New: `ExecuteBundle` (bundles are inlined streams), DXGI `IDXGIFactory7`/`IDXGIAdapter4`/`IDXGISwapChain4` (`EnumAdapterByGpuPreference`, `CheckFeatureSupport`), and broad `ID3D12Device::CheckFeatureSupport` (options 0–13, architecture, format support, root signature 1.1, SM 6.6, MSAA levels).
 - Debug: `M4DX_CAPTURE_FRAME=N M4DX_CAPTURE_PATH=x.bmp` writes the back buffer of presented frame N. `tools/check-capture.py` checks pixels, and `tools/run-tests.sh` runs the samples when they're built.
+
+## P2 step: DXBC (SM 4/5) shaders via dxilconv built for macOS (2026-12-04)
+**Result: PASS.** `triangletest.exe … d3dcompile` compiles its shaders at runtime with `D3DCompile` (vs_5_0/ps_5_0 → DXBC). The layer converts them with Microsoft's dxilconv, built from source for macOS (`tools/dxilconv/`), then MSC; the pixels are correct. dxilconv's own corpus: 137/137 convert, 128 also pass MSC. Details and caveats (MSC segfaults on one shader) are in `research/dxilconv.md`.

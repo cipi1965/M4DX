@@ -21,6 +21,7 @@ check bridgeprobe   sh -c "\"$RUN\" \"$T/bridgeprobe.exe\" && echo PASS"
 check cleartest     "$RUN" "$T/cleartest.exe"
 check rootsigtest   "$RUN" "$T/rootsigtest.exe" "Z:$ROOT/tests/rootsig/rs_1_1.rts0"
 check triangletest  "$RUN" "$T/triangletest.exe" "Z:$ROOT/tests/triangle"
+[ -f "$HOME/Developer/toolchains/dxilconv-x86_64/libdxilconv.dylib" ] && check triangle-dxbc  "$RUN" "$T/triangletest.exe" "Z:$ROOT/tests/triangle" d3dcompile
 check quadtest      "$RUN" "$T/quadtest.exe" "Z:$ROOT/tests/quad"
 check computetest   "$RUN" "$T/computetest.exe" "Z:$ROOT/tests/compute"
 check depthtest     "$RUN" "$T/depthtest.exe" "Z:$ROOT/tests/triangle"

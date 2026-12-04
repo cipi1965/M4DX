@@ -11,6 +11,7 @@ use std::sync::Arc;
 use objc2_metal::*;
 
 pub mod device;
+pub mod dxilconv;
 pub mod formats;
 pub mod handles;
 pub mod msc;
