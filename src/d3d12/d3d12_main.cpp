@@ -1968,45 +1968,72 @@ public:
             if (sk == sn) { si++; sk = 0; }
         }
     }
+    /* D3D12 rules (checked by vkd3d-proton's test_get_copyable_footprints*): offsets are base + an offset relative to
+       base aligned to 512; rows are 256-aligned (buffers too), 512 for two-plane depth/stencil formats, whose planes
+       are footprinted as R32_TYPELESS + R8_TYPELESS; widths/heights are rounded up to the block size; an invalid
+       description or subresource range fills every output with ~0. */
     void STDMETHODCALLTYPE GetCopyableFootprints(const D3D12_RESOURCE_DESC *desc, UINT first, UINT count, UINT64 base, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layouts,
                                                  UINT *rows, UINT64 *row_sizes, UINT64 *total) override
     {
-        UINT64 off = base, end = base;
-        UINT mips = desc->MipLevels ? desc->MipLevels : 1;
-        UINT layers = desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : (desc->DepthOrArraySize ? desc->DepthOrArraySize : 1);
         bool buffer = desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+        bool tex1d = desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+        bool tex3d = desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        UINT mips = desc->MipLevels ? desc->MipLevels : 1;
+        UINT layers = tex3d ? 1 : (desc->DepthOrArraySize ? desc->DepthOrArraySize : 1);
         DXGI_FORMAT plane_fmt[2] = { desc->Format, desc->Format };
-        if (desc->Format == DXGI_FORMAT_D24_UNORM_S8_UINT || desc->Format == DXGI_FORMAT_R24G8_TYPELESS) {
-            plane_fmt[0] = DXGI_FORMAT_R24G8_TYPELESS; /* depth: UNORM24 in 32 bits */
-            plane_fmt[1] = DXGI_FORMAT_R8_TYPELESS;
-        } else if (desc->Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT || desc->Format == DXGI_FORMAT_R32G8X24_TYPELESS) {
+        UINT planes = 1;
+        switch (desc->Format) {
+        case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+        case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
             plane_fmt[0] = DXGI_FORMAT_R32_TYPELESS;
             plane_fmt[1] = DXGI_FORMAT_R8_TYPELESS;
+            planes = 2;
+            break;
+        default: break;
         }
-        for (UINT i = 0; i < count; i++) {
-            UINT sub = first + i, mip = sub % mips;
-            DXGI_FORMAT fmt = plane_fmt[sub / (mips * layers) ? 1 : 0];
-            TexelInfo ti = texel_info(fmt);
-            UINT w = buffer ? (UINT)desc->Width : (UINT)(desc->Width >> mip ? desc->Width >> mip : 1);
-            UINT h = buffer ? 1 : (desc->Height >> mip ? desc->Height >> mip : 1);
-            UINT d = desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? (desc->DepthOrArraySize >> mip ? desc->DepthOrArraySize >> mip : 1) : 1;
-            UINT bw = (w + ti.block - 1) / ti.block, bh = (h + ti.block - 1) / ti.block;
-            UINT64 row = buffer ? w : (UINT64)bw * ti.bytes;
-            UINT pitch = buffer ? (UINT)row : (UINT)((row + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(UINT64)(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1));
-            off = (off + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) & ~(UINT64)(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
-            if (buffer)
-                off = base;
-            if (layouts) {
-                layouts[i].Offset = off;
-                layouts[i].Footprint = { buffer ? DXGI_FORMAT_UNKNOWN : fmt, w, h, d, pitch };
+        bool invalid = !desc->Width || (UINT64)first + count > (UINT64)mips * layers * planes ||
+                       (buffer && (desc->Height != 1 || desc->DepthOrArraySize != 1 || mips != 1 || desc->Format != DXGI_FORMAT_UNKNOWN)) ||
+                       (tex1d && desc->Height != 1) || (!buffer && desc->Width > UINT32_MAX);
+        if (invalid) {
+            for (UINT i = 0; i < count; i++) {
+                if (layouts) {
+                    layouts[i].Offset = ~(UINT64)0;
+                    layouts[i].Footprint = { (DXGI_FORMAT)~0u, ~0u, ~0u, ~0u, ~0u };
+                }
+                if (rows) rows[i] = ~0u;
+                if (row_sizes) row_sizes[i] = ~(UINT64)0;
             }
-            if (rows) rows[i] = bh;
+            if (total)
+                *total = ~(UINT64)0;
+            return;
+        }
+        const UINT64 row_align = planes == 2 ? 2 * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT : D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+        auto align_up = [](UINT64 v, UINT64 a) { return (v + a - 1) & ~(a - 1); };
+        UINT64 off = 0, end = 0;
+        for (UINT i = 0; i < count; i++) {
+            UINT sub = first + i, mip = sub % mips, plane = sub / (mips * layers);
+            DXGI_FORMAT fmt = buffer ? DXGI_FORMAT_UNKNOWN : plane_fmt[plane];
+            TexelInfo ti = buffer ? TexelInfo{ 1, 1 } : texel_info(fmt);
+            UINT block = ti.block ? ti.block : 1;
+            UINT64 w = buffer ? desc->Width : align_up(std::max<UINT64>(1, desc->Width >> mip), block);
+            UINT h = buffer ? 1 : (UINT)align_up(std::max<UINT>(1, desc->Height >> mip), block);
+            UINT d = tex3d ? std::max<UINT>(1, desc->DepthOrArraySize >> mip) : 1;
+            UINT nrows = h / block;
+            UINT64 row = (w / block) * ti.bytes;
+            UINT64 pitch = align_up(row, row_align);
+            UINT64 size = (UINT64)(nrows - 1) * pitch + row;
+            size = (UINT64)(d - 1) * align_up(size, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT * planes) + size;
+            if (layouts) {
+                layouts[i].Offset = base + off;
+                layouts[i].Footprint = { fmt, (UINT)w, h, d, (UINT)pitch };
+            }
+            if (rows) rows[i] = nrows;
             if (row_sizes) row_sizes[i] = row;
-            end = off + (UINT64)pitch * (bh * d - 1) + row;
-            off += (UINT64)pitch * bh * d;
+            end = off + size;
+            off = align_up(end, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
         }
         if (total)
-            *total = end - base;
+            *total = end;
     }
     void STDMETHODCALLTYPE CreateDepthStencilView(ID3D12Resource *resource, const D3D12_DEPTH_STENCIL_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
     {
