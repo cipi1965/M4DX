@@ -37,6 +37,8 @@ looked into.
 | `test_buffers_oob_behavior_{dxbc,dxil}`, `test_buffers_oob_behavior_vectorized_byte_address` | Structured buffers are bounded correctly; *raw* (byte-address) stores at or past the view's size (16 bytes here, passed correctly in the descriptor) still land. Points at MSC's bounds check for byte-address buffers (`IRCompatibilityFlagBoundsCheck` is on). |
 | `test_shader_sm66_compute_derivatives` | `ddx`/`ddy` and implicit-LOD sampling work in compute, but `CalculateLevelOfDetail{,Unclamped}` returns 0: MSC 4.0b3 warns "CalculateLOD is not supported in stages that support compute derivatives" (no compatibility flag changes it; Metal itself allows `calculate_unclamped_lod` in kernels). A fix would rewrite the DXIL to compute the LOD from the derivatives and texture size. |
 | `test_line_rasterization` | Test 1 only: `AntialiasedLineEnable` (smooth, alpha-antialiased lines). Metal has no smooth lines; emulation would need line-to-quad expansion and a PS alpha rewrite. vkd3d-proton marks it a bug on drivers without smooth lines. |
+| `test_shader_sm62_denorm` | Test 1 (`-denorm preserve`): Apple GPUs flush fp32 denormals in add/fma even with `MTLMathModeSafe` (measured in plain MSL, M5 Max: 10 + 10 as denormal bits gives 0). No way to preserve them. |
+| `test_derivative_hoisting_{dxbc,dxil}` | `ddx_fine`/`ddy_fine` of an input after half the quad has returned: D3D keeps returned lanes as helpers (11, -14); on Metal they drop out and the derivative comes out (6, -6.5). vkd3d-proton hoists such derivatives above the branch in its shader compiler; MSC doesn't. Native NVIDIA fails it too (the test marks it a bug there). |
 | `test_shader_sm66_is_helper_lane` | 2x2 full-coverage quad: before any `discard`, `QuadReadLaneAt(v, 3)` sees lane 3 as a helper (`IsHelperLane()` true) although that pixel is live (its `InterlockedAdd` lands, so the atomics check passes). Looks like MSC's `IsHelperLane`/quad-read lowering, not coverage. Not fixable here without a shader rewrite. |
 
 ## Not supported yet (investigated)
@@ -48,8 +50,7 @@ looked into.
 | `test_execute_indirect_state_predication` | Predication of state-changing ExecuteIndirect. |
 
 ## Not investigated yet
-`test_sampler_rounding`, `test_fp16_rounding_behavior_legacy`, `test_shader_sm62_denorm`,
-`test_derivative_hoisting_{dxbc,dxil}`,
+`test_sampler_rounding`, `test_fp16_rounding_behavior_legacy`,
 `test_undefined_*` (5, undefined-behaviour tests),
 `test_open_heap_from_address` (crash; `OpenExistingHeapFromAddress`), `test_write_watch` (Wine write watches),
 `test_fence_wait_robustness_shared` (crash; shared fence handles), `test_destruction_notifier_callback` (crash).
