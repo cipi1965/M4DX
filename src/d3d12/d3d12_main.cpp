@@ -63,7 +63,7 @@ struct Descriptor {
     uint32_t format;    /* DXGI_FORMAT of the view */
     uint32_t mip;
     uint32_t slice;     /* first array slice (or W slice of a 3D texture) */
-    uint16_t type;      /* 0 empty, 1 RTV, 2 DSV */
+    uint16_t type;      /* 0 empty, 1 RTV, 2 DSV; DSV: bits 8-9 its READ_ONLY_DEPTH/STENCIL flags */
     uint16_t slices;    /* slices the view covers (clears touch each one; draws use the first) */
 };
 
@@ -1084,7 +1084,7 @@ public:
     void STDMETHODCALLTYPE ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE dsv, D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil, UINT rect_count, const D3D12_RECT *rects) override
     {
         auto *d = reinterpret_cast<const Descriptor *>(dsv.ptr);
-        if (!d || d->type != 2)
+        if (!d || (d->type & 0xff) != 2)
             return;
         m4dx_cmd_clear_dsv c = {};
         c.texture = d->texture;
@@ -1277,8 +1277,8 @@ public:
         }
         if (dsv) {
             auto *d = reinterpret_cast<const Descriptor *>(dsv->ptr);
-            if (d && d->type == 2) {
-                c.has_depth = 1;
+            if (d && (d->type & 0xff) == 2) {
+                c.has_depth = 1 | ((d->type >> 8) & 3) << 1;
                 c.depth = { d->texture, d->format, d->mip, d->slice, d->slices };
             }
         }
@@ -2360,6 +2360,8 @@ public:
             }
         }
         d->type = 2;
+        if (desc)
+            d->type |= (desc->Flags & (D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL)) << 8;
     }
     /* Slices a whole-resource RTV/DSV covers at `mip` (array layers, or the 3D depth of the mip). */
     static uint16_t whole_slices(const D3D12_RESOURCE_DESC &rd, UINT mip)

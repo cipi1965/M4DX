@@ -280,7 +280,9 @@ fn slice<'a, T>(ptr: u64, n: u32) -> &'a [T] {
 
 pub struct Pipeline {
     pub state: Mtl<ProtocolObject<dyn MTLRenderPipelineState>>,
-    pub depth_stencil: Option<Mtl<ProtocolObject<dyn MTLDepthStencilState>>>,
+    /// Depth-stencil state, indexed by the bound DSV's read-only flags (bit 0 depth, bit 1
+    /// stencil): a read-only DSV turns the pipeline's writes off.
+    pub depth_stencil: [Option<Mtl<ProtocolObject<dyn MTLDepthStencilState>>>; 4],
     pub cull: MTLCullMode,
     pub front_ccw: bool,
     pub fill: MTLTriangleFillMode,
@@ -916,11 +918,11 @@ impl Pipeline {
             (device.mtl.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| format!("pipeline: {e:?}"))?, None)
         };
 
-        let depth_stencil = if depth_fmt.is_some() {
+        let ds_state = |ro: usize| {
             let dd = MTLDepthStencilDescriptor::new();
             if p.depth_enable != 0 {
                 dd.setDepthCompareFunction(compare(p.depth_func));
-                dd.setDepthWriteEnabled(p.depth_write != 0);
+                dd.setDepthWriteEnabled(p.depth_write != 0 && ro & 1 == 0);
             }
             if p.stencil_enable != 0 {
                 for (front, s) in [(true, &p.stencil_front), (false, &p.stencil_back)] {
@@ -930,13 +932,21 @@ impl Pipeline {
                     sd.setDepthStencilPassOperation(stencil_op(s[2]));
                     sd.setStencilCompareFunction(compare(s[3]));
                     sd.setReadMask(p.stencil_read_mask);
-                    sd.setWriteMask(p.stencil_write_mask);
+                    sd.setWriteMask(if ro & 2 == 0 { p.stencil_write_mask } else { 0 });
                     if front { dd.setFrontFaceStencil(Some(&sd)) } else { dd.setBackFaceStencil(Some(&sd)) }
                 }
             }
             device.mtl.newDepthStencilStateWithDescriptor(&dd).map(Mtl)
+        };
+        let depth_stencil = if depth_fmt.is_some() {
+            let writes = (p.depth_enable != 0 && p.depth_write != 0, p.stencil_enable != 0 && p.stencil_write_mask != 0);
+            let rw = ds_state(0);
+            let dup = || rw.as_ref().map(|m| Mtl(m.0.clone()));
+            // Variants only where a read-only flag changes something.
+            let pick = |ro: usize| if (writes.0 && ro & 1 != 0) || (writes.1 && ro & 2 != 0) { ds_state(ro) } else { dup() };
+            [dup(), pick(1), pick(2), pick(3)]
         } else {
-            None
+            [None, None, None, None]
         };
 
         Ok(Pipeline {
