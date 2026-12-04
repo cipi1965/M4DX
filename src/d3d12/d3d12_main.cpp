@@ -795,6 +795,7 @@ static uint64_t unix_handle_of(IUnknown *obj)
 
 /* ---------------------------------------------------------------- allocator + command list */
 
+class CommandList;
 class CommandAllocator final : public ComObject<Stub_ID3D12CommandAllocator> {
 public:
     CommandAllocator(Device *dev, D3D12_COMMAND_LIST_TYPE t) : device_(dev), type_(t) {}
@@ -802,7 +803,8 @@ public:
     HRESULT STDMETHODCALLTYPE Reset() override { return recording_list_ ? E_FAIL : S_OK; }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override;
     D3D12_COMMAND_LIST_TYPE type() const { return type_; }
-    const void *recording_list_ = nullptr; /* the CommandList recording into this allocator; it holds a reference */
+    CommandList *recording_list_ = nullptr; /* the list recording into this allocator (no reference either way) */
+    ~CommandAllocator() override;
 
 protected:
     void *query(REFIID riid) override
@@ -837,7 +839,6 @@ public:
         if (!alloc || alloc->type() != type_ || (alloc->recording_list_ && alloc->recording_list_ != this))
             return E_INVALIDARG;
         detach_allocator();
-        alloc->AddRef();
         alloc->recording_list_ = this;
         alloc_ = alloc;
         stream_.clear();
@@ -1479,20 +1480,28 @@ private:
     D3D12_COMMAND_LIST_TYPE type_;
     std::vector<uint8_t> stream_;
     bool recording_ = true;
-    CommandAllocator *alloc_ = nullptr; /* while recording; referenced */
+    /* While recording. Not a COM reference: D3D12 lists don't AddRef their allocator (test_create_command_list
+       checks the allocator's refcount); the allocator clears this if it is destroyed first. */
+    CommandAllocator *alloc_ = nullptr;
     void detach_allocator()
     {
         if (!alloc_)
             return;
         if (alloc_->recording_list_ == this)
             alloc_->recording_list_ = nullptr;
-        alloc_->Release();
         alloc_ = nullptr;
     }
 
 public:
     ~CommandList() override { detach_allocator(); }
+    void allocator_destroyed() { alloc_ = nullptr; }
 };
+
+CommandAllocator::~CommandAllocator()
+{
+    if (recording_list_)
+        recording_list_->allocator_destroyed();
+}
 
 /* ---------------------------------------------------------------- queue */
 
