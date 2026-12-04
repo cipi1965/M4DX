@@ -685,8 +685,11 @@ impl Pipeline {
                     let layout = unsafe { vd.layouts().objectAtIndexedSubscript(buffer) };
                     unsafe { layout.setStride(MTLBufferLayoutStrideDynamic) };
                     if e.per_instance != 0 {
+                        // D3D12 step rate 0: every instance reads element StartInstanceLocation, direct
+                        // or indirect. Metal's per-instance element is baseInstance + instance / rate,
+                        // so a huge rate gives exactly that (its constant step ignores baseInstance).
                         layout.setStepFunction(MTLVertexStepFunction::PerInstance);
-                        unsafe { layout.setStepRate(e.step_rate.max(1) as _) };
+                        unsafe { layout.setStepRate(if e.step_rate == 0 { u32::MAX as _ } else { e.step_rate as _ }) };
                     }
                 }
                 d.setVertexDescriptor(Some(&vd));

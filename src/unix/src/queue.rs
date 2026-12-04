@@ -353,6 +353,7 @@ impl Queue {
                             bytes = &bytes[size..];
                             continue;
                         }
+                        self.bind_draw_params(&it, &mut st.upload, done, retire, [c.vertex_count, c.instance_count, c.start_vertex, c.start_instance, 0], 0);
                         let enc = it.enc.as_ref().unwrap();
                         unsafe {
                             enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
@@ -372,6 +373,11 @@ impl Queue {
                             continue;
                         }
                         let (ty, isz) = if ib.format == 57 { (MTLIndexType::UInt16, 2u64) } else { (MTLIndexType::UInt32, 4u64) };
+                        self.bind_draw_params(
+                            &it, &mut st.upload, done, retire,
+                            [c.index_count, c.instance_count, c.start_index, c.base_vertex as u32, c.start_instance],
+                            if isz == 2 { 1 } else { 2 },
+                        );
                         let start = c.start_index as u64 * isz;
                         let len = (ib.size as u64).saturating_sub(start);
                         let enc = it.enc.as_ref().unwrap();
@@ -1373,11 +1379,26 @@ impl Queue {
         }
         let enc = it.enc.as_ref().unwrap();
         enc.setArgumentTable_atStages(&self.table, stages);
-        if p.needs_draw_params {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| eprintln!("m4dx: shader needs MSC draw params (not bound yet, P2)"));
-        }
         true
+    }
+
+    /// Shaders that read SV_VertexID/SV_InstanceID bases get MSC's draw parameters: the draw
+    /// arguments at kIRArgumentBufferDrawArgumentsBindPoint (4) and the index type (0 = not
+    /// indexed, MTLIndexType + 1) at kIRArgumentBufferUniformsBindPoint (5), as the runtime
+    /// header's IRRuntimeDraw(Indexed)Primitives do.
+    fn bind_draw_params(&self, it: &Interp, up: &mut UploadRing, done: u64, retire: u64, args: [u32; 5], index_type: u16) {
+        if !it.pipeline.as_ref().is_some_and(|p| p.needs_draw_params) {
+            return;
+        }
+        let Some((cpu, gpu)) = up.alloc(&self.device, 32, done, retire) else { return };
+        unsafe {
+            std::ptr::write_bytes(cpu, 0, 32);
+            std::ptr::copy_nonoverlapping(args.as_ptr() as *const u8, cpu, 20);
+            std::ptr::write_unaligned(cpu.add(24) as *mut u16, index_type);
+            self.table.setAddress_atIndex(gpu, 4);
+            self.table.setAddress_atIndex(gpu + 24, 5);
+        }
+        it.enc.as_ref().unwrap().setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
     }
 }
 
