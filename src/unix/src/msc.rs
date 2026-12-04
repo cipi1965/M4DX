@@ -150,6 +150,10 @@ impl Msc {
     }
 
     pub fn convert_with(&self, dxil: &[u8], root_sig: Option<&RootSignature>, o: &Options) -> Result<Converted, String> {
+        crate::stats::timed(crate::stats::MSC, || self.convert_inner(dxil, root_sig, o))
+    }
+
+    fn convert_inner(&self, dxil: &[u8], root_sig: Option<&RootSignature>, o: &Options) -> Result<Converted, String> {
         let l = &self.lib;
         unsafe {
             let compiler = l.IRCompilerCreate();

@@ -224,6 +224,7 @@ impl Queue {
             opts.addFeedbackHandler(block2::RcBlock::as_ptr(&handler));
             self.mtl.commit_count_options(NonNull::from(&mut ptr), 1, &opts);
         }
+        crate::stats::count(crate::stats::COMMITS, 1);
         st.next_value += 1;
         self.mtl.signalEvent_value(ProtocolObject::from_ref(&*st.timeline.0), st.next_value);
     }
@@ -1698,8 +1699,21 @@ fn read_partial<T: Copy + Default>(rec: &[u8]) -> T {
 }
 
 /// Reference-interpreter sync: wait for everything earlier on the queue.
+/// Measurement switch M4DX_BARRIERS: `full` (default), `novis` (same ordering, no cache flush/invalidate),
+/// `none` (no barriers: wrong results, upper bound of what sync costs).
 pub fn full_barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
-    enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::All, MTL4VisibilityOptions::Device);
+    crate::stats::count(crate::stats::ENCODERS, 1);
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("M4DX_BARRIERS").as_deref() {
+        Ok("none") => 2,
+        Ok("novis") => 1,
+        _ => 0,
+    });
+    match mode {
+        2 => {}
+        1 => enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::All, MTL4VisibilityOptions::None),
+        _ => enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::All, MTL4VisibilityOptions::Device),
+    }
 }
 
 /// Whether an index buffer format (DXGI) is 32-bit. DXGI_FORMAT_UNKNOWN is invalid but works as

@@ -22,6 +22,7 @@ pub mod pipeline;
 pub mod queue;
 pub mod resolve;
 pub mod so;
+pub mod stats;
 pub mod swapchain;
 
 pub mod wire {
@@ -156,7 +157,7 @@ unsafe extern "C" fn swapchain_create(args: *mut c_void) -> NTSTATUS {
 unsafe extern "C" fn swapchain_present(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_swapchain_present_params| {
         let Some(sc) = (unsafe { handles::swapchain(p.swapchain) }) else { return STATUS_INVALID_HANDLE };
-        match sc.present(p.index, p.sync_interval) {
+        match stats::timed(stats::PRESENT, || sc.present(p.index, p.sync_interval)) {
             Ok(()) => STATUS_SUCCESS,
             Err(e) => {
                 log(&format!("present: {e}"));
@@ -174,7 +175,7 @@ unsafe extern "C" fn queue_submit(args: *mut c_void) -> NTSTATUS {
         } else {
             unsafe { std::slice::from_raw_parts(p.lists as *const wire::m4dx_cmd_list, p.count as usize) }
         };
-        match q.submit(lists) {
+        match stats::timed(stats::SUBMIT, || q.submit(lists)) {
             Ok(()) => STATUS_SUCCESS,
             Err(e) => {
                 log(&format!("submit: {e}"));
@@ -202,6 +203,7 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
             return STATUS_SUCCESS;
         }
         let Some(q) = (unsafe { handles::queue(p.queue) }) else { return STATUS_INVALID_HANDLE };
+        stats::count(stats::QUEUE_SIGNAL, 1);
         let st = q.lock(); // keep ordering with submissions
         let ev = f.event();
         if p.value < ev.signaledValue() {
@@ -241,7 +243,7 @@ unsafe extern "C" fn fence_wait(args: *mut c_void) -> NTSTATUS {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
         let ms = if p.timeout_ms == u32::MAX { u64::MAX } else { p.timeout_ms as u64 };
         // A rewind during the wait swaps the event (and releases the old one): wait again on the new one.
-        loop {
+        stats::timed(stats::FENCE_WAIT, || loop {
             let e = f.event();
             let reached = e.waitUntilSignaledValue_timeoutMS(p.value, ms);
             let current = f.event();
@@ -249,7 +251,7 @@ unsafe extern "C" fn fence_wait(args: *mut c_void) -> NTSTATUS {
                 p.reached = (reached && current.signaledValue() >= p.value) as u32;
                 break;
             }
-        }
+        });
         if p.reached != 0 { STATUS_SUCCESS } else { STATUS_TIMEOUT }
     })
 }
@@ -303,7 +305,7 @@ unsafe extern "C" fn pipeline_create_graphics(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_pipeline_create_graphics_params| {
         let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
         let rs = if p.rootsig != 0 { unsafe { handles::rootsig(p.rootsig) } } else { None };
-        match pipeline::Pipeline::create(&dev, p, rs) {
+        match stats::timed(stats::PSO_GRAPHICS, || pipeline::Pipeline::create(&dev, p, rs)) {
             Ok(pl) => {
                 p.pipeline = handles::into_handle(Object::Pipeline(Arc::new(pl)));
                 STATUS_SUCCESS
@@ -355,7 +357,7 @@ unsafe extern "C" fn pipeline_create_compute(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_pipeline_create_compute_params| {
         let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
         let rs = if p.rootsig != 0 { unsafe { handles::rootsig(p.rootsig) } } else { None };
-        match pipeline::ComputePipeline::create(&dev, p, rs) {
+        match stats::timed(stats::PSO_COMPUTE, || pipeline::ComputePipeline::create(&dev, p, rs)) {
             Ok(pl) => {
                 p.pipeline = handles::into_handle(Object::ComputePipeline(Arc::new(pl)));
                 STATUS_SUCCESS

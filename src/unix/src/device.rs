@@ -77,7 +77,7 @@ impl Device {
     pub fn commit_residency(&self) {
         let _g = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.residency_dirty.swap(false, Ordering::Relaxed) {
-            self.residency.commit();
+            crate::stats::timed(crate::stats::RESIDENCY, || self.residency.commit());
         }
     }
 
