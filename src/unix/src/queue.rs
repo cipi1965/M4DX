@@ -671,6 +671,9 @@ impl Queue {
                     let r = &mut it.root[(c.compute != 0) as usize];
                     // D3D12: changing the root signature invalidates all root arguments.
                     r.data = vec![0; rs.as_ref().map_or(0, |x| x.tlab_size as usize)];
+                    if let Some((slot, va)) = rs.as_ref().and_then(|x| x.static_table) {
+                        r.data[slot as usize..slot as usize + 8].copy_from_slice(&va.to_le_bytes());
+                    }
                     r.sig = rs;
                 }
                 wire::M4DX_OP_SET_DESCRIPTOR_HEAPS => {
