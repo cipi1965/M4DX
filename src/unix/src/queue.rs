@@ -339,10 +339,13 @@ pub(crate) trait Sink {
 
 pub(crate) const DEFERRED: &str = "deferred: the list waits for the GPU mid-stream";
 
-/// M4DX_PARALLEL_ENCODE=0 encodes a submission's lists one after another (default: in parallel).
+/// M4DX_PARALLEL_ENCODE=1 encodes a submission's lists on scoped threads, one encode context each.
+/// Off by default: on HZD (M2 Pro, ~5 lists per submit) the thread and cold-context costs outweigh
+/// the gain (GPU busy 76% -> 50%). Encoding at Close (wire v20) gets the parallelism from the app's
+/// own threads instead, with the same EncodeContext/CollectSink.
 fn parallel_encode() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("M4DX_PARALLEL_ENCODE").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("M4DX_PARALLEL_ENCODE").is_ok_and(|v| v == "1"))
 }
 
 /// What one command list is encoded with: argument table, command allocator and upload memory.
