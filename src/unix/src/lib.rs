@@ -526,12 +526,53 @@ pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] =
     gpu_timestamp,
 ];
 
-// Wire v20, encode at Close (perf plan item A). Placeholders until the unix side lands: allocator_create and
-// list_encode fail, so the PE side keeps handles at 0 and every list is encoded at submit exactly as before.
-unsafe extern "C" fn allocator_create(_args: *mut c_void) -> NTSTATUS { STATUS_NOT_SUPPORTED }
-unsafe extern "C" fn allocator_reset(_args: *mut c_void) -> NTSTATUS { STATUS_SUCCESS }
-unsafe extern "C" fn list_encode(_args: *mut c_void) -> NTSTATUS { STATUS_NOT_SUPPORTED }
-unsafe extern "C" fn list_release(_args: *mut c_void) -> NTSTATUS { STATUS_SUCCESS }
+// Wire v20, encode at Close (perf plan item A).
+unsafe extern "C" fn allocator_create(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_allocator_create_params| {
+        p.allocator = 0;
+        if queue::encode_at_submit() {
+            return STATUS_NOT_SUPPORTED;
+        }
+        let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
+        let Some(a) = queue::Allocator::create(&dev) else { return STATUS_NO_MEMORY };
+        p.allocator = handles::into_handle(Object::Allocator(Arc::new(a)));
+        STATUS_SUCCESS
+    })
+}
+
+unsafe extern "C" fn allocator_reset(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_allocator_reset_params| {
+        if let Some(a) = unsafe { handles::allocator(p.allocator) } {
+            a.reset();
+        }
+        STATUS_SUCCESS
+    })
+}
+
+unsafe extern "C" fn list_encode(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_list_encode_params| {
+        p.enc = 0;
+        let Some(a) = (unsafe { handles::allocator(p.allocator) }) else { return STATUS_INVALID_HANDLE };
+        if p.data == 0 || p.size == 0 {
+            return STATUS_SUCCESS;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(p.data as *const u8, p.size as usize) };
+        match a.encode(bytes) {
+            Ok(Some(e)) => p.enc = handles::into_handle(Object::Encoded(e)),
+            Ok(None) => {}
+            // Encode errors surface at submit through the stream path; Close still succeeds.
+            Err(e) => log(&format!("list_encode: {e} (the list is encoded at submit)")),
+        }
+        STATUS_SUCCESS
+    })
+}
+
+unsafe extern "C" fn list_release(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_list_release_params| {
+        unsafe { handles::release(p.enc) };
+        STATUS_SUCCESS
+    })
+}
 
 /// ID3D12Resource::Write/ReadFromSubresource on a shared-storage texture. The caller (the app)
 /// is responsible for the GPU not using the texture meanwhile, as in D3D12.
