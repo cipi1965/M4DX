@@ -473,6 +473,7 @@ private:
 class RootSignature final : public ComObject<Stub_ID3D12RootSignature> {
 public:
     RootSignature(Device *dev, uint64_t h, RootSignatureData data, uint64_t hash) : device_(dev), handle_(h), data_(std::move(data)), hash_(hash) { data_.relink(); }
+    D3D12_ROOT_SIGNATURE_FLAGS flags() const { return data_.flags; }
     ~RootSignature() override { release_handle(handle_); }
     uint64_t handle() const { return handle_; }
     uint64_t hash() const { return hash_; } /* of the serialized blob it was created from */
@@ -760,8 +761,11 @@ static uint64_t unix_handle_of(IUnknown *obj)
 class CommandAllocator final : public ComObject<Stub_ID3D12CommandAllocator> {
 public:
     CommandAllocator(Device *dev, D3D12_COMMAND_LIST_TYPE t) : device_(dev), type_(t) {}
-    HRESULT STDMETHODCALLTYPE Reset() override { return S_OK; }
+    /* D3D12: an allocator can't be reset while a list is recording into it, and only one list records at a time. */
+    HRESULT STDMETHODCALLTYPE Reset() override { return recording_list_ ? E_FAIL : S_OK; }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override;
+    D3D12_COMMAND_LIST_TYPE type() const { return type_; }
+    const void *recording_list_ = nullptr; /* the CommandList recording into this allocator; it holds a reference */
 
 protected:
     void *query(REFIID riid) override
@@ -787,10 +791,18 @@ public:
         if (!recording_)
             return E_FAIL;
         recording_ = false;
+        detach_allocator();
         return invalid_ ? E_INVALIDARG : S_OK; /* a call recorded with invalid arguments */
     }
-    HRESULT STDMETHODCALLTYPE Reset(ID3D12CommandAllocator *, ID3D12PipelineState *initial) override
+    HRESULT STDMETHODCALLTYPE Reset(ID3D12CommandAllocator *allocator, ID3D12PipelineState *initial) override
     {
+        auto *alloc = static_cast<CommandAllocator *>(allocator);
+        if (!alloc || alloc->type() != type_ || (alloc->recording_list_ && alloc->recording_list_ != this))
+            return E_INVALIDARG;
+        detach_allocator();
+        alloc->AddRef();
+        alloc->recording_list_ = this;
+        alloc_ = alloc;
         stream_.clear();
         recording_ = true;
         invalid_ = false;
@@ -1430,6 +1442,19 @@ private:
     D3D12_COMMAND_LIST_TYPE type_;
     std::vector<uint8_t> stream_;
     bool recording_ = true;
+    CommandAllocator *alloc_ = nullptr; /* while recording; referenced */
+    void detach_allocator()
+    {
+        if (!alloc_)
+            return;
+        if (alloc_->recording_list_ == this)
+            alloc_->recording_list_ = nullptr;
+        alloc_->Release();
+        alloc_ = nullptr;
+    }
+
+public:
+    ~CommandList() override { detach_allocator(); }
 };
 
 /* ---------------------------------------------------------------- queue */
@@ -1578,14 +1603,31 @@ public:
             return E_OUTOFMEMORY;
         return return_interface(new CommandQueue(this, p.queue, *desc), riid, out);
     }
+    static bool valid_list_type(D3D12_COMMAND_LIST_TYPE type)
+    {
+        return type == D3D12_COMMAND_LIST_TYPE_DIRECT || type == D3D12_COMMAND_LIST_TYPE_BUNDLE || type == D3D12_COMMAND_LIST_TYPE_COMPUTE ||
+               type == D3D12_COMMAND_LIST_TYPE_COPY;
+    }
     HRESULT STDMETHODCALLTYPE CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE type, REFIID riid, void **out) override
     {
+        if (out)
+            *out = nullptr;
+        if (!valid_list_type(type))
+            return E_INVALIDARG;
         return return_interface(new CommandAllocator(this, type), riid, out);
     }
     HRESULT STDMETHODCALLTYPE CreateCommandList(UINT, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator *alloc, ID3D12PipelineState *initial, REFIID riid, void **out) override
     {
+        if (out)
+            *out = nullptr;
+        /* D3D12: the allocator is required and must have the list's type. */
+        if (!valid_list_type(type) || !alloc || static_cast<CommandAllocator *>(alloc)->type() != type)
+            return E_INVALIDARG;
         auto *list = new CommandList(this, type);
-        list->Reset(alloc, initial); /* a new list is open, with the initial PSO set */
+        if (HRESULT hr = list->Reset(alloc, initial); FAILED(hr)) { /* allocator busy with another list */
+            list->Release();
+            return hr;
+        }
         return return_interface(list, riid, out);
     }
     HRESULT STDMETHODCALLTYPE EnumerateMetaCommands(UINT *count, D3D12_META_COMMAND_DESC *) override
@@ -1601,9 +1643,10 @@ public:
         /* Like CreateCommandList, but created closed and without an allocator. */
         if (out)
             *out = nullptr;
+        if (!valid_list_type(type))
+            return E_INVALIDARG;
         auto *list = new CommandList(this, type);
-        list->Reset(nullptr, nullptr);
-        list->Close();
+        list->Close(); /* starts empty; no allocator until Reset() */
         return return_interface(list, riid, out);
     }
     HRESULT STDMETHODCALLTYPE CreateCommittedResource1(const D3D12_HEAP_PROPERTIES *heap, D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES state,
@@ -1757,7 +1800,7 @@ public:
                 D3D12_RT_FORMAT_ARRAY a;
                 M4DX_SUB(D3D12_RT_FORMAT_ARRAY, 4, a);
                 g.NumRenderTargets = a.NumRenderTargets;
-                for (UINT i = 0; i < 8; i++)
+                for (UINT i = 0; i < 8 && i < a.NumRenderTargets; i++) /* unused slots stay UNKNOWN */
                     g.RTVFormats[i] = a.RTFormats[i];
                 break;
             }
@@ -2086,6 +2129,9 @@ public:
         RootSignatureData data;
         if (!code || !parse_root_signature(code, size, data)) {
             M4DX_LOG("CreateRootSignature: invalid root signature blob");
+            /* A shader container without an RTS0 part is E_FAIL on D3D12 (test_root_signature_empty_blob). */
+            if (code && size >= 4 && !std::memcmp(code, "DXBC", 4))
+                return E_FAIL;
             return E_INVALIDARG;
         }
         uint64_t h = 0;
@@ -2093,9 +2139,34 @@ public:
             return E_INVALIDARG;
         return return_interface(new RootSignature(this, h, std::move(data), fnv1a(kFnvBasis, code, size)), riid, out);
     }
+    /* Desc rules the D3D12 runtime enforces before any shader work (test_create_graphics_pipeline_state). */
+    static bool valid_graphics_desc(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d)
+    {
+        if (d->NumRenderTargets > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)
+            return false;
+        for (UINT i = d->NumRenderTargets; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
+            if (d->RTVFormats[i] != DXGI_FORMAT_UNKNOWN)
+                return false; /* inactive render targets must be UNKNOWN */
+        const D3D12_BLEND_DESC &b = d->BlendState;
+        UINT n = b.IndependentBlendEnable ? D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT : 1;
+        for (UINT i = 0; i < n; i++) {
+            if (b.RenderTarget[i].BlendEnable && b.RenderTarget[i].LogicOpEnable)
+                return false; /* blending and logic ops are exclusive */
+            if (b.RenderTarget[i].LogicOpEnable && b.IndependentBlendEnable)
+                return false; /* logic ops need IndependentBlendEnable = FALSE */
+        }
+        if (d->StreamOutput.NumEntries) {
+            auto *rs = static_cast<RootSignature *>(d->pRootSignature);
+            if (!rs || !(rs->flags() & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT))
+                return false;
+        }
+        return true;
+    }
     HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d, REFIID riid, void **out) override
     {
-        if (!d)
+        if (out)
+            *out = nullptr;
+        if (!d || !valid_graphics_desc(d))
             return E_INVALIDARG;
         uint64_t key = d->pRootSignature ? static_cast<RootSignature *>(d->pRootSignature)->hash() : 0;
         for (const D3D12_SHADER_BYTECODE *b : { &d->VS, &d->PS, &d->DS, &d->HS, &d->GS })
@@ -2450,6 +2521,8 @@ public:
         }
         case D3D12_FEATURE_FEATURE_LEVELS: {
             M4DX_FEATURE(D3D12_FEATURE_DATA_FEATURE_LEVELS);
+            if (!f->NumFeatureLevels || !f->pFeatureLevelsRequested)
+                return E_INVALIDARG;
             f->MaxSupportedFeatureLevel = (D3D_FEATURE_LEVEL)0;
             for (UINT i = 0; i < f->NumFeatureLevels; i++)
                 if (f->pFeatureLevelsRequested[i] <= D3D_FEATURE_LEVEL_12_0 && f->pFeatureLevelsRequested[i] > f->MaxSupportedFeatureLevel)
@@ -2516,8 +2589,19 @@ public:
         }
         case D3D12_FEATURE_FORMAT_INFO: {
             M4DX_FEATURE(D3D12_FEATURE_DATA_FORMAT_INFO);
-            f->PlaneCount = (f->Format == DXGI_FORMAT_D24_UNORM_S8_UINT || f->Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
-                             f->Format == DXGI_FORMAT_R24G8_TYPELESS || f->Format == DXGI_FORMAT_R32G8X24_TYPELESS) ? 2 : 1;
+            switch (f->Format) {
+            case DXGI_FORMAT_R1_UNORM:
+                return E_INVALIDARG;
+            case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+            case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT: case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT:
+            case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+            case DXGI_FORMAT_NV12: case DXGI_FORMAT_P010: case DXGI_FORMAT_P016: case DXGI_FORMAT_NV11:
+                f->PlaneCount = 2;
+                break;
+            default:
+                f->PlaneCount = 1;
+                break;
+            }
             return S_OK;
         }
         case D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT: {
@@ -2535,6 +2619,9 @@ public:
         }
         case D3D12_FEATURE_ROOT_SIGNATURE: {
             M4DX_FEATURE(D3D12_FEATURE_DATA_ROOT_SIGNATURE);
+            if (f->HighestVersion != D3D_ROOT_SIGNATURE_VERSION_1_0 && f->HighestVersion != D3D_ROOT_SIGNATURE_VERSION_1_1 &&
+                f->HighestVersion != (D3D_ROOT_SIGNATURE_VERSION)0x3 /* 1.2 */)
+                return E_INVALIDARG;
             /* 1.2 parses and serializes, but its sampler flags aren't applied yet: report 1.1. */
             if (f->HighestVersion > D3D_ROOT_SIGNATURE_VERSION_1_1)
                 f->HighestVersion = D3D_ROOT_SIGNATURE_VERSION_1_1;

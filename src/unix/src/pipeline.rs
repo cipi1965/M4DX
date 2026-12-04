@@ -416,7 +416,8 @@ impl Pipeline {
         if dual && (1..rts.min(ps_rts)).any(|i| renderable(i).is_some()) {
             return Err("dual-source blending with more than one render target".into());
         }
-        for i in 0..rts {
+        // Only RTs the pixel shader writes count (D3D12 accepts blending on an integer RT the PS doesn't write).
+        for i in 0..rts.min(ps_rts) {
             if p.blend[i].enable != 0 && renderable(i).is_some_and(|f| crate::formats::component_kind(f) != 'f') {
                 return Err(format!("blending enabled on integer render target {i}"));
             }
