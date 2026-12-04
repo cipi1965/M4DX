@@ -49,6 +49,51 @@ unsafe extern "C" {
 }
 const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
 
+unsafe extern "C" {
+    static _dispatch_main_q: u8;
+    fn dispatch_async_f(queue: *mut c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+}
+
+/// Main thread: size the Metal view to its superview (Wine's client view) and let it follow resizes.
+/// If the window fills its screen, cover the whole window instead: games that go "borderless" by making
+/// a captioned window larger than the screen (frame off-screen, HZD) get clamped to the screen by macOS,
+/// and the frame would show as a white margin around the client area.
+extern "C" fn fill_superview(view: *mut c_void) {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use objc2_core_foundation::CGRect;
+    unsafe {
+        let view = view as *mut AnyObject;
+        let sup: *mut AnyObject = msg_send![view, superview];
+        if sup.is_null() {
+            return;
+        }
+        let mut target: CGRect = msg_send![sup, bounds];
+        let win: *mut AnyObject = msg_send![view, window];
+        if !win.is_null() {
+            let wf: CGRect = msg_send![win, frame];
+            let screen: *mut AnyObject = msg_send![win, screen];
+            let content: *mut AnyObject = msg_send![win, contentView];
+            if !screen.is_null() && !content.is_null() {
+                let sf: CGRect = msg_send![screen, frame];
+                let fills = (wf.size.width - sf.size.width).abs() < 1.0 && (wf.size.height - sf.size.height).abs() < 1.0;
+                if fills {
+                    let cb: CGRect = msg_send![content, bounds];
+                    target = msg_send![sup, convertRect: cb, fromView: content];
+                }
+            }
+        }
+        let old: CGRect = msg_send![view, frame];
+        if std::env::var_os("M4DX_TRACE_VIEW").is_some() {
+            eprintln!("m4dx: metal view {:?} -> {:?}", old, target);
+        }
+        if old != target {
+            let _: () = msg_send![view, setFrame: target];
+        }
+        let _: () = msg_send![view, setAutoresizingMask: 18usize]; // NSViewWidthSizable | NSViewHeightSizable
+    }
+}
+
 fn macdrv() -> Option<&'static MacdrvFunctions> {
     let p = unsafe { dlsym(RTLD_DEFAULT, c"macdrv_functions".as_ptr()) };
     unsafe { (p as *const MacdrvFunctions).as_ref() }
@@ -104,6 +149,10 @@ impl Swapchain {
             if view.is_null() {
                 return Err("macdrv_view_create_metal_view failed");
             }
+            // AppKit only on the main thread: keep the Metal view covering the client view. Games that turn
+            // a captioned window borderless after creating the swapchain (HZD) otherwise show the old
+            // client area with a white margin around it.
+            dispatch_async_f(&raw const _dispatch_main_q as *mut c_void, view, fill_superview);
             (view, get_layer(view))
         };
         let layer: Retained<CAMetalLayer> =
@@ -142,6 +191,10 @@ impl Swapchain {
             ps.display_sync = want_sync;
         }
         ps.frame += 1;
+        // Re-fit the Metal view now and then (window style/size changes happen after swapchain creation).
+        if ps.frame % 120 == 0 {
+            unsafe { dispatch_async_f(&raw const _dispatch_main_q as *mut c_void, self.metal_view as *mut c_void, fill_superview) };
+        }
         if let Some(n) = capture_frame() {
             if ps.frame == n {
                 let st = self.queue.lock();
