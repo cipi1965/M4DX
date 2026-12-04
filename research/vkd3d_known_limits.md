@@ -1,7 +1,7 @@
 # vkd3d-proton: why the remaining natively-passing tests fail
 
-Hand-written companion to the generated `vkd3d_triage.md`. Run: the shared-fence PR on top of main @ edb3a29, M5 Max, macOS 27.2.1,
-CrossOver 26.3 (`tests/results/vkd3d_m5max_2026-12-04-sfence.csv`): 530/599, **477 of the 529 natively-passing**.
+Hand-written companion to the generated `vkd3d_triage.md`. Run: the host-heap PR on top of main @ 045923f, M5 Max, macOS 27.2.1,
+CrossOver 26.3 (`tests/results/vkd3d_m5max_2026-12-04-hostheap.csv`): 530/599, **477 of the 529 natively-passing**.
 For each of the 52 left: what was found, and whether it looks fixable here. "Investigated" means someone looked at
 the failure; "not investigated" means only the first failure line is known. Update this when a test is fixed or
 looked into.
@@ -25,7 +25,7 @@ looked into.
 | `test_shader_get_render_target_sample_count_{dxbc,dxil}` | `GetRenderTargetSampleCount`: MSC rejects the shader. |
 | `test_sample_instructions` | Test 23: hardware LOD from gradients differs. |
 | `test_query_pipeline_statistics` | No per-stage counters in Metal. |
-| `test_vs_instance_input_nonuniform_workarounds` | Instanced stream output: values are right but in another order (slots come from an atomic counter; the GS emulation can't see the instance). |
+| `test_vs_instance_input_nonuniform_workarounds` (flaky: passes in some runs) | Instanced stream output: values are right but in another order (slots come from an atomic counter; the GS emulation can't see the instance). |
 | `test_typed_buffers_many_objects_{dxbc,dxil}` | Passes (262k checks) but takes 110 s alone vs 0.9 s native: one Metal texture-buffer view per distinct typed descriptor (18 M objects). Needs a different descriptor design. |
 | `test_unknown_dsv_format` | Would need per-depth-format pipeline variants. |
 | `test_static_sampler_dynamic_index` | A native quirk (the first static sampler wins). |
@@ -51,7 +51,7 @@ looked into.
 ## Not investigated yet
 `test_sampler_rounding`, `test_fp16_rounding_behavior_legacy`,
 `test_undefined_*` (5, undefined-behaviour tests),
-`test_open_heap_from_address` (crash; `OpenExistingHeapFromAddress`), `test_write_watch` (Wine write watches).
+`test_write_watch` (Wine write watches).
 Most look like shader-conversion (MSC) or Wine-side gaps.
 
 ## Flaky

@@ -3280,6 +3280,47 @@ public:
             return E_OUTOFMEMORY;
         return return_interface(new Heap(this, p.out_heap, *desc), riid, out);
     }
+    /* A heap over application memory (buffers only): the whole VirtualAlloc / MapViewOfFile
+     * allocation that starts at `address`. CPU-visible (write-back), shared, as native reports it. */
+    HRESULT STDMETHODCALLTYPE OpenExistingHeapFromAddress(const void *address, REFIID riid, void **out) override
+    {
+        if (out)
+            *out = nullptr;
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!address || !VirtualQuery(address, &mbi, sizeof(mbi)) || mbi.AllocationBase != address || mbi.State != MEM_COMMIT)
+            return E_INVALIDARG;
+        SIZE_T size = 0;
+        for (auto *p = static_cast<const char *>(address); VirtualQuery(p + size, &mbi, sizeof(mbi)) && mbi.AllocationBase == address &&
+                                                           mbi.State == MEM_COMMIT;)
+            size += mbi.RegionSize;
+        D3D12_HEAP_DESC d = {};
+        d.SizeInBytes = size;
+        d.Properties.Type = D3D12_HEAP_TYPE_CUSTOM;
+        d.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+        d.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+        d.Flags = D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER | D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+        m4dx_heap_create_params p = {};
+        p.device = device_;
+        p.size = size;
+        p.heap = M4DX_HEAP_READBACK;
+        p.host_ptr = (uint64_t)(uintptr_t)address;
+        if (call(M4DX_CALL_HEAP_CREATE, &p))
+            return E_INVALIDARG;
+        return return_interface(new Heap(this, p.out_heap, d), riid, out);
+    }
+    HRESULT STDMETHODCALLTYPE OpenExistingHeapFromFileMapping(HANDLE mapping, REFIID riid, void **out) override
+    {
+        if (out)
+            *out = nullptr;
+        /* Our own view of the mapping, kept for the process lifetime (the heap may outlive the app's view). */
+        void *view = mapping ? MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0) : nullptr;
+        if (!view)
+            return E_INVALIDARG;
+        HRESULT hr = OpenExistingHeapFromAddress(view, riid, out);
+        if (FAILED(hr))
+            UnmapViewOfFile(view);
+        return hr;
+    }
     HRESULT STDMETHODCALLTYPE CreatePlacedResource(ID3D12Heap *heap, UINT64 offset, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES state,
                                                    const D3D12_CLEAR_VALUE *clear, REFIID riid, void **out) override
     {

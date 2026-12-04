@@ -347,13 +347,14 @@ impl Texture {
         let (desc, ty, array, depth) = s.descriptor()?;
         let tex = match heap {
             Some((h, off)) => {
-                desc.setStorageMode(h.mtl.storageMode());
-                desc.setCpuCacheMode(h.mtl.cpuCacheMode());
+                let hm = h.mtl.as_ref()?; /* no textures in host heaps */
+                desc.setStorageMode(hm.storageMode());
+                desc.setCpuCacheMode(hm.cpuCacheMode());
                 // Offset/size are validated by Metal against the heap (nil on overflow).
                 if off >= h.size {
                     return None;
                 }
-                unsafe { h.mtl.newTextureWithDescriptor_offset(&desc, (off + h.pad) as usize) }?
+                unsafe { hm.newTextureWithDescriptor_offset(&desc, (off + h.pad) as usize) }?
             }
             None => {
                 // Textures in CPU-visible custom heaps are shared, so Read/WriteToSubresource can use
@@ -392,7 +393,10 @@ impl Texture {
 /// ID3D12Heap: a placement MTLHeap.
 pub struct Heap {
     pub device: std::sync::Arc<Device>,
-    pub mtl: Mtl<ProtocolObject<dyn MTLHeap>>,
+    /// None for a heap over application memory (`host`).
+    pub mtl: Option<Mtl<ProtocolObject<dyn MTLHeap>>>,
+    /// OpenExistingHeapFromAddress: the wrapped memory (placed buffers are no-copy buffers into it).
+    pub host: u64,
     pub kind: u32, // M4DX_HEAP_*
     /// D3D12 places resources at 64 KiB-aligned GPU addresses (apps and vkd3d's
     /// test_suballocate_va_alignment rely on it); a Metal heap starts on a 16 KiB page. The heap is
@@ -424,13 +428,27 @@ impl Heap {
         let base = unsafe { h.newBufferWithLength_options_offset(256, opts, 0) }.map_or(0, |b| b.gpuAddress());
         let pad = base.next_multiple_of(VA_ALIGN) - base;
         device.add_resident(ProtocolObject::from_ref(&*h));
-        Some(Heap { device: device.clone(), mtl: Mtl(h), kind, pad, size: size.max(1) })
+        Some(Heap { device: device.clone(), mtl: Some(Mtl(h)), host: 0, kind, pad, size: size.max(1) })
+    }
+
+    /// A heap over existing application memory (Wine shares the address space): nothing is
+    /// allocated; placed buffers wrap the pages with no copy.
+    pub fn create_host(device: &std::sync::Arc<Device>, ptr: u64, size: u64, kind: u32) -> Option<Heap> {
+        if ptr == 0 || ptr % HOST_PAGE != 0 || size == 0 {
+            return None;
+        }
+        Some(Heap { device: device.clone(), mtl: None, host: ptr, kind, pad: 0, size })
     }
 }
 
+/// Apple Silicon page size: no-copy buffers must start on one.
+const HOST_PAGE: u64 = 16384;
+
 impl Drop for Heap {
     fn drop(&mut self) {
-        self.device.remove_resident(ProtocolObject::from_ref(&*self.mtl.0));
+        if let Some(m) = &self.mtl {
+            self.device.remove_resident(ProtocolObject::from_ref(&*m.0));
+        }
     }
 }
 
@@ -536,6 +554,8 @@ pub struct Buffer {
     pub gpu_va: u64,
     pub cpu_ptr: u64,
     pub heap: Option<std::sync::Arc<Heap>>,
+    /// A no-copy buffer over a host heap: resident on its own.
+    pub host: bool,
 }
 
 impl Buffer {
@@ -557,20 +577,33 @@ impl Buffer {
         if offset.checked_add(size)? > heap.size {
             return None;
         }
-        let buf = unsafe { heap.mtl.newBufferWithLength_options_offset(size.max(1) as usize, opts, (offset + heap.pad) as usize) }?;
+        let Some(mtl) = &heap.mtl else {
+            // Host heap: a no-copy buffer over [host + offset, + size), whole pages where the heap has them.
+            if offset % HOST_PAGE != 0 {
+                return None;
+            }
+            let len = size.max(1).next_multiple_of(HOST_PAGE).min(heap.size - offset);
+            let ptr = std::ptr::NonNull::new((heap.host + offset) as *mut std::ffi::c_void)?;
+            let buf = unsafe { heap.device.mtl.newBufferWithBytesNoCopy_length_options_deallocator(ptr, len as usize, MTLResourceOptions::StorageModeShared | MTLResourceOptions::HazardTrackingModeUntracked, None) }?;
+            heap.device.add_resident(ProtocolObject::from_ref(&*buf));
+            let mut b = Buffer::wrap(&heap.device, buf, wire::M4DX_HEAP_READBACK, Some(heap.clone()));
+            b.host = true;
+            return Some(b);
+        };
+        let buf = unsafe { mtl.newBufferWithLength_options_offset(size.max(1) as usize, opts, (offset + heap.pad) as usize) }?;
         Some(Buffer::wrap(&heap.device, buf, heap.kind, Some(heap.clone())))
     }
 
     fn wrap(device: &std::sync::Arc<Device>, buf: Retained<ProtocolObject<dyn MTLBuffer>>, kind: u32, heap: Option<std::sync::Arc<Heap>>) -> Buffer {
         let gpu_va = buf.gpuAddress();
         let cpu_ptr = if kind == wire::M4DX_HEAP_DEFAULT { 0 } else { buf.contents().as_ptr() as u64 };
-        Buffer { device: device.clone(), mtl: Mtl(buf), gpu_va, cpu_ptr, heap }
+        Buffer { device: device.clone(), mtl: Mtl(buf), gpu_va, cpu_ptr, heap, host: false }
     }
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        if self.heap.is_none() {
+        if self.heap.is_none() || self.host {
             self.device.remove_resident(ProtocolObject::from_ref(&*self.mtl.0));
         }
     }

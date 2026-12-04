@@ -392,7 +392,8 @@ unsafe extern "C" fn pipeline_create_compute(args: *mut c_void) -> NTSTATUS {
 unsafe extern "C" fn heap_create(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_heap_create_params| {
         let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
-        let Some(h) = device::Heap::create(&dev, p.size, p.heap) else { return STATUS_NO_MEMORY };
+        let h = if p.host_ptr != 0 { device::Heap::create_host(&dev, p.host_ptr, p.size, p.heap) } else { device::Heap::create(&dev, p.size, p.heap) };
+        let Some(h) = h else { return STATUS_NO_MEMORY };
         p.out_heap = handles::into_handle(Object::Heap(Arc::new(h)));
         STATUS_SUCCESS
     })
