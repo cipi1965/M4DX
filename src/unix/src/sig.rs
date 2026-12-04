@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//! Shader signatures (the ISGN/OSGN/PCSG parts of DXBC and DXIL containers) and D3D12's
+//! stage-interface validation: a graphics PSO whose stages don't link fails with E_INVALIDARG.
+//!
+//! The linkage rules follow vkd3d-proton's `vkd3d_validate_shader_io_signatures` and
+//! `vkd3d_shader_semantic_is_generated_for_stage` (libs/vkd3d/state.c, LGPL-2.1-or-later,
+//! Copyright the vkd3d-proton authors), which were derived from native D3D12 behaviour
+//! (vkd3d-proton tests/d3d12_pso.c test_shader_io_mismatch).
+
+/// One signature element.
+#[derive(Clone, Debug)]
+pub struct Element {
+    pub name: String,
+    pub index: u32,
+    /// D3D_NAME (0 = none / user semantic).
+    pub sysval: u32,
+    /// D3D_REGISTER_COMPONENT_TYPE: 1 uint, 2 int, 3 float.
+    pub component_type: u32,
+    pub register: u32,
+    pub mask: u8,
+    pub stream: u32,
+    /// D3D_MIN_PRECISION (only in the *SG1 parts of DXIL; 0 otherwise).
+    pub min_precision: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Input,
+    Output,
+    PatchConstant,
+}
+
+/// The signature of `kind` in a DXBC/DXIL container; None if the container has none.
+pub fn parse(container: &[u8], kind: Kind) -> Option<Vec<Element>> {
+    let rd = |o: usize| -> Option<u32> { container.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())) };
+    if container.get(0..4)? != b"DXBC" {
+        return None;
+    }
+    let parts = rd(28)? as usize;
+    for i in 0..parts {
+        let off = rd(32 + 4 * i)? as usize;
+        let tag = container.get(off..off + 4)?;
+        // (element size, leading stream field, trailing min-precision field)
+        let layout = match (kind, tag) {
+            (Kind::Input, b"ISGN") | (Kind::Output, b"OSGN") | (Kind::PatchConstant, b"PCSG") => (24, false, false),
+            (Kind::Output, b"OSG5") => (28, true, false),
+            (Kind::Input, b"ISG1") | (Kind::Output, b"OSG1") | (Kind::PatchConstant, b"PSG1") => (32, true, true),
+            _ => continue,
+        };
+        let (size, has_stream, has_minprec) = layout;
+        let data = off + 8;
+        let count = rd(data)? as usize;
+        let first = data + rd(data + 4)? as usize;
+        let mut v = Vec::with_capacity(count);
+        for e in 0..count {
+            let base = first + e * size;
+            let (stream, o) = if has_stream { (rd(base)?, base + 4) } else { (0, base) };
+            let name_off = data + rd(o)? as usize;
+            let end = container.get(name_off..)?.iter().position(|&c| c == 0)?;
+            v.push(Element {
+                name: String::from_utf8_lossy(&container[name_off..name_off + end]).into_owned(),
+                index: rd(o + 4)?,
+                sysval: rd(o + 8)?,
+                component_type: rd(o + 12)?,
+                register: rd(o + 16)?,
+                mask: *container.get(o + 20)?,
+                stream,
+                min_precision: if has_minprec { rd(o + 24)? } else { 0 },
+            });
+        }
+        return Some(v);
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stage {
+    Vertex,
+    Hull,
+    Domain,
+    Geometry,
+    Pixel,
+}
+
+/// Whether the system value `sv` (D3D_NAME) of an input of `curr` may come from the fixed
+/// function instead of the previous stage.
+fn generated_for_stage(sv: u32, prev: Option<Stage>, curr: Stage) -> bool {
+    match sv {
+        6 | 8 => curr == Stage::Vertex,       // VERTEX_ID, INSTANCE_ID
+        7 => match curr {                       // PRIMITIVE_ID
+            Stage::Hull | Stage::Domain | Stage::Geometry => true,
+            Stage::Pixel => prev != Some(Stage::Geometry),
+            Stage::Vertex => false,
+        },
+        9 | 10 | 23 | 24 => curr == Stage::Pixel, // IS_FRONT_FACE, SAMPLE_INDEX, BARYCENTRICS, SHADING_RATE
+        _ => false,
+    }
+}
+
+fn find<'a>(sig: &'a [Element], name: &str, index: u32, stream: u32) -> Option<&'a Element> {
+    sig.iter().find(|e| e.name.eq_ignore_ascii_case(name) && e.index == index && e.stream == stream)
+}
+
+/// Checks that `input` (of stage `curr`) links with `output` (of stage `prev`).
+pub fn check_link(prev: Option<Stage>, output: &[Element], curr: Stage, input: &[Element]) -> Result<(), String> {
+    for i in input {
+        let Some(o) = find(output, &i.name, i.index, i.stream) else {
+            if generated_for_stage(i.sysval, prev, curr) {
+                continue;
+            }
+            return Err(format!("{curr:?} input {}{} has no {prev:?} output", i.name, i.index));
+        };
+        let mut bad = i.register != o.register || i.component_type != o.component_type || i.min_precision != o.min_precision;
+        bad |= if curr == Stage::Domain {
+            // Tessellation: the components must match exactly.
+            i.mask & 0xf != o.mask & 0xf
+        } else {
+            // A subset of the components is fine; components the previous stage doesn't write aren't.
+            i.mask & !o.mask & 0xf != 0
+        };
+        if bad {
+            return Err(format!(
+                "{curr:?} input {}{} (reg {}, mask {:#x}) doesn't match the {prev:?} output (reg {}, mask {:#x})",
+                i.name, i.index, i.register, i.mask & 0xf, o.register, o.mask & 0xf
+            ));
+        }
+    }
+    // The domain shader must consume every hull shader output, tessellation factors included.
+    if curr == Stage::Domain {
+        if let Some(o) = output.iter().find(|o| find(input, &o.name, o.index, o.stream).is_none()) {
+            return Err(format!("hull shader output {}{} not consumed by the domain shader", o.name, o.index));
+        }
+    }
+    Ok(())
+}
+
+/// D3D12's interface validation of a graphics pipeline's stages (VS, HS, DS, GS, PS; empty =
+/// absent). Signatures a container lacks are treated as empty.
+pub fn check_pipeline(vs: &[u8], hs: &[u8], ds: &[u8], gs: &[u8], ps: &[u8]) -> Result<(), String> {
+    let stages = [(Stage::Vertex, vs), (Stage::Hull, hs), (Stage::Domain, ds), (Stage::Geometry, gs), (Stage::Pixel, ps)];
+    let mut prev: Option<(Stage, Vec<Element>)> = None;
+    let mut pc_out: Vec<Element> = Vec::new();
+    for (stage, code) in stages {
+        if code.is_empty() {
+            continue;
+        }
+        if stage == Stage::Hull {
+            pc_out = parse(code, Kind::PatchConstant).unwrap_or_default();
+        }
+        if stage == Stage::Domain {
+            let pc_in = parse(code, Kind::PatchConstant).unwrap_or_default();
+            check_link(Some(Stage::Hull), &pc_out, stage, &pc_in)?;
+        }
+        if let Some((p, out)) = &prev {
+            let input = parse(code, Kind::Input).unwrap_or_default();
+            check_link(Some(*p), out, stage, &input)?;
+        }
+        if stage != Stage::Pixel {
+            prev = Some((stage, parse(code, Kind::Output).unwrap_or_default()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn e(name: &str, reg: u32, mask: u8, sysval: u32) -> Element {
+        Element { name: name.into(), index: 0, sysval, component_type: 3, register: reg, mask, stream: 0, min_precision: 0 }
+    }
+
+    #[test]
+    fn links() {
+        let out = [e("SV_Position", 0, 0xf, 1), e("TEXCOORD", 1, 0x3, 0)];
+        // A subset of components is fine; reading a component not written isn't.
+        assert!(check_link(Some(Stage::Vertex), &out, Stage::Pixel, &[e("TEXCOORD", 1, 0x1, 0)]).is_ok());
+        assert!(check_link(Some(Stage::Vertex), &out, Stage::Pixel, &[e("TEXCOORD", 1, 0x4, 0)]).is_err());
+        // Register mismatch, missing semantic.
+        assert!(check_link(Some(Stage::Vertex), &out, Stage::Pixel, &[e("TEXCOORD", 2, 0x1, 0)]).is_err());
+        assert!(check_link(Some(Stage::Vertex), &out, Stage::Pixel, &[e("COLOR", 1, 0x1, 0)]).is_err());
+        // SV_PrimitiveID in a PS: generated unless a GS precedes it.
+        assert!(check_link(Some(Stage::Vertex), &out, Stage::Pixel, &[e("SV_PrimitiveID", 2, 0x1, 7)]).is_ok());
+        assert!(check_link(Some(Stage::Geometry), &out, Stage::Pixel, &[e("SV_PrimitiveID", 2, 0x1, 7)]).is_err());
+        // Tessellation: exact masks, and every HS output consumed.
+        assert!(check_link(Some(Stage::Hull), &out, Stage::Domain, &[e("SV_Position", 0, 0xf, 1), e("TEXCOORD", 1, 0x1, 0)]).is_err());
+        assert!(check_link(Some(Stage::Hull), &out, Stage::Domain, &[e("SV_Position", 0, 0xf, 1)]).is_err());
+    }
+}

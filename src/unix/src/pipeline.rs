@@ -317,6 +317,26 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     Ok(Stage { lib, entry: c.entry_point, reflection, tg_size: c.tg_size, hash, stage_in, vs_output_size: c.vs_output_size, gs: c.gs, hs: c.hs, ds: c.ds })
 }
 
+/// A 32-bit-per-component vertex format read as the shader input's component type (1 uint,
+/// 2 int, 3 float): the same bits, as D3D12 hands them over. Other formats stay as they are.
+fn retype_vertex_format(f: MTLVertexFormat, component_type: u32) -> MTLVertexFormat {
+    use MTLVertexFormat as V;
+    let n = match f {
+        V::Float | V::UInt | V::Int => 0,
+        V::Float2 | V::UInt2 | V::Int2 => 1,
+        V::Float3 | V::UInt3 | V::Int3 => 2,
+        V::Float4 | V::UInt4 | V::Int4 => 3,
+        _ => return f,
+    };
+    let table = match component_type {
+        1 => [V::UInt, V::UInt2, V::UInt3, V::UInt4],
+        2 => [V::Int, V::Int2, V::Int3, V::Int4],
+        3 => [V::Float, V::Float2, V::Float3, V::Float4],
+        _ => return f,
+    };
+    table[n]
+}
+
 fn vertex_format(dxgi: u32) -> Option<MTLVertexFormat> {
     use MTLVertexFormat as V;
     Some(match dxgi {
@@ -543,6 +563,9 @@ impl Pipeline {
         let vs_code: &[u8] = slice(p.vs, p.vs_size as u32);
         let ps_code: &[u8] = slice(p.ps, p.ps_size as u32);
         let mut gs_code: &[u8] = slice(p.gs, p.gs_size as u32);
+        // D3D12 fails PSOs whose stages don't link (on the application's shaders, before stream
+        // output adds its own GS).
+        crate::sig::check_pipeline(vs_code, slice(p.hs, p.hs_size as u32), slice(p.ds, p.ds_size as u32), gs_code, ps_code)?;
         // Stream output: a generated pass-through GS (so.rs) and a root signature with its UAVs.
         let so_entries: &[wire::m4dx_so_entry] = slice(p.so_entries, p.so_entry_count);
         let so_unsupported = !so_entries.is_empty() && (!gs_code.is_empty() || p.hs_size != 0 || !(1..=3).contains(&p.topology_type));
@@ -779,6 +802,7 @@ impl Pipeline {
             // Vertex fetch: match D3D12 input elements to MSC's reflected attribute indices by name.
             if let Some(attrs) = state["vertex_inputs"].as_array() {
                 let vd = MTLVertexDescriptor::new();
+                let vs_inputs = crate::sig::parse(vs_code, crate::sig::Kind::Input).unwrap_or_default();
                 for a in attrs {
                     let name = a["name"].as_str().unwrap_or("");
                     let index = a["index"].as_u64().unwrap_or(0) as usize;
@@ -789,6 +813,9 @@ impl Pipeline {
                         return Err(format!("input slot {} beyond {}", e.slot, MAX_VERTEX_BUFFERS));
                     }
                     let fmt = vertex_format(e.format).ok_or_else(|| format!("vertex format {} unsupported", e.format))?;
+                    // D3D12 doesn't check the format's type against the shader's; Metal does.
+                    let ty = vs_inputs.iter().find(|s| format!("{}{}", s.name, s.index).eq_ignore_ascii_case(name)).map(|s| s.component_type);
+                    let fmt = ty.map_or(fmt, |t| retype_vertex_format(fmt, t));
                     let buffer = VERTEX_BUFFER_BASE + e.slot as usize;
                     let att = unsafe { vd.attributes().objectAtIndexedSubscript(STAGE_IN_ATTRIBUTE_BASE + index) };
                     att.setFormat(fmt);
