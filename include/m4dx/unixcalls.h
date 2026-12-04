@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 14u
+#define M4DX_WIRE_VERSION 15u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -394,6 +394,13 @@ enum m4dx_cmd_op {
     M4DX_OP_SET_BLEND_FACTOR,   /* struct m4dx_cmd_blend_factor */
     M4DX_OP_SET_STENCIL_REF,    /* struct m4dx_cmd_set_u32 */
     M4DX_OP_RESOLVE,            /* struct m4dx_cmd_resolve */
+    M4DX_OP_WRITE_IMMEDIATE,    /* struct m4dx_cmd_write_immediate */
+};
+/* WriteBufferImmediate: one 32-bit store at a GPU address, in command order. */
+struct m4dx_cmd_write_immediate {
+    struct m4dx_cmd_header h;
+    uint64_t gpu_va;
+    uint32_t value, pad;
 };
 /* `compute` = 1 for the compute root signature/arguments, 0 for graphics. */
 struct m4dx_cmd_root_handle {
@@ -556,6 +563,10 @@ struct m4dx_cmd_resolve {
     struct m4dx_cmd_header h;
     uint64_t src, dst;          /* unix texture handles */
     uint32_t src_slice, dst_mip, dst_slice, format;
+    /* ResolveSubresourceRegion: has_region = 1 resolves only src rect (left, top, right, bottom)
+     * into dst at (dst_x, dst_y). */
+    uint32_t has_region, dst_x, dst_y, pad;
+    int32_t rect[4];
 };
 struct m4dx_cmd_dispatch {
     struct m4dx_cmd_header h;

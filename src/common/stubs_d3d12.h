@@ -4,7 +4,7 @@
 
 #include "private_data.h"
 
-struct Stub_ID3D12Device : public ID3D12Device {
+struct Stub_ID3D12Device5 : public ID3D12Device5 {
     HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *data_size, void *data) override
         { return private_data_.get(guid, data_size, data); }
     HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT data_size, const void *data) override
@@ -87,6 +87,48 @@ struct Stub_ID3D12Device : public ID3D12Device {
         { M4DX_STUB("ID3D12Device::GetResourceTiling"); }
     LUID* STDMETHODCALLTYPE GetAdapterLuid(LUID *__ret) override
         { M4DX_STUB("ID3D12Device::GetAdapterLuid"); *__ret = {}; return __ret; }
+    HRESULT STDMETHODCALLTYPE CreatePipelineLibrary(const void *blob, SIZE_T blob_size, REFIID iid, void **lib) override
+        { M4DX_STUB("ID3D12Device1::CreatePipelineLibrary"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetEventOnMultipleFenceCompletion(ID3D12Fence *const *fences, const UINT64 *values, UINT fence_count, D3D12_MULTIPLE_FENCE_WAIT_FLAGS flags, HANDLE event) override
+        { M4DX_STUB("ID3D12Device1::SetEventOnMultipleFenceCompletion"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetResidencyPriority(UINT object_count, ID3D12Pageable *const *objects, const D3D12_RESIDENCY_PRIORITY *priorities) override
+        { M4DX_STUB("ID3D12Device1::SetResidencyPriority"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreatePipelineState(const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID riid, void **pipeline_state) override
+        { M4DX_STUB("ID3D12Device2::CreatePipelineState"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE OpenExistingHeapFromAddress(const void *address, REFIID riid, void **heap) override
+        { M4DX_STUB("ID3D12Device3::OpenExistingHeapFromAddress"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE OpenExistingHeapFromFileMapping(HANDLE file_mapping, REFIID riid, void **heap) override
+        { M4DX_STUB("ID3D12Device3::OpenExistingHeapFromFileMapping"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EnqueueMakeResident(D3D12_RESIDENCY_FLAGS flags, UINT num_objects, ID3D12Pageable *const *objects, ID3D12Fence *fence, UINT64 fence_value) override
+        { M4DX_STUB("ID3D12Device3::EnqueueMakeResident"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateCommandList1(UINT node_mask, D3D12_COMMAND_LIST_TYPE type, D3D12_COMMAND_LIST_FLAGS flags, REFIID riid, void **command_list) override
+        { M4DX_STUB("ID3D12Device4::CreateCommandList1"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateProtectedResourceSession(const D3D12_PROTECTED_RESOURCE_SESSION_DESC *desc, REFIID riid, void **session) override
+        { M4DX_STUB("ID3D12Device4::CreateProtectedResourceSession"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateCommittedResource1(const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES initial_resource_state, const D3D12_CLEAR_VALUE *optimized_clear_value, ID3D12ProtectedResourceSession *protected_session, REFIID riid_resource, void **resource) override
+        { M4DX_STUB("ID3D12Device4::CreateCommittedResource1"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateHeap1(const D3D12_HEAP_DESC *desc, ID3D12ProtectedResourceSession *protected_session, REFIID riid, void **heap) override
+        { M4DX_STUB("ID3D12Device4::CreateHeap1"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateReservedResource1(const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES initial_state, const D3D12_CLEAR_VALUE *optimized_clear_value, ID3D12ProtectedResourceSession *protected_session, REFIID riid, void **resource) override
+        { M4DX_STUB("ID3D12Device4::CreateReservedResource1"); return E_NOTIMPL; }
+    D3D12_RESOURCE_ALLOCATION_INFO* STDMETHODCALLTYPE GetResourceAllocationInfo1(D3D12_RESOURCE_ALLOCATION_INFO *__ret, UINT visible_mask, UINT resource_descs_count, const D3D12_RESOURCE_DESC *resource_descs, D3D12_RESOURCE_ALLOCATION_INFO1 *resource_allocation_info1) override
+        { M4DX_STUB("ID3D12Device4::GetResourceAllocationInfo1"); *__ret = {}; return __ret; }
+    HRESULT STDMETHODCALLTYPE CreateLifetimeTracker(ID3D12LifetimeOwner *owner, REFIID riid, void **tracker) override
+        { M4DX_STUB("ID3D12Device5::CreateLifetimeTracker"); return E_NOTIMPL; }
+    void STDMETHODCALLTYPE RemoveDevice() override
+        { M4DX_STUB("ID3D12Device5::RemoveDevice"); }
+    HRESULT STDMETHODCALLTYPE EnumerateMetaCommands(UINT *meta_commands_count, D3D12_META_COMMAND_DESC *descs) override
+        { M4DX_STUB("ID3D12Device5::EnumerateMetaCommands"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EnumerateMetaCommandParameters(REFGUID command_id, D3D12_META_COMMAND_PARAMETER_STAGE stage, UINT *total_structure_size_in_bytes, UINT *parameter_count, D3D12_META_COMMAND_PARAMETER_DESC *parameter_descs) override
+        { M4DX_STUB("ID3D12Device5::EnumerateMetaCommandParameters"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateMetaCommand(REFGUID command_id, UINT node_mask, const void *creation_parameters_data, SIZE_T creation_parameters_data_size_in_bytes, REFIID riid, void **meta_command) override
+        { M4DX_STUB("ID3D12Device5::CreateMetaCommand"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateStateObject(const D3D12_STATE_OBJECT_DESC *desc, REFIID riid, void **state_object) override
+        { M4DX_STUB("ID3D12Device5::CreateStateObject"); return E_NOTIMPL; }
+    void STDMETHODCALLTYPE GetRaytracingAccelerationStructurePrebuildInfo(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *desc, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *info) override
+        { M4DX_STUB("ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo"); }
+    D3D12_DRIVER_MATCHING_IDENTIFIER_STATUS STDMETHODCALLTYPE CheckDriverMatchingIdentifier(D3D12_SERIALIZED_DATA_TYPE serialized_data_type, const D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER *identifier_to_check) override
+        { M4DX_STUB("ID3D12Device5::CheckDriverMatchingIdentifier"); return {}; }
 protected:
     m4dx::PrivateData private_data_;
 };
@@ -145,7 +187,7 @@ protected:
     m4dx::PrivateData private_data_;
 };
 
-struct Stub_ID3D12GraphicsCommandList : public ID3D12GraphicsCommandList {
+struct Stub_ID3D12GraphicsCommandList4 : public ID3D12GraphicsCommandList4 {
     HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *data_size, void *data) override
         { return private_data_.get(guid, data_size, data); }
     HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT data_size, const void *data) override
@@ -260,6 +302,40 @@ struct Stub_ID3D12GraphicsCommandList : public ID3D12GraphicsCommandList {
         { M4DX_STUB("ID3D12GraphicsCommandList::EndEvent"); }
     void STDMETHODCALLTYPE ExecuteIndirect(ID3D12CommandSignature *command_signature, UINT max_command_count, ID3D12Resource *arg_buffer, UINT64 arg_buffer_offset, ID3D12Resource *count_buffer, UINT64 count_buffer_offset) override
         { M4DX_STUB("ID3D12GraphicsCommandList::ExecuteIndirect"); }
+    void STDMETHODCALLTYPE AtomicCopyBufferUINT(ID3D12Resource *dst_buffer, UINT64 dst_offset, ID3D12Resource *src_buffer, UINT64 src_offset, UINT dependent_resource_count, ID3D12Resource *const *dependent_resources, const D3D12_SUBRESOURCE_RANGE_UINT64 *dependent_sub_resource_ranges) override
+        { M4DX_STUB("ID3D12GraphicsCommandList1::AtomicCopyBufferUINT"); }
+    void STDMETHODCALLTYPE AtomicCopyBufferUINT64(ID3D12Resource *dst_buffer, UINT64 dst_offset, ID3D12Resource *src_buffer, UINT64 src_offset, UINT dependent_resource_count, ID3D12Resource *const *dependent_resources, const D3D12_SUBRESOURCE_RANGE_UINT64 *dependent_sub_resource_ranges) override
+        { M4DX_STUB("ID3D12GraphicsCommandList1::AtomicCopyBufferUINT64"); }
+    void STDMETHODCALLTYPE OMSetDepthBounds(FLOAT min, FLOAT max) override
+        { M4DX_STUB("ID3D12GraphicsCommandList1::OMSetDepthBounds"); }
+    void STDMETHODCALLTYPE SetSamplePositions(UINT sample_count, UINT pixel_count, D3D12_SAMPLE_POSITION *sample_positions) override
+        { M4DX_STUB("ID3D12GraphicsCommandList1::SetSamplePositions"); }
+    void STDMETHODCALLTYPE ResolveSubresourceRegion(ID3D12Resource *dst_resource, UINT dst_sub_resource_idx, UINT dst_x, UINT dst_y, ID3D12Resource *src_resource, UINT src_sub_resource_idx, D3D12_RECT *src_rect, DXGI_FORMAT format, D3D12_RESOLVE_MODE mode) override
+        { M4DX_STUB("ID3D12GraphicsCommandList1::ResolveSubresourceRegion"); }
+    void STDMETHODCALLTYPE SetViewInstanceMask(UINT mask) override
+        { M4DX_STUB("ID3D12GraphicsCommandList1::SetViewInstanceMask"); }
+    void STDMETHODCALLTYPE WriteBufferImmediate(UINT count, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *parameters, const D3D12_WRITEBUFFERIMMEDIATE_MODE *modes) override
+        { M4DX_STUB("ID3D12GraphicsCommandList2::WriteBufferImmediate"); }
+    void STDMETHODCALLTYPE SetProtectedResourceSession(ID3D12ProtectedResourceSession *protected_resource_session) override
+        { M4DX_STUB("ID3D12GraphicsCommandList3::SetProtectedResourceSession"); }
+    void STDMETHODCALLTYPE BeginRenderPass(UINT render_targets_count, const D3D12_RENDER_PASS_RENDER_TARGET_DESC *render_targets, const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *depth_stencil, D3D12_RENDER_PASS_FLAGS flags) override
+        { M4DX_STUB("ID3D12GraphicsCommandList4::BeginRenderPass"); }
+    void STDMETHODCALLTYPE EndRenderPass() override
+        { M4DX_STUB("ID3D12GraphicsCommandList4::EndRenderPass"); }
+    void STDMETHODCALLTYPE InitializeMetaCommand(ID3D12MetaCommand *meta_command, const void *initialization_parameters_data, SIZE_T initialization_parameters_data_size_in_bytes) override
+        { M4DX_STUB("ID3D12GraphicsCommandList4::InitializeMetaCommand"); }
+    void STDMETHODCALLTYPE ExecuteMetaCommand(ID3D12MetaCommand *meta_command, const void *execution_parameters_data, SIZE_T execution_parameters_data_size_in_bytes) override
+        { M4DX_STUB("ID3D12GraphicsCommandList4::ExecuteMetaCommand"); }
+    void STDMETHODCALLTYPE BuildRaytracingAccelerationStructure(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *desc, UINT postbuild_info_descs_count, const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *postbuild_info_descs) override
+        { M4DX_STUB("ID3D12GraphicsCommandList4::BuildRaytracingAccelerationStructure"); }
+    void STDMETHODCALLTYPE EmitRaytracingAccelerationStructurePostbuildInfo(const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *desc, UINT src_acceleration_structures_count, const D3D12_GPU_VIRTUAL_ADDRESS *src_acceleration_structure_data) override
+        { M4DX_STUB("ID3D12GraphicsCommandList4::EmitRaytracingAccelerationStructurePostbuildInfo"); }
+    void STDMETHODCALLTYPE CopyRaytracingAccelerationStructure(D3D12_GPU_VIRTUAL_ADDRESS dst_acceleration_structure_data, D3D12_GPU_VIRTUAL_ADDRESS src_acceleration_structure_data, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE mode) override
+        { M4DX_STUB("ID3D12GraphicsCommandList4::CopyRaytracingAccelerationStructure"); }
+    void STDMETHODCALLTYPE SetPipelineState1(ID3D12StateObject *state_object) override
+        { M4DX_STUB("ID3D12GraphicsCommandList4::SetPipelineState1"); }
+    void STDMETHODCALLTYPE DispatchRays(const D3D12_DISPATCH_RAYS_DESC *desc) override
+        { M4DX_STUB("ID3D12GraphicsCommandList4::DispatchRays"); }
 protected:
     m4dx::PrivateData private_data_;
 };

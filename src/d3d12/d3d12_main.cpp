@@ -777,7 +777,7 @@ private:
     [[maybe_unused]] D3D12_COMMAND_LIST_TYPE type_;
 };
 
-class CommandList final : public ComObject<Stub_ID3D12GraphicsCommandList> {
+class CommandList final : public ComObject<Stub_ID3D12GraphicsCommandList4> {
 public:
     CommandList(Device *dev, D3D12_COMMAND_LIST_TYPE t) : device_(dev), type_(t) {}
 
@@ -787,15 +787,94 @@ public:
         if (!recording_)
             return E_FAIL;
         recording_ = false;
-        return S_OK;
+        return invalid_ ? E_INVALIDARG : S_OK; /* a call recorded with invalid arguments */
     }
     HRESULT STDMETHODCALLTYPE Reset(ID3D12CommandAllocator *, ID3D12PipelineState *initial) override
     {
         stream_.clear();
         recording_ = true;
+        invalid_ = false;
         if (initial)
             SetPipelineState(initial);
         return S_OK;
+    }
+    /* ---- ID3D12GraphicsCommandList1-4 ---- */
+    void STDMETHODCALLTYPE WriteBufferImmediate(UINT count, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *params, const D3D12_WRITEBUFFERIMMEDIATE_MODE *modes) override
+    {
+        /* The modes only order the write against other GPU work, and every op is ordered here. */
+        for (UINT i = 0; modes && i < count; i++)
+            if (modes[i] > D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT) {
+                invalid_ = true;
+                return;
+            }
+        for (UINT i = 0; params && i < count; i++) {
+            m4dx_cmd_write_immediate c = {};
+            c.gpu_va = params[i].Dest;
+            c.value = params[i].Value;
+            append(M4DX_OP_WRITE_IMMEDIATE, &c, sizeof(c));
+        }
+    }
+    void STDMETHODCALLTYPE SetViewInstanceMask(UINT mask) override
+    {
+        if (mask > 1)
+            M4DX_STUB("SetViewInstanceMask with more than one view");
+    }
+    void STDMETHODCALLTYPE ResolveSubresourceRegion(ID3D12Resource *dst, UINT dst_sub, UINT x, UINT y, ID3D12Resource *src, UINT src_sub, D3D12_RECT *rect,
+                                                    DXGI_FORMAT format, D3D12_RESOLVE_MODE mode) override
+    {
+        if (mode == D3D12_RESOLVE_MODE_DECOMPRESS) {
+            /* MSAA -> MSAA copy of the rect (in place with no offset: nothing to do). */
+            if (dst == src && dst_sub == src_sub && !x && !y)
+                return;
+            D3D12_TEXTURE_COPY_LOCATION dl = {}, sl = {};
+            dl.pResource = dst; dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dl.SubresourceIndex = dst_sub;
+            sl.pResource = src; sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; sl.SubresourceIndex = src_sub;
+            D3D12_BOX box;
+            const D3D12_BOX *bp = nullptr;
+            if (rect) {
+                box = { (UINT)rect->left, (UINT)rect->top, 0, (UINT)rect->right, (UINT)rect->bottom, 1 };
+                bp = &box;
+            }
+            CopyTextureRegion(&dl, x, y, 0, &sl, bp);
+            return;
+        }
+        if (mode != D3D12_RESOLVE_MODE_AVERAGE)
+            M4DX_STUB("ResolveSubresourceRegion with MIN/MAX/SAMPLE_ZERO modes (resolves as average)");
+        resolve(dst, dst_sub, x, y, src, src_sub, rect, format);
+    }
+    /* Render passes: OMSetRenderTargets plus the clears of CLEAR beginning accesses; RESOLVE
+     * ending accesses run at EndRenderPass. Load/store hints otherwise don't apply (every pass loads
+     * and stores). */
+    void STDMETHODCALLTYPE BeginRenderPass(UINT count, const D3D12_RENDER_PASS_RENDER_TARGET_DESC *rts, const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *ds,
+                                           D3D12_RENDER_PASS_FLAGS) override
+    {
+        pass_resolves_.clear();
+        std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> handles;
+        for (UINT i = 0; i < count && rts; i++)
+            handles.push_back(rts[i].cpuDescriptor);
+        OMSetRenderTargets(count, handles.empty() ? nullptr : handles.data(), FALSE, ds ? &ds->cpuDescriptor : nullptr);
+        for (UINT i = 0; i < count && rts; i++) {
+            if (rts[i].BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR)
+                ClearRenderTargetView(rts[i].cpuDescriptor, rts[i].BeginningAccess.Clear.ClearValue.Color, 0, nullptr);
+            queue_resolve(rts[i].EndingAccess);
+        }
+        if (ds) {
+            UINT flags = 0;
+            if (ds->DepthBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR)
+                flags |= D3D12_CLEAR_FLAG_DEPTH;
+            if (ds->StencilBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR)
+                flags |= D3D12_CLEAR_FLAG_STENCIL;
+            if (flags)
+                ClearDepthStencilView(ds->cpuDescriptor, (D3D12_CLEAR_FLAGS)flags, ds->DepthBeginningAccess.Clear.ClearValue.DepthStencil.Depth,
+                                      ds->StencilBeginningAccess.Clear.ClearValue.DepthStencil.Stencil, 0, nullptr);
+            queue_resolve(ds->DepthEndingAccess);
+        }
+    }
+    void STDMETHODCALLTYPE EndRenderPass() override
+    {
+        for (auto &r : pass_resolves_)
+            ResolveSubresourceRegion(r.dst, r.dst_sub, r.x, r.y, r.src, r.src_sub, r.full ? nullptr : &r.rect, r.format, r.mode);
+        pass_resolves_.clear();
     }
     void STDMETHODCALLTYPE ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE rtv, const FLOAT color[4], UINT rect_count, const D3D12_RECT *rects) override
     {
@@ -883,6 +962,10 @@ public:
     }
     void STDMETHODCALLTYPE ResolveSubresource(ID3D12Resource *dst, UINT dst_sub, ID3D12Resource *src, UINT src_sub, DXGI_FORMAT format) override
     {
+        resolve(dst, dst_sub, 0, 0, src, src_sub, nullptr, format);
+    }
+    void resolve(ID3D12Resource *dst, UINT dst_sub, UINT x, UINT y, ID3D12Resource *src, UINT src_sub, const D3D12_RECT *rect, DXGI_FORMAT format)
+    {
         auto *d = static_cast<Resource *>(dst), *sr = static_cast<Resource *>(src);
         if (!d || !sr)
             return;
@@ -893,6 +976,17 @@ public:
         subresource(sr->desc(), src_sub, &mip, &c.src_slice);
         subresource(d->desc(), dst_sub, &c.dst_mip, &c.dst_slice);
         c.format = format;
+        const auto &sd = sr->desc();
+        bool full = (!rect || (!rect->left && !rect->top && (UINT64)rect->right >= sd.Width && (UINT)rect->bottom >= sd.Height)) && !x && !y;
+        if (!full) {
+            c.has_region = 1;
+            c.dst_x = x;
+            c.dst_y = y;
+            D3D12_RECT r = rect ? *rect : D3D12_RECT{ 0, 0, (LONG)sd.Width, (LONG)sd.Height };
+            c.rect[0] = r.left; c.rect[1] = r.top; c.rect[2] = r.right; c.rect[3] = r.bottom;
+            if (r.right <= r.left || r.bottom <= r.top)
+                return;
+        }
         append(M4DX_OP_RESOLVE, &c, sizeof(c));
     }
     void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *, const D3D12_DISCARD_REGION *) override {} /* a hint; contents stay valid */
@@ -1189,8 +1283,9 @@ protected:
     void *query(REFIID riid) override
     {
         if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
-            riid == __uuidof(ID3D12CommandList) || riid == __uuidof(ID3D12GraphicsCommandList))
-            return static_cast<ID3D12GraphicsCommandList *>(this);
+            riid == __uuidof(ID3D12CommandList) || riid == __uuidof(ID3D12GraphicsCommandList) || riid == __uuidof(ID3D12GraphicsCommandList1) ||
+            riid == __uuidof(ID3D12GraphicsCommandList2) || riid == __uuidof(ID3D12GraphicsCommandList3) || riid == __uuidof(ID3D12GraphicsCommandList4))
+            return static_cast<ID3D12GraphicsCommandList4 *>(this);
         return nullptr;
     }
 
@@ -1281,6 +1376,30 @@ private:
     }
 
     /* `rec` starts with an m4dx_cmd_header that this fills in. */
+    struct PassResolve {
+        ID3D12Resource *src, *dst;
+        UINT src_sub, dst_sub, x, y;
+        D3D12_RECT rect;
+        bool full;
+        DXGI_FORMAT format;
+        D3D12_RESOLVE_MODE mode;
+    };
+    std::vector<PassResolve> pass_resolves_;
+    bool invalid_ = false;
+    void queue_resolve(const D3D12_RENDER_PASS_ENDING_ACCESS &e)
+    {
+        if (e.Type != D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE)
+            return;
+        const auto &r = e.Resolve;
+        for (UINT i = 0; i < r.SubresourceCount; i++) {
+            const auto &p = r.pSubresourceParameters[i];
+            D3D12_RESOURCE_DESC sd;
+            r.pSrcResource->GetDesc(&sd);
+            bool full = !p.SrcRect.left && !p.SrcRect.top && (UINT64)p.SrcRect.right >= sd.Width && (UINT)p.SrcRect.bottom >= sd.Height;
+            pass_resolves_.push_back({ r.pSrcResource, r.pDstResource, p.SrcSubresource, p.DstSubresource, p.DstX, p.DstY, p.SrcRect, full,
+                                       r.Format, r.ResolveMode });
+        }
+    }
     void append(uint16_t op, void *rec, uint32_t size)
     {
         auto *h = static_cast<m4dx_cmd_header *>(rec);
@@ -1417,7 +1536,7 @@ static bool create_unix_rootsig(uint64_t device, const RootSignatureData &rs, ui
 
 /* ---------------------------------------------------------------- device */
 
-class Device final : public ComObject<Stub_ID3D12Device>, public IM4DXDevice, public IM4DXUnixObject {
+class Device final : public ComObject<Stub_ID3D12Device5>, public IM4DXDevice, public IM4DXUnixObject {
 public:
     Device(const m4dx_device_create_params &p) : device_(p.device) {}
     ~Device() override
@@ -1455,6 +1574,211 @@ public:
         list->Reset(alloc, initial); /* a new list is open, with the initial PSO set */
         return return_interface(list, riid, out);
     }
+    /* ---- ID3D12Device1-5 ---- */
+    HRESULT STDMETHODCALLTYPE CreateCommandList1(UINT, D3D12_COMMAND_LIST_TYPE type, D3D12_COMMAND_LIST_FLAGS, REFIID riid, void **out) override
+    {
+        /* Like CreateCommandList, but created closed and without an allocator. */
+        if (out)
+            *out = nullptr;
+        auto *list = new CommandList(this, type);
+        list->Reset(nullptr, nullptr);
+        list->Close();
+        return return_interface(list, riid, out);
+    }
+    HRESULT STDMETHODCALLTYPE CreateCommittedResource1(const D3D12_HEAP_PROPERTIES *heap, D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES state,
+                                                       const D3D12_CLEAR_VALUE *clear, ID3D12ProtectedResourceSession *session, REFIID riid, void **out) override
+    {
+        if (session)
+            return E_INVALIDARG; /* no protected sessions */
+        return CreateCommittedResource(heap, flags, desc, state, clear, riid, out);
+    }
+    HRESULT STDMETHODCALLTYPE CreateHeap1(const D3D12_HEAP_DESC *desc, ID3D12ProtectedResourceSession *session, REFIID riid, void **out) override
+    {
+        if (session)
+            return E_INVALIDARG;
+        return CreateHeap(desc, riid, out);
+    }
+    D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE GetResourceAllocationInfo1(D3D12_RESOURCE_ALLOCATION_INFO *ret, UINT mask, UINT count, const D3D12_RESOURCE_DESC *descs,
+                                                                                  D3D12_RESOURCE_ALLOCATION_INFO1 *infos) override
+    {
+        GetResourceAllocationInfo(ret, mask, count, descs);
+        if (infos && ret->SizeInBytes != UINT64_MAX) {
+            UINT64 offset = 0;
+            for (UINT i = 0; i < count; i++) {
+                D3D12_RESOURCE_ALLOCATION_INFO one;
+                GetResourceAllocationInfo(&one, mask, 1, &descs[i]);
+                offset = (offset + one.Alignment - 1) / one.Alignment * one.Alignment;
+                infos[i] = { offset, one.Alignment, one.SizeInBytes };
+                offset += one.SizeInBytes;
+            }
+        }
+        return ret;
+    }
+    HRESULT STDMETHODCALLTYPE SetResidencyPriority(UINT, ID3D12Pageable *const *, const D3D12_RESIDENCY_PRIORITY *) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE EnqueueMakeResident(D3D12_RESIDENCY_FLAGS, UINT, ID3D12Pageable *const *, ID3D12Fence *fence, UINT64 value) override
+    {
+        /* Everything is always resident (UMA, residency sets): signal right away. */
+        return fence ? fence->Signal(value) : E_INVALIDARG;
+    }
+    HRESULT STDMETHODCALLTYPE CreatePipelineLibrary(const void *, SIZE_T, REFIID, void **out) override
+    {
+        if (out)
+            *out = nullptr;
+        return DXGI_ERROR_UNSUPPORTED; /* apps fall back to plain PSO creation */
+    }
+    HRESULT STDMETHODCALLTYPE SetEventOnMultipleFenceCompletion(ID3D12Fence *const *fences, const UINT64 *values, UINT count, D3D12_MULTIPLE_FENCE_WAIT_FLAGS flags,
+                                                                HANDLE event) override
+    {
+        if (!fences || !values || !count || (flags & ~D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY))
+            return E_INVALIDARG;
+        bool any = flags & D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY;
+        /* Already satisfied? */
+        UINT done = 0;
+        for (UINT i = 0; i < count; i++)
+            done += fences[i]->GetCompletedValue() >= values[i];
+        if (any ? done > 0 : done == count) {
+            if (event)
+                SetEvent(event);
+            return S_OK;
+        }
+        /* Otherwise one Win32 event per fence, waited on together. */
+        std::vector<HANDLE> evs(count);
+        for (UINT i = 0; i < count; i++) {
+            evs[i] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            fences[i]->SetEventOnCompletion(values[i], evs[i]);
+        }
+        if (!event) {
+            WaitForMultipleObjects(count, evs.data(), !any, INFINITE);
+            for (HANDLE h : evs)
+                CloseHandle(h);
+            return S_OK;
+        }
+        struct Ctx { std::vector<HANDLE> evs; HANDLE event; bool any; };
+        auto *ctx = new Ctx{ std::move(evs), nullptr, any };
+        DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &ctx->event, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        HANDLE t = CreateThread(nullptr, 0, [](LPVOID arg) -> DWORD {
+            auto *c = static_cast<Ctx *>(arg);
+            WaitForMultipleObjects((DWORD)c->evs.size(), c->evs.data(), !c->any, INFINITE);
+            SetEvent(c->event);
+            CloseHandle(c->event);
+            for (HANDLE h : c->evs)
+                CloseHandle(h);
+            delete c;
+            return 0;
+        }, ctx, 0, nullptr);
+        if (t)
+            CloseHandle(t);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE CreatePipelineState(const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID riid, void **out) override
+    {
+        if (out)
+            *out = nullptr;
+        if (!desc || !desc->pPipelineStateSubobjectStream || !desc->SizeInBytes)
+            return E_INVALIDARG;
+        /* Defaults for subobjects the stream leaves out (the CD3DX12 defaults). */
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC g = {};
+        D3D12_COMPUTE_PIPELINE_STATE_DESC c = {};
+        g.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        for (auto &rt : g.BlendState.RenderTarget) {
+            rt.SrcBlend = rt.SrcBlendAlpha = D3D12_BLEND_ONE;
+            rt.DestBlend = rt.DestBlendAlpha = D3D12_BLEND_ZERO;
+            rt.BlendOp = rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            rt.LogicOp = D3D12_LOGIC_OP_NOOP;
+            rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        }
+        g.SampleMask = UINT_MAX;
+        g.RasterizerState = { D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_BACK, FALSE, D3D12_DEFAULT_DEPTH_BIAS, D3D12_DEFAULT_DEPTH_BIAS_CLAMP,
+                              D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS, TRUE, FALSE, FALSE, 0, D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF };
+        const D3D12_DEPTH_STENCILOP_DESC keep = { D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS };
+        g.DepthStencilState = { TRUE, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_COMPARISON_FUNC_LESS, FALSE, D3D12_DEFAULT_STENCIL_READ_MASK,
+                                D3D12_DEFAULT_STENCIL_WRITE_MASK, keep, keep };
+        g.SampleDesc = { 1, 0 };
+        bool compute = false;
+        const auto *p = static_cast<const uint8_t *>(desc->pPipelineStateSubobjectStream);
+        size_t off = 0, end = desc->SizeInBytes;
+        auto align = [](size_t v, size_t a) { return (v + a - 1) / a * a; };
+        uint64_t seen = 0;
+        while (off + 4 <= end) {
+            uint32_t type;
+            std::memcpy(&type, p + off, 4);
+            if (type < 64 && (seen & (1ull << type)))
+                return E_INVALIDARG; /* each subobject type at most once */
+            if (type < 64)
+                seen |= 1ull << type;
+            /* Each subobject: the type, its payload at the payload's alignment, the whole padded to
+             * pointer size (CD3DX12_PIPELINE_STATE_STREAM_SUBOBJECT is alignas(void *)). */
+            auto payload = [&](size_t size, size_t al) -> const uint8_t * {
+                size_t at = align(off + 4, al);
+                if (at + size > end)
+                    return nullptr;
+                off = align(at + size, sizeof(void *));
+                return p + at;
+            };
+#define M4DX_SUB(T, al, dst) do { const uint8_t *q_ = payload(sizeof(T), al); if (!q_) return E_INVALIDARG; std::memcpy(&(dst), q_, sizeof(T)); } while (0)
+            switch (type) {
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE: M4DX_SUB(ID3D12RootSignature *, 8, g.pRootSignature); c.pRootSignature = g.pRootSignature; break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS: M4DX_SUB(D3D12_SHADER_BYTECODE, 8, g.VS); break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS: M4DX_SUB(D3D12_SHADER_BYTECODE, 8, g.PS); break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS: M4DX_SUB(D3D12_SHADER_BYTECODE, 8, g.DS); break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS: M4DX_SUB(D3D12_SHADER_BYTECODE, 8, g.HS); break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS: M4DX_SUB(D3D12_SHADER_BYTECODE, 8, g.GS); break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS: M4DX_SUB(D3D12_SHADER_BYTECODE, 8, c.CS); compute = true; break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT: M4DX_SUB(D3D12_STREAM_OUTPUT_DESC, 8, g.StreamOutput); break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND: M4DX_SUB(D3D12_BLEND_DESC, 4, g.BlendState); break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK: M4DX_SUB(UINT, 4, g.SampleMask); break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER: M4DX_SUB(D3D12_RASTERIZER_DESC, 4, g.RasterizerState); break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL: M4DX_SUB(D3D12_DEPTH_STENCIL_DESC, 4, g.DepthStencilState); break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT: M4DX_SUB(D3D12_INPUT_LAYOUT_DESC, 8, g.InputLayout); break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE: M4DX_SUB(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE, 4, g.IBStripCutValue); break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY: M4DX_SUB(D3D12_PRIMITIVE_TOPOLOGY_TYPE, 4, g.PrimitiveTopologyType); break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS: {
+                D3D12_RT_FORMAT_ARRAY a;
+                M4DX_SUB(D3D12_RT_FORMAT_ARRAY, 4, a);
+                g.NumRenderTargets = a.NumRenderTargets;
+                for (UINT i = 0; i < 8; i++)
+                    g.RTVFormats[i] = a.RTFormats[i];
+                break;
+            }
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT: M4DX_SUB(DXGI_FORMAT, 4, g.DSVFormat); break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC: M4DX_SUB(DXGI_SAMPLE_DESC, 4, g.SampleDesc); break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK: M4DX_SUB(UINT, 4, g.NodeMask); c.NodeMask = g.NodeMask; break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO: M4DX_SUB(D3D12_CACHED_PIPELINE_STATE, 8, g.CachedPSO); c.CachedPSO = g.CachedPSO; break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS: M4DX_SUB(D3D12_PIPELINE_STATE_FLAGS, 4, g.Flags); c.Flags = g.Flags; break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1: {
+                D3D12_DEPTH_STENCIL_DESC1 d1;
+                M4DX_SUB(D3D12_DEPTH_STENCIL_DESC1, 4, d1);
+                g.DepthStencilState = { d1.DepthEnable, d1.DepthWriteMask, d1.DepthFunc, d1.StencilEnable, d1.StencilReadMask, d1.StencilWriteMask,
+                                        d1.FrontFace, d1.BackFace };
+                if (d1.DepthBoundsTestEnable)
+                    M4DX_STUB("depth bounds test");
+                break;
+            }
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING: {
+                D3D12_VIEW_INSTANCING_DESC v;
+                M4DX_SUB(D3D12_VIEW_INSTANCING_DESC, 8, v);
+                if (v.ViewInstanceCount > 1)
+                    return E_INVALIDARG; /* ViewInstancingTier is reported as not supported */
+                break;
+            }
+            default:
+                M4DX_LOG("CreatePipelineState: subobject type %u not supported", type);
+                return E_INVALIDARG;
+            }
+#undef M4DX_SUB
+        }
+        if (off != end)
+            return E_INVALIDARG; /* trailing bytes: a truncated subobject */
+        bool vertex_stages = g.VS.pShaderBytecode || g.HS.pShaderBytecode || g.DS.pShaderBytecode || g.GS.pShaderBytecode;
+        if (compute && vertex_stages)
+            return E_INVALIDARG; /* a compute shader with graphics stages (a PS is ignored, as on Windows) */
+        if (compute)
+            return CreateComputePipelineState(&c, riid, out);
+        if (!g.VS.pShaderBytecode)
+            return E_INVALIDARG;
+        return CreateGraphicsPipelineState(&g, riid, out);
+    }
+
     HRESULT STDMETHODCALLTYPE CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC *desc, REFIID riid, void **out) override
     {
         if (!desc)
@@ -2219,8 +2543,9 @@ public:
 protected:
     void *query(REFIID riid) override
     {
-        if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12Device))
-            return static_cast<ID3D12Device *>(this);
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12Device) || riid == __uuidof(ID3D12Device1) ||
+            riid == __uuidof(ID3D12Device2) || riid == __uuidof(ID3D12Device3) || riid == __uuidof(ID3D12Device4) || riid == __uuidof(ID3D12Device5))
+            return static_cast<ID3D12Device5 *>(this);
         if (riid == __uuidof(IM4DXDevice))
             return static_cast<IM4DXDevice *>(this);
         if (riid == __uuidof(IM4DXUnixObject))
