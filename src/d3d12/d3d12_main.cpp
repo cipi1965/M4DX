@@ -12,6 +12,8 @@
 #include <cctype>
 #include <cstring>
 #include <new>
+#include <map>
+#include <string>
 #include <unordered_map>
 #include <memory>
 #include <vector>
@@ -48,6 +50,14 @@ public:
     ~DeviceRef() { if (d_) device_release(d_); }
     Device *operator->() const { return d_; }
     operator Device *() const { return d_; }
+    /* Takes the reference again (an object revived after its last public reference went). */
+    void acquire(Device *d)
+    {
+        if (!d_ && d) {
+            device_addref(d);
+            d_ = d;
+        }
+    }
     /* Drops the reference early (the object outlives its last public reference). */
     void reset()
     {
@@ -805,11 +815,55 @@ static HRESULT check_cached_pso(const D3D12_CACHED_PIPELINE_STATE &c, uint64_t k
     return k == key ? S_OK : E_INVALIDARG;
 }
 
+/* Pipeline libraries keep their PSOs alive past the last public reference: a reload returns the
+ * same object (with its private data), and only public references hold the device (as native).
+ * g_pso_lock orders the last public Release against the library letting go. */
+static SRWLOCK g_pso_lock = SRWLOCK_INIT;
+/* Set by PipelineLibrary: Create*PipelineState only computes the desc hash into it and returns S_FALSE. */
+static thread_local uint64_t *t_pso_hash_only;
+
 class PipelineState final : public ComObject<Stub_ID3D12PipelineState> {
 public:
-    PipelineState(Device *dev, uint64_t h, uint64_t key) : device_(dev), handle_(h), key_(key) {}
+    PipelineState(Device *dev, uint64_t h, uint64_t key, uint64_t desc_hash) : device_(dev), dev_(dev), handle_(h), key_(key), desc_hash_(desc_hash) {}
     ~PipelineState() override { release_handle(handle_); }
     uint64_t handle() const { return handle_; }
+    /* Identifies the full pipeline description (type, shaders, root signature, every state). */
+    uint64_t desc_hash() const { return desc_hash_; }
+    ULONG STDMETHODCALLTYPE AddRef() override
+    {
+        AcquireSRWLockExclusive(&g_pso_lock);
+        ULONG r = ++public_;
+        if (r == 1)
+            device_.acquire(dev_);
+        ReleaseSRWLockExclusive(&g_pso_lock);
+        return r;
+    }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        AcquireSRWLockExclusive(&g_pso_lock);
+        ULONG r = --public_;
+        bool dead = !r && !libraries_;
+        if (!r)
+            device_.reset();
+        ReleaseSRWLockExclusive(&g_pso_lock);
+        if (dead)
+            delete this;
+        return r;
+    }
+    void library_hold()
+    {
+        AcquireSRWLockExclusive(&g_pso_lock);
+        ++libraries_;
+        ReleaseSRWLockExclusive(&g_pso_lock);
+    }
+    void library_drop()
+    {
+        AcquireSRWLockExclusive(&g_pso_lock);
+        bool dead = !--libraries_ && !public_;
+        ReleaseSRWLockExclusive(&g_pso_lock);
+        if (dead)
+            delete this;
+    }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override;
     HRESULT STDMETHODCALLTYPE GetCachedBlob(ID3DBlob **blob) override
     {
@@ -833,8 +887,51 @@ protected:
 
 private:
     DeviceRef device_;
+    Device *dev_;
     uint64_t handle_;
     uint64_t key_;
+    uint64_t desc_hash_;
+    ULONG public_ = 1, libraries_ = 0; /* under g_pso_lock */
+};
+
+/* ID3D12PipelineLibrary1: named PSOs. Load* checks the description against the stored one (a
+ * mismatch, a missing name or the other pipeline type is E_INVALIDARG) and returns the stored
+ * object. Serialized, a library keeps names and description hashes: after loading one, the first
+ * Load of each name creates the PSO from the caller's description (fast: the MSC shader cache). */
+class PipelineLibrary final : public ComObject<Stub_ID3D12PipelineLibrary1> {
+public:
+    PipelineLibrary(Device *dev) : device_(dev) {}
+    ~PipelineLibrary() override
+    {
+        for (auto &e : entries_)
+            if (e.second.pso)
+                e.second.pso->library_drop();
+    }
+    /* Parses a Serialize blob; false if it isn't one. */
+    bool deserialize(const uint8_t *p, size_t n);
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override;
+    HRESULT STDMETHODCALLTYPE StorePipeline(const WCHAR *name, ID3D12PipelineState *pso) override;
+    HRESULT STDMETHODCALLTYPE LoadGraphicsPipeline(const WCHAR *name, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **out) override;
+    HRESULT STDMETHODCALLTYPE LoadComputePipeline(const WCHAR *name, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc, REFIID riid, void **out) override;
+    HRESULT STDMETHODCALLTYPE LoadPipeline(const WCHAR *name, const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID riid, void **out) override;
+    SIZE_T STDMETHODCALLTYPE GetSerializedSize() override;
+    HRESULT STDMETHODCALLTYPE Serialize(void *data, SIZE_T size) override;
+
+protected:
+    void *query(REFIID riid) override
+    {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
+            riid == __uuidof(ID3D12PipelineLibrary) || riid == __uuidof(ID3D12PipelineLibrary1))
+            return static_cast<ID3D12PipelineLibrary1 *>(this);
+        return nullptr;
+    }
+
+private:
+    struct Entry { uint64_t hash; PipelineState *pso; };
+    template <class Create> HRESULT load(const WCHAR *name, REFIID riid, void **out, Create create);
+    DeviceRef device_;
+    std::map<std::wstring, Entry> entries_;
+    SRWLOCK lock_ = SRWLOCK_INIT;
 };
 
 /* ---------------------------------------------------------------- queries, command signatures */
@@ -2243,11 +2340,18 @@ public:
         /* Everything is always resident (UMA, residency sets): signal right away. */
         return fence ? fence->Signal(value) : E_INVALIDARG;
     }
-    HRESULT STDMETHODCALLTYPE CreatePipelineLibrary(const void *, SIZE_T, REFIID, void **out) override
+    HRESULT STDMETHODCALLTYPE CreatePipelineLibrary(const void *blob, SIZE_T size, REFIID riid, void **out) override
     {
         if (out)
             *out = nullptr;
-        return DXGI_ERROR_UNSUPPORTED; /* apps fall back to plain PSO creation */
+        if (size && !blob)
+            return E_INVALIDARG;
+        auto *lib = new PipelineLibrary(this);
+        if (size && !lib->deserialize(static_cast<const uint8_t *>(blob), size)) {
+            lib->Release();
+            return D3D12_ERROR_DRIVER_VERSION_MISMATCH; /* not ours, or from another M4DX version: apps rebuild it */
+        }
+        return return_interface(lib, riid, out);
     }
     HRESULT STDMETHODCALLTYPE SetEventOnMultipleFenceCompletion(ID3D12Fence *const *fences, const UINT64 *values, UINT count, D3D12_MULTIPLE_FENCE_WAIT_FLAGS flags,
                                                                 HANDLE event) override
@@ -2888,12 +2992,24 @@ public:
         }
         p->flags = d->Flags;
         p->sample_mask = d->SampleMask;
+        /* The description hash: shaders and root signature (key), then every normalised state. */
+        uint64_t desc_hash = key ^ 0x6772617068696373ull; /* "graphics" */
+        {
+            m4dx_pipeline_create_graphics_params q = *p;
+            q.device = q.rootsig = q.vs = q.ps = q.gs = q.hs = q.ds = q.so_entries = q.input = 0;
+            desc_hash = fnv1a(desc_hash, &q, offsetof(m4dx_pipeline_create_graphics_params, pipeline));
+            desc_hash = fnv1a(desc_hash, so.data(), so.size() * sizeof(so[0]));
+            desc_hash = fnv1a(desc_hash, inputs.data(), inputs.size() * sizeof(inputs[0]));
+        }
         HRESULT hr = S_OK;
-        if (call(M4DX_CALL_PIPELINE_CREATE_GRAPHICS, p)) {
+        if (t_pso_hash_only) {
+            *t_pso_hash_only = desc_hash;
+            hr = S_FALSE;
+        } else if (call(M4DX_CALL_PIPELINE_CREATE_GRAPHICS, p)) {
             M4DX_LOG("CreateGraphicsPipelineState failed: %s", p->error);
             hr = E_INVALIDARG;
         } else {
-            hr = return_interface(new PipelineState(this, p->pipeline, key), riid, out);
+            hr = return_interface(new PipelineState(this, p->pipeline, key, desc_hash), riid, out);
         }
         delete p;
         return hr;
@@ -2912,12 +3028,16 @@ public:
         p->rootsig = d->pRootSignature ? static_cast<RootSignature *>(d->pRootSignature)->handle() : 0;
         p->cs = (uint64_t)(uintptr_t)d->CS.pShaderBytecode;
         p->cs_size = d->CS.BytecodeLength;
+        uint64_t desc_hash = fnv1a(key ^ 0x636f6d7075746521ull /* "compute!" */, &d->CS.BytecodeLength, sizeof(d->CS.BytecodeLength));
         HRESULT hr;
-        if (call(M4DX_CALL_PIPELINE_CREATE_COMPUTE, p)) {
+        if (t_pso_hash_only) {
+            *t_pso_hash_only = desc_hash;
+            hr = S_FALSE;
+        } else if (call(M4DX_CALL_PIPELINE_CREATE_COMPUTE, p)) {
             M4DX_LOG("CreateComputePipelineState failed: %s", p->error);
             hr = E_INVALIDARG;
         } else {
-            hr = return_interface(new PipelineState(this, p->pipeline, key), riid, out);
+            hr = return_interface(new PipelineState(this, p->pipeline, key, desc_hash), riid, out);
         }
         delete p;
         return hr;
@@ -3738,6 +3858,147 @@ static void device_release(Device *d) { d->Release(); }
 #define M4DX_GETDEVICE(Class) \
     HRESULT STDMETHODCALLTYPE Class::GetDevice(REFIID riid, void **out) { return device_->QueryInterface(riid, out); }
 M4DX_GETDEVICE(DescriptorHeap)
+M4DX_GETDEVICE(PipelineLibrary)
+
+static const char kPipelineLibraryMagic[8] = { 'M', '4', 'D', 'X', 'P', 'L', 'B', '1' };
+
+bool PipelineLibrary::deserialize(const uint8_t *p, size_t n)
+{
+    auto take = [&](void *dst, size_t k) {
+        if (n < k)
+            return false;
+        std::memcpy(dst, p, k);
+        p += k;
+        n -= k;
+        return true;
+    };
+    char magic[8];
+    uint32_t count;
+    if (!take(magic, 8) || std::memcmp(magic, kPipelineLibraryMagic, 8) || !take(&count, 4))
+        return false;
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t hash;
+        uint32_t len;
+        if (!take(&hash, 8) || !take(&len, 4) || len > n / sizeof(WCHAR))
+            return false;
+        std::wstring name(len, L'\0');
+        take(name.data(), len * sizeof(WCHAR));
+        entries_[name] = { hash, nullptr };
+    }
+    return n == 0;
+}
+
+SIZE_T STDMETHODCALLTYPE PipelineLibrary::GetSerializedSize()
+{
+    AcquireSRWLockShared(&lock_);
+    SIZE_T n = 8 + 4;
+    for (auto &e : entries_)
+        n += 8 + 4 + e.first.size() * sizeof(WCHAR);
+    ReleaseSRWLockShared(&lock_);
+    return n;
+}
+
+HRESULT STDMETHODCALLTYPE PipelineLibrary::Serialize(void *data, SIZE_T size)
+{
+    if (!data || size < GetSerializedSize())
+        return E_INVALIDARG;
+    auto *p = static_cast<uint8_t *>(data);
+    auto put = [&](const void *src, size_t k) { std::memcpy(p, src, k); p += k; };
+    AcquireSRWLockShared(&lock_);
+    uint32_t count = (uint32_t)entries_.size();
+    put(kPipelineLibraryMagic, 8);
+    put(&count, 4);
+    for (auto &e : entries_) {
+        uint32_t len = (uint32_t)e.first.size();
+        put(&e.second.hash, 8);
+        put(&len, 4);
+        put(e.first.data(), len * sizeof(WCHAR));
+    }
+    ReleaseSRWLockShared(&lock_);
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE PipelineLibrary::StorePipeline(const WCHAR *name, ID3D12PipelineState *pso)
+{
+    if (!name || !pso)
+        return E_INVALIDARG;
+    auto *ps = static_cast<PipelineState *>(pso);
+    AcquireSRWLockExclusive(&lock_);
+    bool added = entries_.emplace(name, Entry{ ps->desc_hash(), ps }).second;
+    ReleaseSRWLockExclusive(&lock_);
+    if (!added)
+        return E_INVALIDARG; /* the name is taken */
+    ps->library_hold();
+    return S_OK;
+}
+
+/* create(riid, out): the device's Create*PipelineState for the caller's description. */
+template <class Create>
+HRESULT PipelineLibrary::load(const WCHAR *name, REFIID riid, void **out, Create create)
+{
+    if (out)
+        *out = nullptr;
+    if (!name || !out)
+        return E_INVALIDARG;
+    uint64_t hash = 0;
+    t_pso_hash_only = &hash;
+    HRESULT hr = create(__uuidof(ID3D12PipelineState), nullptr);
+    t_pso_hash_only = nullptr;
+    if (hr != S_FALSE)
+        return E_INVALIDARG; /* an invalid description */
+    AcquireSRWLockExclusive(&lock_);
+    auto it = entries_.find(name);
+    if (it == entries_.end() || it->second.hash != hash) {
+        ReleaseSRWLockExclusive(&lock_);
+        return E_INVALIDARG; /* not stored, or stored with another description */
+    }
+    if (!it->second.pso) {
+        ID3D12PipelineState *fresh = nullptr;
+        hr = create(__uuidof(ID3D12PipelineState), reinterpret_cast<void **>(&fresh));
+        if (FAILED(hr) || !fresh) {
+            ReleaseSRWLockExclusive(&lock_);
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+        it->second.pso = static_cast<PipelineState *>(fresh);
+        it->second.pso->library_hold();
+        hr = it->second.pso->QueryInterface(riid, out);
+        fresh->Release();
+    } else {
+        hr = it->second.pso->QueryInterface(riid, out);
+    }
+    ReleaseSRWLockExclusive(&lock_);
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE PipelineLibrary::LoadGraphicsPipeline(const WCHAR *name, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **out)
+{
+    if (!desc) {
+        if (out)
+            *out = nullptr;
+        return E_INVALIDARG;
+    }
+    return load(name, riid, out, [&](REFIID r, void **o) { return device_->CreateGraphicsPipelineState(desc, r, o); });
+}
+
+HRESULT STDMETHODCALLTYPE PipelineLibrary::LoadComputePipeline(const WCHAR *name, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc, REFIID riid, void **out)
+{
+    if (!desc) {
+        if (out)
+            *out = nullptr;
+        return E_INVALIDARG;
+    }
+    return load(name, riid, out, [&](REFIID r, void **o) { return device_->CreateComputePipelineState(desc, r, o); });
+}
+
+HRESULT STDMETHODCALLTYPE PipelineLibrary::LoadPipeline(const WCHAR *name, const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID riid, void **out)
+{
+    if (!desc) {
+        if (out)
+            *out = nullptr;
+        return E_INVALIDARG;
+    }
+    return load(name, riid, out, [&](REFIID r, void **o) { return device_->CreatePipelineState(desc, r, o); });
+}
 M4DX_GETDEVICE(Resource)
 M4DX_GETDEVICE(Fence)
 M4DX_GETDEVICE(CommandAllocator)

@@ -13,7 +13,7 @@ Also reads src/common/d3d12_ext.h (interfaces newer than the mingw-w64 headers).
 
 Usage: tools/gen_stubs.py <mingw include dir> <output header> <Interface>...
   d3d12: ID3D12Device10 ID3D12CommandQueue ID3D12CommandAllocator ID3D12GraphicsCommandList9 ID3D12DescriptorHeap
-         ID3D12Resource ID3D12Fence ID3D12RootSignature ID3D12PipelineState ID3D12Heap ID3D12QueryHeap ID3D12CommandSignature
+         ID3D12Resource ID3D12Fence ID3D12RootSignature ID3D12PipelineState ID3D12Heap ID3D12QueryHeap ID3D12CommandSignature ID3D12PipelineLibrary1
 """
 import re
 import sys
