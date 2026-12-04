@@ -26,12 +26,20 @@ pub struct RootSig {
     pub offsets: Vec<u32>,
     /// Size in bytes of the top-level argument buffer.
     pub tlab_size: u32,
+    /// Static samplers: (byte offset of their table's slot in the top-level argument buffer, GPU
+    /// address of the table). The table buffer and the sampler states stay alive with the root signature.
+    pub static_table: Option<(u32, u64)>,
+    _static_buffer: Option<crate::device::Buffer>,
+    _static_samplers: Vec<crate::device::Sampler>,
 }
 
 /// MSC lays the top-level argument buffer out in root-parameter order: a descriptor table or a
 /// root descriptor is one 8-byte GPU address (8-byte aligned), 32-bit constants are packed
-/// 4-byte values.
-fn tlab_layout(params: &[wire::m4dx_root_param]) -> (Vec<u32>, u32) {
+/// 4-byte values. With static samplers, one more 8-byte slot follows all parameters: the GPU
+/// address of a table of IRDescriptorTableEntry, one per static sampler in declaration order
+/// (MSC UserManual, "Define a Global Root Signature"; found by the PC session from MSC's
+/// reflection). Returns (parameter offsets, static-sampler slot offset, total size).
+fn tlab_layout(params: &[wire::m4dx_root_param], static_samplers: bool) -> (Vec<u32>, Option<u32>, u32) {
     let mut off = 0u32;
     let mut offsets = Vec::with_capacity(params.len());
     for p in params {
@@ -40,7 +48,45 @@ fn tlab_layout(params: &[wire::m4dx_root_param]) -> (Vec<u32>, u32) {
         offsets.push(off);
         off += size;
     }
-    (offsets, off.next_multiple_of(8))
+    let mut slot = None;
+    if static_samplers {
+        off = off.next_multiple_of(8);
+        slot = Some(off);
+        off += 8;
+    }
+    (offsets, slot, off.next_multiple_of(8))
+}
+
+/// Creates the sampler states of a root signature's static samplers and the descriptor table MSC
+/// reads them from: per sampler { gpuResourceID, 0, MipLODBias bits }.
+fn static_sampler_table(device: &Arc<Device>, samplers: &[wire::m4dx_static_sampler]) -> Result<(crate::device::Buffer, Vec<crate::device::Sampler>), String> {
+    let mut states = Vec::with_capacity(samplers.len());
+    let mut table: Vec<u64> = Vec::with_capacity(samplers.len() * 3);
+    for s in samplers {
+        let mut p: wire::m4dx_sampler_create_params = unsafe { std::mem::zeroed() };
+        p.filter = s.filter;
+        p.address_u = s.address_u;
+        p.address_v = s.address_v;
+        p.address_w = s.address_w;
+        p.mip_lod_bias = s.mip_lod_bias;
+        p.max_anisotropy = s.max_anisotropy;
+        p.comparison_func = s.comparison_func;
+        // D3D12_STATIC_BORDER_COLOR: transparent black, opaque black, opaque white.
+        p.border_color = match s.border_color {
+            1 => [0.0, 0.0, 0.0, 1.0],
+            2 => [1.0, 1.0, 1.0, 1.0],
+            _ => [0.0; 4],
+        };
+        p.min_lod = s.min_lod;
+        p.max_lod = s.max_lod;
+        let st = crate::device::Sampler::create(device, &p).ok_or("static sampler state")?;
+        table.extend_from_slice(&[st.mtl.gpuResourceID().to_raw(), 0, s.mip_lod_bias.to_bits() as u64]);
+        states.push(st);
+    }
+    let bytes = table.len() as u64 * 8;
+    let buf = crate::device::Buffer::create(device, bytes, wire::M4DX_HEAP_UPLOAD).ok_or("static sampler table")?;
+    unsafe { std::ptr::copy_nonoverlapping(table.as_ptr() as *const u8, buf.cpu_ptr as *mut u8, bytes as usize) };
+    Ok((buf, states))
 }
 
 impl RootSig {
@@ -90,13 +136,6 @@ impl RootSig {
         // m4dx_static_sampler has exactly the D3D12/IR static sampler layout.
         let mut ir_samplers: Vec<IRStaticSamplerDescriptor> =
             samplers.iter().map(|s| unsafe { std::mem::transmute_copy::<wire::m4dx_static_sampler, IRStaticSamplerDescriptor>(s) }).collect();
-        // MSC embeds static samplers as constexpr samplers. D3D12_FLOAT32_MAX as MaxLOD is a common
-        // "no clamp"; keep the clamp finite (no texture has more than 16 mips). Suspected cause of
-        // gathers returning 0 on Apple8 (#35).
-        for s in &mut ir_samplers {
-            s.MaxLOD = s.MaxLOD.min(1000.0);
-            s.MinLOD = s.MinLOD.max(-1000.0);
-        }
         let mut desc: IRVersionedRootSignatureDescriptor = unsafe { std::mem::zeroed() };
         desc.version = IRRootSignatureVersion_1_1 as _;
         desc.__bindgen_anon_1.desc_1_1 = IRRootSignatureDescriptor1 {
@@ -107,8 +146,16 @@ impl RootSig {
             Flags: p.flags as _,
         };
         let ir = msc::get()?.root_signature(&desc)?;
-        let (offsets, tlab_size) = tlab_layout(params);
-        Ok(RootSig { ir, offsets, tlab_size })
+        let (offsets, slot, tlab_size) = tlab_layout(params, !samplers.is_empty());
+        let (mut static_table, mut buffer, mut states) = (None, None, Vec::new());
+        if let Some(slot) = slot {
+            let device = unsafe { crate::handles::device(p.device) }.ok_or("bad device handle")?;
+            let (b, s) = static_sampler_table(&device, samplers)?;
+            static_table = Some((slot, b.gpu_va));
+            buffer = Some(b);
+            states = s;
+        }
+        Ok(RootSig { ir, offsets, tlab_size, static_table, _static_buffer: buffer, _static_samplers: states })
     }
 }
 
