@@ -74,6 +74,12 @@ public:
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE CheckInterfaceSupport(REFGUID, LARGE_INTEGER *) override { return DXGI_ERROR_UNSUPPORTED; }
+    /* A hint to the OS video memory manager with no Metal equivalent: accept it. UE4 treats E_NOTIMPL here as fatal
+     * (Returnal: WindowsD3D12Device.cpp, SetVideoMemoryReservation ... failed). */
+    HRESULT STDMETHODCALLTYPE SetVideoMemoryReservation(UINT node, DXGI_MEMORY_SEGMENT_GROUP, UINT64) override
+    {
+        return node ? DXGI_ERROR_INVALID_CALL : S_OK;
+    }
     HRESULT STDMETHODCALLTYPE QueryVideoMemoryInfo(UINT, DXGI_MEMORY_SEGMENT_GROUP, DXGI_QUERY_VIDEO_MEMORY_INFO *info) override
     {
         std::memset(info, 0, sizeof(*info));
