@@ -19,8 +19,8 @@ use crate::wire;
 pub struct Queue {
     pub device: Arc<Device>,
     pub mtl: Mtl<ProtocolObject<dyn MTL4CommandQueue>>,
-    /// Bindings for draws (vertex buffers, top-level argument buffer). Used under the state lock.
-    table: Mtl<ProtocolObject<dyn MTL4ArgumentTable>>,
+    /// Encoder for submit-time encoding (bindings: vertex buffers, top-level argument buffer). Used under the state lock.
+    enc: Encoder,
     state: Mutex<QueueState>,
 }
 
@@ -32,6 +32,8 @@ pub struct QueueState {
     allocators: Vec<(Mtl<ProtocolObject<dyn MTL4CommandAllocator>>, u64)>,
     /// Per-draw data written by the CPU (top-level argument buffers).
     upload: UploadRing,
+    /// Encode contexts for parallel submit-time encoding, with the timeline value after which each is free.
+    ctxs: Vec<(EncodeContext, u64)>,
 }
 
 const UPLOAD_CHUNK: u64 = 1 << 20;
@@ -81,7 +83,7 @@ pub fn recheck_copies() {
 
 /// Linear allocator over shared buffers, each reusable once the GPU passed its timeline value.
 #[derive(Default)]
-struct UploadRing {
+pub(crate) struct UploadRing {
     chunks: Vec<(Buffer, u64)>,
     cur: Option<usize>,
     off: u64,
@@ -169,15 +171,11 @@ impl Queue {
         let mtl = device.mtl.newMTL4CommandQueue()?;
         mtl.addResidencySet(&device.residency);
         let timeline = device.mtl.newSharedEvent()?;
-        let td = MTL4ArgumentTableDescriptor::new();
-        td.setMaxBufferBindCount(31);
-        td.setSupportAttributeStrides(true);
-        let table = device.mtl.newArgumentTableWithDescriptor_error(&td).ok()?;
         Some(Queue {
             device: device.clone(),
             mtl: Mtl(mtl),
-            table: Mtl(table),
-            state: Mutex::new(QueueState { timeline: Mtl(timeline), next_value: 0, allocators: Vec::new(), upload: UploadRing::default() }),
+            enc: Encoder::create(device)?,
+            state: Mutex::new(QueueState { timeline: Mtl(timeline), next_value: 0, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new() }),
         })
     }
 
@@ -207,9 +205,17 @@ impl Queue {
     /// Ends and commits a command buffer started with `begin`, then advances the timeline.
     pub fn end_and_commit(&self, st: &mut QueueState, cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
         cb.endCommandBuffer();
+        self.commit_ended(st, &[cb]);
+    }
+
+    /// Commits ended command buffers, in order, with one commit call; then advances the timeline.
+    fn commit_ended(&self, st: &mut QueueState, cbs: &[&ProtocolObject<dyn MTL4CommandBuffer>]) {
+        if cbs.is_empty() {
+            return;
+        }
         // Encoding may have created resources (upload-ring chunks); they must be resident too.
         self.device.commit_residency();
-        let mut ptr = NonNull::from(cb);
+        let mut ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(*c)).collect();
         // GPU-side failures (faults, invalid resources) are otherwise silent: log the first ones.
         let opts = MTL4CommitOptions::new();
         let handler = block2::RcBlock::new(|fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
@@ -222,11 +228,59 @@ impl Queue {
         });
         unsafe {
             opts.addFeedbackHandler(block2::RcBlock::as_ptr(&handler));
-            self.mtl.commit_count_options(NonNull::from(&mut ptr), 1, &opts);
+            self.mtl.commit_count_options(NonNull::new(ptrs.as_mut_ptr()).unwrap(), ptrs.len(), &opts);
         }
         crate::stats::count(crate::stats::COMMITS, 1);
         st.next_value += 1;
         self.mtl.signalEvent_value(ProtocolObject::from_ref(&*st.timeline.0), st.next_value);
+    }
+
+    /// Encodes the lists of one submission in parallel, each in its own encode context, then commits
+    /// all their command buffers in order with one commit. A list that has to wait for the GPU
+    /// mid-stream (DEFERRED) is encoded serially at its place instead.
+    fn submit_parallel(&self, streams: &[&[u8]]) -> Result<(), &'static str> {
+        crate::stats::count(crate::stats::PARALLEL, 1);
+        let mut st = self.lock();
+        self.device.commit_residency();
+        let done = st.timeline.signaledValue();
+        let window = (done, st.next_value + 1);
+        let mut ctxs: Vec<EncodeContext> = Vec::with_capacity(streams.len());
+        while ctxs.len() < streams.len() {
+            match st.ctxs.iter().position(|(_, r)| *r <= done) {
+                Some(i) => ctxs.push(st.ctxs.swap_remove(i).0),
+                None => ctxs.push(EncodeContext::create(&self.device).ok_or("no encode context")?),
+            }
+        }
+        let results: Vec<Result<Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>>, &'static str>> = std::thread::scope(|s| {
+            let handles: Vec<_> = ctxs.iter_mut().zip(streams).map(|(ctx, bytes)| s.spawn(move || ctx.encode(bytes, window))).collect();
+            handles.into_iter().map(|h| h.join().unwrap_or(Err("encode thread panicked"))).collect()
+        });
+        let mut pending: Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>> = Vec::new();
+        let mut err = Ok(());
+        for (r, bytes) in results.into_iter().zip(streams) {
+            match r {
+                Ok(cbs) => pending.extend(cbs),
+                Err(e) if e == DEFERRED => {
+                    let refs: Vec<&ProtocolObject<dyn MTL4CommandBuffer>> = pending.iter().map(|c| &*c.0).collect();
+                    self.commit_ended(&mut st, &refs);
+                    pending.clear();
+                    let cb = self.begin(&mut st).ok_or("no command buffer")?;
+                    let mut up = std::mem::take(&mut st.upload);
+                    let r = self.enc.encode_stream(&mut up, &mut QueueSink { q: self, st: &mut st }, cb, bytes);
+                    st.upload = up;
+                    match r {
+                        Ok(cb) => self.end_and_commit(&mut st, &cb),
+                        Err(e) => err = Err(e),
+                    }
+                }
+                Err(e) => err = Err(e),
+            }
+        }
+        let refs: Vec<&ProtocolObject<dyn MTL4CommandBuffer>> = pending.iter().map(|c| &*c.0).collect();
+        self.commit_ended(&mut st, &refs);
+        let retire = st.next_value;
+        st.ctxs.extend(ctxs.into_iter().map(|c| (c, retire)));
+        err
     }
 
     /// Blocks until everything committed so far has completed.
@@ -235,6 +289,15 @@ impl Queue {
     }
 
     pub fn submit(&self, lists: &[wire::m4dx_cmd_list]) -> Result<(), &'static str> {
+        let streams: Vec<&[u8]> = lists
+            .iter()
+            .filter(|l| l.data != 0 && l.size != 0)
+            .map(|l| unsafe { std::slice::from_raw_parts(l.data as *const u8, l.size as usize) })
+            .collect();
+        crate::stats::count(crate::stats::LISTS, streams.len() as u64);
+        if streams.len() >= 2 && parallel_encode() {
+            return self.submit_parallel(&streams);
+        }
         let mut st = self.lock();
         let mut cb = self.begin(&mut st).ok_or("no command buffer")?;
         for list in lists {
@@ -242,7 +305,10 @@ impl Queue {
                 continue;
             }
             let bytes = unsafe { std::slice::from_raw_parts(list.data as *const u8, list.size as usize) };
-            cb = self.encode_stream(&mut st, cb, bytes)?;
+            let mut up = std::mem::take(&mut st.upload);
+            let r = self.enc.encode_stream(&mut up, &mut QueueSink { q: self, st: &mut st }, cb, bytes);
+            st.upload = up;
+            cb = r?;
         }
         self.end_and_commit(&mut st, &cb);
         let verify = std::env::var_os("M4DX_VERIFY_COPIES").is_some();
@@ -259,17 +325,134 @@ impl Queue {
         Ok(())
     }
 
+}
+
+/// Commits or collects the command buffers an encode produces.
+pub(crate) trait Sink {
+    /// (done, retire): timeline values for upload-memory reuse (see UploadRing::alloc).
+    fn window(&self) -> (u64, u64);
+    /// Ends `cur` and returns a new command buffer to continue in. With `wait`, everything before
+    /// must have completed on the GPU first (SetPredication, emulated ExecuteIndirect); a sink that
+    /// can't wait (encoding at Close) returns Err(DEFERRED).
+    fn split(&mut self, cur: &ProtocolObject<dyn MTL4CommandBuffer>, wait: bool) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str>;
+}
+
+pub(crate) const DEFERRED: &str = "deferred: the list waits for the GPU mid-stream";
+
+/// M4DX_PARALLEL_ENCODE=1 encodes a submission's lists on scoped threads, one encode context each.
+/// Off by default: on HZD (M2 Pro, ~5 lists per submit) the thread and cold-context costs outweigh
+/// the gain (GPU busy 76% -> 50%). Encoding at Close (wire v20) gets the parallelism from the app's
+/// own threads instead, with the same EncodeContext/CollectSink.
+fn parallel_encode() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M4DX_PARALLEL_ENCODE").is_ok_and(|v| v == "1"))
+}
+
+/// What one command list is encoded with: argument table, command allocator and upload memory.
+/// Submit keeps a pool of them for parallel encoding; with encoding at Close (wire v20) each one
+/// belongs to an ID3D12CommandAllocator.
+pub struct EncodeContext {
+    enc: Encoder,
+    alloc: Mtl<ProtocolObject<dyn MTL4CommandAllocator>>,
+    up: UploadRing,
+}
+
+// SAFETY: Metal objects are thread-safe to use from another thread when not used concurrently;
+// a context is only ever used by one thread at a time (taken out of the queue's pool while encoding).
+unsafe impl Send for EncodeContext {}
+
+impl EncodeContext {
+    pub fn create(device: &Arc<Device>) -> Option<EncodeContext> {
+        Some(EncodeContext { enc: Encoder::create(device)?, alloc: Mtl(device.mtl.newCommandAllocator()?), up: UploadRing::default() })
+    }
+
+    /// Encodes one stream into ended command buffers from this context's allocator (reset first:
+    /// the caller guarantees the GPU is done with everything encoded here before).
+    pub fn encode(&mut self, bytes: &[u8], window: (u64, u64)) -> Result<Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>>, &'static str> {
+        let EncodeContext { enc, alloc, up } = self;
+        alloc.reset();
+        let begin = || -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
+            let cb = enc.device.mtl.newCommandBuffer().ok_or("no command buffer")?;
+            cb.beginCommandBufferWithAllocator(alloc);
+            Ok(cb)
+        };
+        let mut sink = CollectSink { begin: &begin, window, out: Vec::new() };
+        let last = enc.encode_stream(up, &mut sink, begin()?, bytes)?;
+        last.endCommandBuffer();
+        sink.out.push(Mtl(last));
+        Ok(sink.out)
+    }
+}
+
+/// Close-time / parallel encoding: splits end the command buffer and collect it for a later commit.
+struct CollectSink<'a> {
+    begin: &'a dyn Fn() -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str>,
+    window: (u64, u64),
+    out: Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>>,
+}
+
+impl Sink for CollectSink<'_> {
+    fn window(&self) -> (u64, u64) {
+        self.window
+    }
+    fn split(&mut self, cur: &ProtocolObject<dyn MTL4CommandBuffer>, wait: bool) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
+        if wait {
+            return Err(DEFERRED);
+        }
+        cur.endCommandBuffer();
+        let r = unsafe { Retained::retain(cur as *const _ as *mut ProtocolObject<dyn MTL4CommandBuffer>) }.ok_or("retain")?;
+        self.out.push(Mtl(r));
+        (self.begin)()
+    }
+}
+
+/// Submit-time encoding: splits commit at once.
+struct QueueSink<'a> {
+    q: &'a Queue,
+    st: &'a mut QueueState,
+}
+
+impl Sink for QueueSink<'_> {
+    fn window(&self) -> (u64, u64) {
+        (self.st.timeline.signaledValue(), self.st.next_value + 1)
+    }
+    fn split(&mut self, cur: &ProtocolObject<dyn MTL4CommandBuffer>, wait: bool) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
+        self.q.end_and_commit(self.st, cur);
+        if wait {
+            self.q.wait_idle(self.st);
+        }
+        self.q.begin(self.st).ok_or("no command buffer")
+    }
+}
+
+/// Translates recorded command streams into Metal. Owns the argument table it binds, so encoders
+/// on different threads don't share mutable state.
+pub struct Encoder {
+    pub device: Arc<Device>,
+    table: Mtl<ProtocolObject<dyn MTL4ArgumentTable>>,
+}
+
+impl Encoder {
+    pub fn create(device: &Arc<Device>) -> Option<Encoder> {
+        let td = MTL4ArgumentTableDescriptor::new();
+        td.setMaxBufferBindCount(31);
+        td.setSupportAttributeStrides(true);
+        let table = device.mtl.newArgumentTableWithDescriptor_error(&td).ok()?;
+        Some(Encoder { device: device.clone(), table: Mtl(table) })
+    }
+
     /// Encodes one command list into `cur`. Returns the command buffer to continue in: SetPredication
     /// commits what came before and starts a new one.
-    fn encode_stream(
+    pub(crate) fn encode_stream(
         &self,
-        st: &mut QueueState,
+        up: &mut UploadRing,
+        sink: &mut dyn Sink,
         mut cur: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
         mut bytes: &[u8],
     ) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
         let mut it = Interp::default();
-        st.upload.cur = None;
-        let (mut done, mut retire) = (st.timeline.signaledValue(), st.next_value + 1);
+        up.cur = None;
+        let (mut done, mut retire) = sink.window();
         // Very long command lists (vkd3d's 65536-resolve torture test) can outlast the GPU
         // watchdog in one command buffer (MTL4CommandQueueError timeout): split them between encoders.
         const RECORDS_PER_CB: u32 = 8192;
@@ -278,9 +461,8 @@ impl Queue {
             records += 1;
             if records >= RECORDS_PER_CB && it.enc.is_none() {
                 it.end_compute();
-                self.end_and_commit(st, &cur);
-                cur = self.begin(st).ok_or("no command buffer")?;
-                (done, retire) = (st.timeline.signaledValue(), st.next_value + 1);
+                cur = sink.split(&cur, false)?;
+                (done, retire) = sink.window();
                 records = 0;
             }
             let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const _) };
@@ -307,8 +489,8 @@ impl Queue {
                     if c.buffer != 0 {
                         let Some(b) = (unsafe { handles::buffer(c.buffer) }) else { return Err("bad predication buffer") };
                         // The predicate is GPU data: copy it out, run everything so far, then read it.
-                        let (cpu, _) = st.upload.alloc(&self.device, 8, done, retire).ok_or("upload ring")?;
-                        let (chunk, off) = st.upload.last();
+                        let (cpu, _) = up.alloc(&self.device, 8, done, retire).ok_or("upload ring")?;
+                        let (chunk, off) = up.last();
                         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                         it.sync.internal(ProtocolObject::from_ref(&*enc));
                         unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&b.mtl, c.offset as _, &chunk, off as _, 8) };
@@ -320,7 +502,7 @@ impl Queue {
                     it.end_encoder();
                     let c = read::<wire::m4dx_cmd_clear_rtv>(rec)?;
                     if c.has_rect != 0 {
-                        self.encode_clear_rect(cb, &mut it.sync, &mut st.upload, done, retire, Some(&c), None)?;
+                        self.encode_clear_rect(cb, &mut it.sync, up, done, retire, Some(&c), None)?;
                     } else {
                         self.encode_clear_rtv(cb, &mut it.sync, &c);
                     }
@@ -360,13 +542,13 @@ impl Queue {
                 }
                 wire::M4DX_OP_DRAW => {
                     let c = read::<wire::m4dx_cmd_draw>(rec)?;
-                    if self.prepare_draw(cb, &mut it, &mut st.upload, done, retire) {
+                    if self.prepare_draw(cb, &mut it, up, done, retire) {
                         if let Some(emu) = it.pipeline.as_ref().and_then(|p| p.emu) {
-                            self.emu_draw(cb, &mut it, &mut st.upload, done, retire, emu, None, c.vertex_count, c.instance_count, c.start_vertex, c.start_instance)?;
+                            self.emu_draw(cb, &mut it, up, done, retire, emu, None, c.vertex_count, c.instance_count, c.start_vertex, c.start_instance)?;
                             bytes = &bytes[size..];
                             continue;
                         }
-                        self.bind_draw_params(&it, &mut st.upload, done, retire, [c.vertex_count, c.instance_count, c.start_vertex, c.start_instance, 0], 0);
+                        self.bind_draw_params(&it, up, done, retire, [c.vertex_count, c.instance_count, c.start_vertex, c.start_instance, 0], 0);
                         let enc = it.enc.as_ref().unwrap();
                         unsafe {
                             enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
@@ -382,22 +564,22 @@ impl Queue {
                         // No index buffer (NULL view or address): every index reads as 0, like
                         // the native drivers vkd3d-proton tests against.
                         let n = c.index_count as u64 * 4;
-                        if let Some((cpu, gpu)) = st.upload.alloc(&self.device, n, done, retire) {
+                        if let Some((cpu, gpu)) = up.alloc(&self.device, n, done, retire) {
                             unsafe { std::ptr::write_bytes(cpu, 0, n as usize) };
                             ib = wire::m4dx_cmd_set_index_buffer { gpu_va: gpu, size: n as _, format: 42, ..ib };
                             c.start_index = 0;
                         }
                     }
-                    if ib.gpu_va != 0 && self.prepare_draw(cb, &mut it, &mut st.upload, done, retire) {
+                    if ib.gpu_va != 0 && self.prepare_draw(cb, &mut it, up, done, retire) {
                         if let Some(emu) = it.pipeline.as_ref().and_then(|p| p.emu) {
                             let indexed = Some((index_is_32(ib.format), ib.gpu_va, c.start_index, c.base_vertex as i32));
-                            self.emu_draw(cb, &mut it, &mut st.upload, done, retire, emu, indexed, c.index_count, c.instance_count, 0, c.start_instance)?;
+                            self.emu_draw(cb, &mut it, up, done, retire, emu, indexed, c.index_count, c.instance_count, 0, c.start_instance)?;
                             bytes = &bytes[size..];
                             continue;
                         }
                         let (ty, isz) = if !index_is_32(ib.format) { (MTLIndexType::UInt16, 2u64) } else { (MTLIndexType::UInt32, 4u64) };
                         self.bind_draw_params(
-                            &it, &mut st.upload, done, retire,
+                            &it, up, done, retire,
                             [c.index_count, c.instance_count, c.start_index, c.base_vertex as u32, c.start_instance],
                             if isz == 2 { 1 } else { 2 },
                         );
@@ -446,7 +628,7 @@ impl Queue {
                             args.extend_from_slice(&(b.gpu_va + c.src_offset).to_le_bytes());
                             args.extend_from_slice(&(c.row_pitch / 4).to_le_bytes());
                             args.extend_from_slice(&(c.row_pitch * c.rows_per_image.max(1) / 4).to_le_bytes());
-                            let (cpu, gpu) = st.upload.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
+                            let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
                             unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
                             let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                             it.sync.transfer(ProtocolObject::from_ref(&*enc));
@@ -485,7 +667,7 @@ impl Queue {
                         };
                         let pitch = w as usize * bpp;
                         let image = pitch * h as usize;
-                        let (buf, off) = st.upload.scratch(&self.device, (image * dd as usize) as u64, done, retire).ok_or("scratch")?;
+                        let (buf, off) = up.scratch(&self.device, (image * dd as usize) as u64, done, retire).ok_or("scratch")?;
                         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                         it.sync.transfer(ProtocolObject::from_ref(&*enc));
                         unsafe {
@@ -536,7 +718,7 @@ impl Queue {
                                 if let Ok(k) = k {
                                     let p = k.pipeline(&self.device, "query_bool").ok_or("query kernel")?;
                                     let args = (dst.gpu_va + c.offset).to_le_bytes();
-                                    let (cpu, gpu) = st.upload.alloc(&self.device, 8, done, retire).ok_or("upload ring")?;
+                                    let (cpu, gpu) = up.alloc(&self.device, 8, done, retire).ok_or("upload ring")?;
                                     unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, 8) };
                                     let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                                     it.sync.internal(ProtocolObject::from_ref(&*enc));
@@ -554,8 +736,8 @@ impl Queue {
                         _ => {}
                     }
                     let size = c.size.clamp(8, 256) as usize;
-                    let (cpu, _) = st.upload.alloc(&self.device, size as u64, done, retire).ok_or("upload ring")?;
-                    let (chunk, off) = st.upload.last();
+                    let (cpu, _) = up.alloc(&self.device, size as u64, done, retire).ok_or("upload ring")?;
+                    let (chunk, off) = up.last();
                     let mut v = vec![0u8; size];
                     match c.kind {
                         wire::M4DX_QUERY_TIMESTAMP => v[..8].copy_from_slice(&timestamp_ns().to_le_bytes()),
@@ -610,7 +792,7 @@ impl Queue {
                         let Ok(k) = k else { return Err("indirect kernels") };
                         let p = k.pipeline(&self.device, "indirect_multi").ok_or("indirect kernel")?;
                         let max = c.max_count as u64;
-                        let (abuf, aoff) = st.upload.scratch(&self.device, max * rec_w as u64 * 4, done, retire).ok_or("scratch")?;
+                        let (abuf, aoff) = up.scratch(&self.device, max * rec_w as u64 * 4, done, retire).ok_or("scratch")?;
                         let dst = abuf.gpuAddress() + aoff;
                         let (mut root_va, mut tlab_va) = (0u64, 0u64);
                         // Words per root-argument copy, 16-byte aligned (the upload allocation is
@@ -618,10 +800,10 @@ impl Queue {
                         let rw = if patches.is_empty() { 0 } else { root_words.next_multiple_of(4) };
                         if !patches.is_empty() {
                             let data = &it.root[which].data;
-                            let (cpu, gpu) = st.upload.alloc(&self.device, data.len() as u64, done, retire).ok_or("upload ring")?;
+                            let (cpu, gpu) = up.alloc(&self.device, data.len() as u64, done, retire).ok_or("upload ring")?;
                             unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), cpu, data.len()) };
                             root_va = gpu;
-                            let (tbuf, toff) = st.upload.scratch(&self.device, max * rw as u64 * 4, done, retire).ok_or("scratch")?;
+                            let (tbuf, toff) = up.scratch(&self.device, max * rw as u64 * 4, done, retire).ok_or("scratch")?;
                             tlab_va = tbuf.gpuAddress() + toff;
                             tlabs = Some((tlab_va, rw as u64 * 4));
                         }
@@ -638,7 +820,7 @@ impl Queue {
                                 a.extend_from_slice(&v.to_le_bytes());
                             }
                         }
-                        let (cpu, gpu) = st.upload.alloc(&self.device, a.len() as u64, done, retire).ok_or("upload ring")?;
+                        let (cpu, gpu) = up.alloc(&self.device, a.len() as u64, done, retire).ok_or("upload ring")?;
                         unsafe { std::ptr::copy_nonoverlapping(a.as_ptr(), cpu, a.len()) };
                         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                         it.sync.internal(ProtocolObject::from_ref(&*enc));
@@ -657,7 +839,7 @@ impl Queue {
                                 let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                                 it.sync.app(ProtocolObject::from_ref(&*enc));
                                 enc.setComputePipelineState(&p.state);
-                                self.bind_root(&it, 1, &mut st.upload, done, retire)?;
+                                self.bind_root(&it, 1, up, done, retire)?;
                                 if let Some((t, ts)) = tlabs {
                                     unsafe { self.table.setAddress_atIndex(t + i * ts, 2) };
                                 }
@@ -675,15 +857,15 @@ impl Queue {
                         let n = c.max_count.min(4096);
                         let bytes_n = (n as u64 * stride).max(4);
                         if n > 0 && bytes_n <= UPLOAD_CHUNK {
-                            let (cpu, _) = st.upload.alloc(&self.device, bytes_n, done, retire).ok_or("upload ring")?;
-                            let (chunk, off) = st.upload.last();
+                            let (cpu, _) = up.alloc(&self.device, bytes_n, done, retire).ok_or("upload ring")?;
+                            let (chunk, off) = up.last();
                             let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                             it.sync.internal(ProtocolObject::from_ref(&*enc));
                             unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&src.0, src.1 as _, &chunk, off as _, bytes_n as _) };
                             enc.endEncoding();
                             emu_indirect = Some((cpu as *const u32, n, stride, c.kind));
                         }
-                    } else if self.prepare_draw(cb, &mut it, &mut st.upload, done, retire) {
+                    } else if self.prepare_draw(cb, &mut it, up, done, retire) {
                         let enc = it.enc.as_ref().unwrap();
                         let ib = it.ib;
                         for i in 0..c.max_count as u64 {
@@ -719,7 +901,7 @@ impl Queue {
                     let mut a = Vec::with_capacity(16);
                     a.extend_from_slice(&c.gpu_va.to_le_bytes());
                     a.extend_from_slice(&c.value.to_le_bytes());
-                    let (cpu, gpu) = st.upload.alloc(&self.device, a.len() as u64, done, retire).ok_or("upload ring")?;
+                    let (cpu, gpu) = up.alloc(&self.device, a.len() as u64, done, retire).ok_or("upload ring")?;
                     unsafe { std::ptr::copy_nonoverlapping(a.as_ptr(), cpu, a.len()) };
                     let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                     it.sync.internal(ProtocolObject::from_ref(&*enc));
@@ -737,7 +919,7 @@ impl Queue {
                     match (k, crate::clear::plan(&c, tex.as_deref())) {
                         (Ok(k), Some((name, args, grid))) if grid.width > 0 => {
                             let Some(p) = k.pipeline(&self.device, &name) else { return Err("clear kernel") };
-                            let (cpu, gpu) = st.upload.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
+                            let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
                             unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
                             let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                             it.sync.transfer(ProtocolObject::from_ref(&*enc));
@@ -776,7 +958,7 @@ impl Queue {
                     // and every depth resolve run as shaders.
                     let mode = c.mode & 0xff;
                     if mode == crate::resolve::MODE_MIN || mode == crate::resolve::MODE_MAX || crate::formats::is_depth(s.mtl.pixelFormat()) {
-                        self.encode_shader_resolve(cb, &mut it.sync, &mut st.upload, done, retire, &s, &d, &c)?;
+                        self.encode_shader_resolve(cb, &mut it.sync, up, done, retire, &s, &d, &c)?;
                         bytes = &bytes[size..];
                         continue;
                     }
@@ -793,7 +975,7 @@ impl Queue {
                         td.setStorageMode(MTLStorageMode::Private);
                         td.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView);
                         let t = self.device.mtl.newTextureWithDescriptor(&td).ok_or("resolve temp")?;
-                        st.upload.keep_texture(&self.device, t.clone(), done, retire);
+                        up.keep_texture(&self.device, t.clone(), done, retire);
                         Some(t)
                     } else {
                         None
@@ -826,7 +1008,7 @@ impl Queue {
                             Some(t) => {
                                 let v = if view_fmt != t.pixelFormat() { t.newTextureViewWithPixelFormat(view_fmt).unwrap_or(t.clone()) } else { t.clone() };
                                 if !std::ptr::eq(&*v, &**t) {
-                                    st.upload.keep_texture(&self.device, v.clone(), done, retire);
+                                    up.keep_texture(&self.device, v.clone(), done, retire);
                                 }
                                 a.setResolveTexture(Some(&v))
                             }
@@ -862,13 +1044,13 @@ impl Queue {
                 wire::M4DX_OP_DISPATCH => {
                     let c = read::<wire::m4dx_cmd_dispatch>(rec)?;
                     it.end_render();
-                    self.encode_dispatch(cb, &mut it, &mut st.upload, done, retire, &c)?;
+                    self.encode_dispatch(cb, &mut it, up, done, retire, &c)?;
                 }
                 wire::M4DX_OP_CLEAR_DSV => {
                     let c = read::<wire::m4dx_cmd_clear_dsv>(rec)?;
                     it.end_encoder();
                     if c.has_rect != 0 {
-                        self.encode_clear_rect(cb, &mut it.sync, &mut st.upload, done, retire, None, Some(&c))?;
+                        self.encode_clear_rect(cb, &mut it.sync, up, done, retire, None, Some(&c))?;
                     } else {
                         self.encode_clear_dsv(cb, &mut it.sync, &c);
                     }
@@ -964,23 +1146,21 @@ impl Queue {
                 _ => return Err("unknown command"),
             }
             if let Some((ptr, n, stride, kind)) = emu_indirect {
-                self.end_and_commit(st, &cur);
-                self.wait_idle(st);
-                cur = self.begin(st).ok_or("no command buffer")?;
-                (done, retire) = (st.timeline.signaledValue(), st.next_value + 1);
+                cur = sink.split(&cur, true)?;
+                (done, retire) = sink.window();
                 let emu = it.pipeline.as_ref().and_then(|p| p.emu);
                 for i in 0..n as usize {
                     let w = |k: usize| unsafe { std::ptr::read_volatile((ptr as *const u8).add(i * stride as usize + k * 4) as *const u32) };
                     let Some(emu) = emu else { break };
-                    if !self.prepare_draw(&cur, &mut it, &mut st.upload, done, retire) {
+                    if !self.prepare_draw(&cur, &mut it, up, done, retire) {
                         break;
                     }
                     if kind == wire::M4DX_INDIRECT_DRAW_INDEXED {
                         let ib = it.ib;
                         let indexed = Some((index_is_32(ib.format), ib.gpu_va, w(2), w(3) as i32));
-                        self.emu_draw(&cur, &mut it, &mut st.upload, done, retire, emu, indexed, w(0), w(1), 0, w(4))?;
+                        self.emu_draw(&cur, &mut it, up, done, retire, emu, indexed, w(0), w(1), 0, w(4))?;
                     } else {
-                        self.emu_draw(&cur, &mut it, &mut st.upload, done, retire, emu, None, w(0), w(1), w(2), w(3))?;
+                        self.emu_draw(&cur, &mut it, up, done, retire, emu, None, w(0), w(1), w(2), w(3))?;
                     }
                 }
             }
@@ -988,13 +1168,12 @@ impl Queue {
                 // Slow path: one GPU round trip per SetPredication (logged once).
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| eprintln!("m4dx: SetPredication waits for the GPU (slow path)"));
-                self.end_and_commit(st, &cur);
-                self.wait_idle(st);
+                let next = sink.split(&cur, true)?;
                 let v = unsafe { std::ptr::read_volatile(ptr) };
                 // D3D12_PREDICATION_OP_EQUAL_ZERO (0) skips when the value is 0; NOT_EQUAL_ZERO (1) when it isn't.
                 it.predicate_skip = if op == 0 { v == 0 } else { v != 0 };
-                cur = self.begin(st).ok_or("no command buffer")?;
-                (done, retire) = (st.timeline.signaledValue(), st.next_value + 1);
+                cur = next;
+                (done, retire) = sink.window();
             }
             bytes = &bytes[size..];
         }
