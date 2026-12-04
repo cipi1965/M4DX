@@ -9,6 +9,11 @@ for i in $(seq 60); do pgrep -f '^C:.*HorizonZeroDawn.exe' >/dev/null && break; 
 sleep 100
 front() { osascript -e 'tell application "System Events" to set frontmost of (first process whose name contains "HorizonZeroDawn") to true' >/dev/null 2>&1; }
 P=$(pgrep -f '^C:.*HorizonZeroDawn.exe' | head -1); front; sleep 0.5
+# Continue: F. HZD's main menu can open on a different entry each launch (and wraps), so F alone may pick
+# another entry. POPCHECK_SELECT=click@X,Y first moves the selection onto Continua by mouse hover (screen points;
+# 180,678 at 1920x1080 fullscreen), then F confirms it. $n_menu.png shows the menu just before F.
+[ -n "${POPCHECK_SELECT:-}" ] && { KS_FRONT_ONLY=1 $KEYSAFE $P "$POPCHECK_SELECT" 100 1; sleep 1; }
+screencapture -x "$OUT/${n}_menu.png" 2>/dev/null || true
 KS_FRONT_ONLY=1 $KEYSAFE $P 3 200 1; sleep 75; front; sleep 1
 G=$(osascript -e 'tell application "System Events" to tell (first process whose name contains "HorizonZeroDawn") to get {position, size} of window 1' | tr -d ' ')
 echo "$n window $G"
