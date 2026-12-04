@@ -106,6 +106,9 @@ pub struct Options<'a> {
     pub emulation: Option<u32>,
     /// Vertex shaders under emulation: the input layout to synthesize the stage-in function from.
     pub stage_in: Option<&'a IRVersionedInputLayoutDescriptor>,
+    /// Pixel shaders: the pipeline's SampleMask, when it excludes some of its samples (Metal has
+    /// no pipeline sample mask; MSC ANDs it into the fragment's coverage output).
+    pub sample_mask: Option<u32>,
 }
 
 /// MSC compatibility flags: D3D12 semantics MSC only provides on request (see convert_inner).
@@ -163,7 +166,7 @@ impl Msc {
         let key = if o.stage_in.is_some() {
             None
         } else {
-            crate::shader_cache::key(dxil, root_sig.map_or(0, |r| r.1), compat_flags(), o.int_rt_mask, o.dual_source, o.emulation)
+            crate::shader_cache::key(dxil, root_sig.map_or(0, |r| r.1), compat_flags(), o.int_rt_mask, o.dual_source, o.emulation, o.sample_mask)
         };
         if let Some(c) = key.and_then(crate::shader_cache::load) {
             crate::stats::count(crate::stats::MSC_CACHE_HIT, 1);
@@ -193,6 +196,9 @@ impl Msc {
             l.IRCompilerSetCompatibilityFlags(compiler, flags as _);
             // Pixel shaders: render targets with integer formats (MSC bitcasts float outputs to them).
             l.IRCompilerSetIntRTMask(compiler, o.int_rt_mask);
+            if let Some(m) = o.sample_mask {
+                l.IRCompilerSetSampleMask(compiler, m);
+            }
             if o.dual_source {
                 l.IRCompilerSetDualSourceBlendingConfiguration(compiler, IRDualSourceBlendingConfigurationForceEnabled);
             }
