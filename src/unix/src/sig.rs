@@ -181,6 +181,43 @@ pub struct Binding {
     pub upper: u32,
 }
 
+/// The tessellator's output primitive of a hull shader as a D3D12_PRIMITIVE_TOPOLOGY_TYPE (1 point,
+/// 2 line, 3 triangle), from the HS info in its PSV0 part; DXBC is converted to DXIL first.
+pub fn tess_output_primitive(hs: &[u8]) -> Option<u32> {
+    let converted;
+    let mut container = hs;
+    if !has_part(hs, b"PSV0") {
+        converted = crate::dxilconv::convert(hs).ok()?;
+        container = &converted;
+    }
+    let rd = |o: usize| -> Option<u32> { container.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())) };
+    let parts = rd(28)? as usize;
+    for i in 0..parts {
+        let off = rd(32 + 4 * i)? as usize;
+        if container.get(off..off + 4)? != b"PSV0" {
+            continue;
+        }
+        // PSVRuntimeInfo0 starts with the HS union: input and output control points, domain,
+        // output primitive (DXIL TessellatorOutputPrimitive: 1 point, 2 line, 3/4 triangle cw/ccw).
+        if rd(off + 8)? < 16 {
+            return None;
+        }
+        return match rd(off + 12 + 12)? {
+            1 => Some(1),
+            2 => Some(2),
+            3 | 4 => Some(3),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn has_part(container: &[u8], tag: &[u8; 4]) -> bool {
+    let rd = |o: usize| -> Option<u32> { container.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())) };
+    let Some(parts) = rd(28) else { return false };
+    (0..parts as usize).any(|i| rd(32 + 4 * i).and_then(|off| container.get(off as usize..off as usize + 4)) == Some(&tag[..]))
+}
+
 /// The resource bindings of a DXIL container, from its PSV0 part (pipeline state validation
 /// data); None without one (DXBC).
 pub fn bindings(container: &[u8]) -> Option<Vec<Binding>> {

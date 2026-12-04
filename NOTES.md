@@ -58,7 +58,11 @@ This is *not* the machine PLAN.md was written on (M2 Pro, with `~/Developer/HZD-
   advances BufferFilledSize. Instanced draws and indexed strips take slots from an atomic counter instead (SV_PrimitiveID
   restarts per instance; strip cuts drop primitives, because MSC's emulation assembles strips from the raw index
   range), and `so_update` then uses that count. Emulated ExecuteIndirect is a slow path (copy, commit, wait, direct
-  draws). Not yet: SO after tessellation or an application GS (logged and ignored), SO statistics queries.
+  draws). After tessellation the generated GS reads the DS outputs, takes its input primitive from the HS's
+  PSV0 (tessellator output primitive), and counts slots atomically (SV_PrimitiveID numbers patches there).
+  SO statistics (stream 0) are per-list GPU counters the update kernel advances; BeginQuery snapshots them
+  and EndQuery stores the difference. Not yet: SO after an application GS (logged and ignored), streams 1-3
+  statistics (read 0); vkd3d test_quad_tessellation's tess-factor-2 query draws count 0 primitives.
   *MSC finding:* the runtime header's `IRRuntimeCalculateDrawInfoForGSEmulation` stores the draw's instance count in
   `gsInstanceCount`, but the object shader launches that many mesh threadgroups per batch (SV_GSInstanceID), so an
   instanced N-instance draw ran the GS N times per primitive. `gsemu.rs` passes the GS's `[instance(n)]` count.
