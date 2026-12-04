@@ -300,6 +300,24 @@ unsafe extern "C" fn view_create(args: *mut c_void) -> NTSTATUS {
     })
 }
 
+unsafe extern "C" fn pipeline_create_compute(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_pipeline_create_compute_params| {
+        let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
+        let rs = if p.rootsig != 0 { unsafe { handles::rootsig(p.rootsig) } } else { None };
+        match pipeline::ComputePipeline::create(&dev, p, rs) {
+            Ok(pl) => {
+                p.pipeline = handles::into_handle(Object::ComputePipeline(Arc::new(pl)));
+                STATUS_SUCCESS
+            }
+            Err(e) => {
+                log(&format!("compute pipeline: {e}"));
+                copy_name(&mut p.error, &e);
+                STATUS_INVALID_PARAMETER
+            }
+        }
+    })
+}
+
 /// Wine's unix call table. Order must match `enum m4dx_unix_call` in unixcalls.h.
 #[unsafe(no_mangle)]
 pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] = [
@@ -322,4 +340,5 @@ pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] =
     pipeline_create_graphics,
     sampler_create,
     view_create,
+    pipeline_create_compute,
 ];

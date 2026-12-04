@@ -61,6 +61,8 @@ pub struct Converted {
     pub stage: IRShaderStage,
     pub entry_point: String,
     pub reflection_json: String,
+    /// Compute shaders: threads per threadgroup ([numthreads]).
+    pub tg_size: [u32; 3],
 }
 
 /// Owns an IRRootSignature built from a descriptor.
@@ -128,10 +130,18 @@ impl Msc {
                 l.IRMetalLibBinaryDestroy(lib);
                 let refl = l.IRShaderReflectionCreate();
                 let (mut entry_point, mut reflection_json) = (String::new(), String::new());
+                let mut tg_size = [1u32; 3];
                 if l.IRObjectGetReflection(out, stage, refl) {
                     let ep = l.IRShaderReflectionGetEntryPointFunctionName(refl);
                     if !ep.is_null() {
                         entry_point = CStr::from_ptr(ep).to_string_lossy().into_owned();
+                    }
+                    if stage == IRShaderStageCompute {
+                        let mut cs: IRVersionedCSInfo = std::mem::zeroed();
+                        if l.IRShaderReflectionCopyComputeInfo(refl, IRReflectionVersion_1_0, &mut cs) {
+                            tg_size = cs.__bindgen_anon_1.info_1_0.tg_size;
+                            l.IRShaderReflectionReleaseComputeInfo(&mut cs);
+                        }
                     }
                     let js = l.IRShaderReflectionCopyJSONString(refl);
                     if !js.is_null() {
@@ -141,7 +151,7 @@ impl Msc {
                 }
                 l.IRShaderReflectionDestroy(refl);
                 l.IRObjectDestroy(out);
-                if ok { Ok(Converted { metallib, stage, entry_point, reflection_json }) } else { Err("no metallib produced".into()) }
+                if ok { Ok(Converted { metallib, stage, entry_point, reflection_json, tg_size }) } else { Err("no metallib produced".into()) }
             };
             l.IRObjectDestroy(input);
             l.IRCompilerDestroy(compiler);

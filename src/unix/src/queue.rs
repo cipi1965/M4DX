@@ -13,7 +13,7 @@ use objc2_metal::*;
 
 use crate::device::{Buffer, Device, Mtl};
 use crate::handles;
-use crate::pipeline::{MAX_VERTEX_BUFFERS, Pipeline, RootSig, VERTEX_BUFFER_BASE};
+use crate::pipeline::{ComputePipeline, MAX_VERTEX_BUFFERS, Pipeline, RootSig, VERTEX_BUFFER_BASE};
 use crate::wire;
 
 pub struct Queue {
@@ -115,6 +115,8 @@ impl Queue {
     /// Ends and commits a command buffer started with `begin`, then advances the timeline.
     pub fn end_and_commit(&self, st: &mut QueueState, cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
         cb.endCommandBuffer();
+        // Encoding may have created resources (upload-ring chunks); they must be resident too.
+        self.device.commit_residency();
         let mut ptr = NonNull::from(cb);
         unsafe { self.mtl.commit_count(NonNull::from(&mut ptr), 1) };
         st.next_value += 1;
@@ -157,7 +159,12 @@ impl Queue {
                 }
                 wire::M4DX_OP_SET_PIPELINE => {
                     let c = read::<wire::m4dx_cmd_set_handle>(rec)?;
-                    it.pipeline = unsafe { handles::pipeline(c.handle) };
+                    // One D3D12 slot holds either kind; the other kind's state is kept (D3D12 rule).
+                    if let Some(cp) = unsafe { handles::compute_pipeline(c.handle) } {
+                        it.compute = Some(cp);
+                    } else {
+                        it.pipeline = unsafe { handles::pipeline(c.handle) };
+                    }
                 }
                 wire::M4DX_OP_SET_VIEWPORTS => it.viewports = Some(read::<wire::m4dx_cmd_set_viewports>(rec)?),
                 wire::M4DX_OP_SET_SCISSORS => it.scissors = Some(read::<wire::m4dx_cmd_set_scissors>(rec)?),
@@ -196,6 +203,16 @@ impl Queue {
                             )
                         };
                     }
+                }
+                wire::M4DX_OP_DISPATCH => {
+                    let c = read::<wire::m4dx_cmd_dispatch>(rec)?;
+                    it.end_encoder();
+                    self.encode_dispatch(cb, &mut it, &mut st.upload, done, retire, &c)?;
+                }
+                wire::M4DX_OP_CLEAR_DSV => {
+                    let c = read::<wire::m4dx_cmd_clear_dsv>(rec)?;
+                    it.end_encoder();
+                    self.encode_clear_dsv(cb, &c);
                 }
                 wire::M4DX_OP_SET_INDEX_BUFFER => it.ib = read::<wire::m4dx_cmd_set_index_buffer>(rec)?,
                 wire::M4DX_OP_SET_ROOT_SIGNATURE => {
@@ -274,6 +291,76 @@ impl Queue {
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
         full_barrier(ProtocolObject::from_ref(&*enc));
         enc.endEncoding();
+    }
+
+    fn encode_clear_dsv(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, c: &wire::m4dx_cmd_clear_dsv) {
+        let Some(tex) = (unsafe { handles::texture(c.texture) }) else { return };
+        let rp = MTL4RenderPassDescriptor::new();
+        let has_stencil = tex.mtl.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8;
+        let da = rp.depthAttachment();
+        da.setTexture(Some(&tex.mtl));
+        da.setLevel(c.mip as _);
+        da.setSlice(c.slice as _);
+        da.setLoadAction(if c.flags & 1 != 0 { MTLLoadAction::Clear } else { MTLLoadAction::Load });
+        da.setStoreAction(MTLStoreAction::Store);
+        da.setClearDepth(c.depth as f64);
+        if has_stencil {
+            let sa = rp.stencilAttachment();
+            sa.setTexture(Some(&tex.mtl));
+            sa.setLevel(c.mip as _);
+            sa.setSlice(c.slice as _);
+            sa.setLoadAction(if c.flags & 2 != 0 { MTLLoadAction::Clear } else { MTLLoadAction::Load });
+            sa.setStoreAction(MTLStoreAction::Store);
+            sa.setClearStencil(c.stencil);
+        }
+        let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
+        full_barrier(ProtocolObject::from_ref(&*enc));
+        enc.endEncoding();
+    }
+
+    fn encode_dispatch(
+        &self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64, c: &wire::m4dx_cmd_dispatch,
+    ) -> Result<(), &'static str> {
+        if std::env::var_os("M4DX_TRACE").is_some() {
+            eprintln!("m4dx: dispatch {}x{}x{} pipeline={} root={:02x?} heaps={:x?}", c.x, c.y, c.z, it.compute.is_some(), it.root[1].data, it.heaps);
+        }
+        let Some(p) = it.compute.clone() else { return Ok(()) };
+        if c.x == 0 || c.y == 0 || c.z == 0 {
+            return Ok(());
+        }
+        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+        full_barrier(ProtocolObject::from_ref(&*enc));
+        enc.setComputePipelineState(&p.state);
+        self.bind_root(it, 1, up, done, retire)?;
+        enc.setArgumentTable(Some(&self.table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: c.x as _, height: c.y as _, depth: c.z as _ },
+            p.tg_size,
+        );
+        enc.endEncoding();
+        Ok(())
+    }
+
+    /// Binds descriptor heaps and a fresh copy of the root arguments (`which`: 0 graphics, 1 compute).
+    fn bind_root(&self, it: &Interp, which: usize, up: &mut UploadRing, done: u64, retire: u64) -> Result<(), &'static str> {
+        let (heap, sheap) = it.heaps;
+        unsafe {
+            if heap != 0 {
+                self.table.setAddress_atIndex(heap, 0); // kIRDescriptorHeapBindPoint
+            }
+            if sheap != 0 {
+                self.table.setAddress_atIndex(sheap, 1); // kIRSamplerHeapBindPoint
+            }
+        }
+        let root = &it.root[which];
+        if !root.data.is_empty() {
+            let (cpu, gpu) = up.alloc(&self.device, root.data.len() as u64, done, retire).ok_or("upload ring")?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(root.data.as_ptr(), cpu, root.data.len());
+                self.table.setAddress_atIndex(gpu, 2); // kIRArgumentBufferBindPoint
+            }
+        }
+        Ok(())
     }
 
     /// Opens a render encoder for the bound render targets (Load/Store everything).
@@ -365,23 +452,10 @@ impl Queue {
                 unsafe { self.table.setAddress_attributeStride_atIndex(vb.gpu_va, vb.stride as _, VERTEX_BUFFER_BASE + i) };
             }
         }
-        let (heap, sheap) = it.heaps;
-        unsafe {
-            if heap != 0 {
-                self.table.setAddress_atIndex(heap, 0); // kIRDescriptorHeapBindPoint
-            }
-            if sheap != 0 {
-                self.table.setAddress_atIndex(sheap, 1); // kIRSamplerHeapBindPoint
-            }
+        if self.bind_root(it, 0, up, done, retire).is_err() {
+            return false;
         }
-        let root = &it.root[0];
-        if !root.data.is_empty() {
-            let Some((cpu, gpu)) = up.alloc(&self.device, root.data.len() as u64, done, retire) else { return false };
-            unsafe {
-                std::ptr::copy_nonoverlapping(root.data.as_ptr(), cpu, root.data.len());
-                self.table.setAddress_atIndex(gpu, 2); // kIRArgumentBufferBindPoint
-            }
-        }
+        let enc = it.enc.as_ref().unwrap();
         enc.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
         if p.needs_draw_params {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -396,6 +470,7 @@ impl Queue {
 struct Interp {
     rts: Option<wire::m4dx_cmd_set_render_targets>,
     pipeline: Option<Arc<Pipeline>>,
+    compute: Option<Arc<ComputePipeline>>,
     viewports: Option<wire::m4dx_cmd_set_viewports>,
     scissors: Option<wire::m4dx_cmd_set_scissors>,
     topology: u32,

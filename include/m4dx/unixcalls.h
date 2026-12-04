@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 4u
+#define M4DX_WIRE_VERSION 5u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -38,6 +38,7 @@ enum m4dx_unix_call {
     M4DX_CALL_PIPELINE_CREATE_GRAPHICS,
     M4DX_CALL_SAMPLER_CREATE,
     M4DX_CALL_VIEW_CREATE,
+    M4DX_CALL_PIPELINE_CREATE_COMPUTE,
     M4DX_CALL_COUNT
 };
 
@@ -267,6 +268,15 @@ struct m4dx_pipeline_create_graphics_params {
     char error[256];            /* out: on failure */
 };
 
+/* M4DX_CALL_PIPELINE_CREATE_COMPUTE */
+struct m4dx_pipeline_create_compute_params {
+    uint64_t device;            /* in */
+    uint64_t rootsig;           /* in: 0 = use the root signature embedded in the shader */
+    uint64_t cs, cs_size;       /* in: shader container (DXIL) */
+    uint64_t pipeline;          /* out */
+    char error[256];            /* out: on failure */
+};
+
 /*
  * Command stream recorded by ID3D12GraphicsCommandList, consumed by M4DX_CALL_QUEUE_SUBMIT.
  * A sequence of records; each starts with this header and is padded to 8 bytes.
@@ -296,6 +306,8 @@ enum m4dx_cmd_op {
     M4DX_OP_DRAW_INDEXED,       /* struct m4dx_cmd_draw_indexed */
     M4DX_OP_COPY_BUFFER,        /* struct m4dx_cmd_copy_buffer */
     M4DX_OP_COPY_BUFFER_TO_TEXTURE, /* struct m4dx_cmd_copy_buffer_to_texture */
+    M4DX_OP_DISPATCH,           /* struct m4dx_cmd_dispatch */
+    M4DX_OP_CLEAR_DSV,          /* struct m4dx_cmd_clear_dsv */
 };
 /* `compute` = 1 for the compute root signature/arguments, 0 for graphics. */
 struct m4dx_cmd_root_handle {
@@ -388,6 +400,18 @@ struct m4dx_cmd_barrier {
     struct m4dx_cmd_header h;
     uint64_t texture;
     uint32_t state_before, state_after; /* D3D12_RESOURCE_STATES */
+};
+struct m4dx_cmd_dispatch {
+    struct m4dx_cmd_header h;
+    uint32_t x, y, z, pad;      /* thread group counts */
+};
+struct m4dx_cmd_clear_dsv {
+    struct m4dx_cmd_header h;
+    uint64_t texture;
+    float depth;
+    uint32_t stencil;
+    uint32_t flags;             /* D3D12_CLEAR_FLAGS: 1 depth, 2 stencil */
+    uint32_t mip, slice, pad;
 };
 struct m4dx_cmd_clear_rtv {
     struct m4dx_cmd_header h;

@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Runs every layer test in the test bottle and the unix-side cargo tests; prints one line per
+# test and exits non-zero if any failed. Build and install first:
+#   tools/build.sh && tools/install-bottle.sh && tools/run-tests.sh
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+RUN="$ROOT/tools/run-in-bottle.sh"
+T="$ROOT/out/tests"
+fail=0
+check() { # name, command...
+  name="$1"; shift
+  out="$(timeout 120 "$@" 2>&1)"; st=$?
+  if [ $st -eq 0 ] && printf '%s\n' "$out" | grep -q PASS; then
+    echo "PASS  $name"
+  else
+    echo "FAIL  $name (exit $st)"; printf '%s\n' "$out" | grep -v fixme | tail -8 | sed 's/^/      /'; fail=1
+  fi
+}
+check bridgeprobe   sh -c "\"$RUN\" \"$T/bridgeprobe.exe\" && echo PASS"
+check cleartest     "$RUN" "$T/cleartest.exe"
+check rootsigtest   "$RUN" "$T/rootsigtest.exe" "Z:$ROOT/tests/rootsig/rs_1_1.rts0"
+check triangletest  "$RUN" "$T/triangletest.exe" "Z:$ROOT/tests/triangle"
+check quadtest      "$RUN" "$T/quadtest.exe" "Z:$ROOT/tests/quad"
+check computetest   "$RUN" "$T/computetest.exe" "Z:$ROOT/tests/compute"
+check depthtest     "$RUN" "$T/depthtest.exe" "Z:$ROOT/tests/triangle"
+check cargo-unix    sh -c "cd \"$ROOT/src/unix\" && cargo test --release --target x86_64-apple-darwin -q 2>&1 && echo PASS"
+check cargo-planner sh -c "cd \"$ROOT/src/unix/planner\" && cargo test -q 2>&1 && echo PASS"
+exit $fail
