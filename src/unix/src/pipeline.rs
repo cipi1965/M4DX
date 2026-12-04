@@ -712,7 +712,10 @@ impl Pipeline {
         let ps = if ps_code.is_empty() {
             None
         } else {
-            let o = msc::Options { int_rt_mask, dual_source, emulation, stage_in: None };
+            let samples = p.sample_count.clamp(1, 32);
+            let all = if samples >= 32 { u32::MAX } else { (1u32 << samples) - 1 };
+            let sample_mask = if p.sample_mask & all != all { Some(p.sample_mask) } else { None };
+            let o = msc::Options { int_rt_mask, dual_source, emulation, stage_in: None, sample_mask };
             match convert_with(device, ps_code, rootsig.as_deref(), &o) {
                 // MSC only forces dual-source blending on shaders writing SV_Target0/1. D3D12 also
                 // accepts a PS writing more targets when only RT 0 is bound (vkd3d

@@ -67,11 +67,15 @@ fn msc_identity() -> &'static [u8] {
     })
 }
 
-pub fn key(dxil: &[u8], root_sig_hash: u64, flags: u32, int_rt_mask: u8, dual_source: bool, emulation: Option<u32>) -> Option<u128> {
+pub fn key(dxil: &[u8], root_sig_hash: u64, flags: u32, int_rt_mask: u8, dual_source: bool, emulation: Option<u32>, sample_mask: Option<u32>) -> Option<u128> {
     dir()?;
     let mut h = Fnv128::new();
     h.field(FORMAT).field(msc_identity()).field(&flags.to_le_bytes()).field(&[int_rt_mask, dual_source as u8]);
     h.field(&emulation.map_or(u64::MAX, |t| t as u64).to_le_bytes()).field(&root_sig_hash.to_le_bytes()).field(dxil);
+    // Only when set, so the keys of every other shader stay as they were.
+    if let Some(m) = sample_mask {
+        h.field(b"sample_mask").field(&m.to_le_bytes());
+    }
     Some(h.finish())
 }
 

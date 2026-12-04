@@ -2758,6 +2758,7 @@ public:
             dst[f][3] = faces[f]->StencilFunc;
         }
         p->flags = d->Flags;
+        p->sample_mask = d->SampleMask;
         HRESULT hr = S_OK;
         if (call(M4DX_CALL_PIPELINE_CREATE_GRAPHICS, p)) {
             M4DX_LOG("CreateGraphicsPipelineState failed: %s", p->error);

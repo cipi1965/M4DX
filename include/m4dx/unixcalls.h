@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 24u
+#define M4DX_WIRE_VERSION 25u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -402,6 +402,8 @@ struct m4dx_pipeline_create_graphics_params {
     uint32_t stencil_enable, stencil_read_mask, stencil_write_mask; /* bits 0-7 front; with bit 16, bits 8-15 back (else = front) */
     uint32_t stencil_front[4], stencil_back[4];    /* fail, depth_fail, pass, func */
     uint32_t flags;             /* D3D12_PIPELINE_STATE_FLAGS (DYNAMIC_DEPTH_BIAS = 0x4: bias from RSSetDepthBias) */
+    uint32_t sample_mask;       /* D3D12 SampleMask (UINT_MAX: all samples) */
+    uint32_t pad;
     uint64_t pipeline;          /* out */
     char error[256];            /* out: on failure */
 };
