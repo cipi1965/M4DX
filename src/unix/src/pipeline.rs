@@ -90,6 +90,13 @@ impl RootSig {
         // m4dx_static_sampler has exactly the D3D12/IR static sampler layout.
         let mut ir_samplers: Vec<IRStaticSamplerDescriptor> =
             samplers.iter().map(|s| unsafe { std::mem::transmute_copy::<wire::m4dx_static_sampler, IRStaticSamplerDescriptor>(s) }).collect();
+        // MSC embeds static samplers as constexpr samplers. D3D12_FLOAT32_MAX as MaxLOD is a common
+        // "no clamp"; keep the clamp finite (no texture has more than 16 mips). Suspected cause of
+        // gathers returning 0 on Apple8 (#35).
+        for s in &mut ir_samplers {
+            s.MaxLOD = s.MaxLOD.min(1000.0);
+            s.MinLOD = s.MinLOD.max(-1000.0);
+        }
         let mut desc: IRVersionedRootSignatureDescriptor = unsafe { std::mem::zeroed() };
         desc.version = IRRootSignatureVersion_1_1 as _;
         desc.__bindgen_anon_1.desc_1_1 = IRRootSignatureDescriptor1 {
