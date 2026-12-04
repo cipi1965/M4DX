@@ -447,33 +447,85 @@ impl Drop for Texture {
 /// ignores; a rewind therefore swaps in a fresh event at the lower value. The old event is
 /// signalled to u64::MAX so GPU work still waiting on it can't hang.
 pub struct Fence {
-    event: Mutex<Mtl<ProtocolObject<dyn MTLSharedEvent>>>,
+    state: std::sync::Arc<Mutex<FenceState>>,
     device: Mtl<ProtocolObject<dyn MTLDevice>>,
+}
+
+struct FenceState {
+    event: Mtl<ProtocolObject<dyn MTLSharedEvent>>,
+    /// Values of GPU signals queued against `event` (pruned as they complete).
+    pending: Vec<u64>,
+}
+
+/// Listener for forwarding GPU signals across a fence rewind (see Fence::cpu_signal).
+fn fence_listener() -> &'static Mtl<MTLSharedEventListener> {
+    static L: std::sync::OnceLock<Mtl<MTLSharedEventListener>> = std::sync::OnceLock::new();
+    L.get_or_init(|| Mtl(MTLSharedEventListener::new()))
 }
 
 impl Fence {
     pub fn create(device: &Device, initial: u64) -> Option<Fence> {
         let event = device.mtl.newSharedEvent()?;
         event.setSignaledValue(initial);
-        Some(Fence { event: Mutex::new(Mtl(event)), device: Mtl(device.mtl.0.clone()) })
+        Some(Fence { state: std::sync::Arc::new(Mutex::new(FenceState { event: Mtl(event), pending: Vec::new() })), device: Mtl(device.mtl.0.clone()) })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FenceState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The current event (GPU signals and waits are encoded against it).
     pub fn event(&self) -> Retained<ProtocolObject<dyn MTLSharedEvent>> {
-        self.event.lock().unwrap_or_else(|e| e.into_inner()).0.clone()
+        self.lock().event.0.clone()
     }
 
-    /// ID3D12Fence::Signal from the CPU.
+    /// Records a GPU signal of `value` that a queue has just encoded against `event`.
+    pub fn note_gpu_signal(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+        let mut st = self.lock();
+        if std::ptr::eq(&*st.event.0, event) {
+            let done = st.event.signaledValue();
+            st.pending.retain(|&v| v > done);
+            st.pending.push(value);
+        }
+    }
+
+    /// ID3D12Fence::Signal from the CPU. A lower value (a rewind) can't be set on an
+    /// MTLSharedEvent, so a fresh event takes over at that value. GPU signals still pending on the
+    /// old event are forwarded to the fence's current event when they land (a GPU signal sets the
+    /// fence's value, also after a rewind: vkd3d-proton test_fence_pending_signal_cpu_rewind);
+    /// after the last one, the old event goes to u64::MAX so GPU work still waiting on it can't hang.
     pub fn cpu_signal(&self, value: u64) {
-        let mut e = self.event.lock().unwrap_or_else(|e| e.into_inner());
-        if value >= e.signaledValue() {
-            e.setSignaledValue(value);
+        let mut st = self.lock();
+        if value >= st.event.signaledValue() {
+            st.event.setSignaledValue(value);
             return;
         }
         let Some(fresh) = self.device.newSharedEvent() else { return };
         fresh.setSignaledValue(value);
-        let old = std::mem::replace(&mut *e, Mtl(fresh));
-        old.setSignaledValue(u64::MAX);
+        let old = std::mem::replace(&mut st.event, Mtl(fresh));
+        let done = old.signaledValue();
+        let mut pending = std::mem::take(&mut st.pending);
+        pending.retain(|&v| v > done);
+        drop(st);
+        let Some(&last) = pending.iter().max() else {
+            old.setSignaledValue(u64::MAX);
+            return;
+        };
+        for v in pending {
+            let state = std::sync::Arc::downgrade(&self.state);
+            let block = block2::RcBlock::new(move |ev: std::ptr::NonNull<ProtocolObject<dyn MTLSharedEvent>>, _value: u64| {
+                if let Some(state) = state.upgrade() {
+                    let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.event.signaledValue() < v {
+                        st.event.setSignaledValue(v);
+                    }
+                }
+                if v == last {
+                    unsafe { ev.as_ref() }.setSignaledValue(u64::MAX);
+                }
+            });
+            unsafe { old.notifyListener_atValue_block(&fence_listener().0, v, block2::RcBlock::as_ptr(&block)) };
+        }
     }
 }
 
