@@ -3,7 +3,10 @@
 #pragma once
 
 #include <windows.h>
+#include <d3dcommon.h>
 #include <atomic>
+#include <memory>
+#include <vector>
 #include <cstdio>
 #include <cstdint>
 
@@ -26,6 +29,55 @@ inline void release_handle(uint64_t h)
     }
 }
 
+/* ID3DDestructionNotifier: callbacks run when the object is destroyed. A tear-off that shares
+ * its owner's reference count (QueryInterface for it AddRefs the owner). */
+class DestructionNotifier final : public ID3DDestructionNotifier {
+public:
+    explicit DestructionNotifier(IUnknown *owner) : owner_(owner) {}
+    ~DestructionNotifier()
+    {
+        for (auto &c : callbacks_)
+            c.fn(c.data);
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **out) override { return owner_->QueryInterface(riid, out); }
+    ULONG STDMETHODCALLTYPE AddRef() override { return owner_->AddRef(); }
+    ULONG STDMETHODCALLTYPE Release() override { return owner_->Release(); }
+    HRESULT STDMETHODCALLTYPE RegisterDestructionCallback(PFN_DESTRUCTION_CALLBACK fn, void *data, UINT *id) override
+    {
+        if (!fn)
+            return 0x887a0001; /* DXGI_ERROR_INVALID_CALL */
+        AcquireSRWLockExclusive(&lock_);
+        /* As native: only a caller that asks for an ID uses one up; the others get 0 (not removable). */
+        callbacks_.push_back({ fn, data, id ? ++next_id_ : 0u });
+        if (id)
+            *id = next_id_;
+        ReleaseSRWLockExclusive(&lock_);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE UnregisterDestructionCallback(UINT id) override
+    {
+        HRESULT hr = 0x887a0002; /* DXGI_ERROR_NOT_FOUND */
+        if (!id)
+            return hr;
+        AcquireSRWLockExclusive(&lock_);
+        for (auto it = callbacks_.begin(); it != callbacks_.end(); ++it)
+            if (it->id == id) {
+                callbacks_.erase(it);
+                hr = S_OK;
+                break;
+            }
+        ReleaseSRWLockExclusive(&lock_);
+        return hr;
+    }
+
+private:
+    struct Callback { PFN_DESTRUCTION_CALLBACK fn; void *data; UINT id; };
+    IUnknown *owner_;
+    std::vector<Callback> callbacks_;
+    UINT next_id_ = 0;
+    SRWLOCK lock_ = SRWLOCK_INIT;
+};
+
 /* Reference counting plus QueryInterface over a list of interfaces the object implements. */
 template <class Base>
 class ComObject : public Base {
@@ -43,6 +95,20 @@ public:
         if (!out)
             return E_POINTER;
         *out = nullptr;
+        if (riid == __uuidof(ID3DDestructionNotifier)) {
+            /* Created once; the owner's QueryInterface may race with itself here, as on any COM object. */
+            DestructionNotifier *n = notifier_.load();
+            if (!n) {
+                auto *fresh = new DestructionNotifier(static_cast<IUnknown *>(static_cast<Base *>(this)));
+                if (notifier_.compare_exchange_strong(n, fresh))
+                    n = fresh;
+                else
+                    delete fresh;
+            }
+            AddRef();
+            *out = static_cast<ID3DDestructionNotifier *>(n);
+            return S_OK;
+        }
         if (void *p = query(riid)) {
             AddRef();
             *out = p;
@@ -50,7 +116,8 @@ public:
         }
         return E_NOINTERFACE;
     }
-    virtual ~ComObject() = default;
+    /* Runs the destruction callbacks (after the derived destructor: they get only their data). */
+    virtual ~ComObject() { delete notifier_.load(); }
 
 protected:
     /* Returns `this` cast to the interface for riid, or nullptr. */
@@ -58,6 +125,7 @@ protected:
 
 private:
     std::atomic<ULONG> refs_{1};
+    std::atomic<DestructionNotifier *> notifier_{nullptr};
 };
 
 template <class T>
