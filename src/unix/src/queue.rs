@@ -1740,7 +1740,9 @@ impl Encoder {
         }
         let enc = it.enc.as_ref().unwrap();
         enc.setRenderPipelineState(&p.state);
-        if let Some(ds) = &p.depth_stencil {
+        // m4dx_cmd_set_render_targets.has_depth bits 1-2: the DSV's read-only depth/stencil flags.
+        let ro = it.rts.as_ref().map_or(0, |r| (r.has_depth >> 1) & 3) as usize;
+        if let Some(ds) = &p.depth_stencil[ro] {
             enc.setDepthStencilState(Some(ds));
         }
         enc.setCullMode(p.cull);

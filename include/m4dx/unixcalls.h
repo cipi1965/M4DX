@@ -529,7 +529,7 @@ struct m4dx_rt_view {
 };
 struct m4dx_cmd_set_render_targets {
     struct m4dx_cmd_header h;
-    uint32_t count, has_depth;
+    uint32_t count, has_depth; /* has_depth: bit 0 a DSV is bound; bits 1-2 its READ_ONLY_DEPTH/STENCIL flags */
     struct m4dx_rt_view rt[8];
     struct m4dx_rt_view depth;
 };
