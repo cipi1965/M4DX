@@ -213,10 +213,11 @@ pub fn passthrough_gs(sig: &[SigElement], topology_type: u32, entries: &[wire::m
 /// that fit (D3D12 writes whole primitives only).
 const UPDATE_SRC: &str = r#"#include <metal_stdlib>
 using namespace metal;
-struct SoUpdate { device uint *filled[4]; uint size[4]; uint stride[4]; uint prims; uint verts; uint mask; uint pad; device uint *info; };
+struct SoUpdate { device uint *filled[4]; uint size[4]; uint stride[4]; uint prims; uint verts; uint mask; uint pad; device uint *info; device ulong *stats; };
 kernel void so_update(constant SoUpdate &a [[buffer(0)]]) {
     // Counted slots (so.rs INFO_ATOMIC_SLOTS): the primitives the GS kept.
     uint prims = (a.info[5] & 1) ? a.info[6] : a.prims;
+    uint written = prims;
     for (uint k = 0; k < 4; k++) {
         if (!(a.mask & (1u << k))) continue;
         uint base = a.filled[k][0];
@@ -224,12 +225,25 @@ kernel void so_update(constant SoUpdate &a [[buffer(0)]]) {
         uint fit = (prim_bytes == 0 || a.size[k] <= base) ? 0 : (a.size[k] - base) / prim_bytes;
         a.filled[k][0] = base + min(prims, fit) * prim_bytes;
         a.filled[k][1] = 0;
+        written = min(written, fit);
     }
+    // SO statistics (stream 0): primitives written to every buffer, and primitives produced.
+    if (a.stats) {
+        a.stats[0] += written;
+        a.stats[1] += prims;
+    }
+}
+// EndQuery(SO_STATISTICS): the counters since BeginQuery's snapshot (in `dst`).
+struct SoQueryEnd { device ulong *stats; device ulong *dst; };
+kernel void so_query_end(constant SoQueryEnd &a [[buffer(0)]]) {
+    a.dst[0] = a.stats[0] - a.dst[0];
+    a.dst[1] = a.stats[1] - a.dst[1];
 }
 "#;
 
 pub struct Kernels {
     update: Mtl<ProtocolObject<dyn MTLComputePipelineState>>,
+    query_end: Mtl<ProtocolObject<dyn MTLComputePipelineState>>,
 }
 unsafe impl Send for Kernels {}
 unsafe impl Sync for Kernels {}
@@ -239,15 +253,20 @@ impl Kernels {
         let lib = device.mtl.newLibraryWithSource_options_error(&NSString::from_str(UPDATE_SRC), None).map_err(|e| format!("SO kernels: {e:?}"))?;
         let f = lib.newFunctionWithName(&NSString::from_str("so_update")).ok_or("so_update missing")?;
         let p = device.mtl.newComputePipelineStateWithFunction_error(&f).map_err(|e| format!("SO kernel pipeline: {e:?}"))?;
-        Ok(Kernels { update: Mtl(p) })
+        let f = lib.newFunctionWithName(&NSString::from_str("so_query_end")).ok_or("so_query_end missing")?;
+        let q = device.mtl.newComputePipelineStateWithFunction_error(&f).map_err(|e| format!("SO kernel pipeline: {e:?}"))?;
+        Ok(Kernels { update: Mtl(p), query_end: Mtl(q) })
     }
     pub fn update(&self) -> &ProtocolObject<dyn MTLComputePipelineState> {
         &self.update
     }
+    pub fn query_end(&self) -> &ProtocolObject<dyn MTLComputePipelineState> {
+        &self.query_end
+    }
 }
 
 /// Bytes of SoUpdate.
-pub fn update_args(filled: [u64; 4], size: [u32; 4], stride: [u32; 4], prims: u32, verts: u32, mask: u32, info: u64) -> Vec<u8> {
+pub fn update_args(filled: [u64; 4], size: [u32; 4], stride: [u32; 4], prims: u32, verts: u32, mask: u32, info: u64, stats: u64) -> Vec<u8> {
     let mut a = Vec::with_capacity(96);
     for f in filled {
         a.extend_from_slice(&f.to_le_bytes());
@@ -259,6 +278,7 @@ pub fn update_args(filled: [u64; 4], size: [u32; 4], stride: [u32; 4], prims: u3
         a.extend_from_slice(&v.to_le_bytes());
     }
     a.extend_from_slice(&info.to_le_bytes());
+    a.extend_from_slice(&stats.to_le_bytes());
     a.resize(96, 0);
     a
 }

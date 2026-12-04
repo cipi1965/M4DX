@@ -639,11 +639,18 @@ impl Pipeline {
         }
         // Stream output: a generated pass-through GS (so.rs) and a root signature with its UAVs.
         let so_entries: &[wire::m4dx_so_entry] = slice(p.so_entries, p.so_entry_count);
-        let so_unsupported = !so_entries.is_empty() && (!gs_code.is_empty() || p.hs_size != 0 || !(1..=3).contains(&p.topology_type));
+        // What the generated GS reads: the VS outputs and the input topology, or after tessellation
+        // the DS outputs and the tessellator's output primitive.
+        let (so_source, so_topology) = if p.hs_size != 0 {
+            (slice(p.ds, p.ds_size as u32), if so_entries.is_empty() { None } else { crate::sig::tess_output_primitive(slice(p.hs, p.hs_size as u32)) })
+        } else {
+            (vs_code, Some(p.topology_type).filter(|t| (1..=3).contains(t)))
+        };
+        let so_unsupported = !so_entries.is_empty() && (!gs_code.is_empty() || so_topology.is_none());
         if so_unsupported {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
-                eprintln!("m4dx: stream output from a GS or tessellation pipeline, or with an undefined topology type, is not supported yet (ignored)")
+                eprintln!("m4dx: stream output from an application GS, or with an undefined topology type, is not supported yet (ignored)")
             });
         }
         let (so_gs, so_state, rootsig) = if so_entries.is_empty() || so_unsupported {
@@ -651,18 +658,19 @@ impl Pipeline {
         } else {
             let rs = rootsig.as_ref().ok_or("stream output needs a root signature")?;
             let derived = Arc::new(rs.with_root_uavs(crate::so::EXTRA_UAVS, crate::so::SPACE)?);
-            let sig = crate::so::output_signature(vs_code).ok_or("no VS output signature")?;
+            let sig = crate::so::output_signature(so_source).ok_or("no VS/DS output signature")?;
+            let so_topology = so_topology.unwrap_or(3);
             let mut strides = [0u32; 4];
             for i in 0..(p.so_stride_count as usize).min(4) {
                 strides[i] = p.so_strides[i];
             }
             let rasterize = p.so_rasterized_stream == 0;
-            let hlsl = crate::so::passthrough_gs(&sig, p.topology_type, so_entries, &strides, rasterize)?;
+            let hlsl = crate::so::passthrough_gs(&sig, so_topology, so_entries, &strides, rasterize)?;
             if std::env::var_os("M4DX_TRACE").is_some() {
                 eprintln!("m4dx: stream-output GS:\n{hlsl}");
             }
             let dxil = crate::dxc::compile(&hlsl, "gs_6_0")?;
-            let verts = match p.topology_type {
+            let verts = match so_topology {
                 1 => 1,
                 2 => 2,
                 _ => 3,

@@ -727,6 +727,39 @@ impl Encoder {
                     let c = read::<wire::m4dx_cmd_write_query>(rec)?;
                     it.end_encoder();
                     let Some(dst) = (unsafe { handles::buffer(c.buffer) }) else { return Err("bad query heap") };
+                    if c.kind == wire::M4DX_QUERY_SO_BEGIN || c.kind == wire::M4DX_QUERY_SO_END {
+                        // BeginQuery snapshots the list's SO counters into the slot; EndQuery stores
+                        // counters minus that snapshot.
+                        if it.so_stats_gpu == 0 {
+                            let (cpu, gpu) = up.alloc(&self.device, 16, done, retire).ok_or("upload ring")?;
+                            unsafe { std::ptr::write_bytes(cpu, 0, 16) };
+                            it.so_stats_gpu = gpu;
+                            let (chunk, off) = up.last();
+                            it.so_stats = Some((chunk, off as u64));
+                        }
+                        let k = self.device.so_kernels.get_or_init(|| crate::so::Kernels::new(&self.device));
+                        let Ok(k) = k else { return Err("SO kernels") };
+                        let slot = dst.gpu_va + c.offset;
+                        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        it.sync.internal(ProtocolObject::from_ref(&*enc));
+                        if c.kind == wire::M4DX_QUERY_SO_BEGIN {
+                            let Some((b, off)) = &it.so_stats else { return Err("SO stats buffer") };
+                            unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(b, *off as _, &dst.mtl, c.offset as _, 16) };
+                        } else {
+                            let mut args = Vec::with_capacity(16);
+                            args.extend_from_slice(&it.so_stats_gpu.to_le_bytes());
+                            args.extend_from_slice(&slot.to_le_bytes());
+                            let (cpu, gpu) = up.alloc(&self.device, 16, done, retire).ok_or("upload ring")?;
+                            unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, 16) };
+                            enc.setComputePipelineState(k.query_end());
+                            unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                            enc.setArgumentTable(Some(&self.table));
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
+                        }
+                        enc.endEncoding();
+                        bytes = &bytes[size..];
+                        continue;
+                    }
                     match c.kind {
                         wire::M4DX_QUERY_OCCLUSION_END | wire::M4DX_QUERY_BINARY_END => {
                             it.visibility = None;
@@ -1606,7 +1639,9 @@ impl Encoder {
     ) -> Result<(), &'static str> {
         if it.so_info != 0 && it.pipeline.as_ref().is_some_and(|p| p.so.is_some()) {
             let info = it.so_info as *mut u32;
-            let mut flags = if instances > 1 { crate::so::INFO_ATOMIC_SLOTS } else { 0 };
+            // Counted slots when SV_PrimitiveID doesn't number the GS's primitives: instanced draws
+            // (it restarts per instance) and tessellation (it numbers patches, not triangles).
+            let mut flags = if instances > 1 || matches!(emu, crate::pipeline::Emu::Tessellation(_)) { crate::so::INFO_ATOMIC_SLOTS } else { 0 };
             // Strips with an index buffer: the GS drops primitives containing the cut index (Metal
             // always cuts at the all-ones index, so the native path does too).
             if let (Some((is32, va, start, _)), 3 | 5) = (indexed, it.topology) {
@@ -1648,7 +1683,7 @@ impl Encoder {
         }
         let prims = crate::so::primitive_count(it.topology, count, instances);
         it.end_encoder();
-        let args = crate::so::update_args(filled, size, so.strides, prims, so.verts, mask, it.so_info_gpu);
+        let args = crate::so::update_args(filled, size, so.strides, prims, so.verts, mask, it.so_info_gpu, it.so_stats_gpu);
         let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
@@ -1938,6 +1973,10 @@ struct Interp {
     /// CPU and GPU addresses of the current SO draw's info buffer (so_bind), for per-draw flags.
     so_info: usize,
     so_info_gpu: u64,
+    /// SO statistics counters of this list (u64 written, u64 needed; GPU address), from the first
+    /// SO_STATISTICS BeginQuery on.
+    so_stats_gpu: u64,
+    so_stats: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u64)>,
     /// Synchronisation between this list's encoders.
     sync: Sync,
 }

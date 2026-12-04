@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 22u
+#define M4DX_WIRE_VERSION 23u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -585,6 +585,8 @@ struct m4dx_cmd_copy_texture {
 #define M4DX_QUERY_OCCLUSION_BEGIN 4u /* BeginQuery: zero the slot; following render passes count samples into it */
 #define M4DX_QUERY_OCCLUSION_END   5u /* EndQuery (OCCLUSION): stop counting */
 #define M4DX_QUERY_BINARY_END      6u /* EndQuery (BINARY_OCCLUSION): stop counting, store 0 or 1 */
+#define M4DX_QUERY_SO_BEGIN        7u /* BeginQuery (SO_STATISTICS_STREAM0): snapshot the list's SO counters */
+#define M4DX_QUERY_SO_END          8u /* EndQuery (SO_STATISTICS_STREAM0): store counters - snapshot */
 struct m4dx_cmd_write_query {
     struct m4dx_cmd_header h;
     uint64_t buffer;            /* unix buffer handle of the query heap */
