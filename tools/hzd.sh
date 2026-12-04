@@ -27,7 +27,16 @@ launch)
     echo "launched, log $LOG" ;;
 kill)
     pkill -9 -f '^C:.*HorizonZeroDawn.exe' || true
-    WINEPREFIX="$PFX" /Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wineserver -k || true ;;
+    WINEPREFIX="$PFX" /Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wineserver -k || true
+    # wineserver -k doesn't always take Steam down under CrossOver: kill every process with files open in this
+    # bottle (steam.exe, steamwebhelper, winedevice, winewrapper), then check none is left.
+    bottle_pids() { for p in $(pgrep -f '(\.exe|wine)' || true); do lsof -p "$p" 2>/dev/null | grep -qF "$PFX/" && echo "$p"; done; }
+    for sig in TERM KILL; do
+        pids=$(bottle_pids); [ -z "$pids" ] && break
+        kill -$sig $pids 2>/dev/null || true; sleep 3
+    done
+    left=$(bottle_pids)
+    [ -z "$left" ] || { echo "hzd.sh kill: still running in $BOTTLE: $left" >&2; exit 1; } ;;
 log) grep -v -E "fixme|loaddll.*(builtin|native).*system32" "$LOG" | tail -${2:-40} ;;
 *) echo "usage: $0 install | launch [VAR=val ...] | kill | log [n]" >&2; exit 1 ;;
 esac
