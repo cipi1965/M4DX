@@ -956,6 +956,9 @@ impl Queue {
                 wire::M4DX_OP_BARRIER => {
                     let c = read::<wire::m4dx_cmd_barrier>(rec)?;
                     it.sync.barrier(c.texture, c.state_before, c.state_after);
+                    if it.enc.is_some() && !it.sync.in_pass(ProtocolObject::from_ref(&**it.enc.as_ref().unwrap())) {
+                        it.end_render();
+                    }
                 }
                 wire::M4DX_OP_NOP => {}
                 _ => return Err("unknown command"),
@@ -1793,6 +1796,35 @@ impl Sync {
                 self.attachments.clear();
             }
         }
+    }
+
+    /// A barrier recorded while a render pass is open, applied to the draws after it. A queue barrier
+    /// orders them against earlier encoders but not against the earlier draws of this pass; for those
+    /// an encoder barrier works between fragment stages, but Metal doesn't honour Fragment→Vertex
+    /// inside one render encoder (bench/fvbarrier.m). Returns false when the pass has to end (the
+    /// pending barrier then goes on the next encoder).
+    fn in_pass(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) -> bool {
+        let Some((after, before)) = self.pending else { return true };
+        let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
+        if before.intersects(geometry) && after.intersects(MTLStages::Fragment) {
+            return false;
+        }
+        if Sync::full() {
+            return false;
+        }
+        let render = MTLStages::Fragment | geometry;
+        // Later non-render work (dispatches, copies) still needs it as well.
+        if (before & !render).is_empty() {
+            self.pending = None;
+        }
+        if before.intersects(render) {
+            barrier(enc, after, before & render);
+        }
+        if after.intersects(MTLStages::Fragment) && before.intersects(MTLStages::Fragment) && barrier_mode() != 2 {
+            let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
+            enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Fragment, MTLStages::Fragment, vis);
+        }
+        true
     }
 
     /// A new encoder of application work: dispatches.
