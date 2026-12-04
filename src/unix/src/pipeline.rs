@@ -147,7 +147,7 @@ fn shader_hash(code: &[u8]) -> u64 {
     code.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
 }
 
-fn convert(device: &Device, code: &[u8], rootsig: Option<&RootSig>, int_rt_mask: u8) -> Result<Stage, String> {
+fn convert(device: &Device, code: &[u8], rootsig: Option<&RootSig>, int_rt_mask: u8, dual_source: bool) -> Result<Stage, String> {
     // Debugging aids: M4DX_SHADER_DUMP=dir writes every shader as <hash>.bin; M4DX_SHADER_REPLACE=dir
     // uses <hash>.bin from there instead of the application's bytecode when it exists.
     let hash = shader_hash(code);
@@ -171,7 +171,7 @@ fn convert(device: &Device, code: &[u8], rootsig: Option<&RootSig>, int_rt_mask:
     } else {
         code
     };
-    let c = msc::get()?.convert(code, rootsig.map(|r| &r.ir), int_rt_mask)?;
+    let c = msc::get()?.convert(code, rootsig.map(|r| &r.ir), int_rt_mask, dual_source)?;
     let data = dispatch2::DispatchData::from_bytes(&c.metallib);
     let lib = device.mtl.newLibraryWithData_error(&data).map_err(|e| format!("newLibraryWithData: {e:?}"))?;
     if std::env::var_os("M4DX_DUMP_REFLECTION").is_some() {
@@ -300,11 +300,12 @@ impl Pipeline {
         if vs_code.is_empty() {
             return Err("no vertex shader".into());
         }
-        let vs = convert(device, vs_code, rootsig.as_deref(), 0)?;
+        let vs = convert(device, vs_code, rootsig.as_deref(), 0, false)?;
         let int_rt_mask = (0..(p.rt_count as usize).min(8))
             .filter(|&i| mtl_format(p.rt_formats[i]).is_some_and(|f| crate::formats::component_kind(f) != 'f'))
             .fold(0u8, |m, i| m | 1 << i);
-        let ps = if ps_code.is_empty() { None } else { Some(convert(device, ps_code, rootsig.as_deref(), int_rt_mask)?) };
+        let dual_source = p.blend[0].enable != 0 && [p.blend[0].src, p.blend[0].dst, p.blend[0].src_alpha, p.blend[0].dst_alpha].iter().any(|f| (16..=19).contains(f));
+        let ps = if ps_code.is_empty() { None } else { Some(convert(device, ps_code, rootsig.as_deref(), int_rt_mask, dual_source)?) };
         let skip = skipped(vs.hash) || ps.as_ref().is_some_and(|p| skipped(p.hash));
 
         let d = MTLRenderPipelineDescriptor::new();
@@ -352,7 +353,11 @@ impl Pipeline {
         let rts = (p.rt_count as usize).min(8);
         let renderable = |i: usize| mtl_format(p.rt_formats[i]).filter(|f| crate::formats::block_info(*f).is_none());
         let src1 = |b: &wire::m4dx_blend_rt| b.enable != 0 && [b.src, b.dst, b.src_alpha, b.dst_alpha].iter().any(|f| (16..=19).contains(f));
-        if (0..rts).any(|i| src1(&p.blend[i])) && (1..rts).any(|i| renderable(i).is_some()) {
+        // Dual-source blending: only RT 0 may be written. RT formats the PS doesn't write are allowed
+        // (and dropped from the Metal pipeline); blending SRC1 into an RT other than 0 is not.
+        let ps_rts = ps.as_ref().and_then(|p| p.reflection["state"]["num_render_targets"].as_u64()).unwrap_or(8) as usize;
+        let dual = src1(&p.blend[0]);
+        if dual && (1..rts.min(ps_rts)).any(|i| renderable(i).is_some()) {
             return Err("dual-source blending with more than one render target".into());
         }
         for i in 0..rts {
@@ -363,6 +368,9 @@ impl Pipeline {
         for i in 0..rts {
             // Formats that can't be render targets (block-compressed) are accepted by D3D12 and ignored.
             let Some(fmt) = renderable(i) else { continue };
+            if dual && i > 0 {
+                continue;
+            }
             let ca = unsafe { d.colorAttachments().objectAtIndexedSubscript(i) };
             ca.setPixelFormat(fmt);
             let b = &p.blend[i];
@@ -466,7 +474,7 @@ impl ComputePipeline {
         if code.is_empty() {
             return Err("no compute shader".into());
         }
-        let cs = convert(device, code, rootsig.as_deref(), 0)?;
+        let cs = convert(device, code, rootsig.as_deref(), 0, false)?;
         let f = cs.lib.newFunctionWithName(&NSString::from_str(&cs.entry)).ok_or("compute entry point missing")?;
         let state = device.mtl.newComputePipelineStateWithFunction_error(&f).map_err(|e| format!("compute pipeline: {e:?}"))?;
         let [x, y, z] = cs.tg_size;
