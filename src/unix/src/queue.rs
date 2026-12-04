@@ -1758,8 +1758,9 @@ impl Sync {
             self.pending = None;
             return;
         }
+        crate::stats::count(crate::stats::ENCODERS, 1);
         if let Some((after, before)) = self.pending.take() {
-            enc.barrierAfterQueueStages_beforeStages_visibilityOptions(after, before, MTL4VisibilityOptions::Device);
+            barrier(enc, after, before);
             if after.contains(MTLStages::Fragment) {
                 self.attachments.clear();
             }
@@ -1840,11 +1841,15 @@ fn state_stages(state: u32) -> MTLStages {
     if rest != 0 { MTLStages::All } else { s }
 }
 
-/// Reference-interpreter sync: wait for everything earlier on the queue.
-/// Measurement switch M4DX_BARRIERS: `full` (default), `novis` (same ordering, no cache flush/invalidate),
-/// `none` (no barriers: wrong results, upper bound of what sync costs).
+/// Reference-interpreter sync: wait for everything earlier on the queue (one per encoder).
 pub fn full_barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
     crate::stats::count(crate::stats::ENCODERS, 1);
+    barrier(enc, MTLStages::All, MTLStages::All);
+}
+
+/// A queue barrier. Measurement switch M4DX_BARRIERS: `full` (default), `novis` (same ordering, no
+/// cache flush/invalidate), `none` (no barriers: wrong results, upper bound of what sync costs).
+fn barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>, after: MTLStages, before: MTLStages) {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     let mode = *MODE.get_or_init(|| match std::env::var("M4DX_BARRIERS").as_deref() {
         Ok("none") => 2,
@@ -1853,8 +1858,14 @@ pub fn full_barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
     });
     match mode {
         2 => {}
-        1 => enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::All, MTL4VisibilityOptions::None),
-        _ => enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::All, MTL4VisibilityOptions::Device),
+        1 => {
+            crate::stats::count(crate::stats::BARRIERS, 1);
+            enc.barrierAfterQueueStages_beforeStages_visibilityOptions(after, before, MTL4VisibilityOptions::None)
+        }
+        _ => {
+            crate::stats::count(crate::stats::BARRIERS, 1);
+            enc.barrierAfterQueueStages_beforeStages_visibilityOptions(after, before, MTL4VisibilityOptions::Device)
+        }
     }
 }
 
