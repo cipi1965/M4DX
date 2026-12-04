@@ -808,9 +808,14 @@ impl Encoder {
                         bytes = &bytes[size..];
                         continue;
                     }
+                    if matches!(c.kind, wire::M4DX_QUERY_OCCLUSION_BEGIN | wire::M4DX_QUERY_OCCLUSION_END | wire::M4DX_QUERY_BINARY_END) {
+                        self.close_occlusion_segment(cb, &mut it, up, done, retire)?;
+                    }
                     match c.kind {
                         wire::M4DX_QUERY_OCCLUSION_END | wire::M4DX_QUERY_BINARY_END => {
-                            it.visibility = None;
+                            let slot = dst.gpu_va + c.offset;
+                            it.occlusion.retain(|&q| q != slot);
+                            self.open_occlusion_segment(&mut it, up, done, retire)?;
                             if c.kind == wire::M4DX_QUERY_BINARY_END {
                                 let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
                                 if let Ok(k) = k {
@@ -830,7 +835,14 @@ impl Encoder {
                             bytes = &bytes[size..];
                             continue;
                         }
-                        wire::M4DX_QUERY_OCCLUSION_BEGIN => it.visibility = Some((dst.mtl.0.clone(), c.offset)),
+                        wire::M4DX_QUERY_OCCLUSION_BEGIN => {
+                            // The slot is zeroed below (BeginQuery restarts the count).
+                            let slot = dst.gpu_va + c.offset;
+                            if !it.occlusion.contains(&slot) {
+                                it.occlusion.push(slot);
+                            }
+                            self.open_occlusion_segment(&mut it, up, done, retire)?;
+                        }
                         wire::M4DX_QUERY_TIMESTAMP => {
                             let ts = self.device.timestamps.get_or_init(|| crate::timestamps::Timestamps::new(&self.device));
                             match ts {
@@ -1634,6 +1646,45 @@ impl Encoder {
         );
     }
 
+    /// Ends the current occlusion segment: adds its sample count to every active query.
+    fn close_occlusion_segment(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64) -> Result<(), &'static str> {
+        let Some((_, _, seg)) = it.visibility.take() else { return Ok(()) };
+        if it.occlusion.is_empty() {
+            return Ok(());
+        }
+        let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
+        let Ok(k) = k else { return Err("query kernels") };
+        let p = k.pipeline(&self.device, "query_add").ok_or("query kernel")?;
+        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+        it.sync.internal(ProtocolObject::from_ref(&*enc));
+        enc.setComputePipelineState(&p);
+        for &q in &it.occlusion {
+            let mut args = [0u8; 16];
+            args[..8].copy_from_slice(&seg.to_le_bytes());
+            args[8..].copy_from_slice(&q.to_le_bytes());
+            let (cpu, gpu) = up.alloc(&self.device, 16, done, retire).ok_or("upload ring")?;
+            unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, 16) };
+            unsafe { self.table.setAddress_atIndex(gpu, 0) };
+            enc.setArgumentTable(Some(&self.table));
+            enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
+        }
+        enc.endEncoding();
+        Ok(())
+    }
+
+    /// Starts a new occlusion segment (a zeroed counter in upload memory) if any query is active.
+    fn open_occlusion_segment(&self, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64) -> Result<(), &'static str> {
+        if it.occlusion.is_empty() {
+            it.visibility = None;
+            return Ok(());
+        }
+        let (cpu, gpu) = up.alloc(&self.device, 8, done, retire).ok_or("upload ring")?;
+        unsafe { std::ptr::write_bytes(cpu, 0, 8) };
+        let (chunk, off) = up.last();
+        it.visibility = Some((chunk, off as u64, gpu));
+        Ok(())
+    }
+
     /// Stream-output pipelines: the top-level argument buffer in the derived root signature's
     /// layout (application parameters, then so.rs's root UAVs, then the static-sampler slot).
     fn so_bind(&self, it: &mut Interp, p: &Pipeline, up: &mut UploadRing, done: u64, retire: u64) -> Result<(), &'static str> {
@@ -1865,13 +1916,13 @@ impl Encoder {
         if layers != u32::MAX && layers > 1 {
             rp.setRenderTargetArrayLength(layers as _);
         }
-        if let Some((b, _)) = &it.visibility {
+        if let Some((b, ..)) = &it.visibility {
             unsafe { rp.setVisibilityResultBuffer(Some(b)) };
             rp.setVisibilityResultType(MTLVisibilityResultType::Accumulate);
         }
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return false };
         it.sync.pass(ProtocolObject::from_ref(&*enc), &attachments(it.rts.as_ref()));
-        if let Some((_, off)) = &it.visibility {
+        if let Some((_, off, _)) = &it.visibility {
             unsafe { enc.setVisibilityResultMode_offset(MTLVisibilityResultMode::Counting, *off as _) };
         }
         it.rt_size = (w, h);
@@ -2024,8 +2075,11 @@ struct Interp {
     heaps: (u64, u64),
     blend_factor: [f32; 4],
     stencil_ref: u32,
-    /// Active occlusion query: render passes count passed samples into (buffer, offset).
-    visibility: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u64)>,
+    /// Occlusion queries: render passes count passed samples into the current segment's slot
+    /// (buffer, offset, GPU address). Every Begin/EndQuery closes the segment and adds its count
+    /// to each query active during it (`occlusion`, slot addresses), so queries may overlap.
+    visibility: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u64, u64)>,
+    occlusion: Vec<u64>,
     /// Root arguments: [graphics, compute].
     root: [RootState; 2],
     /// SetPredication's condition holds: predicated commands are skipped.
