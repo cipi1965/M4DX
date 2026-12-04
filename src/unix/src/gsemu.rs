@@ -81,6 +81,8 @@ impl Prim {
 pub struct GeometryConfig {
     pub gs_vertex_size_in_bytes: u32,
     pub gs_max_input_primitives_per_mesh_threadgroup: u32,
+    /// The GS's [instance(n)] count (not in Apple's config: see gs_draw_info).
+    pub gs_instance_count: u32,
 }
 
 /// IRRuntimeTessellationPipelineConfig.
@@ -147,8 +149,11 @@ fn object_tg_count(count: u32, stride: u32, prim: Prim, instances: u32) -> (u32,
     (usable.div_ceil(stride), instances)
 }
 
-/// IRRuntimeCalculateDrawInfoForGSEmulation.
-fn gs_draw_info(prim: Prim, indexed: Option<bool>, vertex_size: u32, max_prims_per_mesh_tg: u32, instance_count: u32) -> DrawInfo {
+/// IRRuntimeCalculateDrawInfoForGSEmulation, except for `gs_instance_count`: Apple's runtime
+/// header stores the draw's instance count there, but the object shader launches that many mesh
+/// threadgroups per input batch (grid y = SV_GSInstanceID), so an instanced draw ran the GS once
+/// per draw instance for every primitive. It takes the GS's [instance(n)] count (MSC 4.0b3).
+fn gs_draw_info(prim: Prim, indexed: Option<bool>, vertex_size: u32, max_prims_per_mesh_tg: u32, gs_instance_count: u32) -> DrawInfo {
     let prim_vertices = prim.vertex_count();
     let alignment = prim_vertices;
     const TOTAL_PAYLOAD_BYTES: u32 = 16384;
@@ -167,7 +172,7 @@ fn gs_draw_info(prim: Prim, indexed: Option<bool>, vertex_size: u32, max_prims_p
         max_input_primitives_per_mesh_threadgroup: max_prims_per_mesh_tg as u16,
         object_threadgroup_vertex_stride: (max_prims_per_object_tg * prim_vertices) as u16,
         mesh_threadgroup_primitive_stride: max_prims_per_mesh_tg as u16,
-        gs_instance_count: instance_count as u16,
+        gs_instance_count: gs_instance_count.max(1) as u16,
         patches_per_object_threadgroup: max_prims_per_object_tg as u16,
         input_control_points_per_patch: prim_vertices as u16,
         index_buffer: 0,
@@ -182,7 +187,7 @@ pub fn geometry(cfg: &GeometryConfig, prim: Prim, indexed: Option<(bool, u64, u3
         indexed.map(|i| i.0),
         cfg.gs_vertex_size_in_bytes,
         cfg.gs_max_input_primitives_per_mesh_threadgroup,
-        instance_count,
+        cfg.gs_instance_count,
     );
     let params = match indexed {
         Some((_, ib, start_index, base_vertex)) => {
@@ -260,7 +265,7 @@ mod tests {
     #[test]
     fn points_to_quads() {
         // A point-list GS with 16-byte vertices and 1 input primitive per mesh threadgroup.
-        let cfg = GeometryConfig { gs_vertex_size_in_bytes: 16, gs_max_input_primitives_per_mesh_threadgroup: 1 };
+        let cfg = GeometryConfig { gs_vertex_size_in_bytes: 16, gs_max_input_primitives_per_mesh_threadgroup: 1, gs_instance_count: 1 };
         let d = geometry(&cfg, Prim::Point, None, 1, 1, 0, 0);
         assert_eq!(d.object_tg_count, (1, 1));
         assert_eq!(d.info.object_threadgroup_vertex_stride, 256);
@@ -270,13 +275,14 @@ mod tests {
 
     #[test]
     fn strips_and_empty_draws() {
-        let cfg = GeometryConfig { gs_vertex_size_in_bytes: 32, gs_max_input_primitives_per_mesh_threadgroup: 4 };
+        let cfg = GeometryConfig { gs_vertex_size_in_bytes: 32, gs_max_input_primitives_per_mesh_threadgroup: 4, gs_instance_count: 1 };
         let d = geometry(&cfg, Prim::TriangleStrip, None, 2, 1, 0, 0);
         assert_eq!(d.object_tg_count.0, 0);
         let d = geometry(&cfg, Prim::TriangleStrip, Some((true, 0x1000, 3, -1)), 7, 2, 0, 5);
         assert_eq!(d.object_tg_count, (1, 2));
         assert_eq!(d.object_tg_size, d.info.object_threadgroup_vertex_stride as u32 + 2);
         assert_eq!(d.params, [7, 2, 3, u32::MAX, 5]);
+        assert_eq!(d.info.gs_instance_count, 1, "draw instances are object grid y, not GS instances");
         assert_eq!(d.info.index_type, 2);
         assert_eq!(d.info.index_buffer, 0x1000);
     }

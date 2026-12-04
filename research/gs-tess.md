@@ -56,6 +56,8 @@ Apache-2.0 text ships in `LICENSES/` or next to it), and the combined work is LG
    The alternative is our own SO, as Asahi's honeykrisp does it (Mesa, MIT): run the last pre-raster stage as a
    compute-style pass that appends outputs to the SO buffers, then draw from them. About 13 vkd3d tests check
    results through SO (quad/line tessellation, tesslevel, primitive IDs, the stream-output tests).
+   **Decided (Matteo, 2026-12-04): B1**, our own SO through a generated pass-through GS compiled with Microsoft's
+   DXC and run through the GS emulation. Not the private symbols. See NOTES.md, "Stream output".
 
 ## Risks
 - Pipelines with GS currently compile VS/PS without emulation. Emulation changes the VS entry point, so a PSO has to

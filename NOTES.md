@@ -48,6 +48,21 @@ This is *not* the machine PLAN.md was written on (M2 Pro, with `~/Developer/HZD-
   emulation, GS/topology-mismatch validation, stream output (MSC has none; the quad/line/tesslevel tests read their
   results through SO), emulated ExecuteIndirect draws. Asahi's honeykrisp (Mesa, MIT) runs GS/tess as compute passes
   and does transform feedback there: a reference for SO and the edge cases MSC's emulation lacks.
+- **Stream output** (`src/unix/src/so.rs`, `dxc.rs`; Matteo's decision B1, 2026-12-04: our own SO, not MSC's private
+  SO symbols). For an SO pipeline whose last pre-raster stage is a VS, PSO creation generates a pass-through GS in
+  HLSL from the VS output signature and the SO declaration, compiles it with Microsoft's dxcompiler
+  (`libdxcompiler.dylib`, built by `tools/dxilconv/build.sh`; `$M4DX_DXC_PATH` or the toolchain path), and runs it
+  through MSC's GS emulation. SO buffers (u0–u3), filled sizes (u4–u7), a per-draw info buffer (u8) and the index
+  buffer (u9) are root UAVs in register space 0x7fff0000 of a derived root signature. Primitive `pid` stores at
+  `filled + pid * verts * stride` when the whole primitive fits; after each draw a 1-thread kernel (`so_update`)
+  advances BufferFilledSize. Instanced draws and indexed strips take slots from an atomic counter instead (SV_PrimitiveID
+  restarts per instance; strip cuts drop primitives, because MSC's emulation assembles strips from the raw index
+  range), and `so_update` then uses that count. Emulated ExecuteIndirect is a slow path (copy, commit, wait, direct
+  draws). Not yet: SO after tessellation or an application GS (logged and ignored), SO statistics queries.
+  *MSC finding:* the runtime header's `IRRuntimeCalculateDrawInfoForGSEmulation` stores the draw's instance count in
+  `gsInstanceCount`, but the object shader launches that many mesh threadgroups per batch (SV_GSInstanceID), so an
+  instanced N-instance draw ran the GS N times per primitive. `gsemu.rs` passes the GS's `[instance(n)]` count.
+  Also: indexed draws with no index buffer read index 0, and `DXGI_FORMAT_UNKNOWN` indices are 16-bit (as native).
 - **Interfaces (PE), up to Device10 / GraphicsCommandList7:** QueryInterface answers every version (stubs: `tools/gen_stubs.py ... ID3D12Device10 ... ID3D12GraphicsCommandList7 ...`). On top of #47: `CreateCommittedResource2`, `CreatePlacedResource1`, `CreateReservedResource1`, `CreateCommandQueue1`, `GetResourceAllocationInfo2`, `GetCopyableFootprints1` (DESC1 → DESC), `MakeResident`/`Evict` → S_OK, `CheckDriverMatchingIdentifier` → UNRECOGNIZED, `SetBackgroundProcessingMode`, `SetProtectedResourceSession(NULL)`. Ray tracing, mesh, VRS, enhanced barriers: logging stubs.
 - **`M4DX_NULL_PS`** (PE, `CreateGraphicsPipelineState`): `1`/`all` replaces every pixel shader, or a comma list of shader hashes (FNV-1a as in `M4DX_SHADER_DUMP`) only those, with a null shader from `src/d3d12/null_ps.h` (float4(0) to the PSO's render-target count, 2 for dual-source blending; no inputs, no resources, no discard). Root signature, VS and attachments stay the same: frame(baseline) − frame(null) = fragment cost. Regenerate the header with `tools/gen_null_ps.py <dxc>`.
 - **Resolves:** AVERAGE colour resolves use Metal's resolve store action, through views in the resolve format (sRGB decodes/encodes). MIN/MAX and every depth or stencil resolve run as a full-screen draw reading each sample (`src/unix/src/resolve.rs`; Metal only averages colour and does sample 0/min/max for depth). The resolve's `mode` carries 0x100 for the stencil plane.

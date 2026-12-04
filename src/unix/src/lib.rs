@@ -12,6 +12,7 @@ use objc2_metal::*;
 
 pub mod clear;
 pub mod device;
+pub mod dxc;
 pub mod dxilconv;
 pub mod formats;
 pub mod gsemu;
@@ -20,6 +21,7 @@ pub mod msc;
 pub mod pipeline;
 pub mod queue;
 pub mod resolve;
+pub mod so;
 pub mod swapchain;
 
 pub mod wire {
