@@ -3,7 +3,7 @@
 """Runs vkd3d-proton's d3d12 test binary under M4DX, one test per process, in parallel, and compares
 with a native reference CSV (tests/win/run_vkd3d_native.py format).
 
-Usage: run-vkd3d.py <dir with d3d12.exe + d3d12_tests.h> <out.csv> [native.csv] [-j N] [-k pattern]
+Usage: run-vkd3d.py <dir with d3d12.exe + d3d12_tests.h> <out.csv> [native.csv] [-j N] [-k regex]
 Result per test: pass / fail / skip / crash / timeout (same rules as the native runner).
 """
 import argparse, concurrent.futures as cf, csv, os, re, subprocess, time
@@ -48,7 +48,7 @@ def main():
     a = ap.parse_args()
     exe = os.path.join(os.path.abspath(a.dir), "d3d12.exe")
     names = re.findall(r"^decl_test\((\w+)\);", open(os.path.join(a.dir, "d3d12_tests.h")).read(), re.M)
-    names = [n for n in names if a.k in n]
+    names = [n for n in names if re.search(a.k, n)]  # -k is a regular expression
     rows = {}
     with cf.ThreadPoolExecutor(a.j) as pool:
         futs = {pool.submit(run_one, exe, n, a.timeout): n for n in names}

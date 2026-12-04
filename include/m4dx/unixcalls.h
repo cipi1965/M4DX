@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 10u
+#define M4DX_WIRE_VERSION 11u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -538,7 +538,9 @@ struct m4dx_cmd_clear_dsv {
     float depth;
     uint32_t stencil;
     uint32_t flags;             /* D3D12_CLEAR_FLAGS: 1 depth, 2 stencil */
-    uint32_t mip, slice, pad;
+    uint32_t mip, slice;
+    uint32_t has_rect;          /* clear only `rect` (one command per D3D12_RECT) */
+    struct m4dx_rect rect;
 };
 struct m4dx_cmd_clear_rtv {
     struct m4dx_cmd_header h;
@@ -546,7 +548,8 @@ struct m4dx_cmd_clear_rtv {
     float rgba[4];
     uint32_t dxgi_format;       /* RTV format */
     uint32_t mip, slice;
-    uint32_t pad;
+    uint32_t has_rect;          /* clear only `rect` (one command per D3D12_RECT) */
+    struct m4dx_rect rect;
 };
 
 #ifdef __cplusplus
@@ -557,7 +560,8 @@ struct m4dx_cmd_clear_rtv {
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_probe_params) == 144, "m4dx_probe_params layout");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_swapchain_create_params) == 176, "m4dx_swapchain_create_params layout");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_header) == 8, "m4dx_cmd_header layout");
-M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_clear_rtv) == 48, "m4dx_cmd_clear_rtv layout");
+M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_clear_rtv) == 64, "m4dx_cmd_clear_rtv layout");
+M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_clear_dsv) == 56, "m4dx_cmd_clear_dsv layout");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_barrier) == 24, "m4dx_cmd_barrier layout");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_debug_read_pixel_params) == 24, "m4dx_debug_read_pixel_params layout");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_static_sampler) == 52, "m4dx_static_sampler matches D3D12_STATIC_SAMPLER_DESC");

@@ -208,7 +208,12 @@ impl Queue {
             match h.op as u32 {
                 wire::M4DX_OP_CLEAR_RTV => {
                     it.end_encoder();
-                    self.encode_clear_rtv(cb, &read::<wire::m4dx_cmd_clear_rtv>(rec)?);
+                    let c = read::<wire::m4dx_cmd_clear_rtv>(rec)?;
+                    if c.has_rect != 0 {
+                        self.encode_clear_rect(cb, &mut st.upload, done, retire, Some(&c), None)?;
+                    } else {
+                        self.encode_clear_rtv(cb, &c);
+                    }
                 }
                 wire::M4DX_OP_SET_RENDER_TARGETS => {
                     it.end_encoder();
@@ -444,7 +449,11 @@ impl Queue {
                 wire::M4DX_OP_CLEAR_DSV => {
                     let c = read::<wire::m4dx_cmd_clear_dsv>(rec)?;
                     it.end_encoder();
-                    self.encode_clear_dsv(cb, &c);
+                    if c.has_rect != 0 {
+                        self.encode_clear_rect(cb, &mut st.upload, done, retire, None, Some(&c))?;
+                    } else {
+                        self.encode_clear_dsv(cb, &c);
+                    }
                 }
                 wire::M4DX_OP_SET_INDEX_BUFFER => it.ib = read::<wire::m4dx_cmd_set_index_buffer>(rec)?,
                 wire::M4DX_OP_SET_ROOT_SIGNATURE => {
@@ -540,6 +549,87 @@ impl Queue {
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
         full_barrier(ProtocolObject::from_ref(&*enc));
         enc.endEncoding();
+    }
+
+    /// A clear limited to one rect (colour or depth/stencil): a scissored full-screen triangle.
+    fn encode_clear_rect(
+        &self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, up: &mut UploadRing, done: u64, retire: u64, rtv: Option<&wire::m4dx_cmd_clear_rtv>,
+        dsv: Option<&wire::m4dx_cmd_clear_dsv>,
+    ) -> Result<(), &'static str> {
+        let rc = match self.device.rect_clear.get_or_init(|| crate::clear::RectClears::new(&self.device)) {
+            Ok(rc) => rc,
+            Err(e) => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| eprintln!("m4dx: {e}"));
+                return Ok(());
+            }
+        };
+        let (handle, mip, slice, rect) = match (rtv, dsv) {
+            (Some(c), _) => (c.texture, c.mip, c.slice, c.rect),
+            (_, Some(c)) => (c.texture, c.mip, c.slice, c.rect),
+            _ => return Ok(()),
+        };
+        let Some(tex) = (unsafe { handles::texture(handle) }) else { return Ok(()) };
+        if !sub_ok(&tex, mip, slice) {
+            return Ok(());
+        }
+        let (w, h) = ((tex.width >> mip).max(1) as i32, (tex.height >> mip).max(1) as i32);
+        let (x0, y0, x1, y1) = (rect.left.clamp(0, w), rect.top.clamp(0, h), rect.right.clamp(0, w), rect.bottom.clamp(0, h));
+        if x1 <= x0 || y1 <= y0 {
+            return Ok(());
+        }
+        let samples = tex.mtl.sampleCount();
+        let rp = MTL4RenderPassDescriptor::new();
+        let (pipeline, depth_state, stencil_ref, args) = if let Some(c) = rtv {
+            let att_tex = tex.attachment(c.dxgi_format);
+            let fmt = att_tex.pixelFormat();
+            let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(0) };
+            att.setTexture(Some(&att_tex));
+            att.setLevel(mip as _);
+            att.setSlice(slice as _);
+            att.setLoadAction(MTLLoadAction::Load);
+            att.setStoreAction(MTLStoreAction::Store);
+            let p = rc.pipeline(&self.device, fmt, MTLPixelFormat::Invalid, MTLPixelFormat::Invalid, samples).ok_or("rect clear pipeline")?;
+            (p, None, 0, crate::clear::rect_args(c.rgba, crate::formats::component_kind(fmt) == 'i', 0.0))
+        } else {
+            let c = dsv.unwrap();
+            let fmt = tex.mtl.pixelFormat();
+            let has_stencil = fmt == MTLPixelFormat::Depth32Float_Stencil8;
+            let da = rp.depthAttachment();
+            da.setTexture(Some(&tex.mtl));
+            da.setLevel(mip as _);
+            da.setSlice(slice as _);
+            da.setLoadAction(MTLLoadAction::Load);
+            da.setStoreAction(MTLStoreAction::Store);
+            if has_stencil {
+                let sa = rp.stencilAttachment();
+                sa.setTexture(Some(&tex.mtl));
+                sa.setLevel(mip as _);
+                sa.setSlice(slice as _);
+                sa.setLoadAction(MTLLoadAction::Load);
+                sa.setStoreAction(MTLStoreAction::Store);
+            }
+            let stencil_fmt = if has_stencil { fmt } else { MTLPixelFormat::Invalid };
+            let p = rc.pipeline(&self.device, MTLPixelFormat::Invalid, fmt, stencil_fmt, samples).ok_or("rect clear pipeline")?;
+            let ds = rc.depth_state(&self.device, c.flags & 1 != 0, has_stencil && c.flags & 2 != 0).ok_or("rect clear depth state")?;
+            (p, Some(ds), c.stencil, crate::clear::rect_args([0.0; 4], false, c.depth))
+        };
+        let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
+        unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
+        let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return Ok(()) };
+        full_barrier(ProtocolObject::from_ref(&*enc));
+        enc.setRenderPipelineState(&pipeline);
+        if let Some(ds) = &depth_state {
+            enc.setDepthStencilState(Some(ds));
+            enc.setStencilReferenceValue(stencil_ref);
+        }
+        enc.setViewport(MTLViewport { originX: 0.0, originY: 0.0, width: w as f64, height: h as f64, znear: 0.0, zfar: 1.0 });
+        enc.setScissorRect(MTLScissorRect { x: x0 as _, y: y0 as _, width: (x1 - x0) as _, height: (y1 - y0) as _ });
+        unsafe { self.table.setAddress_atIndex(gpu, 0) };
+        enc.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
+        unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
+        enc.endEncoding();
+        Ok(())
     }
 
     fn encode_clear_dsv(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, c: &wire::m4dx_cmd_clear_dsv) {

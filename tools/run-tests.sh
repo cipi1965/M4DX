@@ -32,6 +32,7 @@ check bctest        "$RUN" "$T/bctest.exe" "Z:$ROOT/tests/bc"
 check packtest      "$RUN" "$T/packtest.exe" "Z:$ROOT/tests/pack"
 check gathertest    "$RUN" "$T/gathertest.exe" "Z:$ROOT/tests/gather"
 check ldstest       "$RUN" "$T/ldstest.exe" "Z:$ROOT/tests/lds"
+check rectcleartest "$RUN" "$T/rectcleartest.exe"
 check cargo-unix    sh -c "cd \"$ROOT/src/unix\" && cargo test --release --target x86_64-apple-darwin -q 2>&1 && echo PASS"
 check cargo-planner sh -c "cd \"$ROOT/src/unix/planner\" && cargo test -q 2>&1 && echo PASS"
 # Microsoft's D3D12 HelloWorld samples, if built (tools/build-samples.sh): capture frame 30 and

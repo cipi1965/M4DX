@@ -99,3 +99,102 @@ pub fn plan(c: &wire::m4dx_cmd_clear_uav, tex: Option<&crate::device::Texture>) 
     }
     Some((format!("clear_{ts}_{ds}"), a, MTLSize { width: grid.0 as _, height: grid.1 as _, depth: grid.2 as _ }))
 }
+
+/// Render pipelines for ClearRenderTargetView / ClearDepthStencilView with rects: a full-screen
+/// triangle under a scissor, writing the clear colour or depth (and stencil via the reference value).
+const RENDER_SRC: &str = "#include <metal_stdlib>\nusing namespace metal;\n\
+    struct ClearArgs { float4 f; uint4 u; float depth; };\n\
+    struct VOut { float4 pos [[position]]; };\n\
+    vertex VOut clear_vs(uint vid [[vertex_id]], constant ClearArgs &a [[buffer(0)]]) {\n\
+        float2 p = float2((vid << 1) & 2, vid & 2);\n\
+        VOut o; o.pos = float4(p * 2.0 - 1.0, a.depth, 1.0); return o;\n\
+    }\n\
+    fragment float4 clear_fs_f(constant ClearArgs &a [[buffer(0)]]) { return a.f; }\n\
+    fragment uint4 clear_fs_u(constant ClearArgs &a [[buffer(0)]]) { return a.u; }\n\
+    fragment int4 clear_fs_i(constant ClearArgs &a [[buffer(0)]]) { return as_type<int4>(a.u); }\n";
+
+/// Bytes of `ClearArgs` for a colour (as float and as integer, per the RTV format's type) and depth.
+pub fn rect_args(rgba: [f32; 4], signed: bool, depth: f32) -> Vec<u8> {
+    let mut a = Vec::with_capacity(48);
+    for v in rgba {
+        a.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in rgba {
+        let u = if signed { v as i32 as u32 } else { v as u32 };
+        a.extend_from_slice(&u.to_le_bytes());
+    }
+    a.extend_from_slice(&depth.to_le_bytes());
+    a.extend_from_slice(&[0u8; 12]);
+    a
+}
+
+pub struct RectClears {
+    lib: Retained<ProtocolObject<dyn MTLLibrary>>,
+    pipelines: std::sync::Mutex<std::collections::HashMap<(usize, usize, usize, usize), Mtl<ProtocolObject<dyn MTLRenderPipelineState>>>>,
+    depth_states: std::sync::Mutex<std::collections::HashMap<(bool, bool), Mtl<ProtocolObject<dyn MTLDepthStencilState>>>>,
+}
+unsafe impl Send for RectClears {}
+unsafe impl Sync for RectClears {}
+
+impl RectClears {
+    pub fn new(device: &Device) -> Result<RectClears, String> {
+        let lib = device
+            .mtl
+            .newLibraryWithSource_options_error(&NSString::from_str(RENDER_SRC), None)
+            .map_err(|e| format!("rect clear shaders: {e:?}"))?;
+        Ok(RectClears { lib, pipelines: Default::default(), depth_states: Default::default() })
+    }
+
+    /// Pipeline for one colour attachment (`color`), or a depth/stencil-only pass (`color` Invalid).
+    pub fn pipeline(&self, device: &Device, color: MTLPixelFormat, depth: MTLPixelFormat, stencil: MTLPixelFormat, samples: usize) -> Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+        let key = (color.0, depth.0, stencil.0, samples);
+        let mut m = self.pipelines.lock().unwrap();
+        if let Some(p) = m.get(&key) {
+            return Some(p.0.clone());
+        }
+        let d = MTLRenderPipelineDescriptor::new();
+        let vs = self.lib.newFunctionWithName(&NSString::from_str("clear_vs"))?;
+        d.setVertexFunction(Some(&vs));
+        if color != MTLPixelFormat::Invalid {
+            let fs = match crate::formats::component_kind(color) {
+                'u' => "clear_fs_u",
+                'i' => "clear_fs_i",
+                _ => "clear_fs_f",
+            };
+            let f = self.lib.newFunctionWithName(&NSString::from_str(fs))?;
+            d.setFragmentFunction(Some(&f));
+            unsafe { d.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(color);
+        }
+        d.setDepthAttachmentPixelFormat(depth);
+        d.setStencilAttachmentPixelFormat(stencil);
+        d.setRasterSampleCount(samples.max(1));
+        d.setSupportIndirectCommandBuffers(false);
+        let p = device.mtl.newRenderPipelineStateWithDescriptor_error(&d).ok()?;
+        m.insert(key, Mtl(p.clone()));
+        Some(p)
+    }
+
+    /// Depth-stencil state writing depth and/or stencil (the stencil reference value) everywhere.
+    pub fn depth_state(&self, device: &Device, depth: bool, stencil: bool) -> Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>> {
+        let mut m = self.depth_states.lock().unwrap();
+        if let Some(s) = m.get(&(depth, stencil)) {
+            return Some(s.0.clone());
+        }
+        let d = MTLDepthStencilDescriptor::new();
+        d.setDepthCompareFunction(MTLCompareFunction::Always);
+        d.setDepthWriteEnabled(depth);
+        if stencil {
+            let s = MTLStencilDescriptor::new();
+            s.setStencilCompareFunction(MTLCompareFunction::Always);
+            s.setDepthStencilPassOperation(MTLStencilOperation::Replace);
+            s.setStencilFailureOperation(MTLStencilOperation::Replace);
+            s.setDepthFailureOperation(MTLStencilOperation::Replace);
+            s.setWriteMask(0xff);
+            d.setFrontFaceStencil(Some(&s));
+            d.setBackFaceStencil(Some(&s));
+        }
+        let st = device.mtl.newDepthStencilStateWithDescriptor(&d)?;
+        m.insert((depth, stencil), Mtl(st.clone()));
+        Some(st)
+    }
+}

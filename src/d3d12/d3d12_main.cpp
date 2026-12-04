@@ -602,28 +602,32 @@ public:
             SetPipelineState(initial);
         return S_OK;
     }
-    void STDMETHODCALLTYPE ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE rtv, const FLOAT color[4], UINT rect_count, const D3D12_RECT *) override
+    void STDMETHODCALLTYPE ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE rtv, const FLOAT color[4], UINT rect_count, const D3D12_RECT *rects) override
     {
         auto *d = reinterpret_cast<const Descriptor *>(rtv.ptr);
         if (!d || d->type != 1)
             return;
-        if (rect_count)
-            M4DX_STUB("ClearRenderTargetView with rects (clears whole view)");
         m4dx_cmd_clear_rtv c = {};
         c.texture = d->texture;
         std::memcpy(c.rgba, color, sizeof(c.rgba));
         c.dxgi_format = d->format;
         c.mip = d->mip;
         c.slice = d->slice;
-        append(M4DX_OP_CLEAR_RTV, &c, sizeof(c));
+        if (!rects)
+            rect_count = 0;
+        for (UINT i = 0; i < rect_count; i++) {
+            c.has_rect = 1;
+            c.rect = { rects[i].left, rects[i].top, rects[i].right, rects[i].bottom };
+            append(M4DX_OP_CLEAR_RTV, &c, sizeof(c));
+        }
+        if (!rect_count)
+            append(M4DX_OP_CLEAR_RTV, &c, sizeof(c));
     }
-    void STDMETHODCALLTYPE ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE dsv, D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil, UINT rect_count, const D3D12_RECT *) override
+    void STDMETHODCALLTYPE ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE dsv, D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil, UINT rect_count, const D3D12_RECT *rects) override
     {
         auto *d = reinterpret_cast<const Descriptor *>(dsv.ptr);
         if (!d || d->type != 2)
             return;
-        if (rect_count)
-            M4DX_STUB("ClearDepthStencilView with rects (clears whole view)");
         m4dx_cmd_clear_dsv c = {};
         c.texture = d->texture;
         c.depth = depth;
@@ -631,7 +635,15 @@ public:
         c.flags = flags;
         c.mip = d->mip;
         c.slice = d->slice;
-        append(M4DX_OP_CLEAR_DSV, &c, sizeof(c));
+        if (!rects)
+            rect_count = 0;
+        for (UINT i = 0; i < rect_count; i++) {
+            c.has_rect = 1;
+            c.rect = { rects[i].left, rects[i].top, rects[i].right, rects[i].bottom };
+            append(M4DX_OP_CLEAR_DSV, &c, sizeof(c));
+        }
+        if (!rect_count)
+            append(M4DX_OP_CLEAR_DSV, &c, sizeof(c));
     }
     void STDMETHODCALLTYPE ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource *res, const UINT values[4],
                                                         UINT rects, const D3D12_RECT *) override

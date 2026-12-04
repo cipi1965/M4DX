@@ -143,3 +143,13 @@ pub fn block_info(f: F) -> Option<(u32, u32)> {
         _ => return None,
     })
 }
+
+/// 'u' for unsigned-integer formats, 'i' for signed-integer ones, 'f' otherwise.
+pub fn component_kind(f: F) -> char {
+    match f {
+        F::R8Uint | F::R16Uint | F::R32Uint | F::RG8Uint | F::RG16Uint | F::RG32Uint | F::RGBA8Uint | F::RGB10A2Uint | F::RGBA16Uint
+        | F::RGBA32Uint => 'u',
+        F::R8Sint | F::R16Sint | F::R32Sint | F::RG8Sint | F::RG16Sint | F::RG32Sint | F::RGBA8Sint | F::RGBA16Sint | F::RGBA32Sint => 'i',
+        _ => 'f',
+    }
+}
