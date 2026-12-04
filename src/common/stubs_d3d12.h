@@ -4,7 +4,7 @@
 
 #include "private_data.h"
 
-struct Stub_ID3D12Device5 : public ID3D12Device5 {
+struct Stub_ID3D12Device10 : public ID3D12Device10 {
     HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *data_size, void *data) override
         { return private_data_.get(guid, data_size, data); }
     HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT data_size, const void *data) override
@@ -129,6 +129,34 @@ struct Stub_ID3D12Device5 : public ID3D12Device5 {
         { M4DX_STUB("ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo"); }
     D3D12_DRIVER_MATCHING_IDENTIFIER_STATUS STDMETHODCALLTYPE CheckDriverMatchingIdentifier(D3D12_SERIALIZED_DATA_TYPE serialized_data_type, const D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER *identifier_to_check) override
         { M4DX_STUB("ID3D12Device5::CheckDriverMatchingIdentifier"); return {}; }
+    HRESULT STDMETHODCALLTYPE SetBackgroundProcessingMode(D3D12_BACKGROUND_PROCESSING_MODE mode, D3D12_MEASUREMENTS_ACTION action, HANDLE event, WINBOOL *further_measurements_desired) override
+        { M4DX_STUB("ID3D12Device6::SetBackgroundProcessingMode"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE AddToStateObject(const D3D12_STATE_OBJECT_DESC *addition, ID3D12StateObject *state_object_to_grow_from, REFIID riid, void **new_state_object) override
+        { M4DX_STUB("ID3D12Device7::AddToStateObject"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateProtectedResourceSession1(const D3D12_PROTECTED_RESOURCE_SESSION_DESC1 *desc, REFIID riid, void **session) override
+        { M4DX_STUB("ID3D12Device7::CreateProtectedResourceSession1"); return E_NOTIMPL; }
+    D3D12_RESOURCE_ALLOCATION_INFO* STDMETHODCALLTYPE GetResourceAllocationInfo2(D3D12_RESOURCE_ALLOCATION_INFO *__ret, UINT visible_mask, UINT resource_descs_count, const D3D12_RESOURCE_DESC1 *resource_descs, D3D12_RESOURCE_ALLOCATION_INFO1 *resource_allocation_info1) override
+        { M4DX_STUB("ID3D12Device8::GetResourceAllocationInfo2"); *__ret = {}; return __ret; }
+    HRESULT STDMETHODCALLTYPE CreateCommittedResource2(const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags, const D3D12_RESOURCE_DESC1 *desc, D3D12_RESOURCE_STATES initial_resource_state, const D3D12_CLEAR_VALUE *optimized_clear_value, ID3D12ProtectedResourceSession *protected_session, REFIID riid_resource, void **resource) override
+        { M4DX_STUB("ID3D12Device8::CreateCommittedResource2"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreatePlacedResource1(ID3D12Heap *heap, UINT64 heap_offset, const D3D12_RESOURCE_DESC1 *desc, D3D12_RESOURCE_STATES initial_state, const D3D12_CLEAR_VALUE *optimized_clear_value, REFIID riid, void **resource) override
+        { M4DX_STUB("ID3D12Device8::CreatePlacedResource1"); return E_NOTIMPL; }
+    void STDMETHODCALLTYPE CreateSamplerFeedbackUnorderedAccessView(ID3D12Resource *targeted_resource, ID3D12Resource *feedback_resource, D3D12_CPU_DESCRIPTOR_HANDLE dst_descriptor) override
+        { M4DX_STUB("ID3D12Device8::CreateSamplerFeedbackUnorderedAccessView"); }
+    void STDMETHODCALLTYPE GetCopyableFootprints1(const D3D12_RESOURCE_DESC1 *resource_desc, UINT first_subresource, UINT subresources_count, UINT64 base_offset, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layouts, UINT *rows_count, UINT64 *row_size_in_bytes, UINT64 *total_bytes) override
+        { M4DX_STUB("ID3D12Device8::GetCopyableFootprints1"); }
+    HRESULT STDMETHODCALLTYPE CreateShaderCacheSession(const D3D12_SHADER_CACHE_SESSION_DESC *desc, REFIID riid, void **session) override
+        { M4DX_STUB("ID3D12Device9::CreateShaderCacheSession"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ShaderCacheControl(D3D12_SHADER_CACHE_KIND_FLAGS kinds, D3D12_SHADER_CACHE_CONTROL_FLAGS control) override
+        { M4DX_STUB("ID3D12Device9::ShaderCacheControl"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateCommandQueue1(const D3D12_COMMAND_QUEUE_DESC *desc, REFIID creator_id, REFIID riid, void **command_queue) override
+        { M4DX_STUB("ID3D12Device9::CreateCommandQueue1"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateCommittedResource3(const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags, const D3D12_RESOURCE_DESC1 *desc, D3D12_BARRIER_LAYOUT initial_layout, const D3D12_CLEAR_VALUE *optimized_clear_value, ID3D12ProtectedResourceSession *protected_session, UINT32 castable_formats_count, DXGI_FORMAT *castable_formats, REFIID riid_resource, void **resource) override
+        { M4DX_STUB("ID3D12Device10::CreateCommittedResource3"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreatePlacedResource2(ID3D12Heap *heap, UINT64 heap_offset, const D3D12_RESOURCE_DESC1 *desc, D3D12_BARRIER_LAYOUT initial_layout, const D3D12_CLEAR_VALUE *optimized_clear_value, UINT32 castable_formats_count, DXGI_FORMAT *castable_formats, REFIID riid, void **resource) override
+        { M4DX_STUB("ID3D12Device10::CreatePlacedResource2"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateReservedResource2(const D3D12_RESOURCE_DESC *desc, D3D12_BARRIER_LAYOUT initial_layout, const D3D12_CLEAR_VALUE *optimized_clear_value, ID3D12ProtectedResourceSession *protected_session, UINT32 castable_formats_count, DXGI_FORMAT *castable_formats, REFIID riid, void **resource) override
+        { M4DX_STUB("ID3D12Device10::CreateReservedResource2"); return E_NOTIMPL; }
 protected:
     m4dx::PrivateData private_data_;
 };
@@ -187,7 +215,7 @@ protected:
     m4dx::PrivateData private_data_;
 };
 
-struct Stub_ID3D12GraphicsCommandList4 : public ID3D12GraphicsCommandList4 {
+struct Stub_ID3D12GraphicsCommandList7 : public ID3D12GraphicsCommandList7 {
     HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *data_size, void *data) override
         { return private_data_.get(guid, data_size, data); }
     HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT data_size, const void *data) override
@@ -336,6 +364,14 @@ struct Stub_ID3D12GraphicsCommandList4 : public ID3D12GraphicsCommandList4 {
         { M4DX_STUB("ID3D12GraphicsCommandList4::SetPipelineState1"); }
     void STDMETHODCALLTYPE DispatchRays(const D3D12_DISPATCH_RAYS_DESC *desc) override
         { M4DX_STUB("ID3D12GraphicsCommandList4::DispatchRays"); }
+    void STDMETHODCALLTYPE RSSetShadingRate(D3D12_SHADING_RATE base_shading_rate, const D3D12_SHADING_RATE_COMBINER *combiners) override
+        { M4DX_STUB("ID3D12GraphicsCommandList5::RSSetShadingRate"); }
+    void STDMETHODCALLTYPE RSSetShadingRateImage(ID3D12Resource *shading_rate_image) override
+        { M4DX_STUB("ID3D12GraphicsCommandList5::RSSetShadingRateImage"); }
+    void STDMETHODCALLTYPE DispatchMesh(UINT thread_group_count_x, UINT thread_group_count_y, UINT thread_group_count_z) override
+        { M4DX_STUB("ID3D12GraphicsCommandList6::DispatchMesh"); }
+    void STDMETHODCALLTYPE Barrier(UINT32 barrier_groups_count, const D3D12_BARRIER_GROUP *barrier_groups) override
+        { M4DX_STUB("ID3D12GraphicsCommandList7::Barrier"); }
 protected:
     m4dx::PrivateData private_data_;
 };
