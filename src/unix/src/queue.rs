@@ -277,6 +277,7 @@ impl Queue {
         while bytes.len() >= size_of::<wire::m4dx_cmd_header>() {
             records += 1;
             if records >= RECORDS_PER_CB && it.enc.is_none() {
+                it.end_compute();
                 self.end_and_commit(st, &cur);
                 cur = self.begin(st).ok_or("no command buffer")?;
                 (done, retire) = (st.timeline.signaledValue(), st.next_value + 1);
@@ -860,7 +861,7 @@ impl Queue {
                 }
                 wire::M4DX_OP_DISPATCH => {
                     let c = read::<wire::m4dx_cmd_dispatch>(rec)?;
-                    it.end_encoder();
+                    it.end_render();
                     self.encode_dispatch(cb, &mut it, &mut st.upload, done, retire, &c)?;
                 }
                 wire::M4DX_OP_CLEAR_DSV => {
@@ -1218,8 +1219,22 @@ impl Queue {
         if c.x == 0 || c.y == 0 || c.z == 0 || p.skip {
             return Ok(());
         }
-        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
-        it.sync.app(ProtocolObject::from_ref(&*enc));
+        // Consecutive dispatches share one compute encoder (MTL4 runs them concurrently unless a
+        // barrier says otherwise; D3D12 orders them only through barriers too). A queue barrier
+        // inside the encoder also orders the dispatches before it in this encoder.
+        let enc = match &it.cenc {
+            Some(e) => {
+                let e = e.clone();
+                it.sync.app_continue(ProtocolObject::from_ref(&*e));
+                e
+            }
+            None => {
+                let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                it.sync.app(ProtocolObject::from_ref(&*e));
+                it.cenc = Some(e.clone());
+                e
+            }
+        };
         enc.setComputePipelineState(&p.state);
         self.bind_root(it, 1, up, done, retire)?;
         enc.setArgumentTable(Some(&self.table));
@@ -1227,7 +1242,6 @@ impl Queue {
             MTLSize { width: c.x as _, height: c.y as _, depth: c.z as _ },
             p.tg_size,
         );
-        enc.endEncoding();
         Ok(())
     }
 
@@ -1490,6 +1504,9 @@ impl Queue {
                 }
             }
         }
+        if it.enc.is_none() {
+            it.end_compute();
+        }
         if it.enc.is_none() && !self.begin_render(cb, it) {
             return false;
         }
@@ -1589,6 +1606,8 @@ struct Interp {
     topology: u32,
     vbs: [wire::m4dx_vertex_buffer_view; 32],
     enc: Option<Retained<ProtocolObject<dyn MTL4RenderCommandEncoder>>>,
+    /// Open compute encoder of consecutive dispatches (encode_dispatch).
+    cenc: Option<Retained<ProtocolObject<dyn MTL4ComputeCommandEncoder>>>,
     rt_size: (u32, u32),
     ib: wire::m4dx_cmd_set_index_buffer,
     heaps: (u64, u64),
@@ -1639,7 +1658,18 @@ impl Interp {
     }
 
     fn end_encoder(&mut self) {
+        self.end_render();
+        self.end_compute();
+    }
+
+    fn end_render(&mut self) {
         if let Some(e) = self.enc.take() {
+            e.endEncoding();
+        }
+    }
+
+    fn end_compute(&mut self) {
+        if let Some(e) = self.cenc.take() {
             e.endEncoding();
         }
     }
@@ -1754,11 +1784,10 @@ impl Sync {
 
     fn emit(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
         if Sync::full() {
-            full_barrier(enc);
+            barrier(enc, MTLStages::All, MTLStages::All);
             self.pending = None;
             return;
         }
-        crate::stats::count(crate::stats::ENCODERS, 1);
         if let Some((after, before)) = self.pending.take() {
             barrier(enc, after, before);
             if after.contains(MTLStages::Fragment) {
@@ -1767,8 +1796,21 @@ impl Sync {
         }
     }
 
-    /// An encoder of application work: dispatches.
+    /// A new encoder of application work: dispatches.
     fn app(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
+        crate::stats::count(crate::stats::ENCODERS, 1);
+        self.emit(enc);
+    }
+
+    /// More application work in an open encoder (the next dispatch of a compute encoder). A queue
+    /// barrier doesn't order work earlier in the same encoder, so an encoder barrier goes with it.
+    fn app_continue(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
+        if Sync::full() || self.pending.is_some() {
+            let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
+            if barrier_mode() != 2 {
+                enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Dispatch, MTLStages::Dispatch, vis);
+            }
+        }
         self.emit(enc);
     }
 
@@ -1784,6 +1826,7 @@ impl Sync {
         if attachments.iter().any(|a| *a != 0 && self.attachments.contains(a)) {
             self.need(MTLStages::All, MTLStages::All);
         }
+        crate::stats::count(crate::stats::ENCODERS, 1);
         self.emit(enc);
         for a in attachments {
             if *a != 0 && !self.attachments.contains(a) {
@@ -1847,16 +1890,20 @@ pub fn full_barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
     barrier(enc, MTLStages::All, MTLStages::All);
 }
 
-/// A queue barrier. Measurement switch M4DX_BARRIERS: `full` (default), `novis` (same ordering, no
-/// cache flush/invalidate), `none` (no barriers: wrong results, upper bound of what sync costs).
-fn barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>, after: MTLStages, before: MTLStages) {
+/// M4DX_BARRIERS: 0 full, 1 novis, 2 none.
+fn barrier_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(|| match std::env::var("M4DX_BARRIERS").as_deref() {
+    *MODE.get_or_init(|| match std::env::var("M4DX_BARRIERS").as_deref() {
         Ok("none") => 2,
         Ok("novis") => 1,
         _ => 0,
-    });
-    match mode {
+    })
+}
+
+/// A queue barrier. Measurement switch M4DX_BARRIERS: `full` (default), `novis` (same ordering, no
+/// cache flush/invalidate), `none` (no barriers: wrong results, upper bound of what sync costs).
+fn barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>, after: MTLStages, before: MTLStages) {
+    match barrier_mode() {
         2 => {}
         1 => {
             crate::stats::count(crate::stats::BARRIERS, 1);
