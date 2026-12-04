@@ -1287,33 +1287,21 @@ impl Encoder {
                     }
                 }
                 wire::M4DX_OP_SET_BLEND_FACTOR => {
+                    // Applied by the next draw (prepare_draw), like all render state.
                     it.blend_factor = read::<wire::m4dx_cmd_blend_factor>(rec)?.rgba;
-                    if let Some(e) = &it.enc {
-                        let b = it.blend_factor;
-                        e.setBlendColorRed_green_blue_alpha(b[0], b[1], b[2], b[3]);
-                    }
                 }
                 wire::M4DX_OP_SET_STENCIL_REF => {
                     let v = read::<wire::m4dx_cmd_set_u32>(rec)?.value;
                     it.stencil_ref = (v, v);
-                    if let Some(e) = &it.enc {
-                        e.setStencilFrontReferenceValue_backReferenceValue(v, v);
-                    }
                 }
                 wire::M4DX_OP_SET_STENCIL_REFS => {
                     let c = read::<wire::m4dx_cmd_stencil_refs>(rec)?;
                     it.stencil_ref = (c.front, c.back);
-                    if let Some(e) = &it.enc {
-                        e.setStencilFrontReferenceValue_backReferenceValue(c.front, c.back);
-                    }
                 }
                 wire::M4DX_OP_SET_DEPTH_BIAS => {
                     let c = read::<wire::m4dx_cmd_depth_bias>(rec)?;
                     // Applies whatever the bound pipeline's flags say (as native drivers do).
                     it.depth_bias = (c.bias, c.slope, c.clamp);
-                    if let Some(e) = &it.enc {
-                        e.setDepthBias_slopeScale_clamp(c.bias, c.slope, c.clamp);
-                    }
                 }
                 wire::M4DX_OP_RESOLVE => {
                     let c = read::<wire::m4dx_cmd_resolve>(rec)?;
@@ -2303,6 +2291,7 @@ impl Encoder {
         it.rt_size = (w, h);
         it.pass_mask = mask as u16 | (placeholders as u16) << 8;
         it.enc = Some(enc);
+        it.enc_state = EncState::default();
         true
     }
 
@@ -2346,40 +2335,70 @@ impl Encoder {
             let f = unsafe { handles::texture(r.depth.texture) }?.mtl.pixelFormat();
             Some((v.state(&self.device, f)?, v.depth_stencil[ro].as_ref()))
         });
-        if let Some((state, ds)) = &variant {
+        let (state, ds) = match &variant {
+            Some((s, ds)) => (&**s, ds.map(|d| &**d)),
+            None => (&*p.state, p.depth_stencil[ro].as_ref().map(|d| &**d)),
+        };
+        // Metal keeps render state for the whole encoder: set only what changed since the last
+        // draw of this encoder (a redundant set still makes AGX re-emit the state).
+        let es = &mut it.enc_state;
+        // Compared by address: the pipeline state set (a variant one lives in the pipeline's
+        // variant cache) and the depth-stencil state both belong to the cached pipeline, which
+        // keeps them alive.
+        if es.state != addr(state) {
             enc.setRenderPipelineState(state);
-            if let Some(ds) = ds {
-                enc.setDepthStencilState(Some(ds));
-            }
-        } else {
-            enc.setRenderPipelineState(&p.state);
-            if let Some(ds) = &p.depth_stencil[ro] {
-                enc.setDepthStencilState(Some(ds));
+            es.state = addr(state);
+        }
+        if !es.pipeline.as_ref().is_some_and(|q| Arc::ptr_eq(q, &p)) {
+            let raster = (p.cull, p.front_ccw, p.fill, p.depth_clip);
+            if es.raster != Some(raster) {
+                enc.setCullMode(p.cull);
+                enc.setFrontFacingWinding(if p.front_ccw { MTLWinding::CounterClockwise } else { MTLWinding::Clockwise });
+                enc.setTriangleFillMode(p.fill);
+                enc.setDepthClipMode(if p.depth_clip { MTLDepthClipMode::Clip } else { MTLDepthClipMode::Clamp });
+                es.raster = Some(raster);
             }
         }
-        enc.setCullMode(p.cull);
-        enc.setFrontFacingWinding(if p.front_ccw { MTLWinding::CounterClockwise } else { MTLWinding::Clockwise });
-        enc.setTriangleFillMode(p.fill);
+        if let Some(ds) = ds {
+            if es.ds != addr(ds) {
+                enc.setDepthStencilState(Some(ds));
+                es.ds = addr(ds);
+            }
+        }
+        es.pipeline = Some(p.clone());
         let bias = it.depth_bias;
-        enc.setDepthBias_slopeScale_clamp(bias.0, bias.1, bias.2);
-        enc.setDepthClipMode(if p.depth_clip { MTLDepthClipMode::Clip } else { MTLDepthClipMode::Clamp });
+        let bias_bits = (bias.0.to_bits(), bias.1.to_bits(), bias.2.to_bits());
+        if es.bias != Some(bias_bits) {
+            enc.setDepthBias_slopeScale_clamp(bias.0, bias.1, bias.2);
+            es.bias = Some(bias_bits);
+        }
         let b = it.blend_factor;
-        enc.setBlendColorRed_green_blue_alpha(b[0], b[1], b[2], b[3]);
-        enc.setStencilFrontReferenceValue_backReferenceValue(it.stencil_ref.0, it.stencil_ref.1);
+        let b_bits = b.map(f32::to_bits);
+        if es.blend != Some(b_bits) {
+            enc.setBlendColorRed_green_blue_alpha(b[0], b[1], b[2], b[3]);
+            es.blend = Some(b_bits);
+        }
+        if es.stencil != Some(it.stencil_ref) {
+            enc.setStencilFrontReferenceValue_backReferenceValue(it.stencil_ref.0, it.stencil_ref.1);
+            es.stencil = Some(it.stencil_ref);
+        }
         if let Some(v) = &it.viewports {
-            let mut vps: Vec<MTLViewport> = (0..v.count.clamp(1, 16) as usize)
-                .map(|i| {
-                    let q = &v.vp[i];
-                    MTLViewport { originX: q.x as f64, originY: q.y as f64, width: q.w as f64, height: q.h as f64, znear: q.min_depth as f64, zfar: q.max_depth as f64 }
-                })
-                .collect();
-            unsafe { enc.setViewports_count(std::ptr::NonNull::new(vps.as_mut_ptr()).unwrap(), vps.len()) };
+            let n = v.count.clamp(1, 16) as usize;
+            let mut vps = [MTLViewport { originX: 0.0, originY: 0.0, width: 0.0, height: 0.0, znear: 0.0, zfar: 0.0 }; 16];
+            for (i, q) in v.vp[..n].iter().enumerate() {
+                vps[i] = MTLViewport { originX: q.x as f64, originY: q.y as f64, width: q.w as f64, height: q.h as f64, znear: q.min_depth as f64, zfar: q.max_depth as f64 };
+            }
+            if es.set_viewports(&vps[..n]) {
+                unsafe { enc.setViewports_count(std::ptr::NonNull::new(vps.as_mut_ptr()).unwrap(), n) };
+            }
         }
         // D3D12 always scissors; Metal rects must lie inside the render target.
         let (w, h) = (it.rt_size.0 as i64, it.rt_size.1 as i64);
-        let mut rects: Vec<MTLScissorRect> = match &it.scissors {
-            Some(s) => (0..s.count.clamp(1, 16) as usize)
-                .map(|i| {
+        let mut rects = [MTLScissorRect { x: 0, y: 0, width: 0, height: 0 }; 16];
+        let n = match &it.scissors {
+            Some(s) => {
+                let n = s.count.clamp(1, 16) as usize;
+                for (i, out) in rects[..n].iter_mut().enumerate() {
                     let r = &s.rect[i];
                     let (mut l, mut t, mut rr, mut b) = (r.left as i64, r.top as i64, r.right as i64, r.bottom as i64);
                     // D3D12 also clips to the viewport, with its edges truncated to whole pixels
@@ -2393,12 +2412,15 @@ impl Encoder {
                     }
                     let (l, t) = (l.clamp(0, w), t.clamp(0, h));
                     let (rr, b) = (rr.clamp(l, w), b.clamp(t, h));
-                    MTLScissorRect { x: l as _, y: t as _, width: (rr - l) as _, height: (b - t) as _ }
-                })
-                .collect(),
-            None => vec![MTLScissorRect { x: 0, y: 0, width: 0, height: 0 }],
+                    *out = MTLScissorRect { x: l as _, y: t as _, width: (rr - l) as _, height: (b - t) as _ };
+                }
+                n
+            }
+            None => 1,
         };
-        unsafe { enc.setScissorRects_count(std::ptr::NonNull::new(rects.as_mut_ptr()).unwrap(), rects.len()) };
+        if it.enc_state.set_scissors(&rects[..n]) {
+            unsafe { enc.setScissorRects_count(std::ptr::NonNull::new(rects.as_mut_ptr()).unwrap(), n) };
+        }
         crate::stats::lap(t_state, crate::stats::OP_DRAW_STATE);
         let t_bind = crate::stats::enabled().then(std::time::Instant::now);
         let stages = if p.emu.is_some() {
@@ -2536,6 +2558,51 @@ struct Interp {
     sync: Sync,
     /// Opcode being encoded (or a stats::PASS_END_* reason): what ended a render pass, for M4DX_STATS.
     op: u32,
+    /// Render state already set on `enc` (reset when it opens).
+    enc_state: EncState,
+}
+
+/// Render state set on the open render encoder, so prepare_draw can skip redundant sets.
+#[derive(Default)]
+struct EncState {
+    /// Last pipeline drawn with; holding it keeps its Metal objects (and their addresses) alive.
+    pipeline: Option<Arc<Pipeline>>,
+    /// Render pipeline state set (address; owned by `pipeline`), 0 if none.
+    state: usize,
+    /// Depth-stencil state set (address; owned by `pipeline`), 0 if none.
+    ds: usize,
+    raster: Option<(MTLCullMode, bool, MTLTriangleFillMode, bool)>,
+    bias: Option<(u32, u32, u32)>,
+    blend: Option<[u32; 4]>,
+    stencil: Option<(u32, u32)>,
+    viewports: Vec<u8>,
+    scissors: Vec<u8>,
+}
+
+fn addr<T: ?Sized>(r: &T) -> usize {
+    r as *const T as *const () as usize
+}
+
+fn pod_bytes<T: Copy>(v: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+impl EncState {
+    /// Records the viewports; true if they differ from the ones set.
+    fn set_viewports(&mut self, v: &[MTLViewport]) -> bool {
+        Self::update(&mut self.viewports, pod_bytes(v))
+    }
+    fn set_scissors(&mut self, r: &[MTLScissorRect]) -> bool {
+        Self::update(&mut self.scissors, pod_bytes(r))
+    }
+    fn update(cache: &mut Vec<u8>, b: &[u8]) -> bool {
+        if !cache.is_empty() && cache.as_slice() == b {
+            return false;
+        }
+        cache.clear();
+        cache.extend_from_slice(b);
+        true
+    }
 }
 
 /// A root signature and the CPU copy of its top-level argument buffer.
