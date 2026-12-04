@@ -666,7 +666,7 @@ impl Pipeline {
             }
             let rasterize = p.so_rasterized_stream == 0;
             let hlsl = crate::so::passthrough_gs(&sig, so_topology, so_entries, &strides, rasterize)?;
-            if std::env::var_os("M4DX_TRACE").is_some() {
+            if crate::env_flags::trace() {
                 eprintln!("m4dx: stream-output GS:\n{hlsl}");
             }
             let dxil = crate::dxc::compile(&hlsl, "gs_6_0")?;
@@ -868,7 +868,7 @@ impl Pipeline {
                 .mtl
                 .newRenderPipelineStateWithMeshDescriptor_options_reflection_error(&d, MTLPipelineOption::None, None)
                 .map_err(|e| format!("mesh pipeline: {e:?}"))?;
-            if std::env::var_os("M4DX_TRACE").is_some() {
+            if crate::env_flags::trace() {
                 eprintln!("m4dx: emulated pipeline {emu:?}");
             }
             (state, Some(emu))

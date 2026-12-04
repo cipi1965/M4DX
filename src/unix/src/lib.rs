@@ -28,6 +28,27 @@ pub mod stats;
 pub mod swapchain;
 pub mod timestamps;
 
+/// Debug switches read once: `env::var_os` takes a lock and copies (~95 ns under Rosetta), too
+/// much for per-draw checks.
+pub mod env_flags {
+    use std::sync::OnceLock;
+    fn flag(cell: &'static OnceLock<bool>, name: &str) -> bool {
+        *cell.get_or_init(|| std::env::var_os(name).is_some())
+    }
+    pub fn trace() -> bool {
+        static F: OnceLock<bool> = OnceLock::new();
+        flag(&F, "M4DX_TRACE")
+    }
+    pub fn verify_copies() -> bool {
+        static F: OnceLock<bool> = OnceLock::new();
+        flag(&F, "M4DX_VERIFY_COPIES")
+    }
+    pub fn sync() -> bool {
+        static F: OnceLock<bool> = OnceLock::new();
+        flag(&F, "M4DX_SYNC")
+    }
+}
+
 pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/unixcalls.rs"));
 }
