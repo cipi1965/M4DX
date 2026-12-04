@@ -1131,13 +1131,13 @@ public:
             /* single = one handle pointing at `count` consecutive descriptors */
             auto *d = single ? reinterpret_cast<const Descriptor *>(rtvs[0].ptr) + i : reinterpret_cast<const Descriptor *>(rtvs[i].ptr);
             if (d && d->type == 1)
-                c.rt[i] = { d->texture, d->format, d->mip, d->slice, 0 };
+                c.rt[i] = { d->texture, d->format, d->mip, d->slice, d->slices };
         }
         if (dsv) {
             auto *d = reinterpret_cast<const Descriptor *>(dsv->ptr);
             if (d && d->type == 2) {
                 c.has_depth = 1;
-                c.depth = { d->texture, d->format, d->mip, d->slice, 0 };
+                c.depth = { d->texture, d->format, d->mip, d->slice, d->slices };
             }
         }
         append(M4DX_OP_SET_RENDER_TARGETS, &c, sizeof(c));
@@ -2132,8 +2132,12 @@ public:
             p->ps = (uint64_t)(uintptr_t)null_ps[n].code;
             p->ps_size = null_ps[n].size;
         }
-        if (d->GS.BytecodeLength || d->HS.BytecodeLength || d->DS.BytecodeLength)
-            M4DX_STUB("GS/HS/DS in graphics pipelines (needs MSC emulation)");
+        p->gs = (uint64_t)(uintptr_t)d->GS.pShaderBytecode;
+        p->gs_size = d->GS.pShaderBytecode ? d->GS.BytecodeLength : 0;
+        p->hs = (uint64_t)(uintptr_t)d->HS.pShaderBytecode;
+        p->hs_size = d->HS.pShaderBytecode ? d->HS.BytecodeLength : 0;
+        p->ds = (uint64_t)(uintptr_t)d->DS.pShaderBytecode;
+        p->ds_size = d->DS.pShaderBytecode ? d->DS.BytecodeLength : 0;
 
         std::vector<m4dx_input_element> inputs(d->InputLayout.NumElements);
         UINT next_offset[32] = {};
@@ -2149,6 +2153,7 @@ public:
             next_offset[q.slot] = q.offset + format_size(e.Format);
             q.per_instance = e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
             q.step_rate = e.InstanceDataStepRate;
+            q.semantic_index = e.SemanticIndex;
         }
         p->input = (uint64_t)(uintptr_t)inputs.data();
         p->input_count = (uint32_t)inputs.size();

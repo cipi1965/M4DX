@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
 # Geometry and tessellation shaders (GS/HS/DS) through MSC's emulation
 
-Status: plan (2026-12-04), unblocked: the licence question is settled (LGPL-3.0-or-later). Nothing implemented yet. vkd3d-proton has 26 tests behind the GS/HS/DS stub, plus most
+Status (2026-12-04): GS and HS/DS draws implemented on branch `gs-tess` (state and open items in NOTES.md). vkd3d-proton has 26 tests behind the GS/HS/DS stub, plus most
 of the 17 stream-output ones.
 
 ## What MSC 4.0b3 offers
