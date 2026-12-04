@@ -798,6 +798,14 @@ public:
             SetPipelineState(initial);
         return S_OK;
     }
+    void STDMETHODCALLTYPE SetPredication(ID3D12Resource *buffer, UINT64 offset, D3D12_PREDICATION_OP op) override
+    {
+        m4dx_cmd_set_predication c = {};
+        c.buffer = buffer ? unix_handle_of(buffer) : 0;
+        c.offset = offset;
+        c.op = op;
+        append(M4DX_OP_SET_PREDICATION, &c, sizeof(c));
+    }
     /* ---- ID3D12GraphicsCommandList1-4 ---- */
     void STDMETHODCALLTYPE WriteBufferImmediate(UINT count, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *params, const D3D12_WRITEBUFFERIMMEDIATE_MODE *modes) override
     {
@@ -1020,7 +1028,7 @@ public:
         c.src_offset = (uint64_t)start * stride;
         c.dst_offset = offset;
         c.size = (uint64_t)count * stride;
-        append(M4DX_OP_COPY_BUFFER, &c, sizeof(c));
+        append(M4DX_OP_COPY_BUFFER, &c, sizeof(c), M4DX_CMD_UNPREDICATED); /* queries aren't predicated */
     }
     void STDMETHODCALLTYPE ExecuteIndirect(ID3D12CommandSignature *sig, UINT max_count, ID3D12Resource *args, UINT64 args_offset,
                                            ID3D12Resource *count_buffer, UINT64 count_offset) override
@@ -1400,12 +1408,12 @@ private:
                                        r.Format, r.ResolveMode });
         }
     }
-    void append(uint16_t op, void *rec, uint32_t size)
+    void append(uint16_t op, void *rec, uint32_t size, uint16_t flags = 0)
     {
         auto *h = static_cast<m4dx_cmd_header *>(rec);
         uint32_t padded = (size + 7u) & ~7u;
         h->op = op;
-        h->pad = 0;
+        h->flags = flags;
         h->size = padded;
         size_t at = stream_.size();
         stream_.resize(at + padded, 0);

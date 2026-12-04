@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 15u
+#define M4DX_WIRE_VERSION 16u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -361,9 +361,11 @@ struct m4dx_pipeline_create_compute_params {
  */
 struct m4dx_cmd_header {
     uint16_t op;                /* M4DX_OP_* */
-    uint16_t pad;
+    uint16_t flags;             /* M4DX_CMD_* */
     uint32_t size;              /* total record size in bytes, including the header */
 };
+/* Header flag: SetPredication doesn't apply (copies the layer records for ResolveQueryData). */
+#define M4DX_CMD_UNPREDICATED 1u
 enum m4dx_cmd_op {
     M4DX_OP_NOP = 0,
     M4DX_OP_BARRIER,            /* struct m4dx_cmd_barrier (recorded; hazards are tracked later) */
@@ -395,6 +397,14 @@ enum m4dx_cmd_op {
     M4DX_OP_SET_STENCIL_REF,    /* struct m4dx_cmd_set_u32 */
     M4DX_OP_RESOLVE,            /* struct m4dx_cmd_resolve */
     M4DX_OP_WRITE_IMMEDIATE,    /* struct m4dx_cmd_write_immediate */
+    M4DX_OP_SET_PREDICATION,    /* struct m4dx_cmd_set_predication */
+};
+/* SetPredication: buffer 0 turns predication off. op: D3D12_PREDICATION_OP. */
+struct m4dx_cmd_set_predication {
+    struct m4dx_cmd_header h;
+    uint64_t buffer;            /* unix buffer handle */
+    uint64_t offset;
+    uint32_t op, pad;
 };
 /* WriteBufferImmediate: one 32-bit store at a GPU address, in command order. */
 struct m4dx_cmd_write_immediate {
