@@ -42,13 +42,13 @@ while :; do
         case "$cmd" in
         *winedbg*) reason="crash debugger" ;;
         *)
-            if echo "$cmd" | grep -Eq "$SERVICES"; then continue; fi
+            if printf '%s\n' "$cmd" | grep -Eq "$SERVICES"; then continue; fi
             a=$(age_of "$p")
             [ -n "$a" ] && [ "$a" -gt "$MAX_AGE" ] && reason="running ${a}s (crash prompt or hang)"
             ;;
         esac
         if [ -n "$reason" ]; then
-            kill "$p" 2>/dev/null && echo "$(date '+%H:%M:%S') killed $p ($reason): $(echo "$cmd" | cut -c1-120)"
+            kill "$p" 2>/dev/null && echo "$(date '+%H:%M:%S') killed $p ($reason): $(printf '%s\n' "$cmd" | cut -c1-120)"
         fi
     done
     sleep 2
