@@ -14,11 +14,11 @@ use crate::wire;
 const TYPES: [(&str, &str); 3] = [("f", "float"), ("u", "uint"), ("i", "int")];
 /// (suffix, MSL texture type, coordinate expression, grid dimension)
 const DIMS: [(&str, &str, &str); 5] = [
-    ("1d", "texture1d", "gid.x"),
-    ("1da", "texture1d_array", "gid.x, gid.y"),
-    ("2d", "texture2d", "gid.xy"),
-    ("2da", "texture2d_array", "gid.xy, gid.z"),
-    ("3d", "texture3d", "gid"),
+    ("1d", "texture1d", "gid.x + a.o.x"),
+    ("1da", "texture1d_array", "gid.x + a.o.x, gid.y"),
+    ("2d", "texture2d", "gid.xy + a.o"),
+    ("2da", "texture2d_array", "gid.xy + a.o, gid.z"),
+    ("3d", "texture3d", "uint3(gid.xy + a.o, gid.z)"),
 ];
 
 fn source() -> String {
@@ -63,7 +63,7 @@ fn source() -> String {
     for (ts, t) in TYPES {
         for (ds, tex, coord) in DIMS {
             s += &format!(
-                "struct A_{ts}_{ds} {{ {tex}<{t}, access::write> t; vec<{t}, 4> v; }};\n\
+                "struct A_{ts}_{ds} {{ {tex}<{t}, access::write> t; uint2 o; vec<{t}, 4> v; }};\n\
                  kernel void clear_{ts}_{ds}(constant A_{ts}_{ds} &a [[buffer(0)]], uint3 gid [[thread_position_in_grid]]) {{ a.t.write(a.v, {coord}); }}\n"
             );
         }
@@ -117,6 +117,16 @@ pub fn plan(c: &wire::m4dx_cmd_clear_uav, tex: Option<&crate::device::Texture>) 
     };
     let (w, h, d) = ((t.width >> c.mip).max(1), (t.height >> c.mip).max(1), (t.depth >> c.mip).max(1));
     let slices = if c.slices == 0 { t.array.saturating_sub(c.first_slice).max(1) } else { c.slices };
+    // A clear rect (D3D12 clamps it to the view): its origin, and the extent in place of w, h.
+    let (ox, oy, w, h) = if c.rect_w > 0 {
+        let x0 = (c.x.max(0) as u32).min(w);
+        let y0 = (c.y.max(0) as u32).min(h);
+        let x1 = (c.x.max(0) as u32).saturating_add(c.rect_w).min(w);
+        let y1 = (c.y.max(0) as u32).saturating_add(c.rect_h).min(h);
+        (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+    } else {
+        (0, 0, w, h)
+    };
     let (ds, grid) = match c.view_type {
         wire::M4DX_VIEW_1D => ("1d", (w, 1, 1)),
         wire::M4DX_VIEW_1D_ARRAY => ("1da", (w, slices, 1)),
@@ -126,7 +136,8 @@ pub fn plan(c: &wire::m4dx_cmd_clear_uav, tex: Option<&crate::device::Texture>) 
     };
     let mut a = Vec::with_capacity(32);
     a.extend_from_slice(&c.view_id.to_le_bytes());
-    a.extend_from_slice(&[0u8; 8]); // vec<T,4> is 16-byte aligned
+    a.extend_from_slice(&ox.to_le_bytes()); // uint2 origin, then vec<T,4> 16-byte aligned
+    a.extend_from_slice(&oy.to_le_bytes());
     for v in c.values {
         a.extend_from_slice(&v.to_le_bytes());
     }

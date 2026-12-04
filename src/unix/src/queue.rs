@@ -951,7 +951,7 @@ impl Encoder {
                     let tex = if c.texture != 0 { unsafe { handles::texture(c.texture) } } else { None };
                     let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
                     match (k, crate::clear::plan(&c, tex.as_deref())) {
-                        (Ok(k), Some((name, args, grid))) if grid.width > 0 => {
+                        (Ok(k), Some((name, args, grid))) if grid.width > 0 && grid.height > 0 => {
                             let Some(p) = k.pipeline(&self.device, &name) else { return Err("clear kernel") };
                             let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
                             unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };

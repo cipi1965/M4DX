@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 21u
+#define M4DX_WIRE_VERSION 22u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -627,6 +627,8 @@ struct m4dx_cmd_clear_uav {
     uint32_t view_type;         /* M4DX_VIEW_* */
     uint32_t mip, first_slice, slices;
     uint32_t pad;
+    int32_t x, y;               /* textures: the clear rect (rect_w == 0: the whole view) */
+    uint32_t rect_w, rect_h;
 };
 struct m4dx_cmd_blend_factor {
     struct m4dx_cmd_header h;
