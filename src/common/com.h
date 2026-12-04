@@ -12,10 +12,19 @@
 
 #include "m4dx_bridge.h"
 
+/* PE-side log lines go to stderr and to OutputDebugString: a game started by Steam has no usable
+ * stderr, but WINEDEBUG=+debugstr shows debug strings in the Wine log. */
+inline void m4dx_log_line(const char *line)
+{
+    std::fprintf(stderr, "%s", line);
+    OutputDebugStringA(line);
+}
 /* Logs an unimplemented method once per call site. */
 #define M4DX_STUB(name) \
-    do { static bool once_; if (!once_) { once_ = true; std::fprintf(stderr, "m4dx: stub %s\n", name); } } while (0)
-#define M4DX_LOG(...) do { std::fprintf(stderr, "m4dx: " __VA_ARGS__); std::fputc('\n', stderr); } while (0)
+    do { static bool once_; if (!once_) { once_ = true; char b_[256]; std::snprintf(b_, sizeof(b_), "m4dx: stub %s\n", name); m4dx_log_line(b_); } } while (0)
+#define M4DX_LOG(...) \
+    do { char b_[1024]; int n_ = std::snprintf(b_, sizeof(b_) - 1, "m4dx: " __VA_ARGS__); if (n_ < 0) n_ = 0; if (n_ > (int)sizeof(b_) - 2) n_ = (int)sizeof(b_) - 2; \
+         b_[n_] = '\n'; b_[n_ + 1] = 0; m4dx_log_line(b_); } while (0)
 
 namespace m4dx {
 
