@@ -31,6 +31,7 @@ namespace {
 class Device;
 static void device_addref(Device *d);
 static void device_release(Device *d);
+static uint64_t device_unix(Device *d);
 
 /* A child object's reference on its device: D3D12 children keep the device alive. */
 class DeviceRef {
@@ -798,9 +799,26 @@ static uint64_t unix_handle_of(IUnknown *obj)
 class CommandList;
 class CommandAllocator final : public ComObject<Stub_ID3D12CommandAllocator> {
 public:
-    CommandAllocator(Device *dev, D3D12_COMMAND_LIST_TYPE t) : device_(dev), type_(t) {}
+    CommandAllocator(Device *dev, D3D12_COMMAND_LIST_TYPE t) : device_(dev), type_(t)
+    {
+        /* Wire v20: the unix allocator (MTL4CommandAllocator + upload arena) that Close() encodes into. 0 = none:
+           lists are then encoded at submit, as before. */
+        m4dx_allocator_create_params p = { device_unix(dev), (uint32_t)t, 0, 0 };
+        if (!call(M4DX_CALL_ALLOCATOR_CREATE, &p))
+            handle_ = p.allocator;
+    }
     /* D3D12: an allocator can't be reset while a list is recording into it, and only one list records at a time. */
-    HRESULT STDMETHODCALLTYPE Reset() override { return recording_list_ ? E_FAIL : S_OK; }
+    HRESULT STDMETHODCALLTYPE Reset() override
+    {
+        if (recording_list_)
+            return E_FAIL;
+        if (handle_) {
+            m4dx_allocator_reset_params p = { handle_ };
+            call(M4DX_CALL_ALLOCATOR_RESET, &p);
+        }
+        return S_OK;
+    }
+    uint64_t handle() const { return handle_; }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override;
     D3D12_COMMAND_LIST_TYPE type() const { return type_; }
     CommandList *recording_list_ = nullptr; /* the list recording into this allocator (no reference either way) */
@@ -818,6 +836,7 @@ protected:
 private:
     DeviceRef device_;
     [[maybe_unused]] D3D12_COMMAND_LIST_TYPE type_;
+    uint64_t handle_ = 0;
 };
 
 class CommandList final : public ComObject<Stub_ID3D12GraphicsCommandList7> {
@@ -830,6 +849,7 @@ public:
         if (!recording_)
             return E_FAIL;
         recording_ = false;
+        encode_at_close();
         detach_allocator();
         return invalid_ ? E_INVALIDARG : S_OK; /* a call recorded with invalid arguments */
     }
@@ -839,6 +859,7 @@ public:
         if (!alloc || alloc->type() != type_ || (alloc->recording_list_ && alloc->recording_list_ != this))
             return E_INVALIDARG;
         detach_allocator();
+        release_enc(); /* the unix side keeps its own reference while a submission of the old contents runs */
         alloc->recording_list_ = this;
         alloc_ = alloc;
         stream_.clear();
@@ -1512,8 +1533,39 @@ private:
         alloc_ = nullptr;
     }
 
+    /* Wire v20, encode at Close (perf plan item A): the stream is encoded into MTL4 command buffers here, on the
+       app's recording thread; ExecuteCommandLists then only commits. Bundles are inlined into their callers at
+       record time and never encoded. Failures just leave enc_ = 0 (the submit encodes from the stream). */
+    uint64_t enc_ = 0;
+    void encode_at_close()
+    {
+        static const bool at_submit = [] { const char *e = std::getenv("M4DX_ENCODE_AT_SUBMIT"); return e && *e && std::strcmp(e, "0"); }();
+        if (at_submit || invalid_ || !alloc_ || !alloc_->handle() || type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE)
+            return;
+        m4dx_list_encode_params p = {};
+        p.allocator = alloc_->handle();
+        p.data = (uint64_t)(uintptr_t)stream_.data();
+        p.size = stream_.size();
+        p.list_type = (uint32_t)type_;
+        if (!call(M4DX_CALL_LIST_ENCODE, &p))
+            enc_ = p.enc;
+    }
+    void release_enc()
+    {
+        if (enc_) {
+            m4dx_list_release_params p = { enc_ };
+            call(M4DX_CALL_LIST_RELEASE, &p);
+            enc_ = 0;
+        }
+    }
+
 public:
-    ~CommandList() override { detach_allocator(); }
+    uint64_t enc() const { return enc_; }
+    ~CommandList() override
+    {
+        detach_allocator();
+        release_enc();
+    }
     void allocator_destroyed() { alloc_ = nullptr; }
 };
 
@@ -1521,6 +1573,7 @@ CommandAllocator::~CommandAllocator()
 {
     if (recording_list_)
         recording_list_->allocator_destroyed();
+    release_handle(handle_);
 }
 
 /* ---------------------------------------------------------------- queue */
@@ -1551,6 +1604,7 @@ public:
             auto *list = static_cast<CommandList *>(static_cast<ID3D12GraphicsCommandList *>(lists[i]));
             cl[i].data = (uint64_t)(uintptr_t)list->stream().data();
             cl[i].size = list->stream().size();
+            cl[i].enc = list->enc();
         }
         m4dx_queue_submit_params p = { queue_, (uint64_t)(uintptr_t)cl.data(), count, 0 };
         if (call(M4DX_CALL_QUEUE_SUBMIT, &p))
@@ -3151,6 +3205,7 @@ CommandQueue::~CommandQueue()
 }
 
 static void device_addref(Device *d) { d->AddRef(); }
+static uint64_t device_unix(Device *d) { return d->UnixHandle(); }
 static void device_release(Device *d) { d->Release(); }
 
 /* GetDevice hands out a new reference. */
