@@ -288,6 +288,7 @@ impl Texture {
         let tex = match heap {
             Some((h, off)) => {
                 desc.setStorageMode(h.mtl.storageMode());
+                desc.setCpuCacheMode(h.mtl.cpuCacheMode());
                 // Offset/size are validated by Metal against the heap (nil on overflow).
                 unsafe { h.mtl.newTextureWithDescriptor_offset(&desc, off as usize) }?
             }
