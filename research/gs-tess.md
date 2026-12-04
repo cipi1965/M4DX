@@ -48,7 +48,14 @@ Apache-2.0 text ships in `LICENSES/` or next to it), and the combined work is LG
    buffers are passed as `IRRuntimeVertexBuffers` (address, length, stride) in the argument table, not as Metal
    vertex buffers.
 3. Tests: a GS that expands points to quads, and an HS/DS pair that tessellates one triangle patch (count covered pixels).
-4. Stream output (SO) is separate: MSC has no SO. It needs our own capture of GS/VS outputs (later).
+4. Stream output (SO) is separate. MSC 4.0b3's public API has none, but its dylib exports
+   `IRCompilerSetStreamOutEnabled` (C, not in the header) and C++-only
+   `IRCreateStreamOutFunction(const IRCompiler*, IRMetalLibBinary*, const IRShaderReflection*, const D3DMStreamOutDesc&)`,
+   and the GS mesh function has a `streamOutEnabled` function constant. Using them means guessing the private
+   `D3DMStreamOutDesc` layout: **a decision for the humans** (undocumented and unsupported; it may change in any beta).
+   The alternative is our own SO, as Asahi's honeykrisp does it (Mesa, MIT): run the last pre-raster stage as a
+   compute-style pass that appends outputs to the SO buffers, then draw from them. About 13 vkd3d tests check
+   results through SO (quad/line tessellation, tesslevel, primitive IDs, the stream-output tests).
 
 ## Risks
 - Pipelines with GS currently compile VS/PS without emulation. Emulation changes the VS entry point, so a PSO has to
