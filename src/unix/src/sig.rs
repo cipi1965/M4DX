@@ -162,6 +162,68 @@ pub fn check_pipeline(vs: &[u8], hs: &[u8], ds: &[u8], gs: &[u8], ps: &[u8]) -> 
     Ok(())
 }
 
+/// Register class of a resource binding.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Class {
+    Srv,
+    Uav,
+    Cbv,
+    Sampler,
+}
+
+/// A resource binding of a DXIL shader: registers `lower..=upper` of `space` (upper = u32::MAX for
+/// unsized arrays).
+#[derive(Clone, Copy, Debug)]
+pub struct Binding {
+    pub class: Class,
+    pub space: u32,
+    pub lower: u32,
+    pub upper: u32,
+}
+
+/// The resource bindings of a DXIL container, from its PSV0 part (pipeline state validation
+/// data); None without one (DXBC).
+pub fn bindings(container: &[u8]) -> Option<Vec<Binding>> {
+    let rd = |o: usize| -> Option<u32> { container.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())) };
+    if container.get(0..4)? != b"DXBC" {
+        return None;
+    }
+    let parts = rd(28)? as usize;
+    for i in 0..parts {
+        let off = rd(32 + 4 * i)? as usize;
+        if container.get(off..off + 4)? != b"PSV0" {
+            continue;
+        }
+        let mut o = off + 8;
+        let info_size = rd(o)? as usize;
+        o += 4 + info_size;
+        let count = rd(o)? as usize;
+        o += 4;
+        let mut v = Vec::with_capacity(count);
+        if count == 0 {
+            return Some(v);
+        }
+        let size = rd(o)? as usize;
+        o += 4;
+        if size < 16 {
+            return None;
+        }
+        for r in 0..count {
+            let e = o + r * size;
+            let class = match rd(e)? {
+                1 => Class::Sampler,
+                2 => Class::Cbv,
+                3..=5 => Class::Srv,
+                6..=9 => Class::Uav,
+                _ => continue,
+            };
+            v.push(Binding { class, space: rd(e + 4)?, lower: rd(e + 8)?, upper: rd(e + 12)? });
+        }
+        return Some(v);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
