@@ -12,7 +12,7 @@ fn triangle_shaders_convert_and_load() {
     let msc = m4dxbridge::msc::get().expect("MSC");
     let dev = MTLCreateSystemDefaultDevice().expect("Metal device");
     for (file, want_stage) in [("triangle_vs.dxil", m4dxbridge::msc::IRShaderStageVertex), ("triangle_ps.dxil", m4dxbridge::msc::IRShaderStageFragment)] {
-        let c = msc.convert(&dxil(file), None).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let c = msc.convert(&dxil(file), None, 0).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert_eq!(c.stage, want_stage, "{file}");
         assert!(!c.metallib.is_empty(), "{file}: empty metallib");
         assert!(c.reflection_json.contains("EntryPoint"), "{file}: no reflection");

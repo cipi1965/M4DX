@@ -25,6 +25,22 @@ using namespace m4dx;
 namespace {
 
 class Device;
+static void device_addref(Device *d);
+static void device_release(Device *d);
+
+/* A child object's reference on its device: D3D12 children keep the device alive. */
+class DeviceRef {
+public:
+    DeviceRef(Device *d) : d_(d) { if (d_) device_addref(d_); }
+    DeviceRef(const DeviceRef &) = delete;
+    DeviceRef &operator=(const DeviceRef &) = delete;
+    ~DeviceRef() { if (d_) device_release(d_); }
+    Device *operator->() const { return d_; }
+    operator Device *() const { return d_; }
+
+private:
+    Device *d_;
+};
 
 /* ---------------------------------------------------------------- descriptors */
 
@@ -126,7 +142,7 @@ protected:
     }
 
 private:
-    Device *device_;
+    DeviceRef device_;
     D3D12_DESCRIPTOR_HEAP_DESC desc_;
     std::vector<Descriptor> entries_;
     uint64_t buffer_ = 0, cpu_ = 0, gpu_ = 0;
@@ -174,7 +190,12 @@ static TexelInfo texel_info(DXGI_FORMAT f)
 
 class Heap final : public ComObject<Stub_ID3D12Heap> {
 public:
-    Heap(Device *dev, uint64_t h, const D3D12_HEAP_DESC &d) : device_(dev), handle_(h), desc_(d) {}
+    Heap(Device *dev, uint64_t h, const D3D12_HEAP_DESC &d) : device_(dev), handle_(h), desc_(d)
+    {
+        if (!desc_.Properties.CreationNodeMask) desc_.Properties.CreationNodeMask = 1;
+        if (!desc_.Properties.VisibleNodeMask) desc_.Properties.VisibleNodeMask = 1;
+        if (!desc_.Alignment) desc_.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    }
     ~Heap() override { release_handle(handle_); }
     uint64_t handle() const { return handle_; }
     uint32_t kind() const
@@ -199,7 +220,7 @@ protected:
     }
 
 private:
-    Device *device_;
+    DeviceRef device_;
     uint64_t handle_;
     D3D12_HEAP_DESC desc_;
 };
@@ -307,6 +328,8 @@ public:
 
     HRESULT STDMETHODCALLTYPE Map(UINT sub, const D3D12_RANGE *, void **data) override
     {
+        if (desc_.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && sub != 0)
+            return E_INVALIDARG; /* *data is left untouched, as on Windows */
         if (!cpu_ && cpu_texture_ && !data)
             return S_OK; /* textures in CPU-visible custom heaps: Map(nullptr) before Read/WriteToSubresource */
         if (!cpu_) {
@@ -389,7 +412,7 @@ protected:
     }
 
 private:
-    Device *device_;
+    DeviceRef device_;
     uint64_t texture_;
     D3D12_RESOURCE_DESC desc_;
     uint64_t gpu_va_ = 0;
@@ -442,7 +465,7 @@ protected:
     }
 
 private:
-    Device *device_;
+    DeviceRef device_;
     uint64_t handle_;
     RootSignatureData data_;
 };
@@ -464,7 +487,7 @@ protected:
     }
 
 private:
-    Device *device_;
+    DeviceRef device_;
     uint64_t handle_;
 };
 
@@ -498,7 +521,7 @@ protected:
     }
 
 private:
-    Device *device_;
+    DeviceRef device_;
     uint64_t buffer_;
     D3D12_QUERY_HEAP_DESC desc_;
 };
@@ -520,7 +543,7 @@ protected:
     }
 
 private:
-    Device *device_;
+    DeviceRef device_;
     uint32_t kind_;
     UINT stride_;
 };
@@ -595,7 +618,7 @@ protected:
     }
 
 private:
-    Device *device_;
+    DeviceRef device_;
     uint64_t fence_;
 };
 
@@ -627,7 +650,7 @@ protected:
     }
 
 private:
-    Device *device_;
+    DeviceRef device_;
     [[maybe_unused]] D3D12_COMMAND_LIST_TYPE type_;
 };
 
@@ -1129,7 +1152,7 @@ private:
         std::memcpy(stream_.data() + at, rec, size);
     }
 
-    Device *device_;
+    DeviceRef device_;
     D3D12_COMMAND_LIST_TYPE type_;
     std::vector<uint8_t> stream_;
     bool recording_ = true;
@@ -1185,7 +1208,7 @@ protected:
     }
 
 private:
-    Device *device_;
+    DeviceRef device_;
     uint64_t queue_;
     D3D12_COMMAND_QUEUE_DESC desc_;
 };
@@ -1294,6 +1317,9 @@ public:
     HRESULT STDMETHODCALLTYPE CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC *desc, REFIID riid, void **out) override
     {
         if (!desc)
+            return E_INVALIDARG;
+        if ((desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
+            (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV))
             return E_INVALIDARG;
         auto *h = new DescriptorHeap(this, *desc);
         if (!h->init(device_)) {
@@ -1819,6 +1845,8 @@ public:
         }
         case D3D12_FEATURE_ARCHITECTURE: {
             M4DX_FEATURE(D3D12_FEATURE_DATA_ARCHITECTURE);
+            if (f->NodeIndex)
+                return E_INVALIDARG;
             f->TileBasedRenderer = TRUE;
             f->UMA = TRUE;
             f->CacheCoherentUMA = TRUE;
@@ -1826,6 +1854,8 @@ public:
         }
         case D3D12_FEATURE_ARCHITECTURE1: {
             M4DX_FEATURE(D3D12_FEATURE_DATA_ARCHITECTURE1);
+            if (f->NodeIndex)
+                return E_INVALIDARG;
             f->TileBasedRenderer = TRUE;
             f->UMA = TRUE;
             f->CacheCoherentUMA = TRUE;
@@ -2007,6 +2037,8 @@ private:
     /* Fills the defaults D3D12 lets apps leave at 0 (full mip chain, 1 sample, array size 1). */
     static D3D12_RESOURCE_DESC normalized(D3D12_RESOURCE_DESC d)
     {
+        if (!d.Alignment) /* GetDesc reports the placement alignment that applies */
+            d.Alignment = d.SampleDesc.Count > 1 ? D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
         if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
             return d;
         if (!d.DepthOrArraySize)
@@ -2103,15 +2135,18 @@ private:
 
 CommandQueue::CommandQueue(Device *dev, uint64_t h, const D3D12_COMMAND_QUEUE_DESC &d) : device_(dev), queue_(h), desc_(d)
 {
-    device_->AddRef();
+    if (!desc_.NodeMask)
+        desc_.NodeMask = 1;
 }
 CommandQueue::~CommandQueue()
 {
     release_handle(queue_);
-    device_->Release();
 }
 
-/* Children don't keep the device alive in P1 (apps keep it); GetDevice hands out a new ref. */
+static void device_addref(Device *d) { d->AddRef(); }
+static void device_release(Device *d) { d->Release(); }
+
+/* GetDevice hands out a new reference. */
 #define M4DX_GETDEVICE(Class) \
     HRESULT STDMETHODCALLTYPE Class::GetDevice(REFIID riid, void **out) { return device_->QueryInterface(riid, out); }
 M4DX_GETDEVICE(DescriptorHeap)
@@ -2133,7 +2168,7 @@ M4DX_GETDEVICE(CommandSignature)
 extern "C" HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL min_level, REFIID riid, void **out)
 {
     (void)adapter;
-    if (min_level > D3D_FEATURE_LEVEL_12_0)
+    if (min_level > D3D_FEATURE_LEVEL_12_0 || min_level < D3D_FEATURE_LEVEL_11_0)
         return E_INVALIDARG;
     m4dx_device_create_params p = {};
     if (call(M4DX_CALL_DEVICE_CREATE, &p) || !p.metal4) {

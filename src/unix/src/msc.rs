@@ -102,7 +102,7 @@ impl Msc {
     }
 
     /// Converts one DXIL shader. `root_sig` = None uses the root signature embedded in the DXIL, if any.
-    pub fn convert(&self, dxil: &[u8], root_sig: Option<&RootSignature>) -> Result<Converted, String> {
+    pub fn convert(&self, dxil: &[u8], root_sig: Option<&RootSignature>, int_rt_mask: u8) -> Result<Converted, String> {
         let l = &self.lib;
         unsafe {
             let compiler = l.IRCompilerCreate();
@@ -122,6 +122,8 @@ impl Msc {
                     | IRCompatibilityFlagDisableNanInfOptimization as u32,
             );
             l.IRCompilerSetCompatibilityFlags(compiler, flags as _);
+            // Pixel shaders: render targets with integer formats (MSC bitcasts float outputs to them).
+            l.IRCompilerSetIntRTMask(compiler, int_rt_mask);
             let input = l.IRObjectCreateFromDXIL(dxil.as_ptr(), dxil.len(), IRBytecodeOwnershipNone);
             let mut err: *mut IRError = std::ptr::null_mut();
             let out = l.IRCompilerAllocCompileAndLink(compiler, std::ptr::null(), input, &mut err);
