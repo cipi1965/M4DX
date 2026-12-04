@@ -1498,14 +1498,33 @@ public:
         auto *t = static_cast<Resource *>(tl->pResource);
         const auto &fp = bl->PlacedFootprint;
         TexelInfo ti = texel_info(fp.Footprint.Format);
+        /* A block-compressed texture with an uncompressed footprint of the same element size
+         * (e.g. BC3 <-> R32G32B32A32_UINT): each footprint texel is one block, so footprint
+         * coordinates scale by the block size (vkd3d-proton test_copy_buffer_texture_bc_rgba). */
+        UINT scale = 1;
+        TexelInfo tti = texel_info(t->desc().Format);
+        if (tti.block > 1 && ti.block == 1 && tti.bytes == ti.bytes) {
+            scale = tti.block;
+            ti = tti;
+        }
+        /* Footprint coordinates: the box for buffer -> texture, (x, y) for texture -> buffer. */
+        D3D12_BOX scaled;
+        if (box && scale > 1 && dst_tex) {
+            scaled = {box->left * scale, box->top * scale, box->front, box->right * scale, box->bottom * scale, box->back};
+            box = &scaled;
+        }
+        if (scale > 1 && !dst_tex) {
+            x *= scale;
+            y *= scale;
+        }
         m4dx_cmd_copy_buffer_to_texture c = {};
         c.src = unix_handle_of(bl->pResource);
         c.src_offset = fp.Offset;
         c.row_pitch = fp.Footprint.RowPitch;
-        c.rows_per_image = (fp.Footprint.Height + ti.block - 1) / ti.block;
+        c.rows_per_image = (fp.Footprint.Height * scale + ti.block - 1) / ti.block;
         c.dst = t->texture();
         subresource(t->desc(), tl->SubresourceIndex, &c.mip, &c.slice, &c.plane);
-        c.w = fp.Footprint.Width; c.hgt = fp.Footprint.Height; c.d = fp.Footprint.Depth;
+        c.w = fp.Footprint.Width * scale; c.hgt = fp.Footprint.Height * scale; c.d = fp.Footprint.Depth;
         if (dst_tex) {
             /* buffer -> texture at (x, y, z); the box selects part of the footprint */
             c.x = x; c.y = y; c.z = z;

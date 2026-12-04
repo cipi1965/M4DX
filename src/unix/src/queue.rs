@@ -706,6 +706,54 @@ impl Encoder {
                         bytes = &bytes[size..];
                         continue;
                     }
+                    // Block-compressed <-> uncompressed with the same element size (D3D12 copies a
+                    // BC block to/from one texel, e.g. BC3 <-> R32G32B32A32_UINT): Metal only copies
+                    // texture to texture between matching formats, so stage through a buffer.
+                    let (sf, df) = (s.mtl.pixelFormat(), d.mtl.pixelFormat());
+                    let (sb, db) = (crate::formats::block_info(sf), crate::formats::block_info(df));
+                    if sb.is_some() != db.is_some() {
+                        let (bpe, (sw, sh), (dw, dh)) = match (sb, db) {
+                            // Source blocks -> destination texels.
+                            (Some((bw, bytes)), None) => (bytes, (w, h), (w.div_ceil(bw), h.div_ceil(bw))),
+                            // Source texels -> destination blocks, clipped to the destination mip.
+                            (None, Some((bw, bytes))) => {
+                                let mw = (d.width >> c.dst_mip).max(1).saturating_sub(c.dx);
+                                let mh = (d.height >> c.dst_mip).max(1).saturating_sub(c.dy);
+                                (bytes, (w, h), ((w * bw).min(mw), (h * bw).min(mh)))
+                            }
+                            _ => unreachable!(),
+                        };
+                        let other = if sb.is_some() { df } else { sf };
+                        if crate::formats::bytes_per_element(other) != Some(bpe) {
+                            bytes = &bytes[size..];
+                            continue;
+                        }
+                        // Rows of elements: blocks on the compressed side, texels on the other.
+                        let (ew, eh) = if sb.is_some() { (dw, dh) } else { (sw, sh) };
+                        let pitch = ew as usize * bpe as usize;
+                        let image = pitch * eh as usize;
+                        let (buf, off) = up.scratch(&self.device, (image * dd as usize) as u64, done, retire).ok_or("scratch")?;
+                        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        it.sync.transfer(ProtocolObject::from_ref(&*enc));
+                        unsafe {
+                            enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                                &s.mtl, c.src_slice as _, c.src_mip as _, MTLOrigin { x: c.sx as _, y: c.sy as _, z: c.sz as _ },
+                                MTLSize { width: sw as _, height: sh as _, depth: dd as _ }, &buf, off as _, pitch, image,
+                            );
+                        }
+                        enc.endEncoding();
+                        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        full_barrier(ProtocolObject::from_ref(&*enc));
+                        unsafe {
+                            enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                                &buf, off as _, pitch, image, MTLSize { width: dw as _, height: dh as _, depth: dd as _ }, &d.mtl, c.dst_slice as _,
+                                c.dst_mip as _, MTLOrigin { x: c.dx as _, y: c.dy as _, z: c.dz as _ },
+                            );
+                        }
+                        enc.endEncoding();
+                        bytes = &bytes[size..];
+                        continue;
+                    }
                     let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                     it.sync.transfer(ProtocolObject::from_ref(&*enc));
                     unsafe {
@@ -1547,7 +1595,14 @@ impl Encoder {
         let Some(prim) = gsemu::Prim::from_d3d(it.topology) else { return };
         let d = match emu {
             crate::pipeline::Emu::Geometry(cfg) => gsemu::geometry(&cfg, prim, indexed, count, instances, start_vertex, start_instance),
-            crate::pipeline::Emu::Tessellation(cfg) => gsemu::tessellation(&cfg, prim, indexed, count, instances, start_vertex, start_instance),
+            crate::pipeline::Emu::Tessellation(mut cfg) => {
+                // The IA's patch list sets the control points per patch, even when the HS declares
+                // a different input count (vkd3d test_quad_tessellation_wrong_input_count).
+                if let 33..=64 = it.topology {
+                    cfg.hs_input_control_point_count = it.topology - 32;
+                }
+                gsemu::tessellation(&cfg, prim, indexed, count, instances, start_vertex, start_instance)
+            }
         };
         if d.object_tg_count.0 == 0 || d.object_tg_count.1 == 0 {
             return;
