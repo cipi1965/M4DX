@@ -1141,15 +1141,41 @@ impl Encoder {
                             VERIFY.lock().unwrap().push((t.clone(), src.to_vec(), c));
                         }
                     }
-                    let enc = self.transfer_encoder(cb, &mut it)?;
+                    // D24 depth is stored as float32 (Apple GPUs have no 24-bit depth): convert D3D's
+                    // UNORM24-in-32-bits source into scratch memory and copy from there.
+                    let mut scratch = None;
                     if c.plane == 0 && matches!(t.dxgi_format, 44 | 45) {
-                        static ONCE: std::sync::Once = std::sync::Once::new();
-                        ONCE.call_once(|| eprintln!("m4dx: stub upload to D24 depth (UNORM24 not converted to float)"));
+                        let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
+                        let k = k.as_ref().map_err(|_| "kernels")?;
+                        let p = k.pipeline(&self.device, "f32_from_d24").ok_or("d24 kernel")?;
+                        let len = c.row_pitch as u64 * c.rows_per_image.max(1) as u64 * c.d.max(1) as u64;
+                        let (buf, off) = up.scratch(&self.device, len, done, retire).ok_or("scratch")?;
+                        let mut args = Vec::with_capacity(24);
+                        args.extend_from_slice(&(s.gpu_va + c.src_offset as u64).to_le_bytes());
+                        args.extend_from_slice(&(buf.gpuAddress() + off as u64).to_le_bytes());
+                        args.extend_from_slice(&(c.row_pitch / 4).to_le_bytes());
+                        args.extend_from_slice(&(c.row_pitch * c.rows_per_image.max(1) / 4).to_le_bytes());
+                        let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
+                        unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
+                        let enc = self.transfer_encoder(cb, &mut it)?;
+                        enc.setComputePipelineState(&p);
+                        unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                        enc.setArgumentTable(Some(&self.table));
+                        enc.dispatchThreads_threadsPerThreadgroup(
+                            MTLSize { width: c.w as _, height: c.hgt.max(1) as _, depth: c.d.max(1) as _ },
+                            MTLSize { width: 8, height: 8, depth: 1 },
+                        );
+                        scratch = Some((buf, off as u64));
                     }
+                    let (src_buf, src_off): (&ProtocolObject<dyn MTLBuffer>, u64) = match &scratch {
+                        Some((b, o)) => (b, *o),
+                        None => (&s.mtl, c.src_offset as u64),
+                    };
+                    let enc = self.transfer_encoder(cb, &mut it)?;
                     unsafe {
                         enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
-                            &s.mtl,
-                            c.src_offset as _,
+                            src_buf,
+                            src_off as _,
                             c.row_pitch as _,
                             (c.row_pitch as u64 * c.rows_per_image.max(1) as u64) as _,
                             MTLSize { width: c.w as _, height: c.hgt.max(1) as _, depth: c.d.max(1) as _ },
