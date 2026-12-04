@@ -348,8 +348,21 @@ impl Pipeline {
             d.setVertexDescriptor(Some(&vd));
         }
 
-        for i in 0..(p.rt_count as usize).min(8) {
-            let Some(fmt) = mtl_format(p.rt_formats[i]) else { continue };
+        // Reject what Metal would assert on (D3D12 fails these PSOs with E_INVALIDARG too).
+        let rts = (p.rt_count as usize).min(8);
+        let renderable = |i: usize| mtl_format(p.rt_formats[i]).filter(|f| crate::formats::block_info(*f).is_none());
+        let src1 = |b: &wire::m4dx_blend_rt| b.enable != 0 && [b.src, b.dst, b.src_alpha, b.dst_alpha].iter().any(|f| (16..=19).contains(f));
+        if (0..rts).any(|i| src1(&p.blend[i])) && (1..rts).any(|i| renderable(i).is_some()) {
+            return Err("dual-source blending with more than one render target".into());
+        }
+        for i in 0..rts {
+            if p.blend[i].enable != 0 && renderable(i).is_some_and(|f| crate::formats::component_kind(f) != 'f') {
+                return Err(format!("blending enabled on integer render target {i}"));
+            }
+        }
+        for i in 0..rts {
+            // Formats that can't be render targets (block-compressed) are accepted by D3D12 and ignored.
+            let Some(fmt) = renderable(i) else { continue };
             let ca = unsafe { d.colorAttachments().objectAtIndexedSubscript(i) };
             ca.setPixelFormat(fmt);
             let b = &p.blend[i];
