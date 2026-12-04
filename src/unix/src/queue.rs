@@ -1075,8 +1075,25 @@ impl Encoder {
                     let c = read::<wire::m4dx_cmd_root_handle>(rec)?;
                     let rs = unsafe { handles::rootsig(c.handle) };
                     let r = &mut it.root[(c.compute != 0) as usize];
-                    // D3D12: changing the root signature invalidates all root arguments.
-                    r.data = vec![0; rs.as_ref().map_or(0, |x| x.tlab_size as usize)];
+                    // D3D12 leaves root arguments undefined after a root signature change, but
+                    // native drivers keep each argument whose parameter has the same type in both
+                    // (constants: the values both hold), and apps rely on it (vkd3d-proton
+                    // test_update_descriptor_tables_after_root_signature_change,
+                    // test_uninit_root_parameters).
+                    let mut data = vec![0; rs.as_ref().map_or(0, |x| x.tlab_size as usize)];
+                    if let (Some(old), Some(new)) = (&r.sig, &rs) {
+                        for i in 0..old.offsets.len().min(new.offsets.len()) {
+                            if old.param_kind(i).map(|k| k.0) != new.param_kind(i).map(|k| k.0) {
+                                continue;
+                            }
+                            let n = old.param_size(i).min(new.param_size(i));
+                            let (a, b) = (old.offsets[i] as usize, new.offsets[i] as usize);
+                            if let (Some(src), Some(dst)) = (r.data.get(a..a + n), data.get_mut(b..b + n)) {
+                                dst.copy_from_slice(src);
+                            }
+                        }
+                    }
+                    r.data = data;
                     if let Some((slot, va)) = rs.as_ref().and_then(|x| x.static_table) {
                         r.data[slot as usize..slot as usize + 8].copy_from_slice(&va.to_le_bytes());
                     }
