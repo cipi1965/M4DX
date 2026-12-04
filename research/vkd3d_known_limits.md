@@ -38,6 +38,8 @@ looked into.
 | `test_shader_sm66_compute_derivatives` | `ddx`/`ddy` and implicit-LOD sampling work in compute, but `CalculateLevelOfDetail{,Unclamped}` returns 0: MSC 4.0b3 warns "CalculateLOD is not supported in stages that support compute derivatives" (no compatibility flag changes it; Metal itself allows `calculate_unclamped_lod` in kernels). A fix would rewrite the DXIL to compute the LOD from the derivatives and texture size. |
 | `test_line_rasterization` | Test 1 only: `AntialiasedLineEnable` (smooth, alpha-antialiased lines). Metal has no smooth lines; emulation would need line-to-quad expansion and a PS alpha rewrite. vkd3d-proton marks it a bug on drivers without smooth lines. |
 | `test_shader_sm62_denorm` | Test 1 (`-denorm preserve`): Apple GPUs flush fp32 denormals in add/fma even with `MTLMathModeSafe` (measured in plain MSL, M5 Max: 10 + 10 as denormal bits gives 0). No way to preserve them. |
+| `test_sampler_rounding` | Linear filtering at the wrap edge: for u*256 in [255.61, 255.66] D3D's 8-bit sub-texel snap gives full weight to texel 255; Apple's sampler gives it to the wrapped texel 0 (25 of 4160 checks). Hardware sampler precision. |
+| `test_fp16_rounding_behavior_legacy` | 1 value of 3.3 M: legacy (round-toward-zero) f32->f16 of a denormal result (2.98e-8 -> 0) rounds to nearest (5.96e-8) on Metal. |
 | `test_derivative_hoisting_{dxbc,dxil}` | `ddx_fine`/`ddy_fine` of an input after half the quad has returned: D3D keeps returned lanes as helpers (11, -14); on Metal they drop out and the derivative comes out (6, -6.5). vkd3d-proton hoists such derivatives above the branch in its shader compiler; MSC doesn't. Native NVIDIA fails it too (the test marks it a bug there). |
 | `test_shader_sm66_is_helper_lane` | 2x2 full-coverage quad: before any `discard`, `QuadReadLaneAt(v, 3)` sees lane 3 as a helper (`IsHelperLane()` true) although that pixel is live (its `InterlockedAdd` lands, so the atomics check passes). Looks like MSC's `IsHelperLane`/quad-read lowering, not coverage. Not fixable here without a shader rewrite. |
 
@@ -49,7 +51,6 @@ looked into.
 | `test_execute_indirect_state_predication` | Predication of state-changing ExecuteIndirect. |
 
 ## Not investigated yet
-`test_sampler_rounding`, `test_fp16_rounding_behavior_legacy`,
 `test_undefined_*` (5, undefined-behaviour tests).
 Most look like shader-conversion (MSC) or Wine-side gaps.
 
