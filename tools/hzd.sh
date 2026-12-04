@@ -1,0 +1,33 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# Runs Horizon Zero Dawn (Steam app 1151640) through M4DX in a dedicated bottle (default m4dx-hzd, an APFS
+# clone of the play bottle: `cp -c -R "Horizon Zero Dawn" m4dx-hzd`). Our d3d12/dxgi go in the game folder
+# only, so Steam's own processes keep CrossOver's; m4dxbridge.dll goes in system32 (builtin placeholder).
+# Usage: tools/hzd.sh install | launch [VAR=val ...] | kill | log
+set -eu
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BOTTLE="${M4DX_HZD_BOTTLE:-m4dx-hzd}"
+PFX="$HOME/Library/Application Support/CrossOver/Bottles/$BOTTLE"
+STEAM="$PFX/drive_c/Program Files (x86)/Steam"
+GAME="$STEAM/steamapps/common/Horizon Zero Dawn"
+LOG="${M4DX_HZD_LOG:-$ROOT/out/hzd.log}"
+case "${1:-}" in
+install)
+    cp "$ROOT/out/x86_64-windows/d3d12.dll" "$ROOT/out/x86_64-windows/dxgi.dll" "$GAME/"
+    cp "$ROOT/out/x86_64-windows/m4dxbridge.dll" "$PFX/drive_c/windows/system32/"
+    echo "installed into $BOTTLE" ;;
+launch)
+    shift; for a in "$@"; do export "$a"; done
+    "$0" kill >/dev/null 2>&1 || true
+    # CrossOver's nvapi64 (made for D3DMetal) hands HZD a null function pointer: disable it.
+    export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-d3d12,dxgi=n,b;nvapi64,nvapi=d}"
+    export WINEDEBUG="${WINEDEBUG:--all,err+module}"
+    nohup perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' "$ROOT/tools/run-in-bottle.sh" --bottle "$BOTTLE" \
+        "C:\\Program Files (x86)\\Steam\\steam.exe" -silent -applaunch 1151640 > "$LOG" 2>&1 &
+    echo "launched, log $LOG" ;;
+kill)
+    pkill -9 -f '^C:.*HorizonZeroDawn.exe' || true
+    WINEPREFIX="$PFX" /Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wineserver -k || true ;;
+log) grep -v -E "fixme|loaddll.*(builtin|native).*system32" "$LOG" | tail -${2:-40} ;;
+*) echo "usage: $0 install | launch [VAR=val ...] | kill | log [n]" >&2; exit 1 ;;
+esac

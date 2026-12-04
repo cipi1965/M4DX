@@ -446,6 +446,20 @@ fn stage_in_layout(inputs: &[wire::m4dx_input_element]) -> Result<(Box<IRVersion
     Ok((desc, names))
 }
 
+/// `fragment void f() {}`: stands in for a missing pixel shader where Metal needs one (mesh pipelines).
+fn null_fragment(device: &crate::device::Device) -> Result<Retained<ProtocolObject<dyn MTLFunction>>, String> {
+    device
+        .null_fragment
+        .get_or_init(|| {
+            let src = NSString::from_str("fragment void m4dx_null_fragment() {}");
+            let lib = device.mtl.newLibraryWithSource_options_error(&src, None).map_err(|e| format!("null fragment: {e:?}"))?;
+            function(&lib, "m4dx_null_fragment", None).map(Mtl)
+        })
+        .as_ref()
+        .map(|f| f.0.clone())
+        .map_err(|e| e.clone())
+}
+
 fn function(lib: &ProtocolObject<dyn MTLLibrary>, name: &str, constants: Option<&MTLFunctionConstantValues>) -> Result<Retained<ProtocolObject<dyn MTLFunction>>, String> {
     let n = NSString::from_str(name);
     match constants {
@@ -571,10 +585,12 @@ impl Pipeline {
             set_bool(&k, "tessellationEnabled", tess);
             let object = function(&vs.lib, &format!("{}.dxil_irconverter_object_shader", vs.entry), Some(&k))?;
             unsafe { d.setObjectFunction(Some(&object)) };
-            if let Some(ps) = &ps {
-                let f = function(&ps.lib, &ps.entry, None)?;
-                unsafe { d.setFragmentFunction(Some(&f)) };
-            }
+            // Metal requires a fragment function in a mesh pipeline; D3D12 depth-only passes have no PS.
+            let f = match &ps {
+                Some(ps) => function(&ps.lib, &ps.entry, None)?,
+                None => null_fragment(device)?,
+            };
+            unsafe { d.setFragmentFunction(Some(&f)) };
             let emu = if tess {
                 let (hs, ds) = (hs.as_ref().unwrap(), ds.as_ref().unwrap());
                 let hi = hs.hs.ok_or("no hull shader reflection")?;
