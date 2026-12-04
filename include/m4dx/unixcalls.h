@@ -301,6 +301,7 @@ struct m4dx_view_create_params {
     uint32_t first_mip, mip_count;   /* in: mip_count 0 = all remaining */
     uint32_t first_slice, slice_count; /* in: slice_count 0 = all remaining */
     uint32_t view_type;         /* in: M4DX_VIEW_* (what the shader declares) */
+    uint32_t swizzle;           /* in: D3D12 Shader4ComponentMapping; 0 = identity (fills what was padding) */
     uint64_t view;              /* out: handle (0 if the texture itself can be used) */
     uint64_t resource_id;       /* out */
 };

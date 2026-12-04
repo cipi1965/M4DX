@@ -339,14 +339,15 @@ unsafe extern "C" fn view_create(args: *mut c_void) -> NTSTATUS {
             && p.first_slice == 0
             && (p.slice_count == 0 || p.slice_count == t.array)
             && (p.dxgi_format == 0 || formats::view_format(t.mtl.pixelFormat(), p.dxgi_format) == Some(t.mtl.pixelFormat()))
-            && (p.view_type == 0 || device::view_mtl_type(p.view_type) == Some(t.ty));
+            && (p.view_type == 0 || device::view_mtl_type(p.view_type) == Some(t.ty))
+            && device::view_swizzle(p.dxgi_format, p.swizzle).is_none();
         if whole {
             p.view = 0;
             p.resource_id = t.mtl.gpuResourceID().to_raw();
             return STATUS_SUCCESS;
         }
         let fmt = if p.dxgi_format == 0 { t.dxgi_format } else { p.dxgi_format };
-        let Some(v) = device::View::create(&t, fmt, p.first_mip, p.mip_count, p.first_slice, p.slice_count, p.view_type) else {
+        let Some(v) = device::View::create(&t, fmt, p.first_mip, p.mip_count, p.first_slice, p.slice_count, p.view_type, p.swizzle) else {
             return STATUS_NOT_SUPPORTED;
         };
         p.resource_id = v.mtl.gpuResourceID().to_raw();

@@ -292,13 +292,13 @@ public:
 
     /* Resource ID of a texture view (the texture itself when the view covers all of it). Views
      * live as long as the resource, like the descriptors that point at them may. */
-    uint64_t view_id(uint32_t format, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, uint32_t view_type)
+    uint64_t view_id(uint32_t format, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, uint32_t view_type, uint32_t swizzle = 0)
     {
         AcquireSRWLockExclusive(&lock_);
         uint64_t id = 0;
         for (auto &v : views_)
             if (v.format == format && v.first_mip == first_mip && v.mips == mips && v.first_slice == first_slice && v.slices == slices &&
-                v.view_type == view_type)
+                v.view_type == view_type && v.swizzle == swizzle)
                 id = v.id;
         if (!id) {
             m4dx_view_create_params p = {};
@@ -309,8 +309,9 @@ public:
             p.first_slice = first_slice;
             p.slice_count = slices;
             p.view_type = view_type;
+            p.swizzle = swizzle;
             if (!call(M4DX_CALL_VIEW_CREATE, &p)) {
-                views_.push_back({ format, first_mip, mips, first_slice, slices, view_type, p.view, p.resource_id });
+                views_.push_back({ format, first_mip, mips, first_slice, slices, view_type, swizzle, p.view, p.resource_id });
                 id = p.resource_id;
             } else {
                 M4DX_LOG("texture view format %u mips %u+%u slices %u+%u not supported", format, first_mip, mips, first_slice, slices);
@@ -447,7 +448,7 @@ private:
     Heap *heap_ = nullptr;
     D3D12_HEAP_PROPERTIES heap_props_ = { D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
     D3D12_HEAP_FLAGS heap_flags_ = D3D12_HEAP_FLAG_NONE;
-    struct View { uint32_t format, first_mip, mips, first_slice, slices, view_type; uint64_t handle, id; };
+    struct View { uint32_t format, first_mip, mips, first_slice, slices, view_type, swizzle; uint64_t handle, id; };
     struct BufferView { uint64_t offset; uint32_t elements, format; bool writable; uint64_t handle, id; uint32_t pad; };
     std::vector<BufferView> bviews_;
     std::vector<View> views_;
@@ -2050,7 +2051,11 @@ public:
                 return;
             }
         }
-        texture_descriptor(e, r, fmt, first_mip, mips, first_slice, slices, vt, min_lod);
+        /* Component mapping: 0 = identity (the default mapping), so views without one are shared. */
+        uint32_t swizzle = desc ? desc->Shader4ComponentMapping : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        if (swizzle == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
+            swizzle = 0;
+        texture_descriptor(e, r, fmt, first_mip, mips, first_slice, slices, vt, min_lod, swizzle);
     }
     void STDMETHODCALLTYPE CreateUnorderedAccessView(ID3D12Resource *resource, ID3D12Resource *counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
     {
@@ -3241,9 +3246,10 @@ private:
         }
         *e = { r->GetGPUVirtualAddress() + offset, id, (size & 0xffffffffu) | ((uint64_t)(pad & 0xff) << 32) | ((uint64_t)typed << 63) };
     }
-    static void texture_descriptor(GpuDescriptor *e, Resource *r, uint32_t fmt, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, uint32_t view_type, float min_lod)
+    static void texture_descriptor(GpuDescriptor *e, Resource *r, uint32_t fmt, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, uint32_t view_type, float min_lod,
+                                   uint32_t swizzle = 0)
     {
-        uint64_t id = r->view_id(fmt, first_mip, mips, first_slice, slices, view_type);
+        uint64_t id = r->view_id(fmt, first_mip, mips, first_slice, slices, view_type, swizzle);
         uint32_t lod;
         std::memcpy(&lod, &min_lod, 4);
         *e = { 0, id, lod };
