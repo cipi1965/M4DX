@@ -13,6 +13,7 @@
 #include <cstring>
 #include <new>
 #include <unordered_map>
+#include <memory>
 #include <vector>
 
 #include "com.h"
@@ -618,8 +619,27 @@ public:
     Fence(Device *dev, uint64_t h) : device_(dev), fence_(h) {}
     ~Fence() override { release_handle(fence_); }
 
-    ULONG STDMETHODCALLTYPE AddRef() override { return ComObject::AddRef(); }
-    ULONG STDMETHODCALLTYPE Release() override { return ComObject::Release(); }
+    /* The app's references (public_) and ours (total_ counts both): SetEventOnCompletion threads
+     * keep the unix fence alive without changing what Release returns. When the last public
+     * reference goes, the fence is signalled to UINT64_MAX: that unblocks everything still waiting
+     * on it, on the CPU and on the GPU (queue Waits), as on Windows (vkd3d-proton
+     * test_fence_wait_robustness). */
+    ULONG STDMETHODCALLTYPE AddRef() override
+    {
+        ++total_;
+        return ++public_;
+    }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        ULONG r = --public_;
+        if (!r) {
+            m4dx_queue_fence_params p = { 0, fence_, UINT64_MAX };
+            call(M4DX_CALL_QUEUE_SIGNAL, &p);
+            fire_waiters(UINT64_MAX);
+        }
+        internal_release();
+        return r;
+    }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **out) override { return ComObject::QueryInterface(riid, out); }
     uint64_t STDMETHODCALLTYPE UnixHandle() override { return fence_; }
 
@@ -632,7 +652,11 @@ public:
     HRESULT STDMETHODCALLTYPE Signal(UINT64 value) override
     {
         m4dx_queue_fence_params p = { 0, fence_, value };
-        return call(M4DX_CALL_QUEUE_SIGNAL, &p) ? E_FAIL : S_OK;
+        if (call(M4DX_CALL_QUEUE_SIGNAL, &p))
+            return E_FAIL;
+        /* Events of a CPU signal are set before Signal returns. */
+        fire_waiters(GetCompletedValue());
+        return S_OK;
     }
     HRESULT STDMETHODCALLTYPE SetEventOnCompletion(UINT64 value, HANDLE event) override
     {
@@ -645,26 +669,32 @@ public:
             SetEvent(event);
             return S_OK;
         }
-        /* A waiter thread blocks in the unix side, then signals the Win32 event. */
-        struct Waiter { uint64_t fence; UINT64 value; HANDLE event; };
-        auto *w = new Waiter{ fence_, value, nullptr };
+        /* A waiter thread blocks in the unix side for GPU progress; a CPU Signal fires the event
+         * itself. Whichever comes first sets it, exactly once. */
+        auto w = std::make_shared<Waiter>();
+        w->value = value;
         DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &w->event, 0, FALSE, DUPLICATE_SAME_ACCESS);
-        AddRef();
-        struct Ctx { Waiter *w; Fence *self; };
-        auto *ctx = new Ctx{ w, this };
+        AcquireSRWLockExclusive(&lock_);
+        waiters_.push_back(w);
+        ReleaseSRWLockExclusive(&lock_);
+        ++total_;
+        struct Ctx { Fence *self; std::shared_ptr<Waiter> w; };
+        auto *ctx = new Ctx{ this, w };
         HANDLE t = CreateThread(nullptr, 0, [](LPVOID arg) -> DWORD {
             auto *c = static_cast<Ctx *>(arg);
-            m4dx_fence_wait_params p = { c->w->fence, c->w->value, 0xffffffffu, 0 };
+            m4dx_fence_wait_params p = { c->self->fence_, c->w->value, 0xffffffffu, 0 };
             call(M4DX_CALL_FENCE_WAIT, &p);
-            SetEvent(c->w->event);
-            CloseHandle(c->w->event);
-            c->self->Release();
-            delete c->w;
+            c->self->fire_waiters(c->self->GetCompletedValue());
+            c->self->internal_release();
             delete c;
             return 0;
         }, ctx, 0, nullptr);
         if (t)
             CloseHandle(t);
+        else {
+            internal_release();
+            delete ctx;
+        }
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override;
@@ -681,8 +711,38 @@ protected:
     }
 
 private:
+    struct Waiter {
+        UINT64 value = 0;
+        HANDLE event = nullptr;
+        std::atomic<bool> fired{ false };
+        ~Waiter() { if (event) CloseHandle(event); }
+    };
+    /* Sets (once) and drops the events of every waiter whose value was reached. */
+    void fire_waiters(UINT64 completed)
+    {
+        AcquireSRWLockExclusive(&lock_);
+        for (size_t i = 0; i < waiters_.size();) {
+            if (waiters_[i]->value <= completed) {
+                if (!waiters_[i]->fired.exchange(true))
+                    SetEvent(waiters_[i]->event);
+                waiters_.erase(waiters_.begin() + i);
+            } else {
+                i++;
+            }
+        }
+        ReleaseSRWLockExclusive(&lock_);
+    }
+    void internal_release()
+    {
+        if (!--total_)
+            delete this;
+    }
+
     DeviceRef device_;
     uint64_t fence_;
+    std::atomic<ULONG> public_{ 1 }, total_{ 1 };
+    SRWLOCK lock_ = SRWLOCK_INIT;
+    std::vector<std::shared_ptr<Waiter>> waiters_;
 };
 
 static uint64_t unix_handle_of(IUnknown *obj)
