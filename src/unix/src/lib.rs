@@ -382,8 +382,9 @@ unsafe extern "C" fn heap_create(args: *mut c_void) -> NTSTATUS {
     })
 }
 
-/// Size and alignment for placing a resource, rounded to D3D12's 64 KiB (4 MiB for MSAA)
-/// placement granularity, which apps often assume without asking.
+/// Size and alignment for placing a resource: the alignment is at least D3D12's 64 KiB (4 MiB for
+/// MSAA) placement granularity, which apps often assume without asking; the size is rounded to
+/// 64 KiB only (the PE side rounds the total to the alignment it reports).
 unsafe extern "C" fn allocation_info(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_allocation_info_params| {
         let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
@@ -408,7 +409,7 @@ unsafe extern "C" fn allocation_info(args: *mut c_void) -> NTSTATUS {
         let gran: u64 = if p.sample_count > 1 { 4 << 20 } else { 64 << 10 };
         let align = (sa.align as u64).max(gran);
         p.alignment = align;
-        p.size = (sa.size as u64).next_multiple_of(align);
+        p.size = (sa.size as u64).next_multiple_of(64 << 10);
         STATUS_SUCCESS
     })
 }

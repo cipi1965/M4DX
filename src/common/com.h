@@ -63,6 +63,11 @@ private:
 template <class T>
 inline HRESULT return_interface(T *obj, REFIID riid, void **out)
 {
+    /* D3D12 Create* with a NULL output pointer only validates: S_FALSE, whatever riid asks for. */
+    if (!out) {
+        obj->Release();
+        return S_FALSE;
+    }
     HRESULT hr = obj->QueryInterface(riid, out);
     obj->Release();
     return hr;
