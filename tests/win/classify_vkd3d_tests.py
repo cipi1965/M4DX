@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 """Classify vkd3d-proton's d3d12 tests by D3D12 feature and by M4DX milestone (PLAN.md section 4).
 
 Usage: classify_vkd3d_tests.py <vkd3d-proton>/tests native_results.csv out.csv
