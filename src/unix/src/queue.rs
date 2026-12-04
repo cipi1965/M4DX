@@ -672,7 +672,10 @@ impl Encoder {
                     };
                     let (sp, dp) = (c.planes & 0xff, (c.planes >> 8) & 0xff);
                     let depth_involved = crate::formats::is_depth(s.mtl.pixelFormat()) || crate::formats::is_depth(d.mtl.pixelFormat());
-                    if depth_involved && (s.mtl.pixelFormat() != d.mtl.pixelFormat() || sp != dp) {
+                    // A texture-to-texture copy of a depth-stencil format moves both planes; a
+                    // one-plane copy (CopyTextureRegion) has to stage through a buffer too.
+                    let one_plane = c.planes & wire::M4DX_COPY_ONE_PLANE != 0 && s.mtl.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8;
+                    if depth_involved && (s.mtl.pixelFormat() != d.mtl.pixelFormat() || sp != dp || one_plane) {
                         // Depth/stencil plane <-> colour texture: Metal only copies between identical
                         // formats, so stage through a buffer with plane-selecting blit options.
                         let Some(bpp) = plane_bpp(&s, sp) else {

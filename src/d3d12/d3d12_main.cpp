@@ -1384,7 +1384,7 @@ public:
             uint32_t sp, dp;
             subresource(st->desc(), src->SubresourceIndex, &c.src_mip, &c.src_slice, &sp);
             subresource(dt->desc(), dst->SubresourceIndex, &c.dst_mip, &c.dst_slice, &dp);
-            c.planes = sp | dp << 8;
+            c.planes = sp | dp << 8 | M4DX_COPY_ONE_PLANE;
             c.dx = x; c.dy = y; c.dz = z;
             if (box) {
                 c.sx = box->left; c.sy = box->top; c.sz = box->front;
