@@ -101,6 +101,9 @@ fn report(t0: &Instant) {
         for (ns, n, i) in ops {
             let name = match i as u32 {
                 OP_RENDER_OPEN => "(render_open)".to_string(),
+                OP_DRAW_STATE => "(draw_state)".to_string(),
+                OP_DRAW_BIND => "(draw_bind)".to_string(),
+                OP_DRAW_CALL => "(draw_call)".to_string(),
                 OP_ENCODER_END => "(encoder_end)".to_string(),
                 OP_LIST_END => "list_end".to_string(),
                 op => pass_end_name(op),
@@ -111,13 +114,25 @@ fn report(t0: &Instant) {
     eprintln!("{line}");
 }
 
-/// Pseudo-opcodes for op_time: a render encoder created, an encoder ended (both nested in an
-/// opcode's time), and the list's final encoder end.
+/// Pseudo-opcodes for op_time: a draw's state sets (pipeline, depth-stencil, raster, viewports,
+/// scissors), its bindings (vertex buffers, root arguments, argument table) and the Metal draw
+/// call; a render encoder created, an encoder ended (all nested in an opcode's time); and the
+/// list's final encoder end.
+pub const OP_DRAW_STATE: u32 = 56;
+pub const OP_DRAW_BIND: u32 = 57;
+pub const OP_DRAW_CALL: u32 = 58;
 pub const OP_RENDER_OPEN: u32 = 59;
 pub const OP_ENCODER_END: u32 = 60;
 pub const OP_LIST_END: u32 = 61;
 static OP_NS: [AtomicU64; 64] = [ZERO_N; 64];
 static OP_N: [AtomicU64; 64] = [ZERO_N; 64];
+
+/// Adds the time since `t` (from `enabled().then(Instant::now)`) to `op`.
+pub fn lap(t: Option<Instant>, op: u32) {
+    if let Some(t) = t {
+        op_time(op, t.elapsed().as_nanos() as u64);
+    }
+}
 
 /// Adds `ns` of CPU time to an opcode (an M4DX_OP_* or OP_*).
 pub fn op_time(op: u32, ns: u64) {

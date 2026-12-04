@@ -711,11 +711,13 @@ impl Encoder {
                         }
                         self.bind_draw_params(&it, up, done, retire, [c.vertex_count, c.instance_count, c.start_vertex, c.start_instance, 0], 0);
                         let enc = it.enc.as_ref().unwrap();
+                        let t = crate::stats::enabled().then(std::time::Instant::now);
                         unsafe {
                             enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                                 it.prim(), c.start_vertex as _, c.vertex_count as _, c.instance_count as _, c.start_instance as _,
                             )
                         };
+                        crate::stats::lap(t, crate::stats::OP_DRAW_CALL);
                     }
                 }
                 wire::M4DX_OP_DRAW_INDEXED => {
@@ -747,11 +749,13 @@ impl Encoder {
                         let start = c.start_index as u64 * isz;
                         let len = (ib.size as u64).saturating_sub(start);
                         let enc = it.enc.as_ref().unwrap();
+                        let t = crate::stats::enabled().then(std::time::Instant::now);
                         unsafe {
                             enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferLength_instanceCount_baseVertex_baseInstance(
                                 it.prim(), c.index_count as _, ty, ib.gpu_va + start, len as _, c.instance_count as _, c.base_vertex as _, c.start_instance as _,
                             )
                         };
+                        crate::stats::lap(t, crate::stats::OP_DRAW_CALL);
                     }
                 }
                 wire::M4DX_OP_COPY_TEXTURE_TO_BUFFER => {
@@ -2160,6 +2164,7 @@ impl Encoder {
         if it.enc.is_none() && !self.begin_render(cb, it) {
             return false;
         }
+        let t_state = crate::stats::enabled().then(std::time::Instant::now);
         let enc = it.enc.as_ref().unwrap();
         enc.setRenderPipelineState(&p.state);
         // m4dx_cmd_set_render_targets.has_depth bits 1-2: the DSV's read-only depth/stencil flags.
@@ -2209,6 +2214,8 @@ impl Encoder {
             None => vec![MTLScissorRect { x: 0, y: 0, width: 0, height: 0 }],
         };
         unsafe { enc.setScissorRects_count(std::ptr::NonNull::new(rects.as_mut_ptr()).unwrap(), rects.len()) };
+        crate::stats::lap(t_state, crate::stats::OP_DRAW_STATE);
+        let t_bind = crate::stats::enabled().then(std::time::Instant::now);
         let stages = if p.emu.is_some() {
             // Emulated pipelines fetch vertices in software: an IRRuntimeVertexBuffers array
             // ({ address, length, stride } per input slot) at kIRVertexBufferBindPoint.
@@ -2235,6 +2242,7 @@ impl Encoder {
         }
         let enc = it.enc.as_ref().unwrap();
         enc.setArgumentTable_atStages(&self.table, stages);
+        crate::stats::lap(t_bind, crate::stats::OP_DRAW_BIND);
         true
     }
 
