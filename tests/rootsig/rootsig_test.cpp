@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /*
  * Root signature (de)serialization tests:
  *  1. round trip of a 1.1 and a 1.0 description through serialize -> parse;

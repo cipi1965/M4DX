@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 """gpi2csv.py in.xml out.csv [process-substring]
 
 Flattens an `xctrace export` of the metal-gpu-intervals table (Metal System Trace) into one CSV row per GPU interval:

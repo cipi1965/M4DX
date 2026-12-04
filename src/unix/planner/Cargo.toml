@@ -1,9 +1,9 @@
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 [package]
 name = "m4dx-planner"
 version = "0.0.1"
 edition = "2024"
-license = "LGPL-2.1-or-later"
+license = "LGPL-3.0-or-later"
 description = "M4DX frame planner: D3D12 frame -> Metal 4 encoders, load/store actions, barriers and waits. Pure Rust, no Metal."
 publish = false
 

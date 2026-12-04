@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 """Run Metal Shader Converter (Windows, 4.0b3) over every HZD shader of the captured frames.
 
 Inputs (all local to the Windows PC that made the HZD captures, nothing is committed):

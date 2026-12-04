@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 """enckeys.py enc.csv [top]: per encoder key (kind, sig, ordinal) across frames: frames present, median vertex/fragment/
 compute busy, median fragment span (first fragment interval start to last end), sorted by median fragment busy."""
 import csv, collections, sys, statistics as st

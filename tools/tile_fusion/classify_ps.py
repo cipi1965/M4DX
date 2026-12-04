@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 """Classify how a DXIL pixel shader reads each SRV texture, for tile fusion (framebuffer fetch).
 
 Input: `dxc -dumpbin` text of a DXIL pixel shader (SM 6.x). For every texture read (textureLoad, sample*,

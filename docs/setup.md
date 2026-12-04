@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: LGPL-2.1-or-later -->
+<!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
 # Setting up a second Mac (what it took on the M2 Pro, 2026-12-04)
 
 Starting point: Xcode, Homebrew, CrossOver 26, and MSC 4.0b3 installed from Apple's pkg into `/usr/local`

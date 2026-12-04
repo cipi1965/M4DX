@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 """passmap.py underfill.csv fixed_cost.json enckeys_source_enc.csv out.csv
 
 Joins HZD's D3D12 render passes (PC PIX capture: <scene>_underfill.csv + <scene>_fixed_cost.json from the HZD-pcshaders

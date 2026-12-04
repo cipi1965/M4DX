@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Built-in compute kernels for ClearUnorderedAccessView{Uint,Float} (and D24 depth conversion for copies).
 //!
 //! Textures are reached by `gpuResourceID` through a small argument buffer (no extra view objects);

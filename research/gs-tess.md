@@ -1,7 +1,7 @@
-<!-- SPDX-License-Identifier: LGPL-2.1-or-later -->
+<!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
 # Geometry and tessellation shaders (GS/HS/DS) through MSC's emulation
 
-Status: plan (2026-12-04). Nothing implemented yet. vkd3d-proton has 26 tests behind the GS/HS/DS stub, plus most
+Status: plan (2026-12-04), unblocked: the licence question is settled (LGPL-3.0-or-later). Nothing implemented yet. vkd3d-proton has 26 tests behind the GS/HS/DS stub, plus most
 of the 17 stream-output ones.
 
 ## What MSC 4.0b3 offers
@@ -32,12 +32,10 @@ Metal has no geometry or tessellation-evaluation stages that match D3D. MSC comp
 4. `drawMeshThreadgroups(objectTgCount, objectTgSize, meshTgSize)` on the MTL4 render encoder.
 These are a few hundred lines of arithmetic, which we reimplement in Rust (`src/unix/src/gsemu.rs`), not link.
 
-**Licence (decision for Matteo):** `metal_irconverter_runtime.h` is **Apache-2.0** (Apple, 2023-2025), not under the
-MSC EULA. Apache-2.0 code is compatible with LGPL**v3**, but not with LGPLv2.1-only. The proposal: `gsemu.rs` is a
-port that keeps an Apache-2.0 SPDX header and Apple's copyright notice. Builds that include it are distributed under the
-"or later" option (LGPLv3), and the rest of the tree stays LGPL-2.1-or-later. The alternative is a clean-room
-reimplementation from the documented behaviour, without reading the code. That is harder for these exact constants
-(payload 16384 bytes, 32 bytes of metadata, 1024 mesh threadgroups per object threadgroup, 256 threads).
+**Licence: decided 2026-12-04 (Matteo).** `metal_irconverter_runtime.h` is **Apache-2.0** (Apple, 2023-2025), not under
+the MSC EULA, and Apache-2.0 code is compatible with LGPLv3, not v2.1. The project moved to **LGPL-3.0-or-later**, so
+`gsemu.rs` can be a port of that header: it keeps an `Apache-2.0` SPDX header and Apple's copyright notice (and the
+Apache-2.0 text ships in `LICENSES/` or next to it), and the combined work is LGPL-3.0-or-later.
 
 ## Plan
 1. `pipeline.rs`: when a PSO has GS/HS/DS:

@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Build vkd3d-proton's d3d12 test suite for x64 Windows with llvm-mingw, natively on Windows.
 set -e
 W=/c/Users/Administrator/Documents/m4dx-work

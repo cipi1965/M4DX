@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // Typed buffer SRV (Buffer<uint>), typed UAV (RWBuffer<uint>), and a structured UAV with a hidden
 // counter (IncrementCounter): out[i] = in[i] * 2, and the counter ends at the thread count.
 Buffer<uint> tin : register(t0);

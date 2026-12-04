@@ -1,5 +1,5 @@
 @echo off
-rem SPDX-License-Identifier: LGPL-2.1-or-later
+rem SPDX-License-Identifier: LGPL-3.0-or-later
 rem Build D3D12HelloTriangle, D3D12HelloTexture and MiniEngine ModelViewer (x64 Release, MSVC v145)
 set W=D:\m4dx-work
 set D=%W%\src\DirectX-Graphics-Samples

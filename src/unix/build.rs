@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // 1. Rust bindings for the PE<->unix wire format (include/m4dx/unixcalls.h), so the two sides
 //    cannot drift apart.
 // 2. Runtime-loaded bindings for Apple's Metal Shader Converter C API, generated from the headers

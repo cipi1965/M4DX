@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // ldstest: several groupshared arrays filled by a strided loop (like MiniEngine's TAA/sharpen),
 // then read back at neighbouring indices after a group barrier.
 #define TILE 100

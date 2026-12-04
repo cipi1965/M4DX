@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // Compiled with `dxc -T rootsig_1_1 -E RS` to test our RTS0 parser and DXBC checksum against Microsoft's.
 #define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT), " \
            "CBV(b0), " \

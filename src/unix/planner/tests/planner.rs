@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Planner tests on small synthetic frames, plus the HZD frames when `M4DX_IR_DIR` points at a directory of `.ir` files
 //! (made with tools/planner/export_ir.py; the captures stay out of git).
 

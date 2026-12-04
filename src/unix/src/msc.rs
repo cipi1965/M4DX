@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Apple Metal Shader Converter (DXIL -> Metal IR), loaded at runtime.
 //!
 //! The dylib is found via `$M4DX_MSC_PATH` (file or directory), then the development toolchain

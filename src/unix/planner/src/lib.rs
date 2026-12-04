@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! M4DX frame planner (PLAN.md §3.7): turns one recorded D3D12 frame into the Metal 4 encoders, load/store actions,
 //! in-encoder barriers and cross-encoder waits the layer emits, and checks the result against every dependency of the
 //! frame. Pure Rust, no Metal: the unix side feeds it the recorded command stream and emits what it returns.

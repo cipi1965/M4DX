@@ -22,7 +22,7 @@ Reference clones (read-only, `git clone --depth 1`):
 | SPIRV-Cross | Apache-2.0 | Free to reuse (same Apache/LGPL-2.1 caveat) |
 | GPTK / D3DMetal | Apple proprietary ("Software License Agreement for Game Porting Toolkit") | Never redistribute, disassemble, decompile or modify it. Black-box use for evaluation only. |
 
-**No hard blocker.** The default shader path (DXIL → MSC → metallib) is legally shippable. **Recommended project license: LGPL-2.1-or-later**, the same as DXMT, vkd3d-proton and Wine.
+**No hard blocker.** The default shader path (DXIL → MSC → metallib) is legally shippable. Originally recommended: LGPL-2.1-or-later, the same as DXMT, vkd3d-proton and Wine. **Update 2026-12-04: the project is LGPL-3.0-or-later** (Matteo's decision), so Apache-2.0 code (MSC's runtime header) can be combined; the LGPL-2.1-or-later code we borrow stays usable through its "or later" clause.
 
 ---
 

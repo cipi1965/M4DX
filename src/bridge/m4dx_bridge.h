@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /* PE-side API of m4dxbridge.dll, used by d3d12.dll and dxgi.dll. */
 #ifndef M4DX_BRIDGE_H
 #define M4DX_BRIDGE_H

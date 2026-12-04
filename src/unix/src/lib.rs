@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! M4DX unix side, loaded by Wine's ntdll as `m4dxbridge.so` next to `m4dxbridge.dll`.
 //!
 //! Wine finds the entry points through the exported `__wine_unix_call_funcs` table:

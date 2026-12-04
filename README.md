@@ -28,5 +28,5 @@ bench/encbench all > results.csv     # needs macOS 26+ and an Apple GPU with Met
 ```
 
 ## License
-LGPL-2.1-or-later (see `LICENSE`, `COPYING.LIB`).
+LGPL-3.0-or-later (see `LICENSE`, `COPYING.LESSER`, `COPYING`). The project was LGPL-2.1-or-later until 2026-12-04.
 Apple's Metal Shader Converter is not part of this repository. Its dynamic library may be redistributed for shader conversion under Apple's license (§2.B).

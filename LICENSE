@@ -1,13 +1,18 @@
-d3d12-metal-layer: a direct D3D12 to Metal 4 translation layer for Wine.
+M4DX (d3d12-metal-layer): a direct D3D12 to Metal 4 translation layer for Wine.
 
-This library is free software; you can redistribute it and/or modify it under
+This library is free software: you can redistribute it and/or modify it under
 the terms of the GNU Lesser General Public License as published by the Free
-Software Foundation; either version 2.1 of the License, or (at your option)
-any later version. See COPYING.LIB for the full text.
+Software Foundation, either version 3 of the License, or (at your option) any
+later version. See COPYING.LESSER for the LGPL and COPYING for the GNU General
+Public License it builds on.
 
 This library is distributed in the hope that it will be useful, but WITHOUT
 ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
 FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public License for more
 details.
 
-SPDX-License-Identifier: LGPL-2.1-or-later
+The project was LGPL-2.1-or-later until 2026-12-04; every contribution up to
+then was made under "or later" terms, which allow this move to version 3
+(needed to combine Apple's Apache-2.0 metal_irconverter_runtime.h code).
+
+SPDX-License-Identifier: LGPL-3.0-or-later

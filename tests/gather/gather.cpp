@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /*
  * Texture gathers per component (gather_cs.dxil): a 4x4 RGBA8 texture whose every texel and channel
  * holds a distinct value, gathered between texels (1,1)..(2,2). D3D's order is

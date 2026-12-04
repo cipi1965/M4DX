@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # A plain (native) PE DLL: CrossOver ships builtin d3d12/dxgi of its own, and Wine searches its
 # own DLL directory before WINEDLLPATH, so ours are loaded as native with a DLL override instead.
 # Only m4dxbridge.dll needs to be a builtin (it owns the unix library).

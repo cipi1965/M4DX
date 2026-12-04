@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // M4DX frame-planner prototype (PLAN.md 3.7, step 5c of section 8). Portable C++20, no Metal.
 //
 // Input: a recorded frame in the text IR of tools/planner/export_ir.py (HZD frames from PIX captures).

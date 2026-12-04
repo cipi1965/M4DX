@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Runs every layer test in the test bottle and the unix-side cargo tests; prints one line per
 # test and exits non-zero if any failed. Build and install first:
 #   tools/build.sh && tools/install-bottle.sh && tools/run-tests.sh

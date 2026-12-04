@@ -1,5 +1,5 @@
 @echo off
-rem SPDX-License-Identifier: LGPL-2.1-or-later
+rem SPDX-License-Identifier: LGPL-3.0-or-later
 set W=D:\m4dx-work
 if not exist %W%	oolchainscpkgcpkg.exe (
   git clone -q https://github.com/microsoft/vcpkg.git %W%\toolchains\vcpkg

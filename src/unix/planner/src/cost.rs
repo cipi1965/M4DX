@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Cost estimate of a plan with the measured models in research/cost_model.md. Covers encoder fixed costs, tile
 //! load/store traffic and synchronisation only; shader work is excluded. Ratios between plans are more reliable than
 //! the absolute values.

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 executable('computetest', 'compute.cpp',
   dependencies : m4dxbridge_dep,
   link_args : ['-ld3d12', '-ldxgi', '-luser32'],

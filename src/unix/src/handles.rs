@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Opaque object handles handed to the PE side.
 //!
 //! A handle is the address of a leaked `Box<Object>`. Objects are reference-counted

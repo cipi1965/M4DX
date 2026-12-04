@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! The frame IR the planner works on, and a parser for its text form.
 //!
 //! In the layer, the PE side will record this from real command lists (see `include/m4dx/unixcalls.h`). For now it is

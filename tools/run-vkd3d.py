@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 """Runs vkd3d-proton's d3d12 test binary under M4DX, one test per process, in parallel, and compares
 with a native reference CSV (tests/win/run_vkd3d_native.py format).
 

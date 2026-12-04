@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /*
  * P2 test: textured, indexed quad using every root parameter kind.
  *  - root signature 1.1: 4 root constants (b0, tint), root CBV (b1, position offset),

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // packtest: f32tof16 / f16tof32 and MiniEngine-style R11G11B10 packing on runtime values.
 StructuredBuffer<float4> inp : register(t0);
 RWStructuredBuffer<uint4> outp : register(u0);

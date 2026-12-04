@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /* Private interfaces between M4DX's own DLLs (d3d12.dll <-> dxgi.dll, tests). */
 #pragma once
 

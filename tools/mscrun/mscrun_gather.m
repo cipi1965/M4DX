@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // Build: clang -fobjc-arc -I/usr/local/include -framework Metal -framework Foundation tools/mscrun/mscrun_gather.m -o mscrun_gather
 // Run:   metal-shaderconverter tests/gather/gather_cs.dxil -o g.metallib && ./mscrun_gather g.metallib
 // Expected rows (Gather, Red, Green, Blue, Alpha): 145 161 97 81 / 145 161 97 81 / 149 165 101 85 / 153 169 105 89 / 157 173 109 93

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // bctest: Load every texel of a block-compressed texture into a structured buffer.
 Texture2D<float4> tex : register(t0);
 RWStructuredBuffer<float4> outp : register(u0);

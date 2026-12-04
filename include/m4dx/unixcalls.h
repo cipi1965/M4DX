@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /*
  * M4DX wire format between the PE side (m4dxbridge.dll) and the unix side (m4dxbridge.so).
  *
