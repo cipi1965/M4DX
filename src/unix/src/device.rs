@@ -41,6 +41,8 @@ pub struct Device {
     pub so_kernels: std::sync::OnceLock<Result<crate::so::Kernels, String>>,
     /// GPU timestamp ring for timestamp queries, created on first use.
     pub timestamps: std::sync::OnceLock<Result<crate::timestamps::Timestamps, String>>,
+    /// Memoryless colour attachments standing in for null RTVs, by (format, width, height, samples).
+    placeholders: Mutex<std::collections::HashMap<(usize, u32, u32, u32), Mtl<ProtocolObject<dyn MTLTexture>>>>,
 }
 
 struct DebugQueue {
@@ -52,12 +54,37 @@ struct DebugQueue {
 }
 
 impl Device {
+    /// A scratch render target of `fmt` for a pass attachment that the pipeline writes but the
+    /// app left unbound; its contents are discarded.
+    pub fn placeholder(&self, fmt: MTLPixelFormat, w: u32, h: u32, samples: u32) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+        let key = (fmt.0, w, h, samples.max(1));
+        let mut m = self.placeholders.lock().unwrap();
+        if let Some(t) = m.get(&key) {
+            return Some(t.0.clone());
+        }
+        let d = MTLTextureDescriptor::new();
+        d.setPixelFormat(fmt);
+        unsafe {
+            d.setWidth(w.max(1) as _);
+            d.setHeight(h.max(1) as _);
+            d.setSampleCount(samples.max(1) as _);
+        }
+        d.setTextureType(if samples > 1 { MTLTextureType::Type2DMultisample } else { MTLTextureType::Type2D });
+        // Private rather than memoryless: a memoryless attachment fails the command buffer here.
+        d.setStorageMode(MTLStorageMode::Private);
+        d.setUsage(MTLTextureUsage::RenderTarget);
+        let t = self.mtl.newTextureWithDescriptor(&d)?;
+        self.add_resident(ProtocolObject::from_ref(&*t));
+        m.insert(key, Mtl(t.clone()));
+        Some(t)
+    }
+
     pub fn create() -> Option<Device> {
         let mtl = MTLCreateSystemDefaultDevice()?;
         let desc = MTLResidencySetDescriptor::new();
         unsafe { desc.setInitialCapacity(1024) };
         let residency = mtl.newResidencySetWithDescriptor_error(&desc).ok()?;
-        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), residency_lock: Mutex::new(()), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new(), null_fragment: std::sync::OnceLock::new(), resolves: std::sync::OnceLock::new(), so_kernels: std::sync::OnceLock::new(), timestamps: std::sync::OnceLock::new() })
+        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), residency_lock: Mutex::new(()), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new(), null_fragment: std::sync::OnceLock::new(), resolves: std::sync::OnceLock::new(), so_kernels: std::sync::OnceLock::new(), timestamps: std::sync::OnceLock::new(), placeholders: Mutex::new(std::collections::HashMap::new()) })
     }
 
     // add/remove/commit hold residency_lock: with only the dirty flag, a submit on one thread
