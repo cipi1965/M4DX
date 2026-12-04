@@ -26,6 +26,11 @@ fn source() -> String {
         "#include <metal_stdlib>\nusing namespace metal;\n\
          struct BufArgs { device uint *p; uint n; uint v; };\n\
          kernel void clear_buffer(constant BufArgs &a [[buffer(0)]], uint i [[thread_position_in_grid]]) { if (i < a.n) a.p[i] = a.v; }\n\
+         // Typed buffer views: a pattern of k words (k = 2, 3, 4), or of k bytes when the view isn't word-aligned.\n\
+         struct PatArgs { device uint *p; uint n; uint k; uint v[4]; };\n\
+         kernel void clear_buffer_pat(constant PatArgs &a [[buffer(0)]], uint i [[thread_position_in_grid]]) { if (i < a.n) a.p[i] = a.v[i % a.k]; }\n\
+         struct ByteArgs { device uchar *p; uint n; uint k; uchar v[16]; };\n\
+         kernel void clear_buffer_bytes(constant ByteArgs &a [[buffer(0)]], uint i [[thread_position_in_grid]]) { if (i < a.n) a.p[i] = a.v[i % a.k]; }\n\
          struct QueryArgs { device ulong *p; };\n\
          struct Patch { uint src; uint dst; uint words; uint pad; };\n\
          struct MultiArgs { device const uint *src; device uint *dst; device const uint *count; device const uint *root; device uint *tlab;\n\
@@ -101,15 +106,54 @@ impl Kernels {
     }
 }
 
-/// Kernel name, argument bytes (to put in an argument buffer) and grid for a clear.
-pub fn plan(c: &wire::m4dx_cmd_clear_uav, tex: Option<&crate::device::Texture>) -> Option<(String, Vec<u8>, MTLSize)> {
-    if c.texture == 0 {
+/// Buffer clears. Raw and structured views (elem_bytes 0) fill every 32-bit word with values[0].
+/// Typed views repeat one packed element: per word when the view is word-aligned (the element
+/// repeated up to a whole number of words: 1 and 2-byte elements fill a word, 8/12/16-byte ones
+/// span 2-4 words), per byte otherwise.
+fn plan_buffer(c: &wire::m4dx_cmd_clear_uav) -> Option<(String, Vec<u8>, MTLSize)> {
+    let e = c.elem_bytes as usize;
+    let mut v = [0u8; 16];
+    for (i, w) in c.values.iter().enumerate() {
+        v[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let words = c.buffer_va % 4 == 0 && c.buffer_size % 4 == 0;
+    if e == 0 || (e == 4 && words) {
         let n = (c.buffer_size / 4) as u32;
         let mut a = Vec::with_capacity(16);
         a.extend_from_slice(&c.buffer_va.to_le_bytes());
         a.extend_from_slice(&n.to_le_bytes());
         a.extend_from_slice(&c.values[0].to_le_bytes());
         return Some(("clear_buffer".into(), a, MTLSize { width: n as _, height: 1, depth: 1 }));
+    }
+    if !matches!(e, 1 | 2 | 4 | 8 | 12 | 16) {
+        return None;
+    }
+    let mut a = Vec::with_capacity(32);
+    a.extend_from_slice(&c.buffer_va.to_le_bytes());
+    if words {
+        // Repeat 1/2-byte elements to fill a word.
+        let k = e.max(4);
+        let mut p = [0u8; 16];
+        for i in 0..k {
+            p[i] = v[i % e];
+        }
+        let n = (c.buffer_size / 4) as u32;
+        a.extend_from_slice(&n.to_le_bytes());
+        a.extend_from_slice(&((k / 4) as u32).to_le_bytes());
+        a.extend_from_slice(&p);
+        return Some(("clear_buffer_pat".into(), a, MTLSize { width: n as _, height: 1, depth: 1 }));
+    }
+    let n = c.buffer_size as u32;
+    a.extend_from_slice(&n.to_le_bytes());
+    a.extend_from_slice(&(e as u32).to_le_bytes());
+    a.extend_from_slice(&v);
+    Some(("clear_buffer_bytes".into(), a, MTLSize { width: n as _, height: 1, depth: 1 }))
+}
+
+/// Kernel name, argument bytes (to put in an argument buffer) and grid for a clear.
+pub fn plan(c: &wire::m4dx_cmd_clear_uav, tex: Option<&crate::device::Texture>) -> Option<(String, Vec<u8>, MTLSize)> {
+    if c.texture == 0 {
+        return plan_buffer(c);
     }
     let t = tex?;
     let ts = match c.comp {

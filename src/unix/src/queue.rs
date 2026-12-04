@@ -1048,11 +1048,42 @@ impl Encoder {
                     enc.endEncoding();
                 }
                 wire::M4DX_OP_CLEAR_UAV => {
-                    let c = read::<wire::m4dx_cmd_clear_uav>(rec)?;
+                    let mut c = read::<wire::m4dx_cmd_clear_uav>(rec)?;
                     it.end_encoder();
                     let tex = if c.texture != 0 { unsafe { handles::texture(c.texture) } } else { None };
+                    // A uint clear of a float texture whose bits must stay exact: write the packed texel
+                    // through an integer alias view of the cleared mip and slices.
+                    let mut skip = false;
+                    if let (Some(t), 2 | 4 | 8) = (tex.as_deref(), c.elem_bytes) {
+                        let fmt = match c.elem_bytes {
+                            2 => MTLPixelFormat::R16Uint,
+                            4 => MTLPixelFormat::R32Uint,
+                            _ => MTLPixelFormat::RG32Uint,
+                        };
+                        let layers = t.mtl.arrayLength() as u32 * if matches!(t.ty, MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray) { 6 } else { 1 };
+                        let first = c.first_slice.min(layers.max(1) - 1);
+                        let n = if c.slices == 0 { layers.max(1) - first } else { c.slices.min(layers.max(1) - first) };
+                        let ty = crate::device::view_mtl_type(c.view_type).unwrap_or(t.ty);
+                        let ty = if matches!(ty, MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray) { MTLTextureType::Type2DArray } else { ty };
+                        let v = unsafe {
+                            t.mtl.newTextureViewWithPixelFormat_textureType_levels_slices(
+                                fmt, ty, objc2_foundation::NSRange::new(c.mip as usize, 1), objc2_foundation::NSRange::new(first as usize, n.max(1) as usize))
+                        };
+                        match v {
+                            Some(v) => {
+                                c.view_id = v.gpuResourceID().to_raw();
+                                c.comp = wire::M4DX_CLEAR_UINT;
+                                up.keep_texture(&self.device, v, done, retire);
+                            }
+                            None => {
+                                static ONCE: std::sync::Once = std::sync::Once::new();
+                                ONCE.call_once(|| eprintln!("m4dx: no {fmt:?} alias view for a uint UAV clear (skipped)"));
+                                skip = true;
+                            }
+                        }
+                    }
                     let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
-                    match (k, crate::clear::plan(&c, tex.as_deref())) {
+                    match (k, if skip { None } else { crate::clear::plan(&c, tex.as_deref()) }) {
                         (Ok(k), Some((name, args, grid))) if grid.width > 0 && grid.height > 0 => {
                             let Some(p) = k.pipeline(&self.device, &name) else { return Err("clear kernel") };
                             let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;

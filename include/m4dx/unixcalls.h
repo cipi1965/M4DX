@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 25u
+#define M4DX_WIRE_VERSION 26u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -638,12 +638,16 @@ struct m4dx_cmd_clear_uav {
     struct m4dx_cmd_header h;
     uint64_t texture;           /* unix texture handle (0 for buffers) */
     uint64_t view_id;           /* gpuResourceID of the UAV's texture view */
-    uint64_t buffer_va, buffer_size; /* buffers: bytes to fill with values[0] per 32-bit word */
-    uint32_t values[4];         /* bit patterns (floats for ClearUnorderedAccessViewFloat) */
+    uint64_t buffer_va, buffer_size; /* buffers: the bytes to fill */
+    uint32_t values[4];         /* textures: bit patterns (floats for ClearUnorderedAccessViewFloat);
+                                 * buffers: one element, packed in memory order (see elem_bytes) */
     uint32_t comp;              /* M4DX_CLEAR_*: the view format's component type */
     uint32_t view_type;         /* M4DX_VIEW_* */
     uint32_t mip, first_slice, slices;
-    uint32_t pad;
+    uint32_t elem_bytes;        /* buffers: element size of a typed view (1, 2, 4, 8, 12 or 16 bytes of
+                                 * values repeated); 0: values[0] in every 32-bit word (raw/structured).
+                                 * textures: 0, or the texel size (2, 4, 8) when values holds one packed
+                                 * texel to write through an R16Uint/R32Uint/RG32Uint alias view */
     int32_t x, y;               /* textures: the clear rect (rect_w == 0: the whole view) */
     uint32_t rect_w, rect_h;
 };

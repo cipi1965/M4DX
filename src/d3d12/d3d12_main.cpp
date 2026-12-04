@@ -196,6 +196,118 @@ static void uav_raw_bits(DXGI_FORMAT f, uint32_t comp, uint32_t v[4])
     }
 }
 
+/* float -> float16 bits, round to nearest even (as D3D12 float->half conversions). */
+static uint32_t float_to_half(float f)
+{
+    uint32_t x = float_bits(f), s = (x >> 16) & 0x8000, e = (x >> 23) & 0xff, m = x & 0x7fffff;
+    if (e == 0xff)
+        return s | 0x7c00 | (m ? 0x200 | (m >> 13) : 0);
+    int he = (int)e - 127 + 15;
+    if (he >= 31)
+        return s | 0x7c00;
+    if (he <= 0) {
+        if (he < -10)
+            return s;
+        m |= 0x800000;
+        uint32_t shift = (uint32_t)(14 - he), h = m >> shift, rem = m & ((1u << shift) - 1), half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (h & 1)))
+            h++;
+        return s | h;
+    }
+    uint32_t h = ((uint32_t)he << 10) | (m >> 13), rem = m & 0x1fff;
+    if (rem > 0x1000 || (rem == 0x1000 && (h & 1)))
+        h++; /* may carry into the exponent, which is the right result (up to infinity) */
+    return s | h;
+}
+/* float -> unsigned small float (5-bit exponent, `mb` mantissa bits), for R11G11B10_FLOAT. */
+static uint32_t float_to_ufloat(float f, int mb)
+{
+    if (std::isnan(f))
+        return (0x1fu << mb) | 1;
+    if (!(f > 0.0f))
+        return 0;
+    uint32_t h = float_to_half(f); /* same exponent range as float16 */
+    if ((h & 0x7c00) == 0x7c00)
+        return 0x1fu << mb;
+    uint32_t shift = 10 - mb, v = h >> shift, rem = h & ((1u << shift) - 1), half = 1u << (shift - 1);
+    if (rem > half || (rem == half && (v & 1)))
+        v++;
+    return v;
+}
+/* ClearUnorderedAccessView* on a typed buffer view: one element of `f`, packed in memory order into
+ * `out` (16 bytes). The uint API writes each channel's low bits as they are; the float API converts
+ * to the channel type (integer formats arrive already converted). Returns the element size, or 0
+ * for raw/structured views (the clear then writes in[0] to every 32-bit word). */
+static uint32_t buffer_clear_element(DXGI_FORMAT f, bool is_float, const uint32_t in[4], uint32_t out[4])
+{
+    int n = 0, bits[4] = {}, order[4] = { 0, 1, 2, 3 };
+    char kind = 0; /* u: uint/sint, n: unorm, s: snorm, f: float, x: R11G11B10_FLOAT */
+    auto set = [&](int count, int b, char k) { n = count; for (int i = 0; i < count; i++) bits[i] = b; kind = k; };
+    switch (f) {
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: set(4, 32, 'f'); break;
+    case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT: set(4, 32, 'u'); break;
+    case DXGI_FORMAT_R32G32B32_FLOAT: set(3, 32, 'f'); break;
+    case DXGI_FORMAT_R32G32B32_UINT: case DXGI_FORMAT_R32G32B32_SINT: set(3, 32, 'u'); break;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: set(4, 16, 'f'); break;
+    case DXGI_FORMAT_R16G16B16A16_UNORM: set(4, 16, 'n'); break;
+    case DXGI_FORMAT_R16G16B16A16_SNORM: set(4, 16, 's'); break;
+    case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R16G16B16A16_SINT: set(4, 16, 'u'); break;
+    case DXGI_FORMAT_R32G32_FLOAT: set(2, 32, 'f'); break;
+    case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT: set(2, 32, 'u'); break;
+    case DXGI_FORMAT_R10G10B10A2_UNORM: set(4, 10, 'n'); bits[3] = 2; break;
+    case DXGI_FORMAT_R10G10B10A2_UINT: set(4, 10, 'u'); bits[3] = 2; break;
+    case DXGI_FORMAT_R11G11B10_FLOAT: set(3, 11, 'x'); bits[2] = 10; break;
+    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP: if (is_float) return 0; set(4, 9, 'u'); bits[3] = 5; break;
+    case DXGI_FORMAT_R8G8B8A8_UNORM: set(4, 8, 'n'); break;
+    case DXGI_FORMAT_R8G8B8A8_SNORM: set(4, 8, 's'); break;
+    case DXGI_FORMAT_R8G8B8A8_UINT: case DXGI_FORMAT_R8G8B8A8_SINT: set(4, 8, 'u'); break;
+    case DXGI_FORMAT_B8G8R8A8_UNORM: set(4, 8, 'n'); order[0] = 2; order[2] = 0; break;
+    case DXGI_FORMAT_R16G16_FLOAT: set(2, 16, 'f'); break;
+    case DXGI_FORMAT_R16G16_UNORM: set(2, 16, 'n'); break;
+    case DXGI_FORMAT_R16G16_SNORM: set(2, 16, 's'); break;
+    case DXGI_FORMAT_R16G16_UINT: case DXGI_FORMAT_R16G16_SINT: set(2, 16, 'u'); break;
+    case DXGI_FORMAT_R32_FLOAT: set(1, 32, 'f'); break;
+    case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_SINT: set(1, 32, 'u'); break;
+    case DXGI_FORMAT_R8G8_UNORM: set(2, 8, 'n'); break;
+    case DXGI_FORMAT_R8G8_SNORM: set(2, 8, 's'); break;
+    case DXGI_FORMAT_R8G8_UINT: case DXGI_FORMAT_R8G8_SINT: set(2, 8, 'u'); break;
+    case DXGI_FORMAT_R16_FLOAT: set(1, 16, 'f'); break;
+    case DXGI_FORMAT_R16_UNORM: set(1, 16, 'n'); break;
+    case DXGI_FORMAT_R16_SNORM: set(1, 16, 's'); break;
+    case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R16_SINT: set(1, 16, 'u'); break;
+    case DXGI_FORMAT_R8_UNORM: set(1, 8, 'n'); break;
+    case DXGI_FORMAT_R8_SNORM: set(1, 8, 's'); break;
+    case DXGI_FORMAT_R8_UINT: case DXGI_FORMAT_R8_SINT: set(1, 8, 'u'); break;
+    case DXGI_FORMAT_A8_UNORM: set(1, 8, 'n'); order[0] = 3; break;
+    default: return 0;
+    }
+    uint8_t bytes[16] = {};
+    uint32_t pos = 0;
+    for (int c = 0; c < n; c++) {
+        uint32_t b = (uint32_t)bits[c], v = in[order[c]];
+        if (is_float && kind != 'u') {
+            float x;
+            std::memcpy(&x, &v, 4);
+            double max = std::ldexp(1.0, (int)b) - 1.0;
+            if (kind == 'f')
+                v = b == 32 ? v : float_to_half(x);
+            else if (kind == 'x')
+                v = float_to_ufloat(x, (int)b - 5);
+            else if (kind == 'n')
+                v = std::isnan(x) ? 0 : (uint32_t)std::lround(std::fmin(std::fmax(x, 0.0f), 1.0f) * max);
+            else {
+                double m = std::ldexp(1.0, (int)b - 1) - 1.0;
+                v = std::isnan(x) ? 0 : (uint32_t)(int32_t)std::lround(std::fmin(std::fmax(x, -1.0f), 1.0f) * m);
+            }
+        }
+        for (uint32_t i = 0; i < b; i++, pos++)
+            if ((v >> i) & 1)
+                bytes[pos / 8] |= (uint8_t)(1u << (pos % 8));
+    }
+    std::memcpy(out, bytes, 16);
+    return pos / 8;
+}
+
 class DescriptorHeap final : public ComObject<Stub_ID3D12DescriptorHeap> {
 public:
     DescriptorHeap(Device *dev, const D3D12_DESCRIPTOR_HEAP_DESC &d) : device_(dev), desc_(d) {}
@@ -1662,7 +1774,9 @@ private:
         if (!known || !e)
             return;
         m4dx_cmd_clear_uav c = {};
-        c.comp = info.texture ? clear_comp((DXGI_FORMAT)info.format) : M4DX_CLEAR_UINT;
+        uint32_t probe[4] = {}, scratch[4];
+        bool typed_buffer = !info.texture && buffer_clear_element((DXGI_FORMAT)info.format, false, probe, scratch);
+        c.comp = info.texture || typed_buffer ? clear_comp((DXGI_FORMAT)info.format) : M4DX_CLEAR_UINT;
         const uint32_t *u = static_cast<const uint32_t *>(values);
         const float *f = static_cast<const float *>(values);
         for (int i = 0; i < 4; i++) {
@@ -1677,8 +1791,23 @@ private:
         /* The uint API writes raw bits, truncated to each channel: integer formats keep the low bits
          * (Metal would saturate), other formats get the float those bits decode to, which their
          * view then stores back as the same bits. */
-        if (info.texture && !is_float)
+        /* Float formats whose bits don't survive a round trip through float (float16 NaN payloads,
+         * R11G11B10, RGB9E5): the uint API writes the packed texel through an integer alias view. */
+        DXGI_FORMAT ufmt = (DXGI_FORMAT)info.format;
+        bool alias = info.texture && !is_float &&
+                     (ufmt == DXGI_FORMAT_R16_FLOAT || ufmt == DXGI_FORMAT_R16G16_FLOAT || ufmt == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+                      ufmt == DXGI_FORMAT_R11G11B10_FLOAT || ufmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
+        if (alias) {
+            uint32_t elem[4];
+            c.elem_bytes = buffer_clear_element(ufmt, false, c.values, elem);
+            std::memcpy(c.values, elem, sizeof(elem));
+        } else if (info.texture && !is_float)
             uav_raw_bits((DXGI_FORMAT)info.format, c.comp, c.values);
+        if (!info.texture) {
+            uint32_t elem[4];
+            if ((c.elem_bytes = buffer_clear_element((DXGI_FORMAT)info.format, is_float, c.values, elem)))
+                std::memcpy(c.values, elem, sizeof(elem));
+        }
         if (info.texture) {
             c.texture = info.texture;
             c.view_id = e->texture_view_id;
