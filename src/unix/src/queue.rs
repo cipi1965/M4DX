@@ -204,6 +204,61 @@ impl Queue {
                         };
                     }
                 }
+                wire::M4DX_OP_COPY_TEXTURE_TO_BUFFER => {
+                    let c = read::<wire::m4dx_cmd_copy_buffer_to_texture>(rec)?;
+                    it.end_encoder();
+                    let (Some(t), Some(b)) = (unsafe { handles::texture(c.dst) }, unsafe { handles::buffer(c.src) }) else { return Err("bad copy texture->buffer") };
+                    if !sub_ok(&t, c.mip, c.slice) {
+                        bytes = &bytes[size..];
+                        continue;
+                    }
+                    let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                    full_barrier(ProtocolObject::from_ref(&*enc));
+                    unsafe {
+                        enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                            &t.mtl,
+                            c.slice as _,
+                            c.mip as _,
+                            MTLOrigin { x: c.x as _, y: c.y as _, z: c.z as _ },
+                            MTLSize { width: c.w as _, height: c.hgt.max(1) as _, depth: c.d.max(1) as _ },
+                            &b.mtl,
+                            c.src_offset as _,
+                            c.row_pitch as _,
+                            (c.row_pitch as u64 * c.rows_per_image.max(1) as u64) as _,
+                        )
+                    };
+                    enc.endEncoding();
+                }
+                wire::M4DX_OP_COPY_TEXTURE => {
+                    let c = read::<wire::m4dx_cmd_copy_texture>(rec)?;
+                    it.end_encoder();
+                    let (Some(s), Some(d)) = (unsafe { handles::texture(c.src) }, unsafe { handles::texture(c.dst) }) else { return Err("bad copy texture") };
+                    if !sub_ok(&s, c.src_mip, c.src_slice) || !sub_ok(&d, c.dst_mip, c.dst_slice) {
+                        bytes = &bytes[size..];
+                        continue;
+                    }
+                    let (w, h, dd) = if c.w == 0 {
+                        ((s.width >> c.src_mip).max(1), (s.height >> c.src_mip).max(1), (s.depth >> c.src_mip).max(1))
+                    } else {
+                        (c.w, c.hgt.max(1), c.d.max(1))
+                    };
+                    let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                    full_barrier(ProtocolObject::from_ref(&*enc));
+                    unsafe {
+                        enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                            &s.mtl,
+                            c.src_slice as _,
+                            c.src_mip as _,
+                            MTLOrigin { x: c.sx as _, y: c.sy as _, z: c.sz as _ },
+                            MTLSize { width: w as _, height: h as _, depth: dd as _ },
+                            &d.mtl,
+                            c.dst_slice as _,
+                            c.dst_mip as _,
+                            MTLOrigin { x: c.dx as _, y: c.dy as _, z: c.dz as _ },
+                        )
+                    };
+                    enc.endEncoding();
+                }
                 wire::M4DX_OP_DISPATCH => {
                     let c = read::<wire::m4dx_cmd_dispatch>(rec)?;
                     it.end_encoder();
@@ -250,6 +305,10 @@ impl Queue {
                     let c = read::<wire::m4dx_cmd_copy_buffer_to_texture>(rec)?;
                     it.end_encoder();
                     let (Some(t), Some(s)) = (unsafe { handles::texture(c.dst) }, unsafe { handles::buffer(c.src) }) else { return Err("bad copy texture") };
+                    if !sub_ok(&t, c.mip, c.slice) {
+                        bytes = &bytes[size..];
+                        continue;
+                    }
                     let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                     full_barrier(ProtocolObject::from_ref(&*enc));
                     unsafe {
@@ -524,6 +583,11 @@ fn read<T: Copy>(rec: &[u8]) -> Result<T, &'static str> {
         return Err("short command record");
     }
     Ok(unsafe { std::ptr::read_unaligned(rec.as_ptr() as *const T) })
+}
+
+/// Metal asserts on out-of-range copies; D3D12 calls them undefined. Skip them instead.
+fn sub_ok(t: &crate::device::Texture, mip: u32, slice: u32) -> bool {
+    mip < t.mips && slice < t.mtl.arrayLength() as u32
 }
 
 /// Reads a record that may be shorter than `T` (variable-length tail); the rest is zero.

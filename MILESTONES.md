@@ -56,3 +56,10 @@ Reproduce: `tools/build.sh && tools/install-bottle.sh && tools/run-in-bottle.sh 
 - Bug found by computetest: resources created *while encoding* (upload-ring chunks for root arguments) weren't in the committed residency set, so a single submission read zeros. Residency is now committed again right before each queue commit.
 - `CreateCommandList` now returns an open list with the initial PSO set (it was ignored before).
 - `tools/run-tests.sh` runs the whole suite. Set `M4DX_DUMP_REFLECTION=1` to print MSC reflection per shader, and `M4DX_TRACE=1` to trace dispatches.
+
+## P2 step: heaps, placed resources, texture copies, formats (2026-12-04)
+**Result: PASS** (`heapstest.exe`, plus the whole suite) on M5 Max / macOS 27.2.1 / CrossOver 26.3.
+- `CreateHeap` creates a placement `MTLHeap` (default/upload/readback storage). The heap is resident; the resources placed in it are not added individually. `CreatePlacedResource` works for buffers and textures. `GetResourceAllocationInfo` uses Metal's heap size/align, rounded up to D3D12's 64 KiB (4 MiB for MSAA) granularity.
+- Textures: 1D (Metal has no 1D mips, so only level 0 is kept, with a log line), 2D, 3D, arrays, MSAA. Views: 1D/2D/3D/cube/cube array/2D MS. Out-of-range copies and views are skipped instead of tripping Metal's assertions.
+- Copies: buffer↔texture (placed footprints, boxes), texture→texture regions, `CopyResource` on textures. All 4096 texels verified after upload → A → B (+ boxed copy) → C (CopyResource) → readback.
+- Full DXGI format table: TYPELESS families, BC1–7, packed formats. Typeless depth resources are created as Metal depth formats, and their colour SRVs (R32_FLOAT, R24_X8) read the depth texture.

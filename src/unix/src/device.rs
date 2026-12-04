@@ -7,7 +7,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 
-use crate::formats::mtl_format;
+
 use crate::wire;
 
 /// Metal objects used here are thread-safe for the way the layer uses them
@@ -129,40 +129,153 @@ pub struct Texture {
     pub width: u32,
     pub height: u32,
     pub mips: u32,
+    /// Array layers (1 for 3D textures).
     pub array: u32,
+    pub depth: u32,
+    pub ty: MTLTextureType,
+    /// Placed textures keep their heap alive and aren't individually in the residency set.
+    pub heap: Option<std::sync::Arc<Heap>>,
 }
 
-impl Texture {
-    pub fn create(device: &std::sync::Arc<Device>, w: u32, h: u32, dxgi_format: u32, flags: u32, mips: u32, array: u32) -> Option<Texture> {
-        let fmt = mtl_format(dxgi_format)?;
-        let (mips, array) = (mips.max(1), array.max(1));
-        let desc = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(fmt, w as _, h as _, false) };
-        unsafe { desc.setMipmapLevelCount(mips as _) };
-        if array > 1 {
-            desc.setTextureType(MTLTextureType::Type2DArray);
-            unsafe { desc.setArrayLength(array as _) };
+/// A texture's shape, from D3D12_RESOURCE_DESC.
+#[derive(Clone, Copy)]
+pub struct TexShape {
+    pub dimension: u32, // D3D12_RESOURCE_DIMENSION: 2 = 1D, 3 = 2D, 4 = 3D
+    pub width: u32,
+    pub height: u32,
+    pub depth_or_array: u32,
+    pub mips: u32,
+    pub samples: u32,
+    pub dxgi_format: u32,
+    pub flags: u32,
+}
+
+impl TexShape {
+    pub fn simple_2d(w: u32, h: u32, dxgi_format: u32, flags: u32) -> TexShape {
+        TexShape { dimension: 3, width: w, height: h, depth_or_array: 1, mips: 1, samples: 1, dxgi_format, flags }
+    }
+
+    /// A Metal descriptor for this shape (storage mode left to the caller).
+    pub fn descriptor(&self) -> Option<(Retained<MTLTextureDescriptor>, MTLTextureType, u32, u32)> {
+        let fmt = crate::formats::texture_format(self.dxgi_format, self.flags & wire::M4DX_TEXTURE_DEPTH_STENCIL != 0)?;
+        let n = self.depth_or_array.max(1);
+        let samples = self.samples.max(1);
+        let (ty, array, depth) = match self.dimension {
+            2 => (if n > 1 { MTLTextureType::Type1DArray } else { MTLTextureType::Type1D }, n, 1),
+            4 => (MTLTextureType::Type3D, 1, n),
+            _ if samples > 1 => (if n > 1 { MTLTextureType::Type2DMultisampleArray } else { MTLTextureType::Type2DMultisample }, n, 1),
+            _ => (if n > 1 { MTLTextureType::Type2DArray } else { MTLTextureType::Type2D }, n, 1),
+        };
+        let desc = MTLTextureDescriptor::new();
+        desc.setTextureType(ty);
+        desc.setPixelFormat(fmt);
+        unsafe {
+            desc.setWidth(self.width.max(1) as _);
+            desc.setHeight(if self.dimension == 2 { 1 } else { self.height.max(1) as _ });
+            desc.setDepth(depth as _);
+            desc.setArrayLength(array as _);
+            // Metal 1D textures have no mip chain; D3D12 1D mips are rare, keep level 0 only.
+            let mips = if self.dimension == 2 { 1 } else { self.mips.max(1) };
+            if mips != self.mips.max(1) {
+                eprintln!("m4dx: 1D texture with {} mips: only level 0 is kept", self.mips);
+            }
+            desc.setMipmapLevelCount(mips as _);
+            desc.setSampleCount(samples as _);
         }
-        desc.setStorageMode(MTLStorageMode::Private);
         let mut usage = MTLTextureUsage::ShaderRead;
-        if flags & (wire::M4DX_TEXTURE_RENDER_TARGET | wire::M4DX_TEXTURE_DEPTH_STENCIL) != 0 {
+        if self.flags & (wire::M4DX_TEXTURE_RENDER_TARGET | wire::M4DX_TEXTURE_DEPTH_STENCIL) != 0 {
             usage |= MTLTextureUsage::RenderTarget;
         }
-        if flags & wire::M4DX_TEXTURE_UNORDERED != 0 {
+        if self.flags & wire::M4DX_TEXTURE_UNORDERED != 0 {
             usage |= MTLTextureUsage::ShaderWrite;
         }
         // Views with another format of the same size class (D3D12 typeless families) need this.
         usage |= MTLTextureUsage::PixelFormatView;
         desc.setUsage(usage);
-        let tex = device.mtl.newTextureWithDescriptor(&desc)?;
-        device.add_resident(ProtocolObject::from_ref(&*tex));
-        Some(Texture { device: device.clone(), mtl: Mtl(tex), dxgi_format, width: w, height: h, mips, array })
+        desc.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
+        Some((desc, ty, array, depth))
+    }
+}
+
+impl Texture {
+    pub fn create(device: &std::sync::Arc<Device>, w: u32, h: u32, dxgi_format: u32, flags: u32, mips: u32, array: u32) -> Option<Texture> {
+        let mut s = TexShape::simple_2d(w, h, dxgi_format, flags);
+        s.mips = mips;
+        s.depth_or_array = array;
+        Texture::create_shaped(device, &s, None)
+    }
+
+    /// Committed (heap None) or placed texture.
+    pub fn create_shaped(device: &std::sync::Arc<Device>, s: &TexShape, heap: Option<(&std::sync::Arc<Heap>, u64)>) -> Option<Texture> {
+        let (desc, ty, array, depth) = s.descriptor()?;
+        let tex = match heap {
+            Some((h, off)) => {
+                desc.setStorageMode(h.mtl.storageMode());
+                // Offset/size are validated by Metal against the heap (nil on overflow).
+                unsafe { h.mtl.newTextureWithDescriptor_offset(&desc, off as usize) }?
+            }
+            None => {
+                desc.setStorageMode(MTLStorageMode::Private);
+                let t = device.mtl.newTextureWithDescriptor(&desc)?;
+                device.add_resident(ProtocolObject::from_ref(&*t));
+                t
+            }
+        };
+        let mips = tex.mipmapLevelCount() as u32;
+        Some(Texture {
+            device: device.clone(),
+            mtl: Mtl(tex),
+            dxgi_format: s.dxgi_format,
+            width: s.width,
+            height: s.height.max(1),
+            mips,
+            array,
+            depth,
+            ty,
+            heap: heap.map(|(h, _)| h.clone()),
+        })
+    }
+}
+
+/// ID3D12Heap: a placement MTLHeap.
+pub struct Heap {
+    pub device: std::sync::Arc<Device>,
+    pub mtl: Mtl<ProtocolObject<dyn MTLHeap>>,
+    pub kind: u32, // M4DX_HEAP_*
+}
+
+pub fn storage_options(kind: u32) -> MTLResourceOptions {
+    match kind {
+        wire::M4DX_HEAP_UPLOAD => MTLResourceOptions::StorageModeShared | MTLResourceOptions::CPUCacheModeWriteCombined,
+        wire::M4DX_HEAP_READBACK => MTLResourceOptions::StorageModeShared,
+        _ => MTLResourceOptions::StorageModePrivate,
+    }
+}
+
+impl Heap {
+    pub fn create(device: &std::sync::Arc<Device>, size: u64, kind: u32) -> Option<Heap> {
+        let d = MTLHeapDescriptor::new();
+        d.setType(MTLHeapType::Placement);
+        d.setSize(size.max(1) as usize);
+        d.setResourceOptions(storage_options(kind) | MTLResourceOptions::HazardTrackingModeUntracked);
+        let h = device.mtl.newHeapWithDescriptor(&d)?;
+        device.add_resident(ProtocolObject::from_ref(&*h));
+        Some(Heap { device: device.clone(), mtl: Mtl(h), kind })
+    }
+}
+
+impl Drop for Heap {
+    fn drop(&mut self) {
+        self.device.remove_resident(ProtocolObject::from_ref(&*self.mtl.0));
     }
 }
 
 impl Drop for Texture {
     fn drop(&mut self) {
         // The PE side releases a resource only after the GPU is done with it (D3D12 rule).
-        self.device.remove_resident(ProtocolObject::from_ref(&*self.mtl.0));
+        if self.heap.is_none() {
+            self.device.remove_resident(ProtocolObject::from_ref(&*self.mtl.0));
+        }
     }
 }
 
@@ -184,26 +297,37 @@ pub struct Buffer {
     pub mtl: Mtl<ProtocolObject<dyn MTLBuffer>>,
     pub gpu_va: u64,
     pub cpu_ptr: u64,
+    pub heap: Option<std::sync::Arc<Heap>>,
 }
 
 impl Buffer {
-    pub fn create(device: &std::sync::Arc<Device>, size: u64, heap: u32) -> Option<Buffer> {
-        let opts = match heap {
-            wire::M4DX_HEAP_UPLOAD => MTLResourceOptions::StorageModeShared | MTLResourceOptions::CPUCacheModeWriteCombined,
-            wire::M4DX_HEAP_READBACK => MTLResourceOptions::StorageModeShared,
-            _ => MTLResourceOptions::StorageModePrivate,
-        } | MTLResourceOptions::HazardTrackingModeUntracked;
-        let buf = device.mtl.newBufferWithLength_options(size.max(1) as usize, opts)?;
+    pub fn create(device: &std::sync::Arc<Device>, size: u64, kind: u32) -> Option<Buffer> {
+        let buf = device.mtl.newBufferWithLength_options(size.max(1) as usize, storage_options(kind) | MTLResourceOptions::HazardTrackingModeUntracked)?;
         device.add_resident(ProtocolObject::from_ref(&*buf));
+        Some(Buffer::wrap(device, buf, kind, None))
+    }
+
+    pub fn create_placed(heap: &std::sync::Arc<Heap>, size: u64, offset: u64) -> Option<Buffer> {
+        let opts = storage_options(heap.kind) | MTLResourceOptions::HazardTrackingModeUntracked;
+        if offset.checked_add(size)? > heap.mtl.size() as u64 {
+            return None;
+        }
+        let buf = unsafe { heap.mtl.newBufferWithLength_options_offset(size.max(1) as usize, opts, offset as usize) }?;
+        Some(Buffer::wrap(&heap.device, buf, heap.kind, Some(heap.clone())))
+    }
+
+    fn wrap(device: &std::sync::Arc<Device>, buf: Retained<ProtocolObject<dyn MTLBuffer>>, kind: u32, heap: Option<std::sync::Arc<Heap>>) -> Buffer {
         let gpu_va = buf.gpuAddress();
-        let cpu_ptr = if heap == wire::M4DX_HEAP_DEFAULT { 0 } else { buf.contents().as_ptr() as u64 };
-        Some(Buffer { device: device.clone(), mtl: Mtl(buf), gpu_va, cpu_ptr })
+        let cpu_ptr = if kind == wire::M4DX_HEAP_DEFAULT { 0 } else { buf.contents().as_ptr() as u64 };
+        Buffer { device: device.clone(), mtl: Mtl(buf), gpu_va, cpu_ptr, heap }
     }
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        self.device.remove_resident(ProtocolObject::from_ref(&*self.mtl.0));
+        if self.heap.is_none() {
+            self.device.remove_resident(ProtocolObject::from_ref(&*self.mtl.0));
+        }
     }
 }
 
@@ -214,11 +338,15 @@ pub struct View {
 }
 
 impl View {
-    pub fn create(tex: &std::sync::Arc<Texture>, dxgi_format: u32, first_mip: u32, mip_count: u32, first_slice: u32, slice_count: u32, is_array: bool) -> Option<View> {
-        let fmt = mtl_format(dxgi_format)?;
-        let mips = if mip_count == 0 { tex.mips.saturating_sub(first_mip) } else { mip_count };
-        let slices = if slice_count == 0 { tex.array.saturating_sub(first_slice) } else { slice_count };
-        let ty = if is_array { MTLTextureType::Type2DArray } else { MTLTextureType::Type2D };
+    pub fn create(tex: &std::sync::Arc<Texture>, dxgi_format: u32, first_mip: u32, mip_count: u32, first_slice: u32, slice_count: u32, view_type: u32) -> Option<View> {
+        let fmt = crate::formats::view_format(tex.mtl.pixelFormat(), dxgi_format)?;
+        let layers = tex.mtl.arrayLength() as u32 * if matches!(tex.ty, MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray) { 6 } else { 1 };
+        if first_mip >= tex.mips || first_slice >= layers.max(1) {
+            return None;
+        }
+        let mips = if mip_count == 0 { tex.mips - first_mip } else { mip_count.min(tex.mips - first_mip) };
+        let slices = if slice_count == 0 { layers - first_slice } else { slice_count.min(layers - first_slice) };
+        let ty = view_mtl_type(view_type).unwrap_or(tex.ty);
         let v = unsafe {
             tex.mtl.newTextureViewWithPixelFormat_textureType_levels_slices(
                 fmt,
@@ -270,4 +398,18 @@ impl Sampler {
         let s = device.mtl.newSamplerStateWithDescriptor(&d)?;
         Some(Sampler { mtl: Mtl(s) })
     }
+}
+
+pub fn view_mtl_type(view_type: u32) -> Option<MTLTextureType> {
+    Some(match view_type {
+        wire::M4DX_VIEW_1D => MTLTextureType::Type1D,
+        wire::M4DX_VIEW_1D_ARRAY => MTLTextureType::Type1DArray,
+        wire::M4DX_VIEW_2D => MTLTextureType::Type2D,
+        wire::M4DX_VIEW_2D_ARRAY => MTLTextureType::Type2DArray,
+        wire::M4DX_VIEW_3D => MTLTextureType::Type3D,
+        wire::M4DX_VIEW_CUBE => MTLTextureType::TypeCube,
+        wire::M4DX_VIEW_CUBE_ARRAY => MTLTextureType::TypeCubeArray,
+        wire::M4DX_VIEW_2D_MS => MTLTextureType::Type2DMultisample,
+        _ => return None,
+    })
 }

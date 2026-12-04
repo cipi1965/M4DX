@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 5u
+#define M4DX_WIRE_VERSION 6u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -39,6 +39,8 @@ enum m4dx_unix_call {
     M4DX_CALL_SAMPLER_CREATE,
     M4DX_CALL_VIEW_CREATE,
     M4DX_CALL_PIPELINE_CREATE_COMPUTE,
+    M4DX_CALL_HEAP_CREATE,
+    M4DX_CALL_ALLOCATION_INFO,
     M4DX_CALL_COUNT
 };
 
@@ -81,8 +83,12 @@ struct m4dx_texture_create_params {
     uint32_t flags;             /* in: M4DX_TEXTURE_* */
     uint64_t texture;           /* out */
     uint32_t mip_levels;        /* in: 0 = 1 */
-    uint32_t array_size;        /* in: 0 = 1 (2D array when > 1) */
+    uint32_t array_size;        /* in: 0 = 1 (array texture when > 1); depth for 3D */
     uint64_t resource_id;       /* out: MTLTexture.gpuResourceID (for SRV/UAV descriptors) */
+    uint32_t dimension;         /* in: D3D12_RESOURCE_DIMENSION (0 = TEXTURE2D) */
+    uint32_t sample_count;      /* in: 0 = 1 */
+    uint64_t heap;              /* in: placed resource: heap handle (0 = committed) */
+    uint64_t heap_offset;       /* in */
 };
 #define M4DX_TEXTURE_RENDER_TARGET   0x1u
 #define M4DX_TEXTURE_UNORDERED       0x2u
@@ -164,11 +170,34 @@ struct m4dx_debug_read_pixel_params {
 struct m4dx_buffer_create_params {
     uint64_t device;            /* in */
     uint64_t size;              /* in: bytes */
-    uint32_t heap;              /* in: M4DX_HEAP_* */
+    uint32_t heap;              /* in: M4DX_HEAP_* (ignored for placed buffers: the heap's type) */
     uint32_t pad;
     uint64_t buffer;            /* out */
     uint64_t gpu_va;            /* out */
     uint64_t cpu_ptr;           /* out: 0 for the default heap */
+    uint64_t placed_heap;       /* in: heap handle (0 = committed) */
+    uint64_t heap_offset;       /* in */
+};
+
+/* M4DX_CALL_HEAP_CREATE: an ID3D12Heap, as a placement MTLHeap. */
+struct m4dx_heap_create_params {
+    uint64_t device;            /* in */
+    uint64_t size;              /* in: bytes */
+    uint32_t heap;              /* in: M4DX_HEAP_* */
+    uint32_t pad;
+    uint64_t out_heap;          /* out */
+};
+
+/* M4DX_CALL_ALLOCATION_INFO: size and alignment of a resource placed in a heap. */
+struct m4dx_allocation_info_params {
+    uint64_t device;            /* in */
+    uint32_t dimension;         /* in: D3D12_RESOURCE_DIMENSION */
+    uint32_t dxgi_format;       /* in */
+    uint64_t width;             /* in: bytes for buffers */
+    uint32_t height, depth_or_array, mip_levels, sample_count;
+    uint32_t flags;             /* in: M4DX_TEXTURE_* */
+    uint32_t heap;              /* in: M4DX_HEAP_* */
+    uint64_t size, alignment;   /* out */
 };
 
 /* M4DX_CALL_SAMPLER_CREATE: an MTLSamplerState usable from argument buffers (D3D12_SAMPLER_DESC). */
@@ -190,10 +219,19 @@ struct m4dx_view_create_params {
     uint32_t dxgi_format;       /* in */
     uint32_t first_mip, mip_count;   /* in: mip_count 0 = all remaining */
     uint32_t first_slice, slice_count; /* in: slice_count 0 = all remaining */
-    uint32_t is_array;          /* in: the shader sees a 2D array (Texture2DArray view dimension) */
+    uint32_t view_type;         /* in: M4DX_VIEW_* (what the shader declares) */
     uint64_t view;              /* out: handle (0 if the texture itself can be used) */
     uint64_t resource_id;       /* out */
 };
+
+#define M4DX_VIEW_1D         1u
+#define M4DX_VIEW_1D_ARRAY   2u
+#define M4DX_VIEW_2D         3u
+#define M4DX_VIEW_2D_ARRAY   4u
+#define M4DX_VIEW_3D         5u
+#define M4DX_VIEW_CUBE       6u
+#define M4DX_VIEW_CUBE_ARRAY 7u
+#define M4DX_VIEW_2D_MS      8u
 
 /* M4DX_CALL_ROOTSIG_CREATE: a root signature, flattened (always the 1.1 shape). */
 struct m4dx_root_range {
@@ -308,6 +346,8 @@ enum m4dx_cmd_op {
     M4DX_OP_COPY_BUFFER_TO_TEXTURE, /* struct m4dx_cmd_copy_buffer_to_texture */
     M4DX_OP_DISPATCH,           /* struct m4dx_cmd_dispatch */
     M4DX_OP_CLEAR_DSV,          /* struct m4dx_cmd_clear_dsv */
+    M4DX_OP_COPY_TEXTURE_TO_BUFFER, /* struct m4dx_cmd_copy_buffer_to_texture (same fields, reverse direction) */
+    M4DX_OP_COPY_TEXTURE,       /* struct m4dx_cmd_copy_texture */
 };
 /* `compute` = 1 for the compute root signature/arguments, 0 for graphics. */
 struct m4dx_cmd_root_handle {
@@ -400,6 +440,14 @@ struct m4dx_cmd_barrier {
     struct m4dx_cmd_header h;
     uint64_t texture;
     uint32_t state_before, state_after; /* D3D12_RESOURCE_STATES */
+};
+struct m4dx_cmd_copy_texture {
+    struct m4dx_cmd_header h;
+    uint64_t src, dst;          /* unix texture handles */
+    uint32_t src_mip, src_slice, sx, sy, sz;
+    uint32_t dst_mip, dst_slice, dx, dy, dz;
+    uint32_t w, hgt, d;         /* 0 = the whole source subresource */
+    uint32_t pad;
 };
 struct m4dx_cmd_dispatch {
     struct m4dx_cmd_header h;

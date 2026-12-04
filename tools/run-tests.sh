@@ -24,6 +24,7 @@ check triangletest  "$RUN" "$T/triangletest.exe" "Z:$ROOT/tests/triangle"
 check quadtest      "$RUN" "$T/quadtest.exe" "Z:$ROOT/tests/quad"
 check computetest   "$RUN" "$T/computetest.exe" "Z:$ROOT/tests/compute"
 check depthtest     "$RUN" "$T/depthtest.exe" "Z:$ROOT/tests/triangle"
+check heapstest     "$RUN" "$T/heapstest.exe"
 check cargo-unix    sh -c "cd \"$ROOT/src/unix\" && cargo test --release --target x86_64-apple-darwin -q 2>&1 && echo PASS"
 check cargo-planner sh -c "cd \"$ROOT/src/unix/planner\" && cargo test -q 2>&1 && echo PASS"
 exit $fail

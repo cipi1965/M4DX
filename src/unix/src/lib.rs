@@ -96,7 +96,23 @@ unsafe extern "C" fn queue_create(args: *mut c_void) -> NTSTATUS {
 unsafe extern "C" fn texture_create(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_texture_create_params| {
         let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
-        let Some(t) = device::Texture::create(&dev, p.width, p.height, p.dxgi_format, p.flags, p.mip_levels, p.array_size) else {
+        let shape = device::TexShape {
+            dimension: if p.dimension == 0 { 3 } else { p.dimension },
+            width: p.width,
+            height: p.height,
+            depth_or_array: p.array_size,
+            mips: p.mip_levels,
+            samples: p.sample_count,
+            dxgi_format: p.dxgi_format,
+            flags: p.flags,
+        };
+        let heap = if p.heap != 0 {
+            let Some(h) = (unsafe { handles::heap(p.heap) }) else { return STATUS_INVALID_HANDLE };
+            Some(h)
+        } else {
+            None
+        };
+        let Some(t) = device::Texture::create_shaped(&dev, &shape, heap.as_ref().map(|h| (h, p.heap_offset))) else {
             return STATUS_NOT_SUPPORTED;
         };
         p.resource_id = t.mtl.gpuResourceID().to_raw();
@@ -225,7 +241,13 @@ unsafe extern "C" fn debug_read_pixel(args: *mut c_void) -> NTSTATUS {
 unsafe extern "C" fn buffer_create(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_buffer_create_params| {
         let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
-        let Some(b) = device::Buffer::create(&dev, p.size, p.heap) else { return STATUS_NO_MEMORY };
+        let b = if p.placed_heap != 0 {
+            let Some(h) = (unsafe { handles::heap(p.placed_heap) }) else { return STATUS_INVALID_HANDLE };
+            device::Buffer::create_placed(&h, p.size, p.heap_offset)
+        } else {
+            device::Buffer::create(&dev, p.size, p.heap)
+        };
+        let Some(b) = b else { return STATUS_NO_MEMORY };
         p.gpu_va = b.gpu_va;
         p.cpu_ptr = b.cpu_ptr;
         p.buffer = handles::into_handle(Object::Buffer(Arc::new(b)));
@@ -283,15 +305,15 @@ unsafe extern "C" fn view_create(args: *mut c_void) -> NTSTATUS {
             && (p.mip_count == 0 || p.mip_count == t.mips)
             && p.first_slice == 0
             && (p.slice_count == 0 || p.slice_count == t.array)
-            && (p.dxgi_format == 0 || p.dxgi_format == t.dxgi_format)
-            && (p.is_array != 0) == (t.array > 1);
+            && (p.dxgi_format == 0 || formats::view_format(t.mtl.pixelFormat(), p.dxgi_format) == Some(t.mtl.pixelFormat()))
+            && (p.view_type == 0 || device::view_mtl_type(p.view_type) == Some(t.ty));
         if whole {
             p.view = 0;
             p.resource_id = t.mtl.gpuResourceID().to_raw();
             return STATUS_SUCCESS;
         }
         let fmt = if p.dxgi_format == 0 { t.dxgi_format } else { p.dxgi_format };
-        let Some(v) = device::View::create(&t, fmt, p.first_mip, p.mip_count, p.first_slice, p.slice_count, p.is_array != 0) else {
+        let Some(v) = device::View::create(&t, fmt, p.first_mip, p.mip_count, p.first_slice, p.slice_count, p.view_type) else {
             return STATUS_NOT_SUPPORTED;
         };
         p.resource_id = v.mtl.gpuResourceID().to_raw();
@@ -318,6 +340,46 @@ unsafe extern "C" fn pipeline_create_compute(args: *mut c_void) -> NTSTATUS {
     })
 }
 
+unsafe extern "C" fn heap_create(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_heap_create_params| {
+        let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
+        let Some(h) = device::Heap::create(&dev, p.size, p.heap) else { return STATUS_NO_MEMORY };
+        p.out_heap = handles::into_handle(Object::Heap(Arc::new(h)));
+        STATUS_SUCCESS
+    })
+}
+
+/// Size and alignment for placing a resource, rounded to D3D12's 64 KiB (4 MiB for MSAA)
+/// placement granularity, which apps often assume without asking.
+unsafe extern "C" fn allocation_info(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_allocation_info_params| {
+        let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
+        let opts = device::storage_options(p.heap) | objc2_metal::MTLResourceOptions::HazardTrackingModeUntracked;
+        let sa = if p.dimension == 1 {
+            dev.mtl.heapBufferSizeAndAlignWithLength_options(p.width.max(1) as usize, opts)
+        } else {
+            let shape = device::TexShape {
+                dimension: p.dimension,
+                width: p.width as u32,
+                height: p.height,
+                depth_or_array: p.depth_or_array,
+                mips: p.mip_levels,
+                samples: p.sample_count,
+                dxgi_format: p.dxgi_format,
+                flags: p.flags,
+            };
+            let Some((desc, ..)) = shape.descriptor() else { return STATUS_NOT_SUPPORTED };
+            desc.setStorageMode(objc2_metal::MTLStorageMode::Private);
+            dev.mtl.heapTextureSizeAndAlignWithDescriptor(&desc)
+        };
+        let gran: u64 = if p.sample_count > 1 { 4 << 20 } else { 64 << 10 };
+        let align = (sa.align as u64).max(gran);
+        p.alignment = align;
+        p.size = (sa.size as u64).next_multiple_of(align);
+        STATUS_SUCCESS
+    })
+}
+
 /// Wine's unix call table. Order must match `enum m4dx_unix_call` in unixcalls.h.
 #[unsafe(no_mangle)]
 pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] = [
@@ -341,4 +403,6 @@ pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] =
     sampler_create,
     view_create,
     pipeline_create_compute,
+    heap_create,
+    allocation_info,
 ];
