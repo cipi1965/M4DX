@@ -147,10 +147,11 @@ const RENDER_SRC: &str = "#include <metal_stdlib>\nusing namespace metal;\n\
     fragment int4 clear_fs_i(constant ClearArgs &a [[buffer(0)]]) { return as_type<int4>(a.u); }\n";
 
 /// Bytes of `ClearArgs` for a colour (as float and as integer, per the RTV format's type) and depth.
-pub fn rect_args(rgba: [f32; 4], signed: bool, depth: f32) -> Vec<u8> {
+/// `rgba` already converted for the format (formats::clear_color).
+pub fn rect_args(rgba: [f64; 4], signed: bool, depth: f32) -> Vec<u8> {
     let mut a = Vec::with_capacity(48);
     for v in rgba {
-        a.extend_from_slice(&v.to_le_bytes());
+        a.extend_from_slice(&(v as f32).to_le_bytes());
     }
     for v in rgba {
         let u = if signed { v as i32 as u32 } else { v as u32 };
