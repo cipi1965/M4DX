@@ -39,6 +39,8 @@ pub struct Device {
     pub resolves: std::sync::OnceLock<Result<crate::resolve::Resolves, String>>,
     /// Stream-output kernels, compiled on first use.
     pub so_kernels: std::sync::OnceLock<Result<crate::so::Kernels, String>>,
+    /// GPU timestamp ring for timestamp queries, created on first use.
+    pub timestamps: std::sync::OnceLock<Result<crate::timestamps::Timestamps, String>>,
 }
 
 struct DebugQueue {
@@ -55,7 +57,7 @@ impl Device {
         let desc = MTLResidencySetDescriptor::new();
         unsafe { desc.setInitialCapacity(1024) };
         let residency = mtl.newResidencySetWithDescriptor_error(&desc).ok()?;
-        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), residency_lock: Mutex::new(()), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new(), null_fragment: std::sync::OnceLock::new(), resolves: std::sync::OnceLock::new(), so_kernels: std::sync::OnceLock::new() })
+        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), residency_lock: Mutex::new(()), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new(), null_fragment: std::sync::OnceLock::new(), resolves: std::sync::OnceLock::new(), so_kernels: std::sync::OnceLock::new(), timestamps: std::sync::OnceLock::new() })
     }
 
     // add/remove/commit hold residency_lock: with only the dirty flag, a submit on one thread

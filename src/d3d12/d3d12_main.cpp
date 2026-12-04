@@ -32,6 +32,7 @@ class Device;
 static void device_addref(Device *d);
 static void device_release(Device *d);
 static uint64_t device_unix(Device *d);
+static uint64_t device_timestamp_frequency(Device *d);
 
 /* A child object's reference on its device: D3D12 children keep the device alive. */
 class DeviceRef {
@@ -1721,18 +1722,27 @@ public:
         m4dx_queue_fence_params p = { queue_, unix_handle_of(fence), value };
         return call(M4DX_CALL_QUEUE_WAIT, &p) ? E_FAIL : S_OK;
     }
-    HRESULT STDMETHODCALLTYPE GetTimestampFrequency(UINT64 *f) override { *f = 1000000000ull; return S_OK; }
-    /* GPU timestamps tick in nanoseconds (GetTimestampFrequency); query timestamps are still taken on
-       the CPU at encode time, so the "GPU" clock is the performance counter in nanoseconds. */
+    /* Query timestamps are GPU timestamps (MTL4CounterHeap) in the GPU's own ticks. */
+    HRESULT STDMETHODCALLTYPE GetTimestampFrequency(UINT64 *f) override
+    {
+        if (!f)
+            return E_INVALIDARG;
+        *f = device_timestamp_frequency(device_);
+        return S_OK;
+    }
+    /* The GPU clock sampled between two performance-counter reads; their midpoint is the CPU time. */
     HRESULT STDMETHODCALLTYPE GetClockCalibration(UINT64 *gpu, UINT64 *cpu) override
     {
         if (!gpu || !cpu)
             return E_INVALIDARG;
-        LARGE_INTEGER c, f;
-        QueryPerformanceCounter(&c);
-        QueryPerformanceFrequency(&f);
-        *cpu = c.QuadPart;
-        *gpu = (UINT64)((unsigned __int128)c.QuadPart * 1000000000ull / (UINT64)f.QuadPart);
+        LARGE_INTEGER c0, c1;
+        m4dx_gpu_timestamp_params p = { device_unix(device_), 0 };
+        QueryPerformanceCounter(&c0);
+        if (call(M4DX_CALL_GPU_TIMESTAMP, &p))
+            return E_FAIL;
+        QueryPerformanceCounter(&c1);
+        *cpu = c0.QuadPart + (c1.QuadPart - c0.QuadPart) / 2;
+        *gpu = p.gpu;
         return S_OK;
     }
     D3D12_COMMAND_QUEUE_DESC *STDMETHODCALLTYPE GetDesc(D3D12_COMMAND_QUEUE_DESC *ret) override { *ret = desc_; return ret; }
@@ -1820,7 +1830,8 @@ static bool create_unix_rootsig(uint64_t device, const RootSignatureData &rs, ui
 
 class Device final : public ComObject<Stub_ID3D12Device10>, public IM4DXDevice, public IM4DXUnixObject {
 public:
-    Device(const m4dx_device_create_params &p) : device_(p.device) {}
+    Device(const m4dx_device_create_params &p) : device_(p.device), timestamp_frequency_(p.timestamp_frequency ? p.timestamp_frequency : 1000000000ull) {}
+    uint64_t timestamp_frequency() const { return timestamp_frequency_; }
     ~Device() override
     {
         for (auto &s : samplers_)
@@ -3358,6 +3369,7 @@ private:
     }
 
     uint64_t device_;
+    uint64_t timestamp_frequency_;
     struct Sampler { D3D12_SAMPLER_DESC desc; uint64_t handle, id; };
     std::vector<Sampler> samplers_;
     SRWLOCK sampler_lock_ = SRWLOCK_INIT;
@@ -3381,6 +3393,7 @@ CommandQueue::~CommandQueue()
 
 static void device_addref(Device *d) { d->AddRef(); }
 static uint64_t device_unix(Device *d) { return d->UnixHandle(); }
+static uint64_t device_timestamp_frequency(Device *d) { return d->timestamp_frequency(); }
 static void device_release(Device *d) { d->Release(); }
 
 /* GetDevice hands out a new reference. */
