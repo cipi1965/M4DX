@@ -471,9 +471,10 @@ private:
 
 class RootSignature final : public ComObject<Stub_ID3D12RootSignature> {
 public:
-    RootSignature(Device *dev, uint64_t h, RootSignatureData data) : device_(dev), handle_(h), data_(std::move(data)) { data_.relink(); }
+    RootSignature(Device *dev, uint64_t h, RootSignatureData data, uint64_t hash) : device_(dev), handle_(h), data_(std::move(data)), hash_(hash) { data_.relink(); }
     ~RootSignature() override { release_handle(handle_); }
     uint64_t handle() const { return handle_; }
+    uint64_t hash() const { return hash_; } /* of the serialized blob it was created from */
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override;
 
 protected:
@@ -489,14 +490,49 @@ private:
     DeviceRef device_;
     uint64_t handle_;
     RootSignatureData data_;
+    uint64_t hash_;
 };
+
+/* FNV-1a, for cached-PSO keys. */
+static uint64_t fnv1a(uint64_t h, const void *data, size_t n)
+{
+    const auto *p = static_cast<const uint8_t *>(data);
+    for (size_t i = 0; i < n; i++)
+        h = (h ^ p[i]) * 0x100000001b3ull;
+    return h;
+}
+static const uint64_t kFnvBasis = 0xcbf29ce484222325ull;
+static const char kCachedPsoMagic[8] = { 'M', '4', 'D', 'X', 'P', 'S', 'O', '1' };
+
+/* A cached PSO blob is the magic plus a key over the shaders and the root signature: we don't
+ * cache compiled code yet, but a blob must still be rejected when it doesn't match the desc. */
+static HRESULT check_cached_pso(const D3D12_CACHED_PIPELINE_STATE &c, uint64_t key)
+{
+    if (!c.CachedBlobSizeInBytes)
+        return S_OK;
+    if (!c.pCachedBlob || c.CachedBlobSizeInBytes != 16 || std::memcmp(c.pCachedBlob, kCachedPsoMagic, 8))
+        return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
+    uint64_t k;
+    std::memcpy(&k, static_cast<const uint8_t *>(c.pCachedBlob) + 8, 8);
+    return k == key ? S_OK : E_INVALIDARG;
+}
 
 class PipelineState final : public ComObject<Stub_ID3D12PipelineState> {
 public:
-    PipelineState(Device *dev, uint64_t h) : device_(dev), handle_(h) {}
+    PipelineState(Device *dev, uint64_t h, uint64_t key) : device_(dev), handle_(h), key_(key) {}
     ~PipelineState() override { release_handle(handle_); }
     uint64_t handle() const { return handle_; }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override;
+    HRESULT STDMETHODCALLTYPE GetCachedBlob(ID3DBlob **blob) override
+    {
+        if (!blob)
+            return E_INVALIDARG;
+        std::vector<uint8_t> b(16);
+        std::memcpy(b.data(), kCachedPsoMagic, 8);
+        std::memcpy(b.data() + 8, &key_, 8);
+        *blob = new Blob(std::move(b));
+        return S_OK;
+    }
 
 protected:
     void *query(REFIID riid) override
@@ -510,6 +546,7 @@ protected:
 private:
     DeviceRef device_;
     uint64_t handle_;
+    uint64_t key_;
 };
 
 /* ---------------------------------------------------------------- queries, command signatures */
@@ -1622,12 +1659,17 @@ public:
         uint64_t h = 0;
         if (!create_unix_rootsig(device_, data, &h))
             return E_INVALIDARG;
-        return return_interface(new RootSignature(this, h, std::move(data)), riid, out);
+        return return_interface(new RootSignature(this, h, std::move(data), fnv1a(kFnvBasis, code, size)), riid, out);
     }
     HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d, REFIID riid, void **out) override
     {
         if (!d)
             return E_INVALIDARG;
+        uint64_t key = d->pRootSignature ? static_cast<RootSignature *>(d->pRootSignature)->hash() : 0;
+        for (const D3D12_SHADER_BYTECODE *b : { &d->VS, &d->PS, &d->DS, &d->HS, &d->GS })
+            key = fnv1a(fnv1a(key ^ kFnvBasis, &b->BytecodeLength, sizeof(b->BytecodeLength)), b->pShaderBytecode, b->pShaderBytecode ? b->BytecodeLength : 0);
+        if (HRESULT chk = check_cached_pso(d->CachedPSO, key); FAILED(chk))
+            return chk;
         auto *p = new m4dx_pipeline_create_graphics_params();
         std::memset(p, 0, sizeof(*p));
         p->device = device_;
@@ -1694,7 +1736,7 @@ public:
             M4DX_LOG("CreateGraphicsPipelineState failed: %s", p->error);
             hr = E_INVALIDARG;
         } else {
-            hr = return_interface(new PipelineState(this, p->pipeline), riid, out);
+            hr = return_interface(new PipelineState(this, p->pipeline, key), riid, out);
         }
         delete p;
         return hr;
@@ -1703,6 +1745,10 @@ public:
     {
         if (!d || !d->CS.BytecodeLength)
             return E_INVALIDARG;
+        uint64_t key = fnv1a(d->pRootSignature ? static_cast<RootSignature *>(d->pRootSignature)->hash() : kFnvBasis, d->CS.pShaderBytecode,
+                             d->CS.pShaderBytecode ? d->CS.BytecodeLength : 0);
+        if (HRESULT chk = check_cached_pso(d->CachedPSO, key); FAILED(chk))
+            return chk;
         auto *p = new m4dx_pipeline_create_compute_params();
         std::memset(p, 0, sizeof(*p));
         p->device = device_;
@@ -1714,7 +1760,7 @@ public:
             M4DX_LOG("CreateComputePipelineState failed: %s", p->error);
             hr = E_INVALIDARG;
         } else {
-            hr = return_interface(new PipelineState(this, p->pipeline), riid, out);
+            hr = return_interface(new PipelineState(this, p->pipeline, key), riid, out);
         }
         delete p;
         return hr;
@@ -2057,6 +2103,7 @@ public:
         }
         case D3D12_FEATURE_ROOT_SIGNATURE: {
             M4DX_FEATURE(D3D12_FEATURE_DATA_ROOT_SIGNATURE);
+            /* 1.2 parses and serializes, but its sampler flags aren't applied yet: report 1.1. */
             if (f->HighestVersion > D3D_ROOT_SIGNATURE_VERSION_1_1)
                 f->HighestVersion = D3D_ROOT_SIGNATURE_VERSION_1_1;
             return S_OK;
@@ -2412,7 +2459,7 @@ namespace {
 /* ID3D12RootSignatureDeserializer + ID3D12VersionedRootSignatureDeserializer over our RTS0 parser. */
 class RootSigDeserializer final : public ID3D12RootSignatureDeserializer, public ID3D12VersionedRootSignatureDeserializer {
 public:
-    explicit RootSigDeserializer(RootSignatureData d) : data_(std::move(d))
+    RootSigDeserializer(RootSignatureData d, bool versioned) : data_(std::move(d)), versioned_(versioned)
     {
         data_.relink();
         /* 1.0 copy: same parameters, ranges without flags. */
@@ -2440,6 +2487,12 @@ public:
         v10_.Desc_1_0 = desc0_;
         v11_.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
         v11_.Desc_1_1 = { (UINT)data_.params.size(), data_.params.data(), (UINT)data_.samplers.size(), data_.samplers.data(), data_.flags };
+        /* 1.2: the 1.1 parameters, samplers with their flags. */
+        for (size_t i = 0; i < data_.samplers.size(); i++)
+            samplers1_.push_back({ data_.samplers[i], i < data_.sampler_flags.size() ? data_.sampler_flags[i] : 0 });
+        v12_.Version = kRootSignatureVersion12;
+        RootSignatureDesc2 d2 = { (UINT)data_.params.size(), data_.params.data(), (UINT)samplers1_.size(), samplers1_.data(), data_.flags };
+        std::memcpy(&v12_.Desc_1_1, &d2, sizeof(d2));
     }
     virtual ~RootSigDeserializer() = default;
 
@@ -2447,9 +2500,10 @@ public:
     {
         if (!out)
             return E_POINTER;
-        if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12RootSignatureDeserializer))
+        /* Windows: each deserializer answers only for its own interface (not even IUnknown). */
+        if (!versioned_ && riid == __uuidof(ID3D12RootSignatureDeserializer))
             *out = static_cast<ID3D12RootSignatureDeserializer *>(this);
-        else if (riid == __uuidof(ID3D12VersionedRootSignatureDeserializer))
+        else if (versioned_ && riid == __uuidof(ID3D12VersionedRootSignatureDeserializer))
             *out = static_cast<ID3D12VersionedRootSignatureDeserializer *>(this);
         else {
             *out = nullptr;
@@ -2475,25 +2529,29 @@ public:
             *out = &v10_;
         else if (v == D3D_ROOT_SIGNATURE_VERSION_1_1)
             *out = &v11_;
+        else if (v == kRootSignatureVersion12)
+            *out = &v12_;
         else
             return E_INVALIDARG;
         return S_OK;
     }
     const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *STDMETHODCALLTYPE GetUnconvertedRootSignatureDesc() override
     {
-        return data_.version == D3D_ROOT_SIGNATURE_VERSION_1_0 ? &v10_ : &v11_;
+        return data_.version == D3D_ROOT_SIGNATURE_VERSION_1_0 ? &v10_ : data_.version == kRootSignatureVersion12 ? &v12_ : &v11_;
     }
 
 private:
     LONG refs_ = 1;
     RootSignatureData data_;
+    bool versioned_;
     std::vector<D3D12_ROOT_PARAMETER> params0_;
     std::vector<std::vector<D3D12_DESCRIPTOR_RANGE>> ranges0_;
     D3D12_ROOT_SIGNATURE_DESC desc0_ = {};
-    D3D12_VERSIONED_ROOT_SIGNATURE_DESC v10_ = {}, v11_ = {};
+    std::vector<StaticSamplerDesc1> samplers1_;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC v10_ = {}, v11_ = {}, v12_ = {};
 };
 
-HRESULT create_deserializer(const void *data, SIZE_T size, REFIID riid, void **out)
+HRESULT create_deserializer(const void *data, SIZE_T size, bool versioned, REFIID riid, void **out)
 {
     if (!out)
         return E_INVALIDARG;
@@ -2501,7 +2559,7 @@ HRESULT create_deserializer(const void *data, SIZE_T size, REFIID riid, void **o
     RootSignatureData d;
     if (!data || !parse_root_signature(data, size, d))
         return E_INVALIDARG;
-    auto *obj = new RootSigDeserializer(std::move(d));
+    auto *obj = new RootSigDeserializer(std::move(d), versioned);
     HRESULT hr = obj->QueryInterface(riid, out);
     static_cast<ID3D12RootSignatureDeserializer *>(obj)->Release();
     return hr;
@@ -2511,12 +2569,12 @@ HRESULT create_deserializer(const void *data, SIZE_T size, REFIID riid, void **o
 
 extern "C" HRESULT WINAPI D3D12CreateRootSignatureDeserializer(const void *data, SIZE_T size, REFIID riid, void **out)
 {
-    return create_deserializer(data, size, riid, out);
+    return create_deserializer(data, size, false, riid, out);
 }
 
 extern "C" HRESULT WINAPI D3D12CreateVersionedRootSignatureDeserializer(const void *data, SIZE_T size, REFIID riid, void **out)
 {
-    return create_deserializer(data, size, riid, out);
+    return create_deserializer(data, size, true, riid, out);
 }
 
 static HRESULT serialize_out(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC &d, ID3DBlob **blob, ID3DBlob **err)

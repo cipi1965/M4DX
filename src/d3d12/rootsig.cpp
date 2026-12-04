@@ -245,11 +245,10 @@ static_assert(sizeof(D3D12_STATIC_SAMPLER_DESC) == 52, "static sampler layout");
 bool serialize_root_signature(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC &desc, std::vector<uint8_t> &out)
 {
     const uint32_t version = desc.Version;
-    /* 1.2 (static sampler flags) can be parsed but not serialized yet: the mingw-w64 headers
-     * don't define D3D12_ROOT_SIGNATURE_DESC2 / D3D12_STATIC_SAMPLER_DESC1. */
-    if (version < D3D_ROOT_SIGNATURE_VERSION_1_0 || version > D3D_ROOT_SIGNATURE_VERSION_1_1)
+    if (version < D3D_ROOT_SIGNATURE_VERSION_1_0 || version > kRootSignatureVersion12)
         return false;
     const bool v10 = version == D3D_ROOT_SIGNATURE_VERSION_1_0;
+    const bool v12 = version == kRootSignatureVersion12; /* parameters as 1.1; samplers carry flags */
 
     /* View every version through one shape. */
     UINT nparams, nsamplers, flags;
@@ -322,6 +321,11 @@ bool serialize_root_signature(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC &desc, s
     wr32_at(rs, 16, (uint32_t)rs.size());
     for (UINT i = 0; i < nsamplers; i++) {
         size_t at = rs.size();
+        if (v12) {
+            rs.resize(at + 56);
+            std::memcpy(rs.data() + at, &desc_1_2(desc).pStaticSamplers[i], 56);
+            continue;
+        }
         const D3D12_STATIC_SAMPLER_DESC &s = v10 ? desc.Desc_1_0.pStaticSamplers[i] : desc.Desc_1_1.pStaticSamplers[i];
         rs.resize(at + 52);
         std::memcpy(rs.data() + at, &s, 52);

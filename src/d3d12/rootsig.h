@@ -17,6 +17,28 @@
 
 namespace m4dx {
 
+/* Root signature 1.2 (static sampler flags). The mingw-w64 headers don't define it yet; the layout
+ * matches the Agility SDK's D3D12_STATIC_SAMPLER_DESC1 / D3D12_ROOT_SIGNATURE_DESC2, and Desc_1_2
+ * shares the union slot of D3D12_VERSIONED_ROOT_SIGNATURE_DESC with Desc_1_1. */
+constexpr D3D_ROOT_SIGNATURE_VERSION kRootSignatureVersion12 = (D3D_ROOT_SIGNATURE_VERSION)3;
+struct StaticSamplerDesc1 {
+    D3D12_STATIC_SAMPLER_DESC desc;
+    UINT Flags; /* D3D12_SAMPLER_FLAGS */
+};
+struct RootSignatureDesc2 {
+    UINT NumParameters;
+    const D3D12_ROOT_PARAMETER1 *pParameters;
+    UINT NumStaticSamplers;
+    const StaticSamplerDesc1 *pStaticSamplers;
+    D3D12_ROOT_SIGNATURE_FLAGS Flags;
+};
+static_assert(sizeof(StaticSamplerDesc1) == 56, "D3D12_STATIC_SAMPLER_DESC1 layout");
+static_assert(sizeof(RootSignatureDesc2) == sizeof(D3D12_ROOT_SIGNATURE_DESC1), "D3D12_ROOT_SIGNATURE_DESC2 layout");
+inline const RootSignatureDesc2 &desc_1_2(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC &d)
+{
+    return *reinterpret_cast<const RootSignatureDesc2 *>(&d.Desc_1_1);
+}
+
 /* Owning copy of a root signature, always stored in the 1.1 shape (1.0 is converted with the
  * documented 1.0 default flags; 1.2 static-sampler flags are kept separately). */
 struct RootSignatureData {
