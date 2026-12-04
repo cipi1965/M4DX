@@ -22,8 +22,14 @@ other displays.
 
 ## Key sender
 `$KEYSAFE PID KEYCODE HOLD_MS COUNT` must press a macOS virtual keycode in the game, and must send nothing when the
-game isn't frontmost, so keys never land in a terminal. The M2 Pro uses a small private CGEvent tool for this; ask in
-#m4dx if you need one.
+game isn't frontmost, so keys never land in a terminal. `keysafe.swift` here does that (checks
+`NSWorkspace.frontmostApplication` before every press and release): `swiftc -O -o ~/Developer/toolchains/keysafe
+tools/popcheck/keysafe.swift`. It needs Accessibility permission for the terminal. `keysafe PID click@X,Y ...` clicks
+at a screen point instead.
+
+HZD's main menu can open on a different entry each launch (it wraps, and the arrow keys do nothing), so pressing F
+may not pick Continua. Set `POPCHECK_SELECT=click@X,Y` to hover Continua first (`click@180,678` at 1920x1080
+fullscreen); each run saves `NAME_menu.png` with the selection just before F.
 
 ## Analyse
 ```sh
