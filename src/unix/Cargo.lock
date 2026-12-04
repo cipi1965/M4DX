@@ -138,6 +138,7 @@ name = "m4dx-unix"
 version = "0.0.1"
 dependencies = [
  "bindgen",
+ "block2",
  "dispatch2",
  "libloading",
  "objc2",

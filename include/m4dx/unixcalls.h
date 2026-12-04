@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 17u
+#define M4DX_WIRE_VERSION 18u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -577,7 +577,8 @@ struct m4dx_cmd_resolve {
     uint32_t src_slice, dst_mip, dst_slice, format;
     /* ResolveSubresourceRegion: has_region = 1 resolves only src rect (left, top, right, bottom)
      * into dst at (dst_x, dst_y). */
-    uint32_t has_region, dst_x, dst_y, pad;
+    uint32_t has_region, dst_x, dst_y;
+    uint32_t mode;              /* D3D12_RESOLVE_MODE: MIN/MAX and depth resolves run as shaders */
     int32_t rect[4];
 };
 struct m4dx_cmd_dispatch {

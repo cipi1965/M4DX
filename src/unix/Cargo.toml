@@ -13,6 +13,7 @@ path = "src/lib.rs"
 
 [dependencies]
 objc2 = "0.6.5"
+block2 = "0.6.2"
 objc2-foundation = "0.3.2"
 objc2-metal = "0.3.2"
 objc2-quartz-core = { version = "0.3.2", features = ["objc2-metal"] }

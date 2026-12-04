@@ -35,6 +35,8 @@ pub struct Device {
     pub rect_clear: std::sync::OnceLock<Result<crate::clear::RectClears, String>>,
     /// Empty fragment function for emulated (mesh) pipelines without a pixel shader, compiled on first use.
     pub null_fragment: std::sync::OnceLock<Result<Mtl<ProtocolObject<dyn MTLFunction>>, String>>,
+    /// Shader resolves (MIN/MAX, depth), compiled on first use.
+    pub resolves: std::sync::OnceLock<Result<crate::resolve::Resolves, String>>,
 }
 
 struct DebugQueue {
@@ -51,7 +53,7 @@ impl Device {
         let desc = MTLResidencySetDescriptor::new();
         unsafe { desc.setInitialCapacity(1024) };
         let residency = mtl.newResidencySetWithDescriptor_error(&desc).ok()?;
-        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), residency_lock: Mutex::new(()), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new(), null_fragment: std::sync::OnceLock::new() })
+        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), residency_lock: Mutex::new(()), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new(), null_fragment: std::sync::OnceLock::new(), resolves: std::sync::OnceLock::new() })
     }
 
     // add/remove/commit hold residency_lock: with only the dirty flag, a submit on one thread
