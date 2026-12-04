@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! ID3D12CommandQueue: turns recorded command streams into Metal 4 command buffers.
 //!
 //! P1 runs in "reference interpreter" mode (PLAN 3.7): one Metal encoder per recorded

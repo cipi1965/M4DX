@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /*
  * Block-compressed texture reads: an 8x8 BC1 texture (four blocks, all four palette indices)
  * uploaded with CopyTextureRegion and read back by a compute shader with Texture2D.Load

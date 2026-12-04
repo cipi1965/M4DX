@@ -10,7 +10,7 @@ Inputs: `licenses.md`, `dxmt.md`, `metal4.md`, `cost_model.md`. Status: decided 
 - **vkd3d-proton (core and tests):** LGPL-2.1+. Its tests can be built for Windows and load whichever `d3d12.dll` they find.
 - **GPTK/D3DMetal:** evaluation only; no redistribution and no reverse engineering. Never use the `libdxilconv` / `libmetalirconverter` copies bundled with D3DMetal.
 - **Upstream policy:** DXMT forbids AI-generated contributions; vkd3d-proton wants only humans contacting upstream. We can reuse their code but not upstream to them.
-- **Project license: LGPL-2.1-or-later. DECIDED.**
+- **Project license: LGPL-3.0-or-later. DECIDED** (2026-12-04, by Matteo; was LGPL-2.1-or-later). Reason: Apache-2.0 code (MSC's `metal_irconverter_runtime.h`, for GS/tessellation emulation) is compatible with LGPLv3, not v2.1. Borrowed LGPL-2.1-or-later code (DXMT, vkd3d) stays usable under its "or later" clause.
 - **Shader converter: Metal Shader Converter. DECIDED.** Bundle it if §2.B of Apple's installer license allows; otherwise users download and install MSC themselves and the layer finds it at a known path.
 
 ## Q1. Base: fresh repo, borrowing DXMT's Wine plumbing. **DECIDED** (fresh repo; no upstream contributions)

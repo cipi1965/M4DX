@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Builds Microsoft's dxilconv (DXBC -> DXIL, DirectXShaderCompiler/projects/dxilconv, NCSA) as a
 # macOS dylib for M4DX's unix side, from source with dxilconv-unix.patch applied.
 # Never uses the copy bundled in D3DMetal/GPTK (CLAUDE.md).

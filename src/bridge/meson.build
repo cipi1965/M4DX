@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 m4dxbridge_dll = shared_library('m4dxbridge', 'main.c',
   name_prefix : '',
   include_directories : m4dx_inc,

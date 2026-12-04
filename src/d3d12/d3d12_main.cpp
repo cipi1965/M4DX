@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /*
  * d3d12.dll, P1 scope: device, queue, allocator, graphics command list (clear + barriers),
  * RTV descriptor heaps, committed render-target textures, fences.

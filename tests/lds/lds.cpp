@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /*
  * Groupshared memory with several arrays (lds_cs.dxil): 64 threads fill four 100-entry arrays in a
  * strided loop, synchronise, and read their own and neighbouring entries.

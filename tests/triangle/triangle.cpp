@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /*
  * P2 test: HelloTriangle-shaped app. Root signature from D3D12SerializeRootSignature, PSO from
  * precompiled DXIL (triangle_vs.dxil / triangle_ps.dxil, see tools/compile-hlsl.sh), vertex buffer

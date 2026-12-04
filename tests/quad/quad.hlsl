@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // Textured quad exercising every root parameter kind: root constants (b0), a root CBV (b1),
 // an SRV descriptor table (t0) and a sampler descriptor table (s0).
 cbuffer Tint : register(b0) { float4 tint; };

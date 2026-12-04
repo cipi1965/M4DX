@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /*
  * P2 test: compute. Root signature with a root constant (b0), an SRV table (t0, structured
  * buffer) and a root UAV (u0). Two dispatches into the same UAV with different root constants,

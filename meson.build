@@ -1,9 +1,9 @@
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # PE side of M4DX (Windows DLLs), cross-built with llvm-mingw.
 # The unix side is the Rust crate in src/unix; tools/build.sh builds both and stages them.
 project('m4dx', ['c', 'cpp'],
   version : '0.0.1',
-  license : 'LGPL-2.1-or-later',
+  license : 'LGPL-3.0-or-later',
   meson_version : '>= 1.4',
   default_options : ['c_std=c17', 'cpp_std=c++20', 'warning_level=2', 'buildtype=debugoptimized'],
 )

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /*
  * ClearRenderTargetView / ClearDepthStencilView with rects. A 64x64 RGBA8 target is cleared to
  * red, then two rects to green and blue (one partly outside the target); a 64x64 D32_FLOAT target

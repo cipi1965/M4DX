@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // out[i] += in[i] * k, with k a root constant, `in` an SRV table entry and `out` a root UAV.
 cbuffer K : register(b0) { uint k; };
 StructuredBuffer<uint> input : register(t0);

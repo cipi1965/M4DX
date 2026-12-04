@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /*
  * Private data of D3D12/DXGI objects (Get/SetPrivateData, SetPrivateDataInterface, SetName),
  * with the semantics vkd3d-proton's test_object_interface checks against Windows:

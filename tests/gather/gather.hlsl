@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // gathertest: Gather / GatherRed / GatherGreen / GatherBlue / GatherAlpha at the centre of a 4x4 texture.
 Texture2D<float4> tex : register(t0);
 SamplerState samp : register(s0);

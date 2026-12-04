@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /*
  * P2 test: depth. D32_FLOAT depth buffer, ClearDepthStencilView(1.0), PSO with depth LESS + write.
  * Three overlapping triangles drawn near-first (z 0.2 green, z 0.8 red, z 0.5 blue); the pixel

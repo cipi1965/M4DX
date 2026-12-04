@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Converts every .dxbc file under a directory with dxilconv, then runs the DXIL through Metal
 //! Shader Converter, and prints a summary. Usage: cargo run --example dxbc_batch -- <dir>
 use std::path::Path;

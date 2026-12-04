@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /*
  * m4dxbridge.dll: the only M4DX PE module that talks to the unix side.
  * It is a Wine *builtin* DLL (post-processed with `winebuild --builtin`), which is

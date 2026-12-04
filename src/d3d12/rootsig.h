@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /*
  * D3D12 root signatures: the RTS0 binary format (serialize / deserialize) and an owning,
  * version-normalised representation.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! cargo run --release --example plan -- frame.ir [m2pro|m5max]
 //! Prints the straight / planned / reordered comparison of planner/README.md for one frame.
 

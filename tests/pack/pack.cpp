@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /*
  * Half-float conversion intrinsics (f32tof16, f16tof32) and the R11G11B10 packing MiniEngine
  * uses for its post-processing fallback, on runtime values (pack_cs.dxil). Compared with a CPU

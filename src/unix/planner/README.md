@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: LGPL-2.1-or-later -->
+<!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
 # m4dx-planner
 
 The frame planner core as a pure-Rust library, with no Metal and no dependencies (PLAN §3.7; P2 split in #m4dx).

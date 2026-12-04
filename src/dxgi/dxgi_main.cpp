@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /*
  * dxgi.dll, P1 scope: factory, one adapter (the Metal device), flip-model swapchains for
  * D3D12 command queues on a CAMetalLayer.

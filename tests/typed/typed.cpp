@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /*
  * P3 test: typed buffer views and UAV counters (typed_cs.dxil).
  *  - SRV Buffer<uint> (R32_UINT) starting at FirstElement 4 (16-byte aligned: Metal texture-buffer

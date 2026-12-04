@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 """Checks an M4DX frame capture (BMP from M4DX_CAPTURE_FRAME): pixel (x,y) must equal r,g,b (or
 differ from it with '!'). Usage: check-capture.py file.bmp x,y,r,g,b [x,y,!r,g,b ...]"""
 import struct

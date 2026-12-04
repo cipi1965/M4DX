@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 """gpienc.py intervals.csv out.csv
 
 Per-encoder table from gpi2csv.py output for a trace taken with HZD-silicon's hzprof shim (HZPROF_LABEL=1), whose

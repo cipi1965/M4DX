@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /*
  * P1 exit test: D3D12 clear + present in a window.
  * Clears the back buffer (cycling colours) for 120 frames, presents each, then clears to a

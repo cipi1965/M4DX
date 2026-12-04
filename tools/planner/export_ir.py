@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 """export_ir.py <scene>_deps.json out.ir [tile_fusion_candidates.csv tile_fusion_shaders.csv]
 
 Turns a frame from the HZD PIX analysis (HZD-pcshaders/pc-shaders/perframe/<scene>_deps.json, built by the Windows

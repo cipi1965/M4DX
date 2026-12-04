@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // msc_batch: run Apple Metal Shader Converter (Windows DLL, metalirconverter.dll) over a list of DXIL blobs.
 //
 // Input (TSV, one shader per line):  id <TAB> stage(vs|ps|cs|gs|hs|ds) <TAB> blob path <TAB> root signature blob path or "-"

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /*
  * P3 test: assorted APIs engines use (no window).
  *  1. ClearUnorderedAccessViewUint on a raw buffer UAV, ClearUnorderedAccessViewFloat on an

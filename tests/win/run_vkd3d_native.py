@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 """Run vkd3d-proton's d3d12 test suite one test per process (a crash or hang only loses that test).
 
 Usage: run_vkd3d_native.py <d3d12.exe> <vkd3d-proton>/tests/d3d12_tests.h out.csv [timeout_s]

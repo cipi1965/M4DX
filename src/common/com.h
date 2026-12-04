@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
 /* Small COM helpers shared by d3d12.dll and dxgi.dll. */
 #pragma once
 

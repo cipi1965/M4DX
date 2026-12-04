@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Native test (no Wine): DXIL from tests/triangle converts with MSC and loads as an MTLLibrary.
 use objc2_metal::*;
 

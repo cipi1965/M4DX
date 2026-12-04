@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! Root signatures and graphics pipeline states.
 //!
 //! Shaders go through Metal Shader Converter (DXIL -> Metal IR). MSC's binding model is used as is

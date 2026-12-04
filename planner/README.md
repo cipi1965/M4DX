@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: LGPL-2.1-or-later -->
+<!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
 # Frame-planner prototype (PLAN §3.7, §8 step 5c)
 
 Portable C++20, no Metal. It reads one recorded D3D12 frame in a small text IR and prints the Metal 4 plan the

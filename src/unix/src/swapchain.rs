@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 //! DXGI swapchain on a CAMetalLayer.
 //!
 //! Back buffers are our own textures (D3D12 back buffers are persistent resources, Metal

@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Builds Microsoft's D3D12 HelloWorld samples (MIT, DirectX-Graphics-Samples) with llvm-mingw, and
 # their shaders to DXIL with DXC, into out/samples/<Sample>/. Sources are fetched to
 # ~/Developer/_ref (sparse clone); nothing is committed. Run them with tools/run-in-bottle.sh.
