@@ -499,6 +499,7 @@ impl Encoder {
             // ExecuteIndirect with an emulated (mesh) pipeline: (records in upload memory, count,
             // stride, kind), drawn one by one after a GPU round trip.
             let mut emu_indirect: Option<(*const u32, u32, u64, u32)> = None;
+            it.op = h.op as u32;
             match h.op as u32 {
                 wire::M4DX_OP_SET_PREDICATION => {
                     let c = read::<wire::m4dx_cmd_set_predication>(rec)?;
@@ -1399,6 +1400,7 @@ impl Encoder {
             }
             bytes = &bytes[size..];
         }
+        it.op = crate::stats::PASS_END_LIST;
         it.end_encoder();
         Ok(cur)
     }
@@ -2005,6 +2007,7 @@ impl Encoder {
         // D3D12 writes RT i only if it is both bound and declared by the pipeline; Metal needs the
         // pass's attachments to match the pipeline, so a different set starts a new pass.
         if it.enc.is_some() && it.pass_mask != pass_key(it.rts.as_ref(), Some(&p)) {
+            it.op = crate::stats::PASS_END_ATTACHMENTS;
             it.end_render();
         }
         if it.enc.is_none() {
@@ -2155,6 +2158,8 @@ struct Interp {
     so_stats: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u64)>,
     /// Synchronisation between this list's encoders.
     sync: Sync,
+    /// Opcode being encoded (or a stats::PASS_END_* reason): what ended a render pass, for M4DX_STATS.
+    op: u32,
 }
 
 /// A root signature and the CPU copy of its top-level argument buffer.
@@ -2193,6 +2198,7 @@ impl Interp {
 
     fn end_render(&mut self) {
         if let Some(e) = self.enc.take() {
+            crate::stats::pass_end(self.op);
             self.sync.end(ProtocolObject::from_ref(&*e), Sync::RENDER);
             e.endEncoding();
         }
