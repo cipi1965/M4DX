@@ -135,6 +135,82 @@ fn reorder_does_not_pass_a_producer() {
     assert_eq!(plan_frame(&f).moves, 0);
 }
 
+/// A plan can only run if its waits plus each queue's in-order execution form a DAG. `synchronize()` checks that every
+/// cross-encoder edge is covered by a wait path, but not that the waits themselves are acyclic: with several queues an
+/// open copy/compute encoder that keeps absorbing nodes could end up waiting on an encoder that waits on it (deadlock).
+/// Returns the first encoder found on a cycle, if any.
+fn wait_cycle(p: &m4dx_planner::plan::Plan) -> Option<usize> {
+    let n = p.encoders.len();
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut last_on_queue: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for (b, enc) in p.encoders.iter().enumerate() {
+        for &(a, _) in &enc.waits {
+            succ[a].push(b);
+        }
+        if let Some(prev) = last_on_queue.insert(enc.queue, b) {
+            succ[prev].push(b);
+        }
+    }
+    // iterative DFS, colours: 0 white, 1 grey (on stack), 2 black
+    let mut colour = vec![0u8; n];
+    for s in 0..n {
+        if colour[s] != 0 {
+            continue;
+        }
+        let mut stack = vec![(s, 0usize)];
+        colour[s] = 1;
+        while let Some(&mut (v, ref mut k)) = stack.last_mut() {
+            if *k < succ[v].len() {
+                let w = succ[v][*k];
+                *k += 1;
+                match colour[w] {
+                    0 => {
+                        colour[w] = 1;
+                        stack.push((w, 0));
+                    }
+                    1 => return Some(w),
+                    _ => {}
+                }
+            } else {
+                colour[v] = 2;
+                stack.pop();
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn wait_cycle_detects_cross_queue_deadlock() {
+    use m4dx_planner::ir::Stage;
+    use m4dx_planner::plan::{Encoder, Plan};
+    let enc = |queue: u32, waits: Vec<(usize, Stage)>| Encoder {
+        ty: EncoderType::OtherQueue,
+        queue,
+        window: 0,
+        nodes: Vec::new(),
+        attachments: Vec::new(),
+        draws: 0,
+        vertex_barriers: 0,
+        compute_barriers: 0,
+        fused: 0,
+        lists: Default::default(),
+        waits,
+    };
+    // 0 (copy queue) waits on 1 (direct queue), which waits on 0: deadlock
+    let p = Plan { encoders: vec![enc(2, vec![(1, Stage::Compute)]), enc(1, vec![(0, Stage::Fragment)])], ..Default::default() };
+    assert!(wait_cycle(&p).is_some());
+    // queue order closes the loop too: 1 waits on 2, 2 follows 0 on the same queue, 0 waits on 1
+    let p = Plan {
+        encoders: vec![enc(2, vec![(1, Stage::Compute)]), enc(1, vec![(2, Stage::Vertex)]), enc(2, Vec::new())],
+        ..Default::default()
+    };
+    assert!(wait_cycle(&p).is_some());
+    // a plain cross-queue wait is fine
+    let p = Plan { encoders: vec![enc(2, Vec::new()), enc(1, vec![(0, Stage::Vertex)])], ..Default::default() };
+    assert_eq!(wait_cycle(&p), None);
+}
+
 #[test]
 fn hzd_frames_when_available() {
     let Ok(dir) = std::env::var("M4DX_IR_DIR") else {
@@ -176,6 +252,9 @@ fn hzd_frames_when_available() {
             f.scene,
             &c.reordered.violations[..3.min(c.reordered.violations.len())]
         );
+        for (name, p) in [("straight", &c.straight), ("planned", &c.planned), ("reordered", &c.reordered), ("fused", &c.fused)] {
+            assert_eq!(wait_cycle(p), None, "{}: {name} plan has a wait cycle (deadlock)", f.scene);
+        }
         assert!(s2.encoders() <= s1.encoders() && s1.encoders() < s0.encoders());
         assert!(s2.total_us < s0.total_us);
         n += 1;
