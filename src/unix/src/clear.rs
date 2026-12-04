@@ -27,11 +27,23 @@ fn source() -> String {
          struct BufArgs { device uint *p; uint n; uint v; };\n\
          kernel void clear_buffer(constant BufArgs &a [[buffer(0)]], uint i [[thread_position_in_grid]]) { if (i < a.n) a.p[i] = a.v; }\n\
          struct QueryArgs { device ulong *p; };\n\
-         struct ClampArgs { device const uint *src; device uint *dst; device const uint *count; uint stride; uint rec; uint max; uint zero; };\n\
-         kernel void indirect_clamp(constant ClampArgs &a [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n\
+         struct Patch { uint src; uint dst; uint words; uint pad; };\n\
+         struct MultiArgs { device const uint *src; device uint *dst; device const uint *count; device const uint *root; device uint *tlab;\n\
+                            uint stride; uint rec; uint max; uint zero; uint draw; uint has_count; uint root_words; uint npatch; Patch p[8]; };\n\
+         // ExecuteIndirect: per command i, the draw/dispatch arguments (no-op past the GPU-side count)\n\
+         // and a copy of the root arguments with the record's root constants/descriptors patched in.\n\
+         kernel void indirect_multi(constant MultiArgs &a [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n\
              if (i >= a.max) return;\n\
-             for (uint w = 0; w < a.rec; w++) a.dst[i * a.rec + w] = a.src[i * a.stride + w];\n\
-             if (i >= *a.count) a.dst[i * a.rec + a.zero] = 0;\n\
+             device const uint *r = a.src + i * a.stride;\n\
+             for (uint w = 0; w < a.rec; w++) a.dst[i * a.rec + w] = r[a.draw + w];\n\
+             uint n = a.has_count ? min(*a.count, a.max) : a.max;\n\
+             if (i >= n) a.dst[i * a.rec + a.zero] = 0;\n\
+             if (a.root_words == 0) return;\n\
+             device uint *t = a.tlab + i * a.root_words;\n\
+             for (uint w = 0; w < a.root_words; w++) t[w] = a.root[w];\n\
+             if (i >= n) return;\n\
+             for (uint k = 0; k < a.npatch; k++)\n\
+                 for (uint w = 0; w < a.p[k].words; w++) t[a.p[k].dst + w] = r[a.p[k].src + w];\n\
          }\n\
          kernel void query_bool(constant QueryArgs &a [[buffer(0)]]) { *a.p = *a.p != 0 ? 1 : 0; }\n\
          struct D24Args { device uint *p; uint pitch; uint image; };\n\

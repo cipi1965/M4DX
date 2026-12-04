@@ -462,29 +462,71 @@ impl Queue {
                 wire::M4DX_OP_EXECUTE_INDIRECT => {
                     let c = read::<wire::m4dx_cmd_execute_indirect>(rec)?;
                     let Some(args) = (unsafe { handles::buffer(c.args) }) else { return Err("bad indirect args") };
-                    // (gpu address of the first record, record stride): the app's buffer, or with a count
-                    // buffer a scratch copy whose records beyond the GPU-side count draw nothing.
-                    let (mut base, mut stride) = (args.gpu_va + c.args_offset, c.stride as u64);
-                    if c.count_buffer != 0 && c.max_count > 0 {
-                        let Some(cnt) = (unsafe { handles::buffer(c.count_buffer) }) else { return Err("bad indirect count") };
-                        // Words per record, and the word that makes a record a no-op (instance or group count).
-                        let (rec, zero) = match c.kind {
-                            wire::M4DX_INDIRECT_DRAW => (4u32, 1u32),
-                            wire::M4DX_INDIRECT_DRAW_INDEXED => (5, 1),
-                            _ => (3, 0),
+                    let which = (c.kind == wire::M4DX_INDIRECT_DISPATCH) as usize;
+                    // Words per record, and the word that makes a record a no-op (instance or group count).
+                    let (rec_w, zero) = match c.kind {
+                        wire::M4DX_INDIRECT_DRAW => (4u32, 1u32),
+                        wire::M4DX_INDIRECT_DRAW_INDEXED => (5, 1),
+                        _ => (3, 0),
+                    };
+                    // Root-argument patches as (source word in the record, destination word in the
+                    // top-level argument buffer, words); dropped when no root signature is bound.
+                    let mut patches: Vec<(u32, u32, u32)> = Vec::new();
+                    let root_words = (it.root[which].data.len() / 4) as u32;
+                    if let Some(sig) = &it.root[which].sig {
+                        for p in &c.patch[..(c.npatch as usize).min(c.patch.len())] {
+                            let Some(&off) = sig.offsets.get(p.root_index as usize) else { continue };
+                            let dst = off / 4 + p.dest_word;
+                            if dst + p.words <= root_words {
+                                patches.push((p.src_offset / 4, dst, p.words));
+                            }
+                        }
+                    }
+                    // (gpu address of the first draw/dispatch record, record stride, per-command root
+                    // arguments (gpu address, stride)): the app's buffer when nothing needs rewriting,
+                    // otherwise scratch filled by the indirect_multi kernel.
+                    let (mut base, mut stride) = (args.gpu_va + c.args_offset + c.draw_offset as u64, c.stride as u64);
+                    let mut tlabs: Option<(u64, u64)> = None;
+                    let counted = c.count_buffer != 0;
+                    if c.max_count > 0 && (counted || !patches.is_empty()) {
+                        let count_va = if counted {
+                            let Some(cnt) = (unsafe { handles::buffer(c.count_buffer) }) else { return Err("bad indirect count") };
+                            cnt.gpu_va + c.count_offset
+                        } else {
+                            0
                         };
                         it.end_encoder();
                         let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
                         let Ok(k) = k else { return Err("indirect kernels") };
-                        let p = k.pipeline(&self.device, "indirect_clamp").ok_or("indirect kernel")?;
-                        let (buf, off) = st.upload.scratch(&self.device, c.max_count as u64 * rec as u64 * 4, done, retire).ok_or("scratch")?;
-                        let dst = buf.gpuAddress() + off;
-                        let mut a = Vec::with_capacity(40);
-                        a.extend_from_slice(&base.to_le_bytes());
-                        a.extend_from_slice(&dst.to_le_bytes());
-                        a.extend_from_slice(&(cnt.gpu_va + c.count_offset).to_le_bytes());
-                        for v in [c.stride / 4, rec, c.max_count, zero] {
+                        let p = k.pipeline(&self.device, "indirect_multi").ok_or("indirect kernel")?;
+                        let max = c.max_count as u64;
+                        let (abuf, aoff) = st.upload.scratch(&self.device, max * rec_w as u64 * 4, done, retire).ok_or("scratch")?;
+                        let dst = abuf.gpuAddress() + aoff;
+                        let (mut root_va, mut tlab_va) = (0u64, 0u64);
+                        // Words per root-argument copy, 16-byte aligned (the upload allocation is
+                        // 256-byte rounded, so the kernel may read the padding words).
+                        let rw = if patches.is_empty() { 0 } else { root_words.next_multiple_of(4) };
+                        if !patches.is_empty() {
+                            let data = &it.root[which].data;
+                            let (cpu, gpu) = st.upload.alloc(&self.device, data.len() as u64, done, retire).ok_or("upload ring")?;
+                            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), cpu, data.len()) };
+                            root_va = gpu;
+                            let (tbuf, toff) = st.upload.scratch(&self.device, max * rw as u64 * 4, done, retire).ok_or("scratch")?;
+                            tlab_va = tbuf.gpuAddress() + toff;
+                            tlabs = Some((tlab_va, rw as u64 * 4));
+                        }
+                        let mut a = Vec::with_capacity(192);
+                        for v in [args.gpu_va + c.args_offset, dst, count_va, root_va, tlab_va] {
                             a.extend_from_slice(&v.to_le_bytes());
+                        }
+                        for v in [c.stride / 4, rec_w, c.max_count, zero, c.draw_offset / 4, counted as u32, rw, patches.len() as u32] {
+                            a.extend_from_slice(&v.to_le_bytes());
+                        }
+                        for i in 0..8 {
+                            let (s, d, w) = patches.get(i).copied().unwrap_or((0, 0, 0));
+                            for v in [s, d, w, 0] {
+                                a.extend_from_slice(&v.to_le_bytes());
+                            }
                         }
                         let (cpu, gpu) = st.upload.alloc(&self.device, a.len() as u64, done, retire).ok_or("upload ring")?;
                         unsafe { std::ptr::copy_nonoverlapping(a.as_ptr(), cpu, a.len()) };
@@ -495,7 +537,7 @@ impl Queue {
                         enc.setArgumentTable(Some(&self.table));
                         enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: c.max_count as _, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
                         enc.endEncoding();
-                        (base, stride) = (dst, rec as u64 * 4);
+                        (base, stride) = (dst, rec_w as u64 * 4);
                     }
                     if c.kind == wire::M4DX_INDIRECT_DISPATCH {
                         it.end_encoder();
@@ -505,6 +547,9 @@ impl Queue {
                                 full_barrier(ProtocolObject::from_ref(&*enc));
                                 enc.setComputePipelineState(&p.state);
                                 self.bind_root(&it, 1, &mut st.upload, done, retire)?;
+                                if let Some((t, ts)) = tlabs {
+                                    unsafe { self.table.setAddress_atIndex(t + i * ts, 2) };
+                                }
                                 enc.setArgumentTable(Some(&self.table));
                                 unsafe { enc.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(base + i * stride, p.tg_size) };
                                 enc.endEncoding();
@@ -514,6 +559,10 @@ impl Queue {
                         let enc = it.enc.as_ref().unwrap();
                         let ib = it.ib;
                         for i in 0..c.max_count as u64 {
+                            if let Some((t, ts)) = tlabs {
+                                unsafe { self.table.setAddress_atIndex(t + i * ts, 2) };
+                                enc.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
+                            }
                             let at = base + i * stride;
                             if c.kind == wire::M4DX_INDIRECT_DRAW_INDEXED {
                                 let ty = if ib.format == 57 { MTLIndexType::UInt16 } else { MTLIndexType::UInt32 };
@@ -521,6 +570,15 @@ impl Queue {
                             } else {
                                 enc.drawPrimitives_indirectBuffer(it.prim(), at);
                             }
+                        }
+                    }
+                    // Root arguments an ExecuteIndirect changed are undefined afterwards; zero them,
+                    // as native drivers leave them (vkd3d-proton execute_indirect_multi_dispatch_*).
+                    if !patches.is_empty() {
+                        let r = &mut it.root[which];
+                        for &(_, d, w) in &patches {
+                            let (s, e) = (d as usize * 4, (d + w) as usize * 4);
+                            r.data[s..e].fill(0);
                         }
                     }
                 }
