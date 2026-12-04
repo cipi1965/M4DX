@@ -1194,6 +1194,14 @@ public:
     }
     void STDMETHODCALLTYPE SetGraphicsRootSignature(ID3D12RootSignature *rs) override { set_root_signature(rs, 0); }
     void STDMETHODCALLTYPE SetComputeRootSignature(ID3D12RootSignature *rs) override { set_root_signature(rs, 1); }
+    /* Partial: root signatures and root arguments (both bind points) and the pipeline, which is
+     * what apps rely on (vkd3d-proton test_uninit_root_parameters); other state stays. */
+    void STDMETHODCALLTYPE ClearState(ID3D12PipelineState *pso) override
+    {
+        set_root_signature(nullptr, 0);
+        set_root_signature(nullptr, 1);
+        SetPipelineState(pso);
+    }
     void STDMETHODCALLTYPE SetDescriptorHeaps(UINT count, ID3D12DescriptorHeap *const *heaps) override
     {
         m4dx_cmd_descriptor_heaps c = {};

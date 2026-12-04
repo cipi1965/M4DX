@@ -35,6 +35,23 @@ pub struct RootSig {
     src: RootSigSource,
 }
 
+impl RootSig {
+    /// Parameter `i` as (D3D12_ROOT_PARAMETER_TYPE, value count for constants), to tell whether a
+    /// root argument can carry over to another root signature.
+    pub fn param_kind(&self, i: usize) -> Option<(u32, u32)> {
+        self.src.params.get(i).map(|p| (p.type_, if p.type_ == 1 { p.num_values } else { 0 }))
+    }
+
+    /// Bytes parameter `i` occupies in the top-level argument buffer.
+    pub fn param_size(&self, i: usize) -> usize {
+        match self.param_kind(i) {
+            Some((1, n)) => n as usize * 4,
+            Some(_) => 8,
+            None => 0,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct RootSigSource {
     device: u64,
