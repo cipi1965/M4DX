@@ -361,3 +361,29 @@ struct Stub_ID3D12Heap : public ID3D12Heap {
     D3D12_HEAP_DESC* STDMETHODCALLTYPE GetDesc(D3D12_HEAP_DESC *__ret) override
         { M4DX_STUB("ID3D12Heap::GetDesc"); *__ret = {}; return __ret; }
 };
+
+struct Stub_ID3D12QueryHeap : public ID3D12QueryHeap {
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *data_size, void *data) override
+        { return DXGI_ERROR_NOT_FOUND; }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT data_size, const void *data) override
+        { return S_OK; }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown *data) override
+        { return S_OK; }
+    HRESULT STDMETHODCALLTYPE SetName(const WCHAR *name) override
+        { return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **device) override
+        { M4DX_STUB("ID3D12DeviceChild::GetDevice"); return E_NOTIMPL; }
+};
+
+struct Stub_ID3D12CommandSignature : public ID3D12CommandSignature {
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *data_size, void *data) override
+        { return DXGI_ERROR_NOT_FOUND; }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT data_size, const void *data) override
+        { return S_OK; }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown *data) override
+        { return S_OK; }
+    HRESULT STDMETHODCALLTYPE SetName(const WCHAR *name) override
+        { return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **device) override
+        { M4DX_STUB("ID3D12DeviceChild::GetDevice"); return E_NOTIMPL; }
+};

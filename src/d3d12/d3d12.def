@@ -1,7 +1,11 @@
 LIBRARY d3d12.dll
 EXPORTS
-    D3D12CreateDevice
-    D3D12GetDebugInterface
+    ; Ordinals as in Windows' d3d12.dll: MSVC import libraries bind these by ordinal.
+    D3D12CreateDevice @101
+    D3D12GetDebugInterface @102
+    D3D12GetInterface
     D3D12EnableExperimentalFeatures
     D3D12SerializeRootSignature
     D3D12SerializeVersionedRootSignature
+    D3D12CreateRootSignatureDeserializer
+    D3D12CreateVersionedRootSignatureDeserializer

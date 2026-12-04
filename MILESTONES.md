@@ -73,3 +73,8 @@ HelloWindow, **HelloTriangle, HelloTexture, HelloConstBuffers, HelloFrameBufferi
 
 ## P2 step: DXBC (SM 4/5) shaders via dxilconv built for macOS (2026-12-04)
 **Result: PASS.** `triangletest.exe … d3dcompile` compiles its shaders at runtime with `D3DCompile` (vs_5_0/ps_5_0 → DXBC). The layer converts them with Microsoft's dxilconv, built from source for macOS (`tools/dxilconv/`), then MSC; the pixels are correct. dxilconv's own corpus: 137/137 convert, 128 also pass MSC. Details and caveats (MSC segfaults on one shader) are in `research/dxilconv.md`.
+
+## P3 start: engine-level APIs, vkd3d-proton baseline (2026-12-04)
+- vkd3d-proton's d3d12 test suite (Windows binary from the PC session) runs under M4DX with `tools/run-vkd3d.py`. Baseline before this step: **300 of the 529 natively-passing tests pass** (10 crash, 45 time out). The top missing API was `GetHeapProperties` (127 tests).
+- New: timestamp/occlusion/statistics query heaps (timestamps are encode-time nanoseconds for now), single-argument `ExecuteIndirect` (draw / draw indexed / dispatch: D3D12's argument structs have Metal's indirect layout), `ClearUnorderedAccessView{Uint,Float}` (built-in Metal kernels that reach the view by `gpuResourceID`), `ResolveSubresource`, blend factor, stencil ref, `GetHeapProperties`/`GetCustomHeapProperties`, root-signature deserializers, `D3D12GetInterface`, and the d3d12.dll ordinals MSVC imports use (101/102).
+- `misctest.exe` covers clears, queries, `ExecuteIndirect` and deserializers; suite 17/17.

@@ -12,6 +12,7 @@
 #include <cctype>
 #include <cstring>
 #include <new>
+#include <unordered_map>
 #include <vector>
 
 #include "com.h"
@@ -45,6 +46,31 @@ struct GpuDescriptor {
 };
 static_assert(sizeof(GpuDescriptor) == sizeof(Descriptor), "one increment size for every heap type");
 constexpr UINT kDescriptorSize = sizeof(Descriptor);
+
+/* What ClearUnorderedAccessView* needs beyond the 24-byte descriptor, keyed by the CPU descriptor
+ * address that CreateUnorderedAccessView wrote (the API passes that CPU handle to the clear). */
+struct UavInfo {
+    uint64_t texture;   /* unix texture handle, 0 for buffers */
+    uint32_t format, view_type, mip, first_slice, slices;
+};
+static std::unordered_map<uintptr_t, UavInfo> g_uavs;
+static SRWLOCK g_uav_lock = SRWLOCK_INIT;
+
+static uint32_t clear_comp(DXGI_FORMAT f)
+{
+    switch (f) {
+    case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32_UINT: case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R32G32_UINT:
+    case DXGI_FORMAT_R10G10B10A2_UINT: case DXGI_FORMAT_R8G8B8A8_UINT: case DXGI_FORMAT_R16G16_UINT: case DXGI_FORMAT_R32_UINT:
+    case DXGI_FORMAT_R8G8_UINT: case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R8_UINT:
+        return M4DX_CLEAR_UINT;
+    case DXGI_FORMAT_R32G32B32A32_SINT: case DXGI_FORMAT_R32G32B32_SINT: case DXGI_FORMAT_R16G16B16A16_SINT: case DXGI_FORMAT_R32G32_SINT:
+    case DXGI_FORMAT_R8G8B8A8_SINT: case DXGI_FORMAT_R16G16_SINT: case DXGI_FORMAT_R32_SINT: case DXGI_FORMAT_R8G8_SINT:
+    case DXGI_FORMAT_R16_SINT: case DXGI_FORMAT_R8_SINT:
+        return M4DX_CLEAR_SINT;
+    default:
+        return M4DX_CLEAR_FLOAT;
+    }
+}
 
 class DescriptorHeap final : public ComObject<Stub_ID3D12DescriptorHeap> {
 public:
@@ -197,6 +223,22 @@ public:
         heap_ = h;
         h->AddRef();
     }
+    void set_heap_properties(const D3D12_HEAP_PROPERTIES &p, D3D12_HEAP_FLAGS f)
+    {
+        heap_props_ = p;
+        heap_flags_ = f;
+    }
+    HRESULT STDMETHODCALLTYPE GetHeapProperties(D3D12_HEAP_PROPERTIES *p, D3D12_HEAP_FLAGS *f) override
+    {
+        if (!p && !f)
+            return E_INVALIDARG;
+        if (heap_) { /* placed resource: GetHeapProperties fails, as on Windows */
+            return E_INVALIDARG;
+        }
+        if (p) *p = heap_props_;
+        if (f) *f = heap_flags_;
+        return S_OK;
+    }
 
     /* Resource ID of a texture view (the texture itself when the view covers all of it). Views
      * live as long as the resource, like the descriptors that point at them may. */
@@ -272,6 +314,8 @@ private:
     uint64_t gpu_va_ = 0;
     uint64_t cpu_ = 0;
     Heap *heap_ = nullptr;
+    D3D12_HEAP_PROPERTIES heap_props_ = { D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
+    D3D12_HEAP_FLAGS heap_flags_ = D3D12_HEAP_FLAG_NONE;
     struct View { uint32_t format, first_mip, mips, first_slice, slices, view_type; uint64_t handle, id; };
     std::vector<View> views_;
     SRWLOCK lock_ = SRWLOCK_INIT;
@@ -338,6 +382,63 @@ protected:
 private:
     Device *device_;
     uint64_t handle_;
+};
+
+/* ---------------------------------------------------------------- queries, command signatures */
+
+/* A query heap is a unix buffer holding resolved-format results; EndQuery writes into it on the
+ * GPU timeline and ResolveQueryData is a buffer copy. */
+class QueryHeap final : public ComObject<Stub_ID3D12QueryHeap> {
+public:
+    QueryHeap(Device *dev, uint64_t buffer, const D3D12_QUERY_HEAP_DESC &d) : device_(dev), buffer_(buffer), desc_(d) {}
+    ~QueryHeap() override { release_handle(buffer_); }
+    static UINT stride(D3D12_QUERY_HEAP_TYPE t)
+    {
+        switch (t) {
+        case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS: return sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
+        case D3D12_QUERY_HEAP_TYPE_SO_STATISTICS: return sizeof(D3D12_QUERY_DATA_SO_STATISTICS);
+        default: return 8;
+        }
+    }
+    uint64_t buffer() const { return buffer_; }
+    const D3D12_QUERY_HEAP_DESC &desc() const { return desc_; }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override;
+
+protected:
+    void *query(REFIID riid) override
+    {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
+            riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12QueryHeap))
+            return static_cast<ID3D12QueryHeap *>(this);
+        return nullptr;
+    }
+
+private:
+    Device *device_;
+    uint64_t buffer_;
+    D3D12_QUERY_HEAP_DESC desc_;
+};
+
+class CommandSignature final : public ComObject<Stub_ID3D12CommandSignature> {
+public:
+    CommandSignature(Device *dev, uint32_t kind, UINT stride) : device_(dev), kind_(kind), stride_(stride) {}
+    uint32_t kind() const { return kind_; } /* M4DX_INDIRECT_*, 0 = unsupported layout */
+    UINT stride() const { return stride_; }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override;
+
+protected:
+    void *query(REFIID riid) override
+    {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
+            riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12CommandSignature))
+            return static_cast<ID3D12CommandSignature *>(this);
+        return nullptr;
+    }
+
+private:
+    Device *device_;
+    uint32_t kind_;
+    UINT stride_;
 };
 
 /* ---------------------------------------------------------------- fence */
@@ -496,6 +597,96 @@ public:
         c.mip = d->mip;
         c.slice = d->slice;
         append(M4DX_OP_CLEAR_DSV, &c, sizeof(c));
+    }
+    void STDMETHODCALLTYPE ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource *res, const UINT values[4],
+                                                        UINT rects, const D3D12_RECT *) override
+    {
+        clear_uav(cpu, res, values, false, rects);
+    }
+    void STDMETHODCALLTYPE ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource *res, const FLOAT values[4],
+                                                         UINT rects, const D3D12_RECT *) override
+    {
+        clear_uav(cpu, res, values, true, rects);
+    }
+    void STDMETHODCALLTYPE BeginQuery(ID3D12QueryHeap *, D3D12_QUERY_TYPE, UINT) override {}
+    void STDMETHODCALLTYPE OMSetBlendFactor(const FLOAT f[4]) override
+    {
+        m4dx_cmd_blend_factor c = {};
+        for (int i = 0; i < 4; i++)
+            c.rgba[i] = f ? f[i] : 1.0f;
+        append(M4DX_OP_SET_BLEND_FACTOR, &c, sizeof(c));
+    }
+    void STDMETHODCALLTYPE OMSetStencilRef(UINT ref) override
+    {
+        m4dx_cmd_set_u32 c = {};
+        c.value = ref;
+        append(M4DX_OP_SET_STENCIL_REF, &c, sizeof(c));
+    }
+    void STDMETHODCALLTYPE ResolveSubresource(ID3D12Resource *dst, UINT dst_sub, ID3D12Resource *src, UINT src_sub, DXGI_FORMAT format) override
+    {
+        auto *d = static_cast<Resource *>(dst), *sr = static_cast<Resource *>(src);
+        if (!d || !sr)
+            return;
+        m4dx_cmd_resolve c = {};
+        c.src = sr->texture();
+        c.dst = d->texture();
+        uint32_t mip;
+        subresource(sr->desc(), src_sub, &mip, &c.src_slice);
+        subresource(d->desc(), dst_sub, &c.dst_mip, &c.dst_slice);
+        c.format = format;
+        append(M4DX_OP_RESOLVE, &c, sizeof(c));
+    }
+    void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *, const D3D12_DISCARD_REGION *) override {} /* a hint; contents stay valid */
+    void STDMETHODCALLTYPE SetMarker(UINT, const void *, UINT) override {}
+    void STDMETHODCALLTYPE BeginEvent(UINT, const void *, UINT) override {}
+    void STDMETHODCALLTYPE EndEvent() override {}
+    void STDMETHODCALLTYPE EndQuery(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT index) override
+    {
+        auto *h = static_cast<QueryHeap *>(heap);
+        if (!h)
+            return;
+        m4dx_cmd_write_query c = {};
+        c.buffer = h->buffer();
+        c.size = QueryHeap::stride(h->desc().Type);
+        c.offset = (uint64_t)index * c.size;
+        c.kind = type == D3D12_QUERY_TYPE_TIMESTAMP ? M4DX_QUERY_TIMESTAMP
+               : (type == D3D12_QUERY_TYPE_OCCLUSION || type == D3D12_QUERY_TYPE_BINARY_OCCLUSION) ? M4DX_QUERY_OCCLUSION
+               : M4DX_QUERY_ZERO;
+        append(M4DX_OP_WRITE_QUERY, &c, sizeof(c));
+    }
+    void STDMETHODCALLTYPE ResolveQueryData(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE, UINT start, UINT count, ID3D12Resource *dst, UINT64 offset) override
+    {
+        auto *h = static_cast<QueryHeap *>(heap);
+        if (!h || !dst)
+            return;
+        UINT stride = QueryHeap::stride(h->desc().Type);
+        m4dx_cmd_copy_buffer c = {};
+        c.src = h->buffer();
+        c.dst = unix_handle_of(dst);
+        c.src_offset = (uint64_t)start * stride;
+        c.dst_offset = offset;
+        c.size = (uint64_t)count * stride;
+        append(M4DX_OP_COPY_BUFFER, &c, sizeof(c));
+    }
+    void STDMETHODCALLTYPE ExecuteIndirect(ID3D12CommandSignature *sig, UINT max_count, ID3D12Resource *args, UINT64 args_offset,
+                                           ID3D12Resource *count_buffer, UINT64 count_offset) override
+    {
+        auto *s = static_cast<CommandSignature *>(sig);
+        if (!s || !args || !max_count)
+            return;
+        if (!s->kind()) {
+            M4DX_STUB("ExecuteIndirect with root/VB/IB-changing signatures");
+            return;
+        }
+        m4dx_cmd_execute_indirect c = {};
+        c.args = unix_handle_of(args);
+        c.args_offset = args_offset;
+        c.count_buffer = count_buffer ? unix_handle_of(count_buffer) : 0;
+        c.count_offset = count_offset;
+        c.kind = s->kind();
+        c.stride = s->stride();
+        c.max_count = max_count;
+        append(M4DX_OP_EXECUTE_INDIRECT, &c, sizeof(c));
     }
     void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *bundle) override
     {
@@ -736,6 +927,49 @@ protected:
     }
 
 private:
+    void clear_uav(D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource *res, const void *values, bool is_float, UINT rects)
+    {
+        if (rects)
+            M4DX_STUB("ClearUnorderedAccessView with rects (clears the whole view)");
+        const auto *e = reinterpret_cast<const GpuDescriptor *>(cpu.ptr);
+        UavInfo info = {};
+        AcquireSRWLockShared(&g_uav_lock);
+        auto it = g_uavs.find(cpu.ptr);
+        bool known = it != g_uavs.end();
+        if (known)
+            info = it->second;
+        ReleaseSRWLockShared(&g_uav_lock);
+        if (!known || !e)
+            return;
+        m4dx_cmd_clear_uav c = {};
+        c.comp = info.texture ? clear_comp((DXGI_FORMAT)info.format) : M4DX_CLEAR_UINT;
+        const uint32_t *u = static_cast<const uint32_t *>(values);
+        const float *f = static_cast<const float *>(values);
+        for (int i = 0; i < 4; i++) {
+            /* Float API on an integer format converts; otherwise the bits pass through. */
+            if (is_float && c.comp == M4DX_CLEAR_UINT)
+                c.values[i] = (uint32_t)f[i];
+            else if (is_float && c.comp == M4DX_CLEAR_SINT)
+                c.values[i] = (uint32_t)(int32_t)f[i];
+            else
+                c.values[i] = u[i];
+        }
+        if (info.texture) {
+            c.texture = info.texture;
+            c.view_id = e->texture_view_id;
+            c.view_type = info.view_type;
+            c.mip = info.mip;
+            c.first_slice = info.first_slice;
+            c.slices = info.slices;
+        } else {
+            if (!e->gpu_va)
+                return;
+            c.buffer_va = e->gpu_va;
+            c.buffer_size = e->metadata & 0xffffffffu;
+        }
+        (void)res;
+        append(M4DX_OP_CLEAR_UAV, &c, sizeof(c));
+    }
     static void subresource(const D3D12_RESOURCE_DESC &d, UINT index, uint32_t *mip, uint32_t *slice)
     {
         UINT mips = d.MipLevels ? d.MipLevels : 1;
@@ -1023,6 +1257,9 @@ public:
                 return;
             buffer_descriptor(e, r, desc->Format, desc->Buffer.FirstElement, desc->Buffer.NumElements, desc->Buffer.StructureByteStride,
                               desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW);
+            AcquireSRWLockExclusive(&g_uav_lock);
+            g_uavs[handle.ptr] = { 0, (uint32_t)desc->Format, 0, 0, 0, 0 };
+            ReleaseSRWLockExclusive(&g_uav_lock);
             return;
         }
         uint32_t fmt = desc && desc->Format ? desc->Format : r->desc().Format;
@@ -1049,6 +1286,16 @@ public:
             }
         }
         texture_descriptor(e, r, fmt, mip, 1, first_slice, slices, vt, 0.0f);
+        if (!vt) {
+            const auto &d = r->desc();
+            vt = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? M4DX_VIEW_3D
+               : d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? (d.DepthOrArraySize > 1 ? M4DX_VIEW_1D_ARRAY : M4DX_VIEW_1D)
+               : (d.DepthOrArraySize > 1 ? M4DX_VIEW_2D_ARRAY : M4DX_VIEW_2D);
+            slices = 0;
+        }
+        AcquireSRWLockExclusive(&g_uav_lock);
+        g_uavs[handle.ptr] = { r->texture(), fmt, vt, mip, first_slice, slices };
+        ReleaseSRWLockExclusive(&g_uav_lock);
     }
     void STDMETHODCALLTYPE CreateSampler(const D3D12_SAMPLER_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
     {
@@ -1270,14 +1517,64 @@ public:
             d->mip = desc->Texture2D.MipSlice;
         d->type = 1;
     }
-    HRESULT STDMETHODCALLTYPE CreateCommittedResource(const D3D12_HEAP_PROPERTIES *heap, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES,
+    HRESULT STDMETHODCALLTYPE CreateCommittedResource(const D3D12_HEAP_PROPERTIES *heap, D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES,
                                                       const D3D12_CLEAR_VALUE *, REFIID riid, void **out) override
     {
-        if (!desc)
+        if (!desc || !heap)
             return E_INVALIDARG;
         Resource *r;
         HRESULT hr = create_resource(heap_kind(heap), nullptr, 0, *desc, &r);
-        return FAILED(hr) ? hr : return_interface(r, riid, out);
+        if (FAILED(hr))
+            return hr;
+        D3D12_HEAP_PROPERTIES p = *heap;
+        if (!p.CreationNodeMask) p.CreationNodeMask = 1;
+        if (!p.VisibleNodeMask) p.VisibleNodeMask = 1;
+        r->set_heap_properties(p, flags);
+        if (!out) { /* allowed: validates parameters only */
+            r->Release();
+            return S_FALSE;
+        }
+        return return_interface(r, riid, out);
+    }
+    D3D12_HEAP_PROPERTIES *STDMETHODCALLTYPE GetCustomHeapProperties(D3D12_HEAP_PROPERTIES *ret, UINT, D3D12_HEAP_TYPE type) override
+    {
+        /* UMA, cache-coherent: upload = write-combine, readback = write-back, both in L0. */
+        *ret = {};
+        ret->Type = D3D12_HEAP_TYPE_CUSTOM;
+        ret->CPUPageProperty = type == D3D12_HEAP_TYPE_DEFAULT ? D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE
+                             : type == D3D12_HEAP_TYPE_UPLOAD ? D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE : D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+        ret->MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+        ret->CreationNodeMask = ret->VisibleNodeMask = 1;
+        return ret;
+    }
+    HRESULT STDMETHODCALLTYPE CreateQueryHeap(const D3D12_QUERY_HEAP_DESC *desc, REFIID riid, void **out) override
+    {
+        if (!desc || !desc->Count)
+            return E_INVALIDARG;
+        m4dx_buffer_create_params b = {};
+        b.device = device_;
+        b.size = (uint64_t)desc->Count * QueryHeap::stride(desc->Type);
+        b.heap = M4DX_HEAP_DEFAULT;
+        if (call(M4DX_CALL_BUFFER_CREATE, &b))
+            return E_OUTOFMEMORY;
+        return return_interface(new QueryHeap(this, b.buffer, *desc), riid, out);
+    }
+    HRESULT STDMETHODCALLTYPE CreateCommandSignature(const D3D12_COMMAND_SIGNATURE_DESC *desc, ID3D12RootSignature *, REFIID riid, void **out) override
+    {
+        if (!desc || !desc->NumArgumentDescs)
+            return E_INVALIDARG;
+        uint32_t kind = 0;
+        if (desc->NumArgumentDescs == 1) {
+            switch (desc->pArgumentDescs[0].Type) {
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW: kind = M4DX_INDIRECT_DRAW; break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: kind = M4DX_INDIRECT_DRAW_INDEXED; break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH: kind = M4DX_INDIRECT_DISPATCH; break;
+            default: break;
+            }
+        }
+        if (!kind)
+            M4DX_LOG("CreateCommandSignature: %u arguments (first type %d) not supported yet", desc->NumArgumentDescs, (int)desc->pArgumentDescs[0].Type);
+        return return_interface(new CommandSignature(this, kind, desc->ByteStride), riid, out);
     }
     HRESULT STDMETHODCALLTYPE CreateHeap(const D3D12_HEAP_DESC *desc, REFIID riid, void **out) override
     {
@@ -1627,6 +1924,8 @@ M4DX_GETDEVICE(CommandQueue)
 M4DX_GETDEVICE(RootSignature)
 M4DX_GETDEVICE(PipelineState)
 M4DX_GETDEVICE(Heap)
+M4DX_GETDEVICE(QueryHeap)
+M4DX_GETDEVICE(CommandSignature)
 
 } // namespace
 
@@ -1658,6 +1957,127 @@ extern "C" HRESULT WINAPI D3D12GetDebugInterface(REFIID, void **out)
 }
 
 extern "C" HRESULT WINAPI D3D12EnableExperimentalFeatures(UINT, const IID *, void *, UINT *) { return E_NOINTERFACE; }
+
+/* Agility SDK entry point (ID3D12SDKConfiguration, ID3D12DeviceFactory...): not provided; apps fall back
+ * to D3D12CreateDevice. */
+extern "C" HRESULT WINAPI D3D12GetInterface(REFCLSID, REFIID, void **out)
+{
+    if (out)
+        *out = nullptr;
+    return E_NOINTERFACE;
+}
+
+namespace {
+
+/* ID3D12RootSignatureDeserializer + ID3D12VersionedRootSignatureDeserializer over our RTS0 parser. */
+class RootSigDeserializer final : public ID3D12RootSignatureDeserializer, public ID3D12VersionedRootSignatureDeserializer {
+public:
+    explicit RootSigDeserializer(RootSignatureData d) : data_(std::move(d))
+    {
+        data_.relink();
+        /* 1.0 copy: same parameters, ranges without flags. */
+        ranges0_.resize(data_.params.size());
+        params0_.resize(data_.params.size());
+        for (size_t i = 0; i < data_.params.size(); i++) {
+            const auto &p = data_.params[i];
+            auto &q = params0_[i];
+            q.ParameterType = p.ParameterType;
+            q.ShaderVisibility = p.ShaderVisibility;
+            if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+                for (const auto &r : data_.ranges[i])
+                    ranges0_[i].push_back({ r.RangeType, r.NumDescriptors, r.BaseShaderRegister, r.RegisterSpace, r.OffsetInDescriptorsFromTableStart });
+            } else if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+                q.Constants = p.Constants;
+            } else {
+                q.Descriptor = { p.Descriptor.ShaderRegister, p.Descriptor.RegisterSpace };
+            }
+        }
+        for (size_t i = 0; i < params0_.size(); i++)
+            if (params0_[i].ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+                params0_[i].DescriptorTable = { (UINT)ranges0_[i].size(), ranges0_[i].data() };
+        desc0_ = { (UINT)params0_.size(), params0_.data(), (UINT)data_.samplers.size(), data_.samplers.data(), data_.flags };
+        v10_.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+        v10_.Desc_1_0 = desc0_;
+        v11_.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+        v11_.Desc_1_1 = { (UINT)data_.params.size(), data_.params.data(), (UINT)data_.samplers.size(), data_.samplers.data(), data_.flags };
+    }
+    virtual ~RootSigDeserializer() = default;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **out) override
+    {
+        if (!out)
+            return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12RootSignatureDeserializer))
+            *out = static_cast<ID3D12RootSignatureDeserializer *>(this);
+        else if (riid == __uuidof(ID3D12VersionedRootSignatureDeserializer))
+            *out = static_cast<ID3D12VersionedRootSignatureDeserializer *>(this);
+        else {
+            *out = nullptr;
+            return E_NOINTERFACE;
+        }
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs_); }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        ULONG r = InterlockedDecrement(&refs_);
+        if (!r)
+            delete this;
+        return r;
+    }
+    const D3D12_ROOT_SIGNATURE_DESC *STDMETHODCALLTYPE GetRootSignatureDesc() override { return &desc0_; }
+    HRESULT STDMETHODCALLTYPE GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION v, const D3D12_VERSIONED_ROOT_SIGNATURE_DESC **out) override
+    {
+        if (!out)
+            return E_INVALIDARG;
+        if (v == D3D_ROOT_SIGNATURE_VERSION_1_0)
+            *out = &v10_;
+        else if (v == D3D_ROOT_SIGNATURE_VERSION_1_1)
+            *out = &v11_;
+        else
+            return E_INVALIDARG;
+        return S_OK;
+    }
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *STDMETHODCALLTYPE GetUnconvertedRootSignatureDesc() override
+    {
+        return data_.version == D3D_ROOT_SIGNATURE_VERSION_1_0 ? &v10_ : &v11_;
+    }
+
+private:
+    LONG refs_ = 1;
+    RootSignatureData data_;
+    std::vector<D3D12_ROOT_PARAMETER> params0_;
+    std::vector<std::vector<D3D12_DESCRIPTOR_RANGE>> ranges0_;
+    D3D12_ROOT_SIGNATURE_DESC desc0_ = {};
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC v10_ = {}, v11_ = {};
+};
+
+HRESULT create_deserializer(const void *data, SIZE_T size, REFIID riid, void **out)
+{
+    if (!out)
+        return E_INVALIDARG;
+    *out = nullptr;
+    RootSignatureData d;
+    if (!data || !parse_root_signature(data, size, d))
+        return E_INVALIDARG;
+    auto *obj = new RootSigDeserializer(std::move(d));
+    HRESULT hr = obj->QueryInterface(riid, out);
+    static_cast<ID3D12RootSignatureDeserializer *>(obj)->Release();
+    return hr;
+}
+
+} // namespace
+
+extern "C" HRESULT WINAPI D3D12CreateRootSignatureDeserializer(const void *data, SIZE_T size, REFIID riid, void **out)
+{
+    return create_deserializer(data, size, riid, out);
+}
+
+extern "C" HRESULT WINAPI D3D12CreateVersionedRootSignatureDeserializer(const void *data, SIZE_T size, REFIID riid, void **out)
+{
+    return create_deserializer(data, size, riid, out);
+}
 
 static HRESULT serialize_out(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC &d, ID3DBlob **blob, ID3DBlob **err)
 {
