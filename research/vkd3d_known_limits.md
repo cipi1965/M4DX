@@ -50,9 +50,11 @@ looked into.
 | `test_primitive_id_read_tess_geom` | Stream output after an *application* GS (only the generated pass-through GS has SO). |
 | `test_execute_indirect_state_predication` | Predication of state-changing ExecuteIndirect. |
 
+## Undefined behaviour (investigated)
+`test_undefined_structured_raw_alias_{dxbc,dxil}`, `test_undefined_structured_raw_read_typed_{dxbc,dxil}`, `test_undefined_typed_read_structured_raw_{dxbc,dxil}`, `test_undefined_descriptor_heap_mismatch_types`: buffers read through a descriptor of another kind (raw as structured, typed as raw, ...). They match what native AMD/NVIDIA happen to do. Ours differ at the edges: vector loads/stores that straddle the end of the view are bounds-checked per component by MSC where native drops or keeps the whole vector (e.g. structured_raw_alias: 8 of 4267 checks). Same family as the raw OOB store limit above; not worth emulating unless a game needs it.
+
 ## Not investigated yet
-`test_undefined_*` (5, undefined-behaviour tests).
-Most look like shader-conversion (MSC) or Wine-side gaps.
+Nothing left among the natively-passing tests.
 
 ## Flaky
 `test_sdk_configuration*`, `test_device_factory*`: one or two of the *first* tests in a parallel run time out at
