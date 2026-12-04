@@ -28,6 +28,7 @@ pub struct Device {
     /// Every committed resource lives in this set; it is attached to every queue.
     pub residency: Mtl<ProtocolObject<dyn MTLResidencySet>>,
     residency_dirty: AtomicBool,
+    residency_lock: Mutex<()>,
     debug: Mutex<Option<DebugQueue>>,
     /// Built-in clear kernels, compiled on first use.
     pub clear: std::sync::OnceLock<Result<crate::clear::Kernels, String>>,
@@ -48,22 +49,28 @@ impl Device {
         let desc = MTLResidencySetDescriptor::new();
         unsafe { desc.setInitialCapacity(1024) };
         let residency = mtl.newResidencySetWithDescriptor_error(&desc).ok()?;
-        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new() })
+        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), residency_lock: Mutex::new(()), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new() })
     }
 
+    // add/remove/commit hold residency_lock: with only the dirty flag, a submit on one thread
+    // could see the flag already cleared by another thread that hadn't called commit() yet, and
+    // run without a resource created just before it (vkd3d-proton test_stress_suballocation_multithread).
     pub fn add_resident(&self, alloc: &ProtocolObject<dyn MTLAllocation>) {
+        let _g = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.residency.addAllocation(alloc);
-        self.residency_dirty.store(true, Ordering::Release);
+        self.residency_dirty.store(true, Ordering::Relaxed);
     }
 
     pub fn remove_resident(&self, alloc: &ProtocolObject<dyn MTLAllocation>) {
+        let _g = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.residency.removeAllocation(alloc);
-        self.residency_dirty.store(true, Ordering::Release);
+        self.residency_dirty.store(true, Ordering::Relaxed);
     }
 
     /// Called before every submission: makes newly created resources resident.
     pub fn commit_residency(&self) {
-        if self.residency_dirty.swap(false, Ordering::AcqRel) {
+        let _g = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.residency_dirty.swap(false, Ordering::Relaxed) {
             self.residency.commit();
         }
     }

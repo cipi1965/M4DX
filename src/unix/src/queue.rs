@@ -866,9 +866,10 @@ impl Queue {
 
     /// Opens a render encoder for the bound render targets (Load/Store everything).
     fn begin_render(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp) -> bool {
-        let Some(rts) = &it.rts else { return false };
         let rp = MTL4RenderPassDescriptor::new();
         let (mut w, mut h) = (u32::MAX, u32::MAX);
+        let none: wire::m4dx_cmd_set_render_targets = unsafe { std::mem::zeroed() };
+        let rts = it.rts.as_ref().unwrap_or(&none);
         for i in 0..rts.count.min(8) as usize {
             let v = &rts.rt[i];
             let Some(tex) = (unsafe { handles::texture(v.texture) }) else { continue };
@@ -898,7 +899,19 @@ impl Queue {
             }
         }
         if w == u32::MAX {
-            return false;
+            // No attachments (UAV-only rendering): the pass covers the viewports, and the raster
+            // sample count comes from the pipeline.
+            let (mut vw, mut vh) = (0f32, 0f32);
+            if let Some(v) = &it.viewports {
+                for q in &v.vp[..v.count.clamp(1, 16) as usize] {
+                    vw = vw.max(q.x + q.w);
+                    vh = vh.max(q.y + q.h);
+                }
+            }
+            w = (vw.ceil() as u32).clamp(1, 16384);
+            h = (vh.ceil() as u32).clamp(1, 16384);
+            let samples = it.pipeline.as_ref().map_or(1, |p| p.sample_count);
+            unsafe { rp.setDefaultRasterSampleCount(samples as _) };
         }
         rp.setRenderTargetWidth(w as _);
         rp.setRenderTargetHeight(h as _);
