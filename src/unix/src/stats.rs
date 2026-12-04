@@ -18,9 +18,10 @@ pub const COMMITS: usize = 9; // count only
 pub const BARRIERS: usize = 10; // count only: queue barriers encoded (encoders - barriers = barriers saved)
 pub const LISTS: usize = 11; // count only: command lists submitted
 pub const PARALLEL: usize = 12; // count only: submissions encoded in parallel
-const NAMES: [&str; 13] = [
+pub const MSC_CACHE_HIT: usize = 13; // count only
+const NAMES: [&str; 14] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
-    "lists", "parallel",
+    "lists", "parallel", "msc_cache_hit",
 ];
 
 struct Slot {
@@ -30,7 +31,7 @@ struct Slot {
 }
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: Slot = Slot { n: AtomicU64::new(0), ns: AtomicU64::new(0), max: AtomicU64::new(0) };
-static SLOTS: [Slot; 13] = [ZERO; 13];
+static SLOTS: [Slot; 14] = [ZERO; 14];
 static LAST: AtomicU64 = AtomicU64::new(0);
 
 fn start() -> Option<&'static Instant> {
