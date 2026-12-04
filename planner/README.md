@@ -47,6 +47,9 @@ The estimate (µs per frame) covers encoder fixed costs, tile load/store bytes a
 | menufsr   | 343 | 304 / 185 / 168 | 303 / 213 / 196 | 3737 / 1701 / 1106 | 7618 / 4537 / 3790 | 3025 / 1632 / 1390 |
 | nightfsr  | 364 | 332 / 185 / 178 | 331 / 220 / 213 | 3541 / 1470 / 1327 | 7815 / 4403 / 4175 | 3274 / 1617 / 1544 |
 | oasisfsr  | 371 | 339 / 200 / 180 | 338 / 231 / 211 | 3574 / 1922 / 1234 | 7999 / 4984 / 4115 | 3267 / 1784 / 1503 |
+| ridegrass | 475 | 438 / 198 / 180 | 437 / 232 / 212 | 5111 / 2839 / 2126 | 10417 / 5794 / 4930 | 4727 / 2111 / 1828 |
+
+`ridegrass` (2026-12-04, captured on the Windows PC with an RX 6700 XT; planner built with llvm-mingw, numbers from the M2 Pro / M5 Max cost models): daytime grassland near Meridian, Aloy riding an overridden Lancehorn while a hostile machine charges (combat state, dense grass, no FSR). It is the heaviest stream so far: 475 nodes, and **114 copy-queue operations** (streaming while riding; canyonnat has 7) plus 125 compute nodes. Most of the copies batch away (copy encoders 114 → 4). The plan still lands at the same ~180 encoders as the other scenes, with 0 dependency violations.
 
 ### Reading the results
 - **Fewer encoders than D3DMetal.** The plan uses ~185 encoders and reorder ~170. D3DMetal's captured chain is
