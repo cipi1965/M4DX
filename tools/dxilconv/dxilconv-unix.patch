@@ -1,0 +1,390 @@
+diff --git a/projects/CMakeLists.txt b/projects/CMakeLists.txt
+index 9f361a95..dbb3728e 100644
+--- a/projects/CMakeLists.txt
++++ b/projects/CMakeLists.txt
+@@ -8,4 +8,6 @@ if(HLSL_BUILD_DXILCONV)
+   add_subdirectory(dxilconv)
+ endif (HLSL_BUILD_DXILCONV)
+ 
++elseif(DXILCONV_UNIX)
++  add_subdirectory(dxilconv) # M4DX: non-Windows dxilconv
+ endif (WIN32)
+diff --git a/projects/dxilconv/CMakeLists.txt b/projects/dxilconv/CMakeLists.txt
+index db7804dc..3c3a45a9 100644
+--- a/projects/dxilconv/CMakeLists.txt
++++ b/projects/dxilconv/CMakeLists.txt
+@@ -22,6 +22,11 @@ endmacro(add_dxilconv_project_test_library)
+ if(WIN32)
+   add_subdirectory(lib)
+   add_subdirectory(tools)
++elseif(DXILCONV_UNIX)
++  # Non-Windows build (M4DX): the libraries plus a shared library with a C entry point.
++  set(D3D12_INCLUDE_DIRS ${DXC_EXTERNAL_ROOT_DIR}/DirectX-Headers/include/directx)
++  add_subdirectory(lib)
++  add_subdirectory(tools/libdxilconv)
+   if (HLSL_INCLUDE_TESTS)
+     add_subdirectory(unittests)
+     add_subdirectory(test)
+diff --git a/projects/dxilconv/include/DxbcConverter.h b/projects/dxilconv/include/DxbcConverter.h
+index 968beaeb..b1f8bf87 100644
+--- a/projects/dxilconv/include/DxbcConverter.h
++++ b/projects/dxilconv/include/DxbcConverter.h
+@@ -13,6 +13,9 @@
+ #define __DXBC_CONVERTER__H__
+ 
+ #include "dxc/dxcapi.h"
++#ifndef _WIN32
++#include "Support/UnixCompat.h"
++#endif
+ 
+ #ifndef _MSC_VER
+ extern "C"
+@@ -29,7 +32,8 @@ extern "C"
+                                                         _In_ REFIID riid,
+                                                         _Out_ LPVOID *ppv);
+ 
+-struct __declspec(uuid("5F956ED5-78D1-4B15-8247-F7187614A041")) IDxbcConverter
++CROSS_PLATFORM_UUIDOF(IDxbcConverter, "5F956ED5-78D1-4B15-8247-F7187614A041")
++struct IDxbcConverter
+     : public IUnknown {
+   /// Create DXIL container out of DXBC shader blob.
+   virtual HRESULT STDMETHODCALLTYPE Convert(
+diff --git a/projects/dxilconv/include/Support/DXIncludes.h b/projects/dxilconv/include/Support/DXIncludes.h
+index 4ff1ea73..2d14bc68 100644
+--- a/projects/dxilconv/include/Support/DXIncludes.h
++++ b/projects/dxilconv/include/Support/DXIncludes.h
+@@ -17,6 +17,7 @@
+ // Do not add LLVM/Clang or DXIL files to this file.
+ // clang-format off
+ // Includes on Windows are highly order dependent.
++#ifdef _WIN32
+ #define NOMINMAX 1
+ #define WIN32_LEAN_AND_MEAN 1
+ #define VC_EXTRALEAN 1
+@@ -31,6 +32,13 @@
+ #include "DxbcSignatures.h"
+ #include <d3dcompiler.h>
+ #include <wincrypt.h>
++#else
++/* Non-Windows (M4DX): DXC's WinAdapter + DirectX-Headers (d3dcommon.h for D3D_* enums). */
++#include "dxc/Support/WinIncludes.h"
++#include "Support/UnixCompat.h"
++#include <d3dcommon.h>
++#include "DxbcSignatures.h"
++#endif
+ 
+ #ifndef DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE
+ #include "dxc\Support\d3d12TokenizedProgramFormat.hpp"
+diff --git a/projects/dxilconv/include/Support/UnixCompat.h b/projects/dxilconv/include/Support/UnixCompat.h
+new file mode 100644
+index 00000000..553e05ac
+--- /dev/null
++++ b/projects/dxilconv/include/Support/UnixCompat.h
+@@ -0,0 +1,85 @@
++//===- UnixCompat.h - dxilconv non-Windows shims (M4DX) ----------*- C++ -*-===//
++// This file is distributed under the University of Illinois Open Source
++// License. See LICENSE.TXT for details.
++//===----------------------------------------------------------------------===//
++#pragma once
++#ifndef _WIN32
++#include <cstdio>
++#include <cstring>
++
++#ifndef interface
++#define interface struct
++#endif
++#ifndef __assume
++#define __assume(x) ((void)0)
++#endif
++
++// SAL annotations used by dxilconv's headers.
++#define __override
++#define __in_ecount(x)
++#define __out_ecount(x)
++#define __in_bcount(x)
++#define __out_bcount(x)
++#define __in_range(a, b)
++#define __out_range(a, b)
++#define __in_ecount_opt(x)
++#define __out_ecount_opt(x)
++#define __out_ecount_part(a, b)
++#define __field_ecount(x)
++#define __field_ecount_opt(x)
++#define __field_ecount_part(a, b)
++#define __field_bcount(x)
++#define __out_bcount_opt(x)
++#define __inout_ecount(x)
++#define __in_z
++#define __out_z
++#define __range(a, b)
++#ifndef _Outptr_result_bytebuffer_maybenull_
++#define _Outptr_result_bytebuffer_maybenull_(x)
++#endif
++#ifndef _Outptr_result_maybenull_z_
++#define _Outptr_result_maybenull_z_
++#endif
++#ifndef _In_reads_bytes_
++#define _In_reads_bytes_(x)
++#endif
++#ifndef _In_opt_z_
++#define _In_opt_z_
++#endif
++
++// d3d11.h constants used by the converter.
++#ifndef _UI8_MAX
++#define _UI8_MAX 0xffu
++#endif
++#define D3D11_COMMONSHADER_TEMP_REGISTER_COUNT 4096
++#define D3D10_REQ_CONSTANT_BUFFER_ELEMENT_COUNT 4096
++#define D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT 128
++#define D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT 16
++#define D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT 14
++#define D3D11_SHADER_MAX_INTERFACES 253
++
++// ETW tracing and timing are Windows-only; the converter only uses them for statistics.
++#define DxcRuntimeEtw_DxcTranslate_Start()
++#define DxcRuntimeEtw_DxcTranslate_Stop(...)
++#define DxcRuntimeEtw_DxcTranslate_TranslateStats(...)
++inline BOOL QueryPerformanceCounter(LARGE_INTEGER *t) {
++  if (t)
++    t->QuadPart = 0;
++  return TRUE;
++}
++
++#ifndef StringCchCopyA
++inline HRESULT StringCchCopyA(char *dst, size_t n, const char *src) {
++  if (!n)
++    return E_INVALIDARG;
++  size_t l = strlen(src);
++  if (l >= n) {
++    memcpy(dst, src, n - 1);
++    dst[n - 1] = 0;
++    return 0x8007007AL; // STRSAFE_E_INSUFFICIENT_BUFFER
++  }
++  memcpy(dst, src, l + 1);
++  return S_OK;
++}
++#endif
++#endif // _WIN32
+diff --git a/projects/dxilconv/lib/DxbcConverter/CMakeLists.txt b/projects/dxilconv/lib/DxbcConverter/CMakeLists.txt
+index 9da22af3..63da465c 100644
+--- a/projects/dxilconv/lib/DxbcConverter/CMakeLists.txt
++++ b/projects/dxilconv/lib/DxbcConverter/CMakeLists.txt
+@@ -1,6 +1,8 @@
+ # Build DxbcConverter.lib.
+ 
+-find_package(D3D12 REQUIRED)
++if(WIN32)
++  find_package(D3D12 REQUIRED)
++endif()
+ 
+ add_dxilconv_project_library(DxbcConverter
+   DxbcConverter.cpp
+@@ -12,7 +14,11 @@ target_link_libraries(DxbcConverter PUBLIC
+   ShaderBinary
+ )
+ 
+-add_dependencies(DxbcConverter intrinsics_gen DxcRuntimeEtw DxilConvPasses)
++if(WIN32)
++  add_dependencies(DxbcConverter intrinsics_gen DxcRuntimeEtw DxilConvPasses)
++else()
++  add_dependencies(DxbcConverter intrinsics_gen DxilConvPasses)
++endif()
+ 
+ target_include_directories(DxbcConverter
+ PUBLIC
+diff --git a/projects/dxilconv/lib/DxbcConverter/DxbcConverterImpl.h b/projects/dxilconv/lib/DxbcConverter/DxbcConverterImpl.h
+index 7f19b875..8495b983 100644
+--- a/projects/dxilconv/lib/DxbcConverter/DxbcConverterImpl.h
++++ b/projects/dxilconv/lib/DxbcConverter/DxbcConverterImpl.h
+@@ -45,7 +45,9 @@
+ 
+ #include "Support/DXIncludes.h"
+ #include "dxc/Support/microcom.h"
++#ifdef _WIN32
+ #include <atlbase.h>
++#endif
+ 
+ #include "dxc/Support/FileIOHelper.h"
+ #include "dxc/dxcapi.h"
+@@ -57,7 +59,9 @@
+ 
+ #include "dxc/DxilContainer/DxilPipelineStateValidation.h"
+ 
++#ifdef _WIN32
+ #include "Tracing/DxcRuntimeEtw.h"
++#endif
+ 
+ #include <algorithm>
+ #include <map>
+diff --git a/projects/dxilconv/lib/ShaderBinary/CMakeLists.txt b/projects/dxilconv/lib/ShaderBinary/CMakeLists.txt
+index 386c3819..6d207503 100644
+--- a/projects/dxilconv/lib/ShaderBinary/CMakeLists.txt
++++ b/projects/dxilconv/lib/ShaderBinary/CMakeLists.txt
+@@ -1,6 +1,8 @@
+ # Build ShaderBinary.lib.
+ 
+-find_package(D3D12 REQUIRED)
++if(WIN32)
++  find_package(D3D12 REQUIRED)
++endif()
+ 
+ add_dxilconv_project_library(ShaderBinary
+   ShaderBinary.cpp
+diff --git a/projects/dxilconv/lib/ShaderBinary/ShaderBinaryIncludes.h b/projects/dxilconv/lib/ShaderBinary/ShaderBinaryIncludes.h
+index 360230b8..169c4df1 100644
+--- a/projects/dxilconv/lib/ShaderBinary/ShaderBinaryIncludes.h
++++ b/projects/dxilconv/lib/ShaderBinary/ShaderBinaryIncludes.h
+@@ -10,6 +10,7 @@
+ #pragma once
+ // clang-format off
+ // Includes on Windows are highly order dependent.
++#ifdef _WIN32
+ #include "windows.h"
+ 
+ #include <assert.h>
+@@ -20,6 +21,16 @@
+ #include <d3d12.h>
+ #define D3DX12_NO_STATE_OBJECT_HELPERS
+ #include "dxc/Support/d3dx12.h"
++#else
++#include "dxc/Support/WinIncludes.h"
++#include "Support/UnixCompat.h"
++#include <assert.h>
++#include <float.h>
++#include <dxgiformat.h>
++// windows.h's min/max, for ShaderBinary.cpp only.
++template <class A, class B> inline auto min(A a, B b) -> decltype(a < b ? a : b) { return a < b ? a : b; }
++template <class A, class B> inline auto max(A a, B b) -> decltype(a < b ? a : b) { return a < b ? b : a; }
++#endif
+ #include "dxc/Support/d3d12TokenizedProgramFormat.hpp"
+ #include "ShaderBinary/ShaderBinary.h"
+ // clang-format on
+diff --git a/projects/dxilconv/tools/libdxilconv/CMakeLists.txt b/projects/dxilconv/tools/libdxilconv/CMakeLists.txt
+new file mode 100644
+index 00000000..fbc13aa0
+--- /dev/null
++++ b/projects/dxilconv/tools/libdxilconv/CMakeLists.txt
+@@ -0,0 +1,16 @@
++# libdxilconv: non-Windows shared library with a plain C entry point (M4DX).
++set(SHARED_LIBRARY TRUE)
++add_dxilconv_project_library(dxilconv SHARED
++  libdxilconv.cpp
++)
++target_link_libraries(dxilconv PRIVATE
++  DxbcConverter
++  LLVMBitWriter
++  LLVMDXIL
++  LLVMDxilContainer
++  LLVMDxilRootSignature
++  LLVMDxilValidation
++  LLVMMSSupport
++  LLVMScalarOpts
++)
++set_target_properties(dxilconv PROPERTIES OUTPUT_NAME "dxilconv")
+diff --git a/projects/dxilconv/tools/libdxilconv/libdxilconv.cpp b/projects/dxilconv/tools/libdxilconv/libdxilconv.cpp
+new file mode 100644
+index 00000000..9567cda1
+--- /dev/null
++++ b/projects/dxilconv/tools/libdxilconv/libdxilconv.cpp
+@@ -0,0 +1,100 @@
++///////////////////////////////////////////////////////////////////////////////
++//                                                                           //
++// libdxilconv.cpp                                                           //
++// Copyright (C) Microsoft Corporation. All rights reserved.                 //
++// This file is distributed under the University of Illinois Open Source     //
++// License. See LICENSE.TXT for details.                                     //
++//                                                                           //
++// Non-Windows entry points for the DXBC -> DXIL converter (added for M4DX,  //
++// based on tools/dxilconv/dxilconv.cpp).                                     //
++//                                                                           //
++///////////////////////////////////////////////////////////////////////////////
++
++#include "llvm/Support/FileSystem.h"
++#include "llvm/Support/ManagedStatic.h"
++
++#include "dxc/Support/Global.h"
++#include "dxc/Support/WinIncludes.h"
++#include "dxc/dxcapi.h"
++
++#include "DxbcConverter.h"
++
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++
++HRESULT CreateDxbcConverter(REFIID riid, LPVOID *ppv);
++
++static std::once_flag g_init;
++static HRESULT g_init_hr = E_FAIL;
++
++static void init() {
++  HRESULT hr = DxcInitThreadMalloc();
++  if (SUCCEEDED(hr)) {
++    DxcSetThreadMallocToDefault();
++    if (::llvm::sys::fs::SetupPerThreadFileSystem())
++      hr = E_FAIL;
++    DxcClearThreadMalloc();
++  }
++  g_init_hr = hr;
++}
++
++extern "C" __attribute__((visibility("default"))) HRESULT
++DxcCreateInstance(REFCLSID rclsid, REFIID riid, LPVOID *ppv) {
++  std::call_once(g_init, init);
++  if (FAILED(g_init_hr))
++    return g_init_hr;
++  *ppv = nullptr;
++  if (!IsEqualCLSID(rclsid, CLSID_DxbcConverter))
++    return REGDB_E_CLASSNOTREG;
++  DxcThreadMalloc TM(nullptr);
++  return CreateDxbcConverter(riid, ppv);
++}
++
++/// Converts a DXBC container to a DXIL container.
++/// On success *dxil is malloc()ed (free with m4dx_dxilconv_free). On failure *diag may hold a
++/// malloc()ed UTF-8 message. Returns an HRESULT.
++extern "C" __attribute__((visibility("default"))) int32_t
++m4dx_dxbc_to_dxil(const void *dxbc, uint32_t size, void **dxil,
++                  uint32_t *dxil_size, char **diag) {
++  *dxil = nullptr;
++  *dxil_size = 0;
++  if (diag)
++    *diag = nullptr;
++  std::call_once(g_init, init);
++  if (FAILED(g_init_hr))
++    return g_init_hr;
++  DxcThreadMalloc TM(nullptr);
++  CComPtr<IDxbcConverter> conv;
++  HRESULT hr = CreateDxbcConverter(__uuidof(IDxbcConverter), (void **)&conv);
++  if (FAILED(hr))
++    return hr;
++  void *out = nullptr;
++  UINT32 out_size = 0;
++  LPWSTR wdiag = nullptr;
++  hr = conv->Convert(dxbc, size, nullptr, &out, &out_size, &wdiag);
++  if (SUCCEEDED(hr) && out) {
++    *dxil = malloc(out_size);
++    memcpy(*dxil, out, out_size);
++    *dxil_size = out_size;
++  }
++  if (out)
++    CoTaskMemFree(out);
++  if (wdiag) {
++    if (diag) {
++      size_t n = wcslen(wdiag);
++      char *s = (char *)malloc(n + 1);
++      for (size_t i = 0; i < n; i++)
++        s[i] = wdiag[i] < 0x80 ? (char)wdiag[i] : '?';
++      s[n] = 0;
++      *diag = s;
++    }
++    CoTaskMemFree(wdiag);
++  }
++  return hr;
++}
++
++extern "C" __attribute__((visibility("default"))) void
++m4dx_dxilconv_free(void *p) {
++  free(p);
++}

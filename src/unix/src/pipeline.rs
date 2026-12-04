@@ -129,6 +129,14 @@ struct Stage {
 }
 
 fn convert(device: &Device, code: &[u8], rootsig: Option<&RootSig>) -> Result<Stage, String> {
+    // SM 4/5 (FXC) bytecode goes through dxilconv first; MSC only takes DXIL.
+    let converted;
+    let code = if crate::dxilconv::is_dxbc_bytecode(code) {
+        converted = crate::dxilconv::convert(code)?;
+        &converted[..]
+    } else {
+        code
+    };
     let c = msc::get()?.convert(code, rootsig.map(|r| &r.ir))?;
     let data = dispatch2::DispatchData::from_bytes(&c.metallib);
     let lib = device.mtl.newLibraryWithData_error(&data).map_err(|e| format!("newLibraryWithData: {e:?}"))?;

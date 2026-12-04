@@ -4,13 +4,16 @@
  * precompiled DXIL (triangle_vs.dxil / triangle_ps.dxil, see tools/compile-hlsl.sh), vertex buffer
  * in an upload heap, DrawInstanced(3, 1, 0, 0). Checks two pixels through the bridge: the
  * triangle's centroid (equal mix of red, green, blue ≈ 85 85 85) and a corner (clear colour).
- * Usage: triangletest.exe <dir with the .dxil files>
+ * Usage: triangletest.exe <dir with the .dxil files> [d3dcompile]
+ *   d3dcompile: compile triangle.hlsl at runtime with D3DCompile (vs_5_0/ps_5_0, i.e. DXBC), as
+ *   most samples and games do; the layer converts DXBC to DXIL with dxilconv.
  */
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -45,10 +48,42 @@ static bool read_pixel(ID3D12Resource *res, UINT x, UINT y, uint8_t out[4])
     return st == 0;
 }
 
+typedef HRESULT(WINAPI *D3DCompileFn)(const void *, SIZE_T, const char *, const void *, void *, const char *, const char *, UINT, UINT,
+                                       ID3DBlob **, ID3DBlob **);
+
+static std::vector<char> d3dcompile(const std::string &src, const char *entry, const char *target)
+{
+    static D3DCompileFn fn;
+    if (!fn) {
+        HMODULE m = LoadLibraryA("d3dcompiler_47.dll");
+        fn = m ? (D3DCompileFn)(void *)GetProcAddress(m, "D3DCompile") : nullptr;
+    }
+    std::vector<char> out;
+    ID3DBlob *code = nullptr, *err = nullptr;
+    if (!fn || FAILED(fn(src.data(), src.size(), "triangle.hlsl", nullptr, nullptr, entry, target, 0, 0, &code, &err))) {
+        std::printf("D3DCompile(%s) failed: %s\n", entry, err ? (const char *)err->GetBufferPointer() : "no d3dcompiler_47");
+        return out;
+    }
+    const char *p = (const char *)code->GetBufferPointer();
+    out.assign(p, p + code->GetBufferSize());
+    std::printf("D3DCompile(%s, %s): %zu bytes, %s\n", entry, target, out.size(), out.size() > 4 && !std::memcmp(p, "DXBC", 4) ? "DXBC container" : "?");
+    return out;
+}
+
 int main(int argc, char **argv)
 {
     std::string dir = argc > 1 ? argv[1] : ".";
-    auto vs = read_file(dir + "/triangle_vs.dxil"), ps = read_file(dir + "/triangle_ps.dxil");
+    bool runtime = argc > 2 && !std::strcmp(argv[2], "d3dcompile");
+    std::vector<char> vs, ps;
+    if (runtime) {
+        auto src = read_file(dir + "/triangle.hlsl");
+        std::string s(src.begin(), src.end());
+        vs = d3dcompile(s, "VSMain", "vs_5_0");
+        ps = d3dcompile(s, "PSMain", "ps_5_0");
+    } else {
+        vs = read_file(dir + "/triangle_vs.dxil");
+        ps = read_file(dir + "/triangle_ps.dxil");
+    }
     if (vs.empty() || ps.empty()) { std::printf("FAIL: cannot read DXIL from %s\n", dir.c_str()); return 1; }
 
     const UINT W = 640, H = 480, N = 2;
