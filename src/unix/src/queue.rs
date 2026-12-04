@@ -202,6 +202,24 @@ impl Queue {
         Some(cb)
     }
 
+    /// Experiment (M4DX_SIGNAL_FLUSH=1): before a queue Signal, a command buffer whose only encoder
+    /// waits for all earlier work on this queue with Device visibility. It checks whether another
+    /// queue (or the CPU, through the fence) can see stale data from this one: HZD syncs its copy
+    /// queue to graphics through CPU fence checks only. Call with the queue state locked.
+    pub fn flush_for_signal(&self, st: &mut QueueState) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("M4DX_SIGNAL_FLUSH").is_ok_and(|v| v == "1")) {
+            return;
+        }
+        let Some(cb) = self.begin(st) else { return };
+        if let Some(enc) = cb.computeCommandEncoder() {
+            let all = MTLStages::Dispatch | MTLStages::Blit | MTLStages::Vertex | MTLStages::Fragment | MTLStages::Object | MTLStages::Mesh | MTLStages::Tile;
+            enc.barrierAfterQueueStages_beforeStages_visibilityOptions(all, MTLStages::Dispatch | MTLStages::Blit, MTL4VisibilityOptions::Device);
+            enc.endEncoding();
+        }
+        self.end_and_commit(st, &cb);
+    }
+
     /// Ends and commits a command buffer started with `begin`, then advances the timeline.
     pub fn end_and_commit(&self, st: &mut QueueState, cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
         cb.endCommandBuffer();
