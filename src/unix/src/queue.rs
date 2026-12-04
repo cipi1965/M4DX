@@ -210,7 +210,20 @@ impl Queue {
         // Encoding may have created resources (upload-ring chunks); they must be resident too.
         self.device.commit_residency();
         let mut ptr = NonNull::from(cb);
-        unsafe { self.mtl.commit_count(NonNull::from(&mut ptr), 1) };
+        // GPU-side failures (faults, invalid resources) are otherwise silent: log the first ones.
+        let opts = MTL4CommitOptions::new();
+        let handler = block2::RcBlock::new(|fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
+            static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if let Some(e) = unsafe { fb.as_ref() }.error() {
+                if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                    eprintln!("m4dx: GPU error {}: {}", e.code(), e.localizedDescription());
+                }
+            }
+        });
+        unsafe {
+            opts.addFeedbackHandler(block2::RcBlock::as_ptr(&handler));
+            self.mtl.commit_count_options(NonNull::from(&mut ptr), 1, &opts);
+        }
         st.next_value += 1;
         self.mtl.signalEvent_value(ProtocolObject::from_ref(&*st.timeline.0), st.next_value);
     }
@@ -256,7 +269,18 @@ impl Queue {
         let mut it = Interp::default();
         st.upload.cur = None;
         let (mut done, mut retire) = (st.timeline.signaledValue(), st.next_value + 1);
+        // Very long command lists (vkd3d's 65536-resolve torture test) can outlast the GPU
+        // watchdog in one command buffer (MTL4CommandQueueError timeout): split them between encoders.
+        const RECORDS_PER_CB: u32 = 8192;
+        let mut records = 0u32;
         while bytes.len() >= size_of::<wire::m4dx_cmd_header>() {
+            records += 1;
+            if records >= RECORDS_PER_CB && it.enc.is_none() {
+                self.end_and_commit(st, &cur);
+                cur = self.begin(st).ok_or("no command buffer")?;
+                (done, retire) = (st.timeline.signaledValue(), st.next_value + 1);
+                records = 0;
+            }
             let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const _) };
             let size = h.size as usize;
             if size < size_of::<wire::m4dx_cmd_header>() || size > bytes.len() {
@@ -700,6 +724,14 @@ impl Queue {
                     let c = read::<wire::m4dx_cmd_resolve>(rec)?;
                     it.end_encoder();
                     let (Some(s), Some(d)) = (unsafe { handles::texture(c.src) }, unsafe { handles::texture(c.dst) }) else { return Err("bad resolve") };
+                    // Metal resolves colour by averaging and depth by sample 0/min/max only: MIN/MAX
+                    // and every depth resolve run as shaders.
+                    let mode = c.mode & 0xff;
+                    if mode == crate::resolve::MODE_MIN || mode == crate::resolve::MODE_MAX || crate::formats::is_depth(s.mtl.pixelFormat()) {
+                        self.encode_shader_resolve(cb, &mut st.upload, done, retire, &s, &d, &c)?;
+                        bytes = &bytes[size..];
+                        continue;
+                    }
                     // A region resolves the whole subresource into a transient texture, then copies
                     // the rect (Metal resolves whole attachments only).
                     let region = if c.has_region != 0 {
@@ -711,7 +743,7 @@ impl Queue {
                         }
                         td.setPixelFormat(d.mtl.pixelFormat());
                         td.setStorageMode(MTLStorageMode::Private);
-                        td.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+                        td.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView);
                         let t = self.device.mtl.newTextureWithDescriptor(&td).ok_or("resolve temp")?;
                         st.upload.keep_texture(&self.device, t.clone(), done, retire);
                         Some(t)
@@ -735,15 +767,23 @@ impl Queue {
                             }
                         }
                     } else {
+                        // Through views in the resolve format, so sRGB resolves decode and encode.
                         let a = unsafe { rp.colorAttachments().objectAtIndexedSubscript(0) };
-                        a.setTexture(Some(&s.mtl));
+                        a.setTexture(Some(&s.attachment(c.format)));
                         a.setSlice(c.src_slice as _);
                         a.setLoadAction(MTLLoadAction::Load);
                         a.setStoreAction(MTLStoreAction::StoreAndMultisampleResolve);
+                        let view_fmt = crate::formats::mtl_format(c.format).unwrap_or(d.mtl.pixelFormat());
                         match &region {
-                            Some(t) => a.setResolveTexture(Some(t)),
+                            Some(t) => {
+                                let v = if view_fmt != t.pixelFormat() { t.newTextureViewWithPixelFormat(view_fmt).unwrap_or(t.clone()) } else { t.clone() };
+                                if !std::ptr::eq(&*v, &**t) {
+                                    st.upload.keep_texture(&self.device, v.clone(), done, retire);
+                                }
+                                a.setResolveTexture(Some(&v))
+                            }
                             None => {
-                                a.setResolveTexture(Some(&d.mtl));
+                                a.setResolveTexture(Some(&d.attachment(c.format)));
                                 a.setResolveLevel(c.dst_mip as _);
                                 a.setResolveSlice(c.dst_slice as _);
                             }
@@ -978,6 +1018,89 @@ impl Queue {
         }
         enc.setViewport(MTLViewport { originX: 0.0, originY: 0.0, width: w as f64, height: h as f64, znear: 0.0, zfar: 1.0 });
         enc.setScissorRect(MTLScissorRect { x: x0 as _, y: y0 as _, width: (x1 - x0) as _, height: (y1 - y0) as _ });
+        unsafe { self.table.setAddress_atIndex(gpu, 0) };
+        enc.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
+        unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
+        enc.endEncoding();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_shader_resolve(
+        &self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, up: &mut UploadRing, done: u64, retire: u64, s: &crate::device::Texture, d: &crate::device::Texture,
+        c: &wire::m4dx_cmd_resolve,
+    ) -> Result<(), &'static str> {
+        let rs = match self.device.resolves.get_or_init(|| crate::resolve::Resolves::new(&self.device)) {
+            Ok(r) => r,
+            Err(e) => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| eprintln!("m4dx: {e}"));
+                return Ok(());
+            }
+        };
+        if !rt_ok(d, c.dst_mip, c.dst_slice) || !sub_ok(s, 0, c.src_slice) {
+            return Ok(());
+        }
+        let depth = crate::formats::is_depth(d.mtl.pixelFormat());
+        let (mode, stencil) = (c.mode & 0xff, c.mode & crate::resolve::STENCIL_PLANE != 0 && d.mtl.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8);
+        let (src, dst) = if stencil {
+            let v = s.mtl.newTextureViewWithPixelFormat(MTLPixelFormat::X32_Stencil8).ok_or("stencil view")?;
+            up.keep_texture(&self.device, v.clone(), done, retire);
+            (v, d.mtl.0.clone())
+        } else if depth {
+            (s.mtl.0.clone(), d.mtl.0.clone())
+        } else {
+            (s.attachment(c.format), d.attachment(c.format))
+        };
+        let array = s.mtl.textureType() == MTLTextureType::Type2DMultisampleArray;
+        let pipeline = rs.pipeline(&self.device, dst.pixelFormat(), array, stencil).ok_or("resolve pipeline")?;
+        let (dw, dh) = ((d.width >> c.dst_mip).max(1) as i32, (d.height >> c.dst_mip).max(1) as i32);
+        let (sw, sh) = (s.width as i32, s.height as i32);
+        let ((l, t, r, b), (dx, dy)) = if c.has_region != 0 {
+            let (l, t) = (c.rect[0].clamp(0, sw), c.rect[1].clamp(0, sh));
+            ((l, t, c.rect[2].clamp(l, sw), c.rect[3].clamp(t, sh)), (c.dst_x as i32, c.dst_y as i32))
+        } else {
+            ((0, 0, sw, sh), (0, 0))
+        };
+        let (w, h) = ((r - l).min(dw - dx), (b - t).min(dh - dy));
+        if w <= 0 || h <= 0 {
+            return Ok(());
+        }
+        let rp = MTL4RenderPassDescriptor::new();
+        if depth {
+            let da = rp.depthAttachment();
+            da.setTexture(Some(&dst));
+            da.setLevel(c.dst_mip as _);
+            da.setSlice(c.dst_slice as _);
+            da.setLoadAction(MTLLoadAction::Load);
+            da.setStoreAction(MTLStoreAction::Store);
+            if dst.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
+                let sa = rp.stencilAttachment();
+                sa.setTexture(Some(&dst));
+                sa.setLevel(c.dst_mip as _);
+                sa.setSlice(c.dst_slice as _);
+                sa.setLoadAction(MTLLoadAction::Load);
+                sa.setStoreAction(MTLStoreAction::Store);
+            }
+        } else {
+            let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(0) };
+            att.setTexture(Some(&dst));
+            att.setLevel(c.dst_mip as _);
+            set_layer(&att, d, c.dst_slice);
+            att.setLoadAction(MTLLoadAction::Load);
+            att.setStoreAction(MTLStoreAction::Store);
+        }
+        let args = crate::resolve::args(&src, (l - dx, t - dy), mode, c.src_slice);
+        let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
+        unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
+        let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return Ok(()) };
+        full_barrier(ProtocolObject::from_ref(&*enc));
+        enc.setRenderPipelineState(&pipeline);
+        if depth {
+            enc.setDepthStencilState(Some(rs.depth_state(stencil)));
+        }
+        enc.setViewport(MTLViewport { originX: 0.0, originY: 0.0, width: dw as f64, height: dh as f64, znear: 0.0, zfar: 1.0 });
+        enc.setScissorRect(MTLScissorRect { x: dx as _, y: dy as _, width: w as _, height: h as _ });
         unsafe { self.table.setAddress_atIndex(gpu, 0) };
         enc.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
         unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };

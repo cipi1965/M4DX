@@ -19,6 +19,7 @@ pub mod handles;
 pub mod msc;
 pub mod pipeline;
 pub mod queue;
+pub mod resolve;
 pub mod swapchain;
 
 pub mod wire {

@@ -901,9 +901,11 @@ public:
             CopyTextureRegion(&dl, x, y, 0, &sl, bp);
             return;
         }
-        if (mode != D3D12_RESOLVE_MODE_AVERAGE)
-            M4DX_STUB("ResolveSubresourceRegion with MIN/MAX/SAMPLE_ZERO modes (resolves as average)");
-        resolve(dst, dst_sub, x, y, src, src_sub, rect, format);
+        if (mode != D3D12_RESOLVE_MODE_AVERAGE && mode != D3D12_RESOLVE_MODE_MIN && mode != D3D12_RESOLVE_MODE_MAX) {
+            M4DX_STUB("ResolveSubresourceRegion with sampler-feedback modes");
+            return;
+        }
+        resolve(dst, dst_sub, x, y, src, src_sub, rect, format, mode);
     }
     /* Render passes: OMSetRenderTargets plus the clears of CLEAR beginning accesses; RESOLVE
      * ending accesses run at EndRenderPass. Load/store hints otherwise don't apply (every pass loads
@@ -1027,7 +1029,8 @@ public:
     {
         resolve(dst, dst_sub, 0, 0, src, src_sub, nullptr, format);
     }
-    void resolve(ID3D12Resource *dst, UINT dst_sub, UINT x, UINT y, ID3D12Resource *src, UINT src_sub, const D3D12_RECT *rect, DXGI_FORMAT format)
+    void resolve(ID3D12Resource *dst, UINT dst_sub, UINT x, UINT y, ID3D12Resource *src, UINT src_sub, const D3D12_RECT *rect, DXGI_FORMAT format,
+                 D3D12_RESOLVE_MODE mode = D3D12_RESOLVE_MODE_AVERAGE)
     {
         auto *d = static_cast<Resource *>(dst), *sr = static_cast<Resource *>(src);
         if (!d || !sr)
@@ -1035,10 +1038,11 @@ public:
         m4dx_cmd_resolve c = {};
         c.src = sr->texture();
         c.dst = d->texture();
-        uint32_t mip;
-        subresource(sr->desc(), src_sub, &mip, &c.src_slice);
+        uint32_t mip, plane = 0;
+        subresource(sr->desc(), src_sub, &mip, &c.src_slice, &plane);
         subresource(d->desc(), dst_sub, &c.dst_mip, &c.dst_slice);
         c.format = format;
+        c.mode = mode | (plane ? 0x100u : 0u); /* 0x100: the stencil plane */
         const auto &sd = sr->desc();
         bool full = (!rect || (!rect->left && !rect->top && (UINT64)rect->right >= sd.Width && (UINT)rect->bottom >= sd.Height)) && !x && !y;
         if (!full) {
