@@ -2056,6 +2056,14 @@ private:
     HRESULT create_resource(uint32_t kind, Heap *heap, UINT64 offset, const D3D12_RESOURCE_DESC &in, Resource **out)
     {
         D3D12_RESOURCE_DESC desc = normalized(in);
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            UINT64 m = desc.Width;
+            if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D && desc.Height > m) m = desc.Height;
+            if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && desc.DepthOrArraySize > m) m = desc.DepthOrArraySize;
+            (void)m; /* more mips than the size allows is accepted (the unix side clamps) */
+            if (!desc.Width || !desc.Height)
+                return E_INVALIDARG;
+        }
         if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
             m4dx_buffer_create_params b = {};
             b.device = device_;

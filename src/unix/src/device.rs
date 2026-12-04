@@ -231,7 +231,9 @@ impl TexShape {
             if mips != self.mips.max(1) {
                 eprintln!("m4dx: 1D texture with {} mips: only level 0 is kept", self.mips);
             }
-            desc.setMipmapLevelCount(mips as _);
+            // D3D12 accepts more mips than the size allows; Metal doesn't.
+            let largest = self.width.max(if self.dimension == 2 { 1 } else { self.height }).max(if self.dimension == 4 { depth } else { 1 }).max(1);
+            desc.setMipmapLevelCount(mips.min(32 - largest.leading_zeros()) as _);
             desc.setSampleCount(samples as _);
         }
         let mut usage = MTLTextureUsage::ShaderRead;
