@@ -549,9 +549,12 @@ private:
 
 class CommandSignature final : public ComObject<Stub_ID3D12CommandSignature> {
 public:
-    CommandSignature(Device *dev, uint32_t kind, UINT stride) : device_(dev), kind_(kind), stride_(stride) {}
+    CommandSignature(Device *dev, uint32_t kind, UINT stride, uint32_t draw_offset, const std::vector<m4dx_indirect_patch> &patches)
+        : device_(dev), kind_(kind), stride_(stride), draw_offset_(draw_offset), patches_(patches) {}
     uint32_t kind() const { return kind_; } /* M4DX_INDIRECT_*, 0 = unsupported layout */
     UINT stride() const { return stride_; }
+    uint32_t draw_offset() const { return draw_offset_; }
+    const std::vector<m4dx_indirect_patch> &patches() const { return patches_; }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override;
 
 protected:
@@ -567,6 +570,8 @@ private:
     DeviceRef device_;
     uint32_t kind_;
     UINT stride_;
+    uint32_t draw_offset_;
+    std::vector<m4dx_indirect_patch> patches_;
 };
 
 /* ---------------------------------------------------------------- fence */
@@ -833,7 +838,7 @@ public:
         if (!s || !args || !max_count)
             return;
         if (!s->kind()) {
-            M4DX_STUB("ExecuteIndirect with root/VB/IB-changing signatures");
+            M4DX_STUB("ExecuteIndirect with VB/IB-changing signatures");
             return;
         }
         m4dx_cmd_execute_indirect c = {};
@@ -844,6 +849,10 @@ public:
         c.kind = s->kind();
         c.stride = s->stride();
         c.max_count = max_count;
+        c.draw_offset = s->draw_offset();
+        c.npatch = (uint32_t)s->patches().size();
+        for (uint32_t i = 0; i < c.npatch; i++)
+            c.patch[i] = s->patches()[i];
         append(M4DX_OP_EXECUTE_INDIRECT, &c, sizeof(c));
     }
     void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *bundle) override
@@ -1792,22 +1801,52 @@ public:
             return E_OUTOFMEMORY;
         return return_interface(new QueryHeap(this, b.buffer, *desc), riid, out);
     }
-    HRESULT STDMETHODCALLTYPE CreateCommandSignature(const D3D12_COMMAND_SIGNATURE_DESC *desc, ID3D12RootSignature *, REFIID riid, void **out) override
+    HRESULT STDMETHODCALLTYPE CreateCommandSignature(const D3D12_COMMAND_SIGNATURE_DESC *desc, ID3D12RootSignature *rs, REFIID riid, void **out) override
     {
-        if (!desc || !desc->NumArgumentDescs)
+        if (out)
+            *out = nullptr;
+        if (!desc || !desc->NumArgumentDescs || !desc->pArgumentDescs)
             return E_INVALIDARG;
-        uint32_t kind = 0;
-        if (desc->NumArgumentDescs == 1) {
-            switch (desc->pArgumentDescs[0].Type) {
-            case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW: kind = M4DX_INDIRECT_DRAW; break;
-            case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: kind = M4DX_INDIRECT_DRAW_INDEXED; break;
-            case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH: kind = M4DX_INDIRECT_DISPATCH; break;
-            default: break;
+        /* The record is the arguments packed in order; the draw/dispatch must come last. Root
+         * constants and root CBV/SRV/UAV become patches of the per-command root arguments. */
+        uint32_t kind = 0, offset = 0, draw_offset = 0;
+        bool unsupported = false, root_changes = false;
+        std::vector<m4dx_indirect_patch> patches;
+        for (UINT i = 0; i < desc->NumArgumentDescs; i++) {
+            const D3D12_INDIRECT_ARGUMENT_DESC &a = desc->pArgumentDescs[i];
+            if (kind)
+                return E_INVALIDARG; /* nothing may follow the draw/dispatch */
+            switch (a.Type) {
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW: kind = M4DX_INDIRECT_DRAW; draw_offset = offset; offset += 16; break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: kind = M4DX_INDIRECT_DRAW_INDEXED; draw_offset = offset; offset += 20; break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH: kind = M4DX_INDIRECT_DISPATCH; draw_offset = offset; offset += 12; break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
+                patches.push_back({ a.Constant.RootParameterIndex, a.Constant.DestOffsetIn32BitValues, a.Constant.Num32BitValuesToSet, offset });
+                offset += 4 * a.Constant.Num32BitValuesToSet;
+                root_changes = true;
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
+                patches.push_back({ a.ConstantBufferView.RootParameterIndex, 0, 2, offset });
+                offset += 8;
+                root_changes = true;
+                break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW: offset += 16; unsupported = true; break;
+            case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW: offset += 16; unsupported = true; break;
+            default: unsupported = true; break;
             }
         }
-        if (!kind)
-            M4DX_LOG("CreateCommandSignature: %u arguments (first type %d) not supported yet", desc->NumArgumentDescs, (int)desc->pArgumentDescs[0].Type);
-        return return_interface(new CommandSignature(this, kind, desc->ByteStride), riid, out);
+        if (!kind || desc->ByteStride < offset || (root_changes && !rs))
+            return E_INVALIDARG;
+        if (patches.size() > M4DX_INDIRECT_MAX_PATCHES)
+            unsupported = true;
+        if (unsupported) {
+            M4DX_LOG("CreateCommandSignature: %u arguments (VB/IB changes or too many patches) not supported yet", desc->NumArgumentDescs);
+            kind = 0;
+            patches.clear();
+        }
+        return return_interface(new CommandSignature(this, kind, desc->ByteStride, draw_offset, patches), riid, out);
     }
     HRESULT STDMETHODCALLTYPE CreateHeap(const D3D12_HEAP_DESC *desc, REFIID riid, void **out) override
     {

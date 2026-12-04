@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 13u
+#define M4DX_WIRE_VERSION 14u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -510,17 +510,27 @@ struct m4dx_cmd_write_query {
     uint64_t offset;            /* bytes */
     uint32_t kind, size;
 };
-/* ExecuteIndirect with a single-argument signature; D3D12's argument structs have Metal's layout. */
+/* ExecuteIndirect. D3D12's draw/dispatch argument structs have Metal's layout; each record holds
+ * one at draw_offset. Signatures that also set root arguments carry patches: each copies `words`
+ * 32-bit values from byte src_offset of the record into a per-command copy of the top-level
+ * argument buffer, at root parameter root_index, word dest_word (root constants: the values;
+ * root CBV/SRV/UAV: 2 words, the GPU address). */
 #define M4DX_INDIRECT_DRAW         1u
 #define M4DX_INDIRECT_DRAW_INDEXED 2u
 #define M4DX_INDIRECT_DISPATCH     3u
+#define M4DX_INDIRECT_MAX_PATCHES  8u
+struct m4dx_indirect_patch {
+    uint32_t root_index, dest_word, words, src_offset;
+};
 struct m4dx_cmd_execute_indirect {
     struct m4dx_cmd_header h;
     uint64_t args;              /* unix buffer handle */
     uint64_t args_offset;
     uint64_t count_buffer;      /* unix buffer handle, 0 = none */
     uint64_t count_offset;
-    uint32_t kind, stride, max_count, pad;
+    uint32_t kind, stride, max_count, draw_offset;
+    uint32_t npatch, pad;
+    struct m4dx_indirect_patch patch[M4DX_INDIRECT_MAX_PATCHES];
 };
 /* ClearUnorderedAccessView{Uint,Float}. Textures: the view's resource ID and shape; buffers: a range. */
 #define M4DX_CLEAR_FLOAT 0u
