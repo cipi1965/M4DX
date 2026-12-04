@@ -1636,11 +1636,28 @@ public:
                : M4DX_QUERY_ZERO;
         append(M4DX_OP_WRITE_QUERY, &c, sizeof(c));
     }
-    void STDMETHODCALLTYPE ResolveQueryData(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE, UINT start, UINT count, ID3D12Resource *dst, UINT64 offset) override
+    void STDMETHODCALLTYPE ResolveQueryData(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT start, UINT count, ID3D12Resource *dst, UINT64 offset) override
     {
         auto *h = static_cast<QueryHeap *>(heap);
         if (!h || !dst)
             return;
+        /* Debug (M4DX_OCCLUSION_VISIBLE=1): occlusion queries resolve as "visible" (65536 samples, or
+         * TRUE for binary ones) instead of their real counts, to tell whether a game's culling glitch
+         * comes from our occlusion results. */
+        static const bool force_visible = [] { const char *e = std::getenv("M4DX_OCCLUSION_VISIBLE"); return e && *e && std::strcmp(e, "0"); }();
+        if (force_visible && h->desc().Type == D3D12_QUERY_HEAP_TYPE_OCCLUSION) {
+            D3D12_GPU_VIRTUAL_ADDRESS va = dst->GetGPUVirtualAddress() + offset;
+            for (UINT i = 0; i < count; i++) {
+                m4dx_cmd_write_immediate c = {};
+                c.gpu_va = va + (UINT64)i * 8;
+                c.value = type == D3D12_QUERY_TYPE_BINARY_OCCLUSION ? 1 : 65536;
+                append(M4DX_OP_WRITE_IMMEDIATE, &c, sizeof(c), M4DX_CMD_UNPREDICATED);
+                c.gpu_va += 4;
+                c.value = 0;
+                append(M4DX_OP_WRITE_IMMEDIATE, &c, sizeof(c), M4DX_CMD_UNPREDICATED);
+            }
+            return;
+        }
         UINT stride = QueryHeap::stride(h->desc().Type);
         m4dx_cmd_copy_buffer c = {};
         c.src = h->buffer();
