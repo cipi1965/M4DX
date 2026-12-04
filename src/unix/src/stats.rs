@@ -106,6 +106,14 @@ fn report(t0: &Instant) {
                 OP_DRAW_CALL => "(draw_call)".to_string(),
                 OP_ENCODER_END => "(encoder_end)".to_string(),
                 OP_LIST_END => "list_end".to_string(),
+                op if (OP_QUERY_KIND..OP_QUERY_KIND + 16).contains(&op) => match op - OP_QUERY_KIND {
+                    crate::wire::M4DX_QUERY_TIMESTAMP => "query_timestamp".to_string(),
+                    crate::wire::M4DX_QUERY_OCCLUSION_BEGIN => "query_occl_begin".to_string(),
+                    crate::wire::M4DX_QUERY_OCCLUSION_END => "query_occl_end".to_string(),
+                    crate::wire::M4DX_QUERY_BINARY_END => "query_binary_end".to_string(),
+                    crate::wire::M4DX_QUERY_ZERO => "query_zero".to_string(),
+                    k => format!("query_kind{k}"),
+                },
                 op => pass_end_name(op),
             };
             line += &format!(" {}={:.1}/{}", name, ns as f64 / 1e6, n);
@@ -118,6 +126,8 @@ fn report(t0: &Instant) {
 /// scissors), its bindings (vertex buffers, root arguments, argument table) and the Metal draw
 /// call; a render encoder created, an encoder ended (all nested in an opcode's time); and the
 /// list's final encoder end.
+/// WRITE_QUERY by kind: OP_QUERY_KIND + M4DX_QUERY_*.
+pub const OP_QUERY_KIND: u32 = 40;
 pub const OP_DRAW_STATE: u32 = 56;
 pub const OP_DRAW_BIND: u32 = 57;
 pub const OP_DRAW_CALL: u32 = 58;
