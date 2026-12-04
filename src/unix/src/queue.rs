@@ -1072,9 +1072,26 @@ impl Encoder {
                     }
                 }
                 wire::M4DX_OP_SET_STENCIL_REF => {
-                    it.stencil_ref = read::<wire::m4dx_cmd_set_u32>(rec)?.value;
+                    let v = read::<wire::m4dx_cmd_set_u32>(rec)?.value;
+                    it.stencil_ref = (v, v);
                     if let Some(e) = &it.enc {
-                        e.setStencilReferenceValue(it.stencil_ref);
+                        e.setStencilFrontReferenceValue_backReferenceValue(v, v);
+                    }
+                }
+                wire::M4DX_OP_SET_STENCIL_REFS => {
+                    let c = read::<wire::m4dx_cmd_stencil_refs>(rec)?;
+                    it.stencil_ref = (c.front, c.back);
+                    if let Some(e) = &it.enc {
+                        e.setStencilFrontReferenceValue_backReferenceValue(c.front, c.back);
+                    }
+                }
+                wire::M4DX_OP_SET_DEPTH_BIAS => {
+                    let c = read::<wire::m4dx_cmd_depth_bias>(rec)?;
+                    it.depth_bias = (c.bias, c.slope, c.clamp);
+                    if let (Some(e), Some(p)) = (&it.enc, &it.pipeline) {
+                        if p.dynamic_depth_bias {
+                            e.setDepthBias_slopeScale_clamp(c.bias, c.slope, c.clamp);
+                        }
                     }
                 }
                 wire::M4DX_OP_RESOLVE => {
@@ -1967,11 +1984,12 @@ impl Encoder {
         enc.setCullMode(p.cull);
         enc.setFrontFacingWinding(if p.front_ccw { MTLWinding::CounterClockwise } else { MTLWinding::Clockwise });
         enc.setTriangleFillMode(p.fill);
-        enc.setDepthBias_slopeScale_clamp(p.depth_bias.0, p.depth_bias.1, p.depth_bias.2);
+        let bias = if p.dynamic_depth_bias { it.depth_bias } else { p.depth_bias };
+        enc.setDepthBias_slopeScale_clamp(bias.0, bias.1, bias.2);
         enc.setDepthClipMode(if p.depth_clip { MTLDepthClipMode::Clip } else { MTLDepthClipMode::Clamp });
         let b = it.blend_factor;
         enc.setBlendColorRed_green_blue_alpha(b[0], b[1], b[2], b[3]);
-        enc.setStencilReferenceValue(it.stencil_ref);
+        enc.setStencilFrontReferenceValue_backReferenceValue(it.stencil_ref.0, it.stencil_ref.1);
         if let Some(v) = &it.viewports {
             let mut vps: Vec<MTLViewport> = (0..v.count.clamp(1, 16) as usize)
                 .map(|i| {
@@ -2074,7 +2092,10 @@ struct Interp {
     ib: wire::m4dx_cmd_set_index_buffer,
     heaps: (u64, u64),
     blend_factor: [f32; 4],
-    stencil_ref: u32,
+    /// Front and back stencil reference values.
+    stencil_ref: (u32, u32),
+    /// RSSetDepthBias: (bias, slope scale, clamp) for pipelines with a dynamic depth bias.
+    depth_bias: (f32, f32, f32),
     /// Occlusion queries: render passes count passed samples into the current segment's slot
     /// (buffer, offset, GPU address). Every Begin/EndQuery closes the segment and adds its count
     /// to each query active during it (`occlusion`, slot addresses), so queries may overlap.

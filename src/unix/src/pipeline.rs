@@ -287,6 +287,8 @@ pub struct Pipeline {
     pub front_ccw: bool,
     pub fill: MTLTriangleFillMode,
     pub depth_bias: (f32, f32, f32),
+    /// D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS: the bias comes from RSSetDepthBias.
+    pub dynamic_depth_bias: bool,
     pub depth_clip: bool,
     pub rootsig: Option<Arc<RootSig>>,
     pub needs_draw_params: bool,
@@ -939,15 +941,17 @@ impl Pipeline {
                     sd.setDepthFailureOperation(stencil_op(s[1]));
                     sd.setDepthStencilPassOperation(stencil_op(s[2]));
                     sd.setStencilCompareFunction(compare(s[3]));
-                    sd.setReadMask(p.stencil_read_mask);
-                    sd.setWriteMask(if ro & 2 == 0 { p.stencil_write_mask } else { 0 });
+                    // Bits 0-7 front; bit 16 marks a separate back-face mask in bits 8-15 (DEPTH_STENCIL2).
+                    let face = |m: u32| if !front && m & 0x10000 != 0 { (m >> 8) & 0xff } else { m & 0xff };
+                    sd.setReadMask(face(p.stencil_read_mask));
+                    sd.setWriteMask(if ro & 2 == 0 { face(p.stencil_write_mask) } else { 0 });
                     if front { dd.setFrontFaceStencil(Some(&sd)) } else { dd.setBackFaceStencil(Some(&sd)) }
                 }
             }
             device.mtl.newDepthStencilStateWithDescriptor(&dd).map(Mtl)
         };
         let depth_stencil = if depth_fmt.is_some() {
-            let writes = (p.depth_enable != 0 && p.depth_write != 0, p.stencil_enable != 0 && p.stencil_write_mask != 0);
+            let writes = (p.depth_enable != 0 && p.depth_write != 0, p.stencil_enable != 0 && p.stencil_write_mask & 0xffff != 0);
             let rw = ds_state(0);
             let dup = || rw.as_ref().map(|m| Mtl(m.0.clone()));
             // Variants only where a read-only flag changes something.
@@ -968,6 +972,7 @@ impl Pipeline {
             front_ccw: p.front_ccw != 0,
             fill: if p.fill_mode == 2 { MTLTriangleFillMode::Lines } else { MTLTriangleFillMode::Fill },
             depth_bias: (p.depth_bias as f32, p.slope_scaled_depth_bias, p.depth_bias_clamp),
+            dynamic_depth_bias: p.flags & 0x4 != 0,
             depth_clip: p.depth_clip != 0,
             rootsig,
             needs_draw_params,
