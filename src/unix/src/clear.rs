@@ -27,6 +27,12 @@ fn source() -> String {
          struct BufArgs { device uint *p; uint n; uint v; };\n\
          kernel void clear_buffer(constant BufArgs &a [[buffer(0)]], uint i [[thread_position_in_grid]]) { if (i < a.n) a.p[i] = a.v; }\n\
          struct QueryArgs { device ulong *p; };\n\
+         struct ClampArgs { device const uint *src; device uint *dst; device const uint *count; uint stride; uint rec; uint max; uint zero; };\n\
+         kernel void indirect_clamp(constant ClampArgs &a [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n\
+             if (i >= a.max) return;\n\
+             for (uint w = 0; w < a.rec; w++) a.dst[i * a.rec + w] = a.src[i * a.stride + w];\n\
+             if (i >= *a.count) a.dst[i * a.rec + a.zero] = 0;\n\
+         }\n\
          kernel void query_bool(constant QueryArgs &a [[buffer(0)]]) { *a.p = *a.p != 0 ? 1 : 0; }\n\
          struct D24Args { device uint *p; uint pitch; uint image; };\n\
          kernel void d24_from_f32(constant D24Args &a [[buffer(0)]], uint3 g [[thread_position_in_grid]]) {\n\
