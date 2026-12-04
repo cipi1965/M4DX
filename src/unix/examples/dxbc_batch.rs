@@ -44,7 +44,7 @@ fn main() {
                 if std::env::var_os("CONV_ONLY").is_some() {
                     continue;
                 }
-                match msc.convert(&dxil, None, 0) {
+                match msc.convert(&dxil, None, 0, false) {
                     Ok(_) => msc_ok += 1,
                     Err(e) => println!("MSC FAIL  {name}: {}", e.lines().next().unwrap_or("")),
                 }
