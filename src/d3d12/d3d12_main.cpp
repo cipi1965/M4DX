@@ -161,6 +161,23 @@ private:
     uint64_t buffer_ = 0, cpu_ = 0, gpu_ = 0;
 };
 
+static bool is_typeless(DXGI_FORMAT f)
+{
+    switch (f) {
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32_TYPELESS: case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R32G32_TYPELESS: case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R16G16_TYPELESS: case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_R8G8_TYPELESS: case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC2_TYPELESS:
+    case DXGI_FORMAT_BC3_TYPELESS: case DXGI_FORMAT_BC4_TYPELESS: case DXGI_FORMAT_BC5_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8X8_TYPELESS: case DXGI_FORMAT_BC6H_TYPELESS:
+    case DXGI_FORMAT_BC7_TYPELESS:
+        return true;
+    default:
+        return false;
+    }
+}
+
 /* Size of one texel, or of one block for block-compressed formats. */
 struct TexelInfo { uint32_t bytes, block; };
 static TexelInfo texel_info(DXGI_FORMAT f)
@@ -1126,6 +1143,15 @@ public:
     }
     void STDMETHODCALLTYPE ResolveSubresource(ID3D12Resource *dst, UINT dst_sub, ID3D12Resource *src, UINT src_sub, DXGI_FORMAT format) override
     {
+        /* The runtime rejects (Close fails) an unknown or typeless resolve format, and one whose
+         * texel size isn't the resources' (vkd3d-proton test_multisample_resolve_strongly_typed). */
+        auto *sr = static_cast<Resource *>(src);
+        if (format == DXGI_FORMAT_UNKNOWN || is_typeless(format) ||
+            (sr && texel_info(format).bytes && texel_info(sr->desc().Format).bytes &&
+             texel_info(format).bytes != texel_info(sr->desc().Format).bytes)) {
+            invalid_ = true;
+            return;
+        }
         resolve(dst, dst_sub, 0, 0, src, src_sub, nullptr, format);
     }
     void resolve(ID3D12Resource *dst, UINT dst_sub, UINT x, UINT y, ID3D12Resource *src, UINT src_sub, const D3D12_RECT *rect, DXGI_FORMAT format,
