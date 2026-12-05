@@ -583,6 +583,14 @@ public:
         heap_props_ = p;
         heap_flags_ = f;
     }
+    /* CPU-read memory (READBACK, or CUSTOM write-back): the GPU can only copy into it. */
+    bool readback() const
+    {
+        if (heap_)
+            return heap_->kind() == M4DX_HEAP_READBACK;
+        return heap_props_.Type == D3D12_HEAP_TYPE_READBACK ||
+               (heap_props_.Type == D3D12_HEAP_TYPE_CUSTOM && heap_props_.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK);
+    }
     HRESULT STDMETHODCALLTYPE GetHeapProperties(D3D12_HEAP_PROPERTIES *p, D3D12_HEAP_FLAGS *f) override
     {
         if (!p && !f)
@@ -1748,7 +1756,10 @@ public:
         c.src_offset = (uint64_t)start * stride;
         c.dst_offset = offset;
         c.size = (uint64_t)count * stride;
-        append(M4DX_OP_COPY_BUFFER, &c, sizeof(c), M4DX_CMD_UNPREDICATED); /* queries aren't predicated */
+        uint16_t flags = M4DX_CMD_UNPREDICATED; /* queries aren't predicated */
+        if (type == D3D12_QUERY_TYPE_TIMESTAMP && static_cast<Resource *>(dst)->readback())
+            flags |= M4DX_CMD_DEFERRABLE_RESOLVE;
+        append(M4DX_OP_COPY_BUFFER, &c, sizeof(c), flags);
     }
     void STDMETHODCALLTYPE ExecuteIndirect(ID3D12CommandSignature *sig, UINT max_count, ID3D12Resource *args, UINT64 args_offset,
                                            ID3D12Resource *count_buffer, UINT64 count_offset) override
