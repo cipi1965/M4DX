@@ -123,7 +123,8 @@ pub mod rw {
     pub const VIEW_ID: u32 = 1 << 1;
     /// CalculateLevelOfDetail in CS/MS/AS (MSC returns 0 there), computed from derivatives.
     pub const CALC_LOD: u32 = 1 << 2;
-    /// Per-component bounds of raw-buffer vector loads/stores (MSC checks the start offset only).
+    /// Per-component bounds of raw- and structured-buffer vector loads/stores (MSC checks the
+    /// start only).
     pub const RAW_BOUNDS: u32 = 1 << 3;
     /// GetRenderTargetSampleCount (MSC rejects it) becomes the PSO's sample count, passed in
     /// bits 8-15 of the flags (`rt_samples`).
@@ -131,7 +132,11 @@ pub mod rw {
     /// Texture1D/Texture1DArray SRVs and UAVs become Texture2D/Texture2DArray with y = 0: D3D12
     /// 1D textures are height-1 2D Metal textures (Metal 1D textures have no mips).
     pub const TEX1D_AS_2D: u32 = 1 << 5;
-    pub const ALL: u32 = TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS | RT_SAMPLES | TEX1D_AS_2D;
+    /// With TYPED_PAD: typed loads of raw/structured descriptors (undefined in D3D12) read the
+    /// view as R32 texels, as native drivers and vkd3d-proton do, instead of 0 (no texture view).
+    /// Bits 6-7 and 16-20 are taken by passes on other branches.
+    pub const TYPED_UNTYPED: u32 = 1 << 21;
+    pub const ALL: u32 = TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS | RT_SAMPLES | TEX1D_AS_2D | TYPED_UNTYPED;
     /// The sample-count field of the flags for RT_SAMPLES.
     pub fn rt_samples(count: u32) -> u32 {
         (count.clamp(1, 255)) << 8
