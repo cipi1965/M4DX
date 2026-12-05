@@ -5,6 +5,7 @@
 //! operation, with a full queue barrier in front of each encoder. Correct but slow on
 //! purpose; the planner (P5/P6) replaces this.
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use objc2::Message;
@@ -616,15 +617,53 @@ impl Sink for QueueSink<'_> {
 pub struct Encoder {
     pub device: Arc<Device>,
     table: Mtl<ProtocolObject<dyn MTL4ArgumentTable>>,
+    /// What `table` holds per buffer slot: (address, attribute stride or NO_STRIDE), so unchanged
+    /// addresses aren't set again (M4DX_BIND_CACHE).
+    shadow: [(AtomicU64, AtomicU64); TABLE_SLOTS],
+}
+
+/// Buffer slots of the argument table (MTL4ArgumentTableDescriptor maxBufferBindCount).
+const TABLE_SLOTS: usize = 31;
+const NO_STRIDE: u64 = u64::MAX;
+
+/// `M4DX_BIND_CACHE=0`: every draw uploads its root arguments again, sets every argument-table
+/// address and binds the table again (the old behaviour), for A/B runs.
+fn bind_cache() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("M4DX_BIND_CACHE").is_ok_and(|v| v == "0"))
 }
 
 impl Encoder {
     pub fn create(device: &Arc<Device>) -> Option<Encoder> {
         let td = MTL4ArgumentTableDescriptor::new();
-        td.setMaxBufferBindCount(31);
+        td.setMaxBufferBindCount(TABLE_SLOTS);
         td.setSupportAttributeStrides(true);
         let table = device.mtl.newArgumentTableWithDescriptor_error(&td).ok()?;
-        Some(Encoder { device: device.clone(), table: Mtl(table) })
+        let shadow = std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(NO_STRIDE)));
+        Some(Encoder { device: device.clone(), table: Mtl(table), shadow })
+    }
+
+    /// `table.setAddress_atIndex`, skipped when the slot already holds that address.
+    unsafe fn set_addr(&self, va: u64, index: usize) {
+        unsafe { self.set_addr_stride(va, NO_STRIDE, index) };
+    }
+
+    /// `table.setAddress[_attributeStride]_atIndex`, skipped when the slot already holds them.
+    unsafe fn set_addr_stride(&self, va: u64, stride: u64, index: usize) {
+        if let Some((a, s)) = self.shadow.get(index) {
+            if bind_cache() && a.load(Relaxed) == va && s.load(Relaxed) == stride {
+                return;
+            }
+            a.store(va, Relaxed);
+            s.store(stride, Relaxed);
+        }
+        unsafe {
+            if stride == NO_STRIDE {
+                self.table.setAddress_atIndex(va, index);
+            } else {
+                self.table.setAddress_attributeStride_atIndex(va, stride as _, index);
+            }
+        }
     }
 
     /// Encodes one command list into `cur`. Returns the command buffer to continue in: SetPredication
@@ -664,6 +703,7 @@ impl Encoder {
             if records >= RECORDS_PER_CB && it.enc.is_none() {
                 it.end_compute();
                 cur = sink.split(&cur, false)?;
+                it.cb_gen += 1;
                 (done, retire) = sink.window();
                 records = 0;
             }
@@ -854,7 +894,7 @@ impl Encoder {
                             unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
                             let enc = self.transfer_encoder(cb, &mut it)?;
                             enc.setComputePipelineState(&p);
-                            unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                            unsafe { self.set_addr(gpu, 0) };
                             enc.setArgumentTable(Some(&self.table));
                             enc.dispatchThreads_threadsPerThreadgroup(
                                 MTLSize { width: c.w as _, height: c.hgt.max(1) as _, depth: c.d.max(1) as _ },
@@ -1014,7 +1054,7 @@ impl Encoder {
                             let (cpu, gpu) = up.alloc(&self.device, 16, done, retire).ok_or("upload ring")?;
                             unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, 16) };
                             enc.setComputePipelineState(k.query_end());
-                            unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                            unsafe { self.set_addr(gpu, 0) };
                             enc.setArgumentTable(Some(&self.table));
                             enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
                         }
@@ -1040,7 +1080,7 @@ impl Encoder {
                                     let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                                     it.sync.internal(ProtocolObject::from_ref(&*enc));
                                     enc.setComputePipelineState(&p);
-                                    unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                                    unsafe { self.set_addr(gpu, 0) };
                                     enc.setArgumentTable(Some(&self.table));
                                     enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
                                     enc.endEncoding();
@@ -1167,7 +1207,7 @@ impl Encoder {
                         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                         it.sync.internal(ProtocolObject::from_ref(&*enc));
                         enc.setComputePipelineState(&p);
-                        unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                        unsafe { self.set_addr(gpu, 0) };
                         enc.setArgumentTable(Some(&self.table));
                         enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: c.max_count as _, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
                         enc.endEncoding();
@@ -1198,7 +1238,7 @@ impl Encoder {
                             self.bind_root(&it, 1, up, done, retire)?;
                             for i in 0..c.max_count as u64 {
                                 if let Some((t, ts)) = tlabs {
-                                    unsafe { self.table.setAddress_atIndex(t + i * ts, 2) };
+                                    unsafe { self.set_addr(t + i * ts, 2) };
                                 }
                                 enc.setArgumentTable(Some(&self.table));
                                 unsafe { enc.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(base + i * stride, p.tg_size) };
@@ -1226,7 +1266,7 @@ impl Encoder {
                         let ib = it.ib;
                         for i in 0..c.max_count as u64 {
                             if let Some((t, ts)) = tlabs {
-                                unsafe { self.table.setAddress_atIndex(t + i * ts, 2) };
+                                unsafe { self.set_addr(t + i * ts, 2) };
                                 enc.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
                             }
                             let at = base + i * stride;
@@ -1242,6 +1282,7 @@ impl Encoder {
                     // as native drivers leave them (vkd3d-proton execute_indirect_multi_dispatch_*).
                     if !patches.is_empty() {
                         let r = &mut it.root[which];
+                        r.uploaded.set((0, 0));
                         for &(_, d, w) in &patches {
                             let (s, e) = (d as usize * 4, (d + w) as usize * 4);
                             r.data[s..e].fill(0);
@@ -1262,7 +1303,7 @@ impl Encoder {
                     let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                     it.sync.internal(ProtocolObject::from_ref(&*enc));
                     enc.setComputePipelineState(&p);
-                    unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                    unsafe { self.set_addr(gpu, 0) };
                     enc.setArgumentTable(Some(&self.table));
                     enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
                     enc.endEncoding();
@@ -1311,7 +1352,7 @@ impl Encoder {
                             let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                             it.sync.transfer(ProtocolObject::from_ref(&*enc));
                             enc.setComputePipelineState(&p);
-                            unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                            unsafe { self.set_addr(gpu, 0) };
                             enc.setArgumentTable(Some(&self.table));
                             let tg = MTLSize { width: if grid.height > 1 { 8 } else { 64 }, height: if grid.height > 1 { 8 } else { 1 }, depth: 1 };
                             enc.dispatchThreads_threadsPerThreadgroup(grid, tg);
@@ -1463,29 +1504,35 @@ impl Encoder {
                     let c = read::<wire::m4dx_cmd_root_handle>(rec)?;
                     let rs = unsafe { handles::rootsig(c.handle) };
                     let r = &mut it.root[(c.compute != 0) as usize];
-                    // D3D12 leaves root arguments undefined after a root signature change, but
-                    // native drivers keep each argument whose parameter has the same type in both
-                    // (constants: the values both hold), and apps rely on it (vkd3d-proton
-                    // test_update_descriptor_tables_after_root_signature_change,
-                    // test_uninit_root_parameters).
-                    let mut data = vec![0; rs.as_ref().map_or(0, |x| x.tlab_size as usize)];
-                    if let (Some(old), Some(new)) = (&r.sig, &rs) {
-                        for i in 0..old.offsets.len().min(new.offsets.len()) {
-                            if old.param_kind(i).map(|k| k.0) != new.param_kind(i).map(|k| k.0) {
-                                continue;
-                            }
-                            let n = old.param_size(i).min(new.param_size(i));
-                            let (a, b) = (old.offsets[i] as usize, new.offsets[i] as usize);
-                            if let (Some(src), Some(dst)) = (r.data.get(a..a + n), data.get_mut(b..b + n)) {
-                                dst.copy_from_slice(src);
+                    // The same root signature again keeps every argument (each parameter has the
+                    // same type in both), which is what the copy below would produce.
+                    let same = bind_cache() && r.sig.as_ref().zip(rs.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+                    if !same {
+                        // D3D12 leaves root arguments undefined after a root signature change, but
+                        // native drivers keep each argument whose parameter has the same type in both
+                        // (constants: the values both hold), and apps rely on it (vkd3d-proton
+                        // test_update_descriptor_tables_after_root_signature_change,
+                        // test_uninit_root_parameters).
+                        let mut data = vec![0; rs.as_ref().map_or(0, |x| x.tlab_size as usize)];
+                        if let (Some(old), Some(new)) = (&r.sig, &rs) {
+                            for i in 0..old.offsets.len().min(new.offsets.len()) {
+                                if old.param_kind(i).map(|k| k.0) != new.param_kind(i).map(|k| k.0) {
+                                    continue;
+                                }
+                                let n = old.param_size(i).min(new.param_size(i));
+                                let (a, b) = (old.offsets[i] as usize, new.offsets[i] as usize);
+                                if let (Some(src), Some(dst)) = (r.data.get(a..a + n), data.get_mut(b..b + n)) {
+                                    dst.copy_from_slice(src);
+                                }
                             }
                         }
+                        r.data = data;
+                        r.uploaded.set((0, 0));
+                        if let Some((slot, va)) = rs.as_ref().and_then(|x| x.static_table) {
+                            r.data[slot as usize..slot as usize + 8].copy_from_slice(&va.to_le_bytes());
+                        }
+                        r.sig = rs;
                     }
-                    r.data = data;
-                    if let Some((slot, va)) = rs.as_ref().and_then(|x| x.static_table) {
-                        r.data[slot as usize..slot as usize + 8].copy_from_slice(&va.to_le_bytes());
-                    }
-                    r.sig = rs;
                 }
                 wire::M4DX_OP_SET_DESCRIPTOR_HEAPS => {
                     let c = read::<wire::m4dx_cmd_descriptor_heaps>(rec)?;
@@ -1498,8 +1545,11 @@ impl Encoder {
                 wire::M4DX_OP_SET_ROOT_CONSTANTS => {
                     let c = read_partial::<wire::m4dx_cmd_root_constants>(rec);
                     let n = c.count.min(64) as usize;
-                    let bytes: Vec<u8> = c.values[..n].iter().flat_map(|v| v.to_le_bytes()).collect();
-                    it.root[(c.compute != 0) as usize].write(c.index, c.offset * 4, &bytes);
+                    let mut bytes = [0u8; 256];
+                    for (d, v) in bytes.chunks_exact_mut(4).zip(&c.values[..n]) {
+                        d.copy_from_slice(&v.to_le_bytes());
+                    }
+                    it.root[(c.compute != 0) as usize].write(c.index, c.offset * 4, &bytes[..n * 4]);
                 }
                 wire::M4DX_OP_COPY_BUFFER => {
                     let c = read::<wire::m4dx_cmd_copy_buffer>(rec)?;
@@ -1547,7 +1597,7 @@ impl Encoder {
                         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
                         let enc = self.transfer_encoder(cb, &mut it)?;
                         enc.setComputePipelineState(&p);
-                        unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                        unsafe { self.set_addr(gpu, 0) };
                         enc.setArgumentTable(Some(&self.table));
                         enc.dispatchThreads_threadsPerThreadgroup(
                             MTLSize { width: c.w as _, height: c.hgt.max(1) as _, depth: c.d.max(1) as _ },
@@ -1589,6 +1639,7 @@ impl Encoder {
             }
             if let Some((ptr, n, stride, kind)) = emu_indirect {
                 cur = sink.split(&cur, true)?;
+                it.cb_gen += 1;
                 (done, retire) = sink.window();
                 let emu = it.pipeline.as_ref().and_then(|p| p.emu);
                 for i in 0..n as usize {
@@ -1611,6 +1662,7 @@ impl Encoder {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| eprintln!("m4dx: SetPredication waits for the GPU (slow path)"));
                 let next = sink.split(&cur, true)?;
+                it.cb_gen += 1;
                 let v = unsafe { std::ptr::read_volatile(ptr) };
                 // D3D12_PREDICATION_OP_EQUAL_ZERO (0) skips when the value is 0; NOT_EQUAL_ZERO (1) when it isn't.
                 it.predicate_skip = if op == 0 { v == 0 } else { v != 0 };
@@ -1725,7 +1777,7 @@ impl Encoder {
         }
         enc.setViewport(MTLViewport { originX: 0.0, originY: 0.0, width: w as f64, height: h as f64, znear: 0.0, zfar: 1.0 });
         enc.setScissorRect(MTLScissorRect { x: x0 as _, y: y0 as _, width: (x1 - x0) as _, height: (y1 - y0) as _ });
-        unsafe { self.table.setAddress_atIndex(gpu, 0) };
+        unsafe { self.set_addr(gpu, 0) };
         enc.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
         unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
         sync.end(ProtocolObject::from_ref(&*enc), Sync::RENDER);
@@ -1809,7 +1861,7 @@ impl Encoder {
         }
         enc.setViewport(MTLViewport { originX: 0.0, originY: 0.0, width: dw as f64, height: dh as f64, znear: 0.0, zfar: 1.0 });
         enc.setScissorRect(MTLScissorRect { x: dx as _, y: dy as _, width: w as _, height: h as _ });
-        unsafe { self.table.setAddress_atIndex(gpu, 0) };
+        unsafe { self.set_addr(gpu, 0) };
         enc.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
         unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
         enc.endEncoding();
@@ -1907,12 +1959,12 @@ impl Encoder {
         gsemu::write_scratch(&d, cpu);
         let enc = it.enc.as_ref().unwrap();
         unsafe {
-            self.table.setAddress_atIndex(gpu, 4);
-            self.table.setAddress_atIndex(gpu + gsemu::SCRATCH_INFO_OFFSET, 5);
+            self.set_addr(gpu, 4);
+            self.set_addr(gpu + gsemu::SCRATCH_INFO_OFFSET, 5);
         }
         if let crate::pipeline::Emu::Tessellation(_) = emu {
             match self.device.tessellator_tables() {
-                Some(va) => unsafe { self.table.setAddress_atIndex(va, 7) }, // kIRRuntimeTessellatorTablesBindPoint
+                Some(va) => unsafe { self.set_addr(va, 7) }, // kIRRuntimeTessellatorTablesBindPoint
                 None => return,
             }
         }
@@ -1958,7 +2010,7 @@ impl Encoder {
         it.end_render();
         let enc = self.transfer_encoder(cb, it)?;
         enc.setComputePipelineState(&p);
-        unsafe { self.table.setAddress_atIndex(gpu, 0) };
+        unsafe { self.set_addr(gpu, 0) };
         enc.setArgumentTable(Some(&self.table));
         enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: count as _, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
         Ok(Some(wire::m4dx_cmd_set_index_buffer { gpu_va: dst, size: n as _, format: 42, ..*ib }))
@@ -1982,7 +2034,7 @@ impl Encoder {
             args[8..].copy_from_slice(&q.to_le_bytes());
             let (cpu, gpu) = up.alloc(&self.device, 16, done, retire).ok_or("upload ring")?;
             unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, 16) };
-            unsafe { self.table.setAddress_atIndex(gpu, 0) };
+            unsafe { self.set_addr(gpu, 0) };
             enc.setArgumentTable(Some(&self.table));
             enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
         }
@@ -2122,8 +2174,8 @@ impl Encoder {
         let (cpu, gpu) = up.alloc(&self.device, data.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), cpu, data.len());
-            self.table.setAddress_atIndex(gpu, 2);
-            self.table.setAddress_atIndex(gpu, 3);
+            self.set_addr(gpu, 2);
+            self.set_addr(gpu, 3);
         }
         Ok(())
     }
@@ -2203,7 +2255,7 @@ impl Encoder {
         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
         it.sync.internal(ProtocolObject::from_ref(&*enc));
         enc.setComputePipelineState(k.update());
-        unsafe { self.table.setAddress_atIndex(gpu, 0) };
+        unsafe { self.set_addr(gpu, 0) };
         enc.setArgumentTable(Some(&self.table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
         enc.endEncoding();
@@ -2215,23 +2267,30 @@ impl Encoder {
         let (heap, sheap) = it.heaps;
         unsafe {
             if heap != 0 {
-                self.table.setAddress_atIndex(heap, 0); // kIRDescriptorHeapBindPoint
+                self.set_addr(heap, 0); // kIRDescriptorHeapBindPoint
             }
             if sheap != 0 {
-                self.table.setAddress_atIndex(sheap, 1); // kIRSamplerHeapBindPoint
+                self.set_addr(sheap, 1); // kIRSamplerHeapBindPoint
             }
         }
         let root = &it.root[which];
         if !root.data.is_empty() {
-            let (cpu, gpu) = up.alloc(&self.device, root.data.len() as u64, done, retire).ok_or("upload ring")?;
+            let (g, va) = root.uploaded.get();
+            let gpu = if bind_cache() && va != 0 && g == it.cb_gen {
+                va
+            } else {
+                let (cpu, gpu) = up.alloc(&self.device, root.data.len() as u64, done, retire).ok_or("upload ring")?;
+                unsafe { std::ptr::copy_nonoverlapping(root.data.as_ptr(), cpu, root.data.len()) };
+                root.uploaded.set((it.cb_gen, gpu));
+                gpu
+            };
             unsafe {
-                std::ptr::copy_nonoverlapping(root.data.as_ptr(), cpu, root.data.len());
-                self.table.setAddress_atIndex(gpu, 2); // kIRArgumentBufferBindPoint
+                self.set_addr(gpu, 2); // kIRArgumentBufferBindPoint
                 // Hull and domain shaders under emulation read the same root arguments from
                 // kIRArgumentBufferHullDomainBindPoint (undocumented; found by vkd3d's
                 // test_nop_tessellation_shaders reading tessellation factors from root constants).
                 if which == 0 {
-                    self.table.setAddress_atIndex(gpu, 3);
+                    self.set_addr(gpu, 3);
                 }
             }
         }
@@ -2341,6 +2400,7 @@ impl Encoder {
         it.rt_size = (w, h);
         it.pass_mask = mask as u16 | (placeholders as u16) << 8;
         it.enc = Some(enc);
+        it.table_stages = 0;
         true
     }
 
@@ -2447,12 +2507,12 @@ impl Encoder {
                 let e: [u64; 2] = [vb.gpu_va, vb.size as u64 | (vb.stride as u64) << 32];
                 unsafe { std::ptr::write_unaligned((cpu as *mut [u64; 2]).add(i), e) };
             }
-            unsafe { self.table.setAddress_atIndex(gpu, VERTEX_BUFFER_BASE) };
+            unsafe { self.set_addr(gpu, VERTEX_BUFFER_BASE) };
             MTLRenderStages::Object | MTLRenderStages::Mesh | MTLRenderStages::Fragment
         } else {
             for (i, vb) in it.vbs.iter().enumerate().take(MAX_VERTEX_BUFFERS) {
                 if vb.gpu_va != 0 {
-                    unsafe { self.table.setAddress_attributeStride_atIndex(vb.gpu_va, vb.stride as _, VERTEX_BUFFER_BASE + i) };
+                    unsafe { self.set_addr_stride(vb.gpu_va, vb.stride as u64, VERTEX_BUFFER_BASE + i) };
                 }
             }
             MTLRenderStages::Vertex | MTLRenderStages::Fragment
@@ -2464,7 +2524,12 @@ impl Encoder {
             return false;
         }
         let enc = it.enc.as_ref().unwrap();
-        enc.setArgumentTable_atStages(&self.table, stages);
+        // The encoder reads the table's current addresses at each draw: binding it once per
+        // encoder (and stage set) is enough.
+        if !bind_cache() || it.table_stages & stages.0 != stages.0 {
+            enc.setArgumentTable_atStages(&self.table, stages);
+            it.table_stages |= stages.0;
+        }
         crate::stats::lap(t_bind, crate::stats::OP_DRAW_BIND);
         true
     }
@@ -2482,8 +2547,8 @@ impl Encoder {
             std::ptr::write_bytes(cpu, 0, 32);
             std::ptr::copy_nonoverlapping(args.as_ptr() as *const u8, cpu, 20);
             std::ptr::write_unaligned(cpu.add(24) as *mut u16, index_type);
-            self.table.setAddress_atIndex(gpu, 4);
-            self.table.setAddress_atIndex(gpu + 24, 5);
+            self.set_addr(gpu, 4);
+            self.set_addr(gpu + 24, 5);
         }
         it.enc.as_ref().unwrap().setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
     }
@@ -2559,6 +2624,12 @@ struct Interp {
     qops: Option<QueryOps>,
     /// Root arguments: [graphics, compute].
     root: [RootState; 2],
+    /// Starts at 1, bumped when the list moves to another command buffer: upload memory of an
+    /// earlier one may be recycled once it completes (submit-time encoding), so root-argument
+    /// copies are not reused across it.
+    cb_gen: u64,
+    /// Stages (MTLRenderStages bits) the open render encoder has `table` bound for (M4DX_BIND_CACHE).
+    table_stages: usize,
     /// SetPredication's condition holds: predicated commands are skipped.
     predicate_skip: bool,
     /// SOSetTargets.
@@ -2581,6 +2652,9 @@ struct Interp {
 struct RootState {
     sig: Option<Arc<RootSig>>,
     data: Vec<u8>,
+    /// Upload copy of `data` as last bound: (Interp::cb_gen it was made in, GPU address); reused
+    /// while `data` doesn't change in the same command buffer (M4DX_BIND_CACHE).
+    uploaded: std::cell::Cell<(u64, u64)>,
 }
 
 impl RootState {
@@ -2589,7 +2663,10 @@ impl RootState {
         let Some(&base) = sig.offsets.get(index as usize) else { return };
         let at = (base + offset) as usize;
         if let Some(dst) = self.data.get_mut(at..at + bytes.len()) {
-            dst.copy_from_slice(bytes);
+            if dst != bytes {
+                dst.copy_from_slice(bytes);
+                self.uploaded.set((0, 0));
+            }
         }
     }
 }
