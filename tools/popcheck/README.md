@@ -63,9 +63,12 @@ tools/popcheck/popcheck.py ~/popcheck/m4dx_still.mkv ~/popcheck/d3dm_still.mkv
 ```
 Duplicate frames (the game renders below 60 fps) are dropped first. A pixel pops when it differs by more than 40
 (luma) from both neighbouring rendered frames while those two agree. The output counts 8x8 tiles with at least 25%
-popping pixels: total pop tiles, frames with at least 3, and the worst frame. Before tiling, the pixel mask is eroded with a 3x3 minimum filter
-(`POPCHECK_ERODE=R` for a (2R+1)x(2R+1) window, `0` = off): thin outlines of an animation that swings back and forth
-(HZD: Aloy's idle sway) would otherwise score hundreds of tiles, while real pops are filled regions and survive. The top-right HUD corner is ignored.
+popping pixels: total pop tiles, frames with at least 3, and the worst frame. It also prints a **solid** score: the same count after eroding the
+pixel mask with a 3x3 minimum filter (`POPCHECK_ERODE=R` for (2R+1)x(2R+1)). Thin outlines of an animation that
+swings back and forth (HZD: Aloy's idle sway, hundreds of pop tiles per clip) score 0 there, filled pops (the rocks
+drop) stay. It isn't the main score: a pop of fine texture detail (#134's ground patch) erodes to 0 as well. A high
+total with a solid score near 0 is usually animation, but look at the worst frames before calling it clean.
+`popcheck.py --strips NAME_popK.png...` re-scores saved worst-frame strips (both scores). The top-right HUD corner is ignored.
 The 6 worst frames are saved as `NAME_popK.png` (previous | this | next).
 
 ## Reading the numbers
