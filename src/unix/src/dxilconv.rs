@@ -156,6 +156,10 @@ pub mod rw {
     /// Pixel shaders: ddx/ddy that an early return can skip move to the entry block (lanes that
     /// return leave the quad on Metal; D3D keeps them as helpers).
     pub const HOIST_DERIVS: u32 = 1 << 22;
+    /// HS/DS/GS inputs that are SV_RenderTargetArrayIndex/SV_ViewportArrayIndex become arbitrary
+    /// semantics: MSC 4.0b3 miscompiles them under GS/tessellation emulation (wrong value in the
+    /// HS, AIR Metal can't load in the DS, a Metal compiler crash in the GS).
+    pub const STAGE_IO_SV: u32 = 1 << 24;
     pub const ALL: u32 = TYPED_PAD
         | VIEW_ID
         | CALC_LOD
@@ -168,7 +172,8 @@ pub mod rw {
         | CUSTOM_BORDER
         | TYPED_BOUNDS
         | TYPED_UNTYPED
-        | HOIST_DERIVS;
+        | HOIST_DERIVS
+        | STAGE_IO_SV;
     /// Register-space offset of CUSTOM_BORDER's hidden resources (M4DX_BORDER_SPACE).
     pub const BORDER_SPACE: u32 = 0x2000_0000;
     /// The sample-count field of the flags for RT_SAMPLES.
