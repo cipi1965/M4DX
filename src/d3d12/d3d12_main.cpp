@@ -920,6 +920,7 @@ public:
     uint64_t handle() const { return handle_; }
     /* Identifies the full pipeline description (type, shaders, root signature, every state). */
     uint64_t desc_hash() const { return desc_hash_; }
+    uint64_t cs_hash = 0; /* FNV-1a 64 of the app's CS bytecode (compute PSOs); debug logging */
     ULONG STDMETHODCALLTYPE AddRef() override
     {
         AcquireSRWLockExclusive(&g_pso_lock);
@@ -1440,6 +1441,8 @@ public:
         if (!alloc || alloc->type() != type_ || (alloc->recording_list_ && alloc->recording_list_ != this))
             return E_INVALIDARG;
         detach_allocator();
+        dbg_dispatches_ = dbg_ncs_ = 0;
+        dbg_cur_cs_ = initial ? static_cast<PipelineState *>(initial)->cs_hash : 0;
         release_enc(); /* the unix side keeps its own reference while a submission of the old contents runs */
         alloc->recording_list_ = this;
         alloc_ = alloc;
@@ -1789,6 +1792,9 @@ public:
          * drivers (vkd3d-proton test_dispatch_huge_groups). */
         if (y > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION || z > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION)
             return;
+        dbg_dispatches_++;
+        if (dbg_ncs_ < 4 && (!dbg_ncs_ || dbg_cs_[dbg_ncs_ - 1] != dbg_cur_cs_))
+            dbg_cs_[dbg_ncs_++] = dbg_cur_cs_;
         m4dx_cmd_dispatch c = {};
         c.x = x; c.y = y; c.z = z;
         append(M4DX_OP_DISPATCH, &c, sizeof(c));
@@ -1991,6 +1997,7 @@ public:
     {
         m4dx_cmd_set_handle c = {};
         c.handle = pso ? static_cast<PipelineState *>(pso)->handle() : 0;
+        dbg_cur_cs_ = pso ? static_cast<PipelineState *>(pso)->cs_hash : 0;
         append(M4DX_OP_SET_PIPELINE, &c, sizeof(c));
     }
     void STDMETHODCALLTYPE IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY t) override
@@ -2212,6 +2219,9 @@ private:
 
 public:
     bool is_recording() const { return recording_; }
+    /* Debug (M4DX_QUEUE_STATS): dispatches recorded since Reset and the first CS hashes they used. */
+    uint32_t dbg_dispatches_ = 0, dbg_ncs_ = 0;
+    uint64_t dbg_cs_[4] = {}, dbg_cur_cs_ = 0;
 
 private:
     /* While recording. Not a COM reference: D3D12 lists don't AddRef their allocator (test_create_command_list
@@ -2309,6 +2319,17 @@ public:
         }
         stats_.lists += count;
         tally(stats_.execs);
+        if (stats_on() && desc_.Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            uint32_t k = stats_.detail++;
+            if (k < 40 || k % 500 == 0)
+                for (UINT i = 0; i < count; i++) {
+                    auto *l = static_cast<CommandList *>(static_cast<ID3D12GraphicsCommandList *>(lists[i]));
+                    M4DX_LOG("queue %#llx type %u ECL #%u list %u/%u: %zu bytes, %u dispatches, cs %016llx %016llx %016llx %016llx",
+                             (unsigned long long)queue_, (unsigned)desc_.Type, k, i, count, l->stream().size(), l->dbg_dispatches_,
+                             (unsigned long long)l->dbg_cs_[0], (unsigned long long)l->dbg_cs_[1], (unsigned long long)l->dbg_cs_[2],
+                             (unsigned long long)l->dbg_cs_[3]);
+                }
+        }
         m4dx_queue_submit_params p = { queue_, (uint64_t)(uintptr_t)cl.data(), count, 0 };
         if (call(M4DX_CALL_QUEUE_SUBMIT, &p))
             M4DX_LOG("ExecuteCommandLists failed");
@@ -2316,12 +2337,18 @@ public:
     HRESULT STDMETHODCALLTYPE Signal(ID3D12Fence *fence, UINT64 value) override
     {
         tally(stats_.signals);
+        if (stats_on() && stats_.fence_logs++ < 60)
+            M4DX_LOG("queue %#llx type %u: Signal(fence %p, %llu)", (unsigned long long)queue_, (unsigned)desc_.Type, (void *)fence,
+                     (unsigned long long)value);
         m4dx_queue_fence_params p = { queue_, unix_handle_of(fence), value };
         return call(M4DX_CALL_QUEUE_SIGNAL, &p) ? E_FAIL : S_OK;
     }
     HRESULT STDMETHODCALLTYPE Wait(ID3D12Fence *fence, UINT64 value) override
     {
         tally(stats_.waits);
+        if (stats_on() && stats_.fence_logs++ < 60)
+            M4DX_LOG("queue %#llx type %u: Wait(fence %p, %llu)", (unsigned long long)queue_, (unsigned)desc_.Type, (void *)fence,
+                     (unsigned long long)value);
         m4dx_queue_fence_params p = { queue_, unix_handle_of(fence), value };
         return call(M4DX_CALL_QUEUE_WAIT, &p) ? E_FAIL : S_OK;
     }
@@ -2370,7 +2397,13 @@ private:
     struct Stats {
         std::atomic<uint32_t> execs{0}, lists{0}, signals{0}, waits{0};
         std::atomic<uint64_t> last{0};
+        std::atomic<uint32_t> detail{0}, fence_logs{0};
     } stats_;
+    static bool stats_on()
+    {
+        static const bool on = [] { const char *e = std::getenv("M4DX_QUEUE_STATS"); return e && *e == '1'; }();
+        return on;
+    }
     void tally(std::atomic<uint32_t> &c, uint32_t n = 1)
     {
         static const bool on = [] { const char *e = std::getenv("M4DX_QUEUE_STATS"); return e && *e == '1'; }();
@@ -3290,7 +3323,9 @@ public:
             M4DX_LOG("CreateComputePipelineState failed: %s", p->error);
             hr = E_INVALIDARG;
         } else {
-            hr = return_interface(new PipelineState(this, p->pipeline, key, desc_hash), riid, out);
+            auto *ps = new PipelineState(this, p->pipeline, key, desc_hash);
+            ps->cs_hash = fnv1a(kFnvBasis, d->CS.pShaderBytecode, d->CS.BytecodeLength);
+            hr = return_interface(ps, riid, out);
         }
         delete p;
         return hr;
