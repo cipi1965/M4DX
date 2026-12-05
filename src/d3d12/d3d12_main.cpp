@@ -3843,10 +3843,14 @@ public:
         case D3D12_FEATURE_D3D12_OPTIONS11: case D3D12_FEATURE_D3D12_OPTIONS12: case D3D12_FEATURE_D3D12_OPTIONS13: case D3D12_FEATURE_D3D12_OPTIONS15:
             /* Everything optional off (no raytracing, VRS, mesh shaders, sampler feedback, ...) for now. */
             std::memset(data, 0, size);
+            if (feature == D3D12_FEATURE_D3D12_OPTIONS6 && size == sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS6) && !arch_knob("M4DX_BGP"))
+                static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS6 *>(data)->BackgroundProcessingSupported = TRUE; /* debug A/B: M4DX_BGP=0 */
             return S_OK;
         case D3D12_FEATURE_SHADER_CACHE: {
             M4DX_FEATURE(D3D12_FEATURE_DATA_SHADER_CACHE);
             f->SupportFlags = D3D12_SHADER_CACHE_SUPPORT_NONE;
+            if (const char *e = std::getenv("M4DX_SHADER_CACHE")) /* debug A/B: report these flags (native AMD: 0x7f) */
+                f->SupportFlags = (D3D12_SHADER_CACHE_SUPPORT_FLAGS)std::strtoul(e, nullptr, 0);
             return S_OK;
         }
         case D3D12_FEATURE_COMMAND_QUEUE_PRIORITY: {
