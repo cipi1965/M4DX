@@ -754,8 +754,22 @@ impl Encoder {
                     }
                 }
                 wire::M4DX_OP_SET_RENDER_TARGETS => {
-                    it.end_encoder();
-                    it.rts = Some(read::<wire::m4dx_cmd_set_render_targets>(rec)?);
+                    let c = read::<wire::m4dx_cmd_set_render_targets>(rec)?;
+                    // Rebinding the views of the open pass keeps it (a split stores and reloads every
+                    // attachment: HZD's G-buffer, 6 full-res attachments). Not with a read-only DSV,
+                    // which may be sampled. A barrier on one of its attachments after this ends the
+                    // pass (`rebound`): #134 merged such a case and a draw sampled its own attachment.
+                    let keep = same_rts()
+                        && it.enc.is_some()
+                        && c.has_depth & 6 == 0
+                        && it.rts.as_ref().is_some_and(|r| same_views(r, &c));
+                    if keep {
+                        it.rebound = true;
+                        crate::passlog::ev(|| "k".to_string());
+                    } else {
+                        it.end_encoder();
+                        it.rts = Some(c);
+                    }
                 }
                 wire::M4DX_OP_SET_PIPELINE => {
                     let c = read::<wire::m4dx_cmd_set_handle>(rec)?;
@@ -1638,6 +1652,9 @@ impl Encoder {
                 wire::M4DX_OP_BARRIER => {
                     let c = read::<wire::m4dx_cmd_barrier>(rec)?;
                     crate::passlog::ev(|| format!("B {:x} {:x} {:x}", c.texture, c.state_before, c.state_after));
+                    if it.rebound && it.rts.as_ref().is_some_and(|r| binds(r, c.texture)) {
+                        it.end_render();
+                    }
                     it.sync.barrier(c.texture, c.state_before, c.state_after);
                     if it.enc.is_some() && !it.sync.in_pass(ProtocolObject::from_ref(&**it.enc.as_ref().unwrap())) {
                         it.end_render();
@@ -2701,6 +2718,31 @@ impl PendingClear {
 }
 
 /// `M4DX_DEFER_CLEARS=0`: every clear is its own render pass (the old path), for A/B runs.
+/// M4DX_SAME_RTS=0: rebinding the open pass's render targets ends it, as before.
+fn same_rts() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("M4DX_SAME_RTS").is_ok_and(|v| v == "0"))
+}
+
+/// The two records bind the same views (only the bound slots are compared).
+fn same_views(a: &wire::m4dx_cmd_set_render_targets, b: &wire::m4dx_cmd_set_render_targets) -> bool {
+    let v = |x: &wire::m4dx_rt_view, y: &wire::m4dx_rt_view| {
+        x.texture == y.texture && x.format == y.format && x.mip == y.mip && x.slice == y.slice && x.slices == y.slices
+    };
+    let n = a.count.min(8) as usize;
+    a.count == b.count
+        && a.has_depth == b.has_depth
+        && (0..n).all(|i| v(&a.rt[i], &b.rt[i]))
+        && (a.has_depth & 1 == 0 || v(&a.depth, &b.depth))
+}
+
+/// The record binds `texture` as a render target or depth-stencil view.
+fn binds(r: &wire::m4dx_cmd_set_render_targets, texture: u64) -> bool {
+    texture != 0
+        && (r.rt[..r.count.min(8) as usize].iter().any(|v| v.texture == texture)
+            || (r.has_depth & 1 != 0 && r.depth.texture == texture))
+}
+
 fn defer_clears() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("M4DX_DEFER_CLEARS").is_ok_and(|v| v == "0"))
@@ -2794,6 +2836,8 @@ struct Interp {
     /// M4DX_PASSLOG: draws in the open render pass, commands in the open compute encoder.
     pl_draws: u32,
     pl_cops: u32,
+    /// The open render pass was kept across a SetRenderTargets of the same views.
+    rebound: bool,
 }
 
 /// A root signature and the CPU copy of its top-level argument buffer.
@@ -2831,6 +2875,7 @@ impl Interp {
     }
 
     fn end_render(&mut self) {
+        self.rebound = false;
         if let Some(e) = self.enc.take() {
             crate::stats::pass_end(self.op);
             crate::passlog::ev(|| format!("r {} {}", self.pl_draws, crate::stats::pass_end_name(self.op)));

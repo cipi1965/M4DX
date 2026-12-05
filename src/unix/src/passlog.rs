@@ -5,7 +5,7 @@
 //! Lines: `S <queue> <frame>` (an ExecuteCommandLists call), `L` (a list starts), `X` (the call's
 //! leading barrier), `R ...` (render encoder opened: attachments with load/store), `r <draws> <end
 //! reason>` (it ended), `C`/`c <n> <end reason>` (compute encoder: dispatches and copies), `K ...`
-//! (a clear pass), `B <tex> <before> <after>` (a D3D12 barrier), `Q <after> <before>` (a queue
+//! (a clear pass), `k` (SetRenderTargets of the same views kept the pass open), `B <tex> <before> <after>` (a D3D12 barrier), `Q <after> <before>` (a queue
 //! barrier taken by an encoder), `P <stages>` (a producer barrier), `W`/`G` (fence wait / signal
 //! on a queue), `F <frame>` (Present).
 use std::cell::RefCell;
