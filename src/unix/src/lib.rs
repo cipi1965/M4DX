@@ -367,6 +367,23 @@ unsafe extern "C" fn fence_wait(args: *mut c_void) -> NTSTATUS {
     })
 }
 
+// Wire v29: the PE side's one fence-event thread (no thread per SetEventOnCompletion).
+unsafe extern "C" fn fence_notify(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_fence_notify_params| {
+        let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
+        f.notify(p.value);
+        STATUS_SUCCESS
+    })
+}
+
+unsafe extern "C" fn fence_notify_wait(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_fence_notify_wait_params| {
+        let (seq, woke) = device::wait_waiter_wake(p.seq, p.timeout_ms);
+        p.seq = seq;
+        if woke { STATUS_SUCCESS } else { STATUS_TIMEOUT }
+    })
+}
+
 unsafe extern "C" fn debug_read_pixel(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_debug_read_pixel_params| {
         let Some(t) = (unsafe { handles::texture(p.texture) }) else { return STATUS_INVALID_HANDLE };
@@ -570,7 +587,7 @@ pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] =
     entry::<0>, entry::<1>, entry::<2>, entry::<3>, entry::<4>, entry::<5>, entry::<6>, entry::<7>, entry::<8>, entry::<9>,
     entry::<10>, entry::<11>, entry::<12>, entry::<13>, entry::<14>, entry::<15>, entry::<16>, entry::<17>, entry::<18>,
     entry::<19>, entry::<20>, entry::<21>, entry::<22>, entry::<23>, entry::<24>, entry::<25>, entry::<26>, entry::<27>,
-    entry::<28>, entry::<29>,
+    entry::<28>, entry::<29>, entry::<30>, entry::<31>,
 ];
 
 unsafe extern "C" fn entry<const ID: usize>(args: *mut c_void) -> NTSTATUS {
@@ -613,6 +630,8 @@ pub static REAL: [UnixEntry; wire::M4DX_CALL_COUNT as usize] = [
     list_encode,
     list_release,
     gpu_timestamp,
+    fence_notify,
+    fence_notify_wait,
 ];
 
 // Wire v20, encode at Close (perf plan item A).

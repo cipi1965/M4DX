@@ -1225,11 +1225,11 @@ public:
         ReleaseSRWLockExclusive(&g_share_lock);
     }
 
-    /* The app's references (public_) and ours (total_ counts both): SetEventOnCompletion threads
-     * keep the unix fence alive without changing what Release returns. When the last public
-     * reference goes, the fence is signalled to UINT64_MAX: that unblocks everything still waiting
-     * on it, on the CPU and on the GPU (queue Waits), as on Windows (vkd3d-proton
-     * test_fence_wait_robustness). */
+    /* The app's references (public_) and ours (total_ counts both): the waiting list and
+     * SetEventOnCompletion threads (M4DX_FENCE_THREAD_PER_WAIT=1) keep the unix fence alive
+     * without changing what Release returns. When the last public reference goes, the fence is
+     * signalled to UINT64_MAX: that unblocks everything still waiting on it, on the CPU and on the
+     * GPU (queue Waits), as on Windows (vkd3d-proton test_fence_wait_robustness). */
     ULONG STDMETHODCALLTYPE AddRef() override
     {
         ++total_;
@@ -1314,8 +1314,10 @@ public:
             SetEvent(event);
             return S_OK;
         }
-        /* A waiter thread blocks in the unix side for GPU progress; a CPU Signal fires the event
-         * itself. Whichever comes first sets it, exactly once. */
+        /* The process's one fence-event thread (event_thread) wakes when the unix side sees the
+         * value reached and sets the events of every reached value; a CPU Signal or GetCompletedValue
+         * sets them too. Whichever comes first sets the event, exactly once. The entry is listed
+         * before the wake is asked for, so the wake always finds it. */
         auto w = std::make_shared<Waiter>();
         w->value = value;
         DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &w->event, 0, FALSE, DUPLICATE_SAME_ACCESS);
@@ -1323,6 +1325,13 @@ public:
         waiters_.push_back(w);
         ReleaseSRWLockExclusive(&lock_);
         register_waiting();
+        if (!thread_per_wait() && start_event_thread()) {
+            m4dx_fence_notify_params p = { fence_, value };
+            if (!call(M4DX_CALL_FENCE_NOTIFY, &p))
+                return S_OK;
+        }
+        /* M4DX_FENCE_THREAD_PER_WAIT=1 (A/B), or no event thread: a thread of its own blocks in the
+         * unix side for GPU progress. */
         ++total_;
         struct Ctx { Fence *self; std::shared_ptr<Waiter> w; };
         auto *ctx = new Ctx{ this, w };
@@ -1363,25 +1372,84 @@ private:
         std::atomic<bool> fired{ false };
         ~Waiter() { if (event) CloseHandle(event); }
     };
-    /* Sets (once) and drops the events of every waiter whose value was reached. */
-    void fire_waiters(UINT64 completed)
+    /* Sets (once) and drops the events of every waiter whose value was reached; returns how many it set. */
+    size_t fire_waiters(UINT64 completed)
     {
+        size_t n = 0;
         AcquireSRWLockExclusive(&lock_);
         for (size_t i = 0; i < waiters_.size();) {
             if (waiters_[i]->value <= completed) {
-                if (!waiters_[i]->fired.exchange(true))
+                if (!waiters_[i]->fired.exchange(true)) {
                     SetEvent(waiters_[i]->event);
+                    n++;
+                }
                 waiters_.erase(waiters_.begin() + i);
             } else {
                 i++;
             }
         }
         ReleaseSRWLockExclusive(&lock_);
+        return n;
     }
     void internal_release()
     {
         if (!--total_)
             delete this;
+    }
+
+    /* SetEventOnCompletion with an event and a value not yet reached: by default one persistent
+     * thread per process waits for every fence (as D3DMetal does). A thread per wait (the old way)
+     * cost ~0.5 ms of start-up and teardown each, ~3 per frame on HZD, with the caller blocked in
+     * NtResumeThread. M4DX_FENCE_THREAD_PER_WAIT=1 brings that back for A/B. */
+    static bool thread_per_wait()
+    {
+        static const bool v = [] { const char *e = std::getenv("M4DX_FENCE_THREAD_PER_WAIT"); return e && *e && std::strcmp(e, "0"); }();
+        return v;
+    }
+    static bool start_event_thread()
+    {
+        static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+        static bool ok = false;
+        InitOnceExecuteOnce(&once, [](PINIT_ONCE, PVOID, PVOID *) -> BOOL {
+            /* The thread runs our code until the process ends: keep d3d12.dll loaded past a FreeLibrary. */
+            HMODULE self = nullptr;
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                               reinterpret_cast<LPCWSTR>(&event_thread), &self);
+            HANDLE t = CreateThread(nullptr, 0, event_thread, nullptr, 0, nullptr);
+            if (t) {
+                SetThreadDescription(t, L"m4dx-fence-events");
+                CloseHandle(t);
+                ok = true;
+            } else {
+                M4DX_LOG("fence events: CreateThread failed (%lu); one thread per wait", GetLastError());
+            }
+            return TRUE;
+        }, nullptr, nullptr);
+        return ok;
+    }
+    /* Blocks in the unix side until a FENCE_NOTIFY value is reached, then sets the events of every
+     * reached value of every fence (fire_all: also those of other fences, in signal order). It holds
+     * no fence reference: the waiting list does. The 1 s timeout is a safety net only; an event it
+     * finds reached means a wake was missed, and is logged once. Lives as long as the process. */
+    static DWORD WINAPI event_thread(LPVOID)
+    {
+        uint64_t seq = 0;
+        bool logged = false;
+        for (;;) {
+            m4dx_fence_notify_wait_params p = { seq, 1000, 0 };
+            LONG st = call(M4DX_CALL_FENCE_NOTIFY_WAIT, &p);
+            seq = p.seq;
+            if (st && st != 0x102 /* STATUS_TIMEOUT */) {
+                Sleep(1); /* not expected: don't spin */
+                continue;
+            }
+            size_t fired = g_waiting_count.load(std::memory_order_relaxed) ? fire_all() : 0;
+            if (st && fired && !logged) {
+                logged = true;
+                M4DX_LOG("fence events: %zu event(s) found reached by the 1 s poll, not by a wake", fired);
+            }
+        }
+        return 0;
     }
 
     /* Every fence with pending event waiters, each holding a reference. A waiter thread that wakes
@@ -1401,13 +1469,14 @@ private:
         }
         ReleaseSRWLockExclusive(&g_wait_lock);
     }
-    static void fire_all()
+    static size_t fire_all()
     {
+        size_t n = 0;
         std::vector<Fence *> drop;
         AcquireSRWLockExclusive(&g_wait_lock);
         for (size_t i = 0; i < g_waiting.size();) {
             Fence *f = g_waiting[i];
-            f->fire_waiters(f->completed());
+            n += f->fire_waiters(f->completed());
             AcquireSRWLockShared(&f->lock_);
             bool empty = f->waiters_.empty();
             ReleaseSRWLockShared(&f->lock_);
@@ -1422,6 +1491,7 @@ private:
         ReleaseSRWLockExclusive(&g_wait_lock);
         for (Fence *f : drop)
             f->internal_release();
+        return n;
     }
 
     DeviceRef device_;
