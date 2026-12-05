@@ -1796,7 +1796,7 @@ impl Encoder {
         da.setSlice(c.slice as _);
         da.setLoadAction(if c.flags & 1 != 0 { MTLLoadAction::Clear } else { MTLLoadAction::Load });
         da.setStoreAction(MTLStoreAction::Store);
-        da.setClearDepth(c.depth as f64);
+        da.setClearDepth(clear_depth_value(tex.mtl.pixelFormat(), c.depth));
         if has_stencil {
             let sa = rp.stencilAttachment();
             sa.setTexture(Some(&tex.mtl));
@@ -2971,6 +2971,20 @@ fn barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>, after: MTLStages, befor
             enc.barrierAfterQueueStages_beforeStages_visibilityOptions(after, before, MTL4VisibilityOptions::Device)
         }
     }
+}
+
+/// The depth clear value for a Metal clear load action. Depth16Unorm: Metal's clear load action
+/// converts the value to 16-bit UNORM by truncating (observed: a clear of 1/64 + 2^-16 tested as
+/// 1024/65535, not 1025), where D3D, and a depth written by a draw, rounds to nearest
+/// (vkd3d-proton test_depth_bias_formats, D16 with no bias). The value passed is the nearest
+/// UNORM step plus a quarter step, which gives that step under either rule.
+fn clear_depth_value(format: MTLPixelFormat, depth: f32) -> f64 {
+    let d = (depth as f64).clamp(0.0, 1.0);
+    if format == MTLPixelFormat::Depth16Unorm {
+        const MAX: f64 = 65535.0;
+        return (((d * MAX).round() + 0.25) / MAX).min(1.0);
+    }
+    depth as f64
 }
 
 /// Metal restarts strips at the all-ones value of the index type; D3D12 at the PSO's IBStripCutValue

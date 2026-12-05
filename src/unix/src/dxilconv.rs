@@ -123,7 +123,8 @@ pub mod rw {
     pub const VIEW_ID: u32 = 1 << 1;
     /// CalculateLevelOfDetail in CS/MS/AS (MSC returns 0 there), computed from derivatives.
     pub const CALC_LOD: u32 = 1 << 2;
-    /// Per-component bounds of raw-buffer vector loads/stores (MSC checks the start offset only).
+    /// Per-component bounds of raw- and structured-buffer vector loads/stores (MSC checks the
+    /// start only).
     pub const RAW_BOUNDS: u32 = 1 << 3;
     /// GetRenderTargetSampleCount (MSC rejects it) becomes the PSO's sample count, passed in
     /// bits 8-15 of the flags (`rt_samples`).
@@ -134,13 +135,45 @@ pub mod rw {
     /// SV_CullDistance outputs become SV_ClipDistance outputs (d >= 0 ? 1 : -tiny): Metal has no
     /// cull distances. Only for the last stage before the rasterizer (msc::Options::cull_to_clip).
     pub const CULL_TO_CLIP: u32 = 1 << 6;
+    /// f32tof16 (`dx.op.legacyF32ToF16`) rounds toward zero as in D3D (MSC rounds to nearest).
+    pub const F16_RTZ: u32 = 1 << 7;
+    // Bits 8-15: the RT_SAMPLES count (never flags).
+    /// An SRV's ResourceMinLODClamp (in the descriptor, relative to the view's first mip) also
+    /// clamps SampleLevel, and a Load below it returns 0 (MSC applies it to implicit LODs only).
+    pub const MIN_LOD: u32 = 1 << 16;
     /// Sampler border colours Metal lacks: float samples and gathers through descriptor-table
     /// samplers blend an opaque-white twin with the transparent-black sample by the border colour.
     /// Needs the hidden root-signature ranges (`pipeline::border_ranges`) and M4DX's sampler-heap
     /// shadow entries (d3d12_main.cpp, CreateSampler).
     pub const CUSTOM_BORDER: u32 = 1 << 17;
-    pub const ALL: u32 =
-        TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS | RT_SAMPLES | TEX1D_AS_2D | CULL_TO_CLIP | CUSTOM_BORDER;
+    /// With TYPED_PAD: a typed descriptor may name a view shared with other descriptors, its
+    /// element offset and count in the size field; the shader adds the offset and checks the
+    /// index against the count (MSC only bounds by the Metal view's width).
+    pub const TYPED_BOUNDS: u32 = 1 << 19;
+    /// With TYPED_PAD: typed loads of raw/structured descriptors (undefined in D3D12) read the
+    /// view as R32 texels, as native drivers and vkd3d-proton do, instead of 0 (no texture view).
+    pub const TYPED_UNTYPED: u32 = 1 << 21;
+    /// Pixel shaders: ddx/ddy that an early return can skip move to the entry block (lanes that
+    /// return leave the quad on Metal; D3D keeps them as helpers).
+    pub const HOIST_DERIVS: u32 = 1 << 22;
+    /// HS/DS/GS inputs that are SV_RenderTargetArrayIndex/SV_ViewportArrayIndex become arbitrary
+    /// semantics: MSC 4.0b3 miscompiles them under GS/tessellation emulation (wrong value in the
+    /// HS, AIR Metal can't load in the DS, a Metal compiler crash in the GS).
+    pub const STAGE_IO_SV: u32 = 1 << 24;
+    pub const ALL: u32 = TYPED_PAD
+        | VIEW_ID
+        | CALC_LOD
+        | RAW_BOUNDS
+        | RT_SAMPLES
+        | TEX1D_AS_2D
+        | CULL_TO_CLIP
+        | F16_RTZ
+        | MIN_LOD
+        | CUSTOM_BORDER
+        | TYPED_BOUNDS
+        | TYPED_UNTYPED
+        | HOIST_DERIVS
+        | STAGE_IO_SV;
     /// Register-space offset of CUSTOM_BORDER's hidden resources (M4DX_BORDER_SPACE).
     pub const BORDER_SPACE: u32 = 0x2000_0000;
     /// The sample-count field of the flags for RT_SAMPLES.
