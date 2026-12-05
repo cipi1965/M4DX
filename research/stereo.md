@@ -55,6 +55,26 @@ per frame the sequence of (render targets, depth bound?, draw count) passes, pic
 depth-tested 3D pass whose target feeds the back buffer; snapshot the target there (a copy inserted by M4DX into the same
 command buffer). Same idea as sfstereo's `ui_snap_draw` / `ui_scene_res`, but from real bindings.
 
+### HZD frame trace (2026-12-05, M2 Pro 19-core GPU, macOS 27.0, CX 26.3; `M4DX_STEREO_TRACE=1500`)
+
+Window 1814x1178 (back buffer `BB`), internal render size 1905x1237 (not the window size: the depth must be scaled to
+the eye, as sfstereo found with FSR). Formats are DXGI numbers.
+- Gameplay frame 7501, 71 lists:
+  - depth prepass and G-buffer: depth `t2` 1905x1237 (f19, R32G8X24), G-buffer MRT `t3 t1 t4 t5 t6`, ~1,100 indexed draws
+    over lists 26-41; then `copy t2 -> t7` (depth copy for later sampling);
+  - shadow cascades 1024/2048/3072 (lists 48-53), lighting and post at 952x618 / 476x309 (half/quarter res);
+  - transparents into the lit scene `t56` with depth `t2` (lists 65-67, depth-tested indexed draws);
+  - post chain: bloom pyramid down to 29x19 and back, tonemapped scene `t90` (f24, R10G10B10A2) 1905x1237 (list 68);
+  - **UI layer**: `t92` 1905x1237 (f10, RGBA16F) is cleared, then drawn into (list 69: one draw here, the HUD was hidden);
+  - final: `t94`, then `[t90 t95]`, then one full-screen draw into `BB` (list 70) composites scene and UI.
+- Main-menu frame 6001, 16 lists: the menu is drawn into `t63` 1905x1237 (f10), alternating with a 2048x2048 glyph
+  atlas pass, then `t69` and one draw into `BB`.
+
+So in HZD the cut is clean: the scene (`t90`, before the final composite) and the UI (`t92`/`t63`) are separate
+textures that meet only in the last draw into the back buffer. Stereo can split the scene and composite the UI flat
+in both eyes, with no snapshot in the middle of a pass. Next for the trace: record which textures the final passes
+sample (their SRVs), so that the scene/UI inputs of the back-buffer draw are found from bindings, not from sizes.
+
 ## 3. `reproject` (step 2)
 
 Native Metal compute + compose at present: scene colour + depth -> per-eye disparity (zero-parallax distance, pop-out knee as

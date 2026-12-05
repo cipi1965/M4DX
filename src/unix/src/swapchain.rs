@@ -254,6 +254,8 @@ impl Swapchain {
         q.end_and_commit(&mut st, &cb);
         q.mtl.signalDrawable(as_drawable);
         drawable.present();
+        drop(st);
+        crate::stereo::on_present(ps.frame, &self.back_buffers.lock().unwrap());
         Ok(())
     }
 }

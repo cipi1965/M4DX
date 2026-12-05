@@ -316,6 +316,7 @@ impl Queue {
             .map(|l| unsafe { std::slice::from_raw_parts(l.data as *const u8, l.size as usize) })
             .collect();
         crate::stats::count(crate::stats::LISTS, streams.len() as u64);
+        crate::stereo::on_submit(&streams);
         if streams.len() >= 2 && parallel_encode() && lists.iter().all(|l| l.enc == 0) {
             return self.submit_parallel(&streams);
         }
