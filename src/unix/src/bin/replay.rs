@@ -2,7 +2,7 @@
 //! m4dx-replay: re-runs a frame capture (M4DX_CAPTURE, src/capture.rs) through this build of the unix side,
 //! natively, without Wine or the game. Writes the presented images and GPU times. See research/replay.md.
 //!
-//! Usage: m4dx-replay <capture dir> <out dir> [--no-images] [--pso-bench THREADS[:LIMIT]]
+//! Usage: m4dx-replay <capture dir> <out dir> [--no-images] [--pso-bench THREADS[:LIMIT]] [--uav-barriers]
 //!
 //! --pso-bench: at the window start, creates the pipelines that existed before the window (HZD: 25,330;
 //! at most LIMIT, in a fixed order) on THREADS threads, prints the wall time and exits: a load-time test
@@ -28,6 +28,8 @@ use objc2_metal::*;
 
 type Timing = Vec<(u64, f64, f64, usize)>;
 static PSO_BENCH: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+/// --uav-barriers (patch_stream).
+static UAV_BARRIERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// --pso-bench: creates the deferred pipelines on `threads` threads; returns (created, failed, wall s).
 fn pso_bench(pend: Vec<PendingPipe>, threads: usize) -> (usize, usize, f64) {
@@ -321,6 +323,14 @@ impl Replay {
                     // Only a key for hazard tracking; unknown resources are fine.
                     let n = self.cur.get(&v).copied().unwrap_or(0);
                     set_u64(rec, o, n);
+                    // --uav-barriers: a capture from before #184 recorded UAV and aliasing barriers alike
+                    // as texture 0 with no states; send them as the PE side does now for UAV barriers
+                    // (both states UNORDERED_ACCESS). Aliasing barriers become UAV barriers too, so
+                    // this approximates a current capture; check images against a run without it.
+                    let sb = offset_of!(m4dx_cmd_barrier, state_before);
+                    if UAV_BARRIERS.get().copied().unwrap_or(false) && n == 0 && sb + 8 <= rec.len() && u64_at(rec, sb) == 0 {
+                        set_u64(rec, sb, 0x8 | 0x8 << 32);
+                    }
                 }
                 M4DX_OP_CLEAR_RTV => hf!(offset_of!(m4dx_cmd_clear_rtv, texture)),
                 M4DX_OP_CLEAR_DSV => hf!(offset_of!(m4dx_cmd_clear_dsv, texture)),
@@ -847,6 +857,7 @@ fn main() {
         (t, l)
     });
     let _ = PSO_BENCH.set(bench);
+    let _ = UAV_BARRIERS.set(args.iter().any(|a| a == "--uav-barriers"));
     std::fs::create_dir_all(&out).expect("out dir");
     if let Err(e) = run(&cap, &out, images) {
         eprintln!("m4dx-replay: {e}");
