@@ -74,6 +74,8 @@ def analyse(ev):
             st['draws'] += int(t[1])
             if seq and seq[-1][0] == 'R':
                 seq[-1] = seq[-1] + (t[2], int(t[1]))
+        elif k == 'K' and len(t) == 1:
+            st['carried'] += 1
         elif k == 'K':
             st['clear_' + t[1]] += 1
             if t[1] in 'cd':

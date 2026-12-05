@@ -14,6 +14,7 @@ pub mod capture;
 pub mod clear;
 pub mod device;
 pub mod dxc;
+pub mod dxil_scan;
 pub mod dxilconv;
 pub mod encode_pool;
 pub mod formats;

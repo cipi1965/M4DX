@@ -259,9 +259,23 @@ pub fn reads_resources(container: &[u8]) -> bool {
     }
 }
 
-/// The shader may write UAVs: it declares a UAV binding or indexes the resource descriptor heap
-/// directly. Unknown (DXBC, no PSV0) counts as yes.
+/// The shader writes UAVs: it may access them (`accesses_uavs`) and its DXIL calls an op that writes
+/// one (a store, atomic, counter update or sampler-feedback write; dxil_scan). With M4DX_UAV_SCAN=0,
+/// or when the bitcode can't be read, any UAV it may access counts as written.
 pub fn writes_uavs(container: &[u8]) -> bool {
+    if !accesses_uavs(container) {
+        return false;
+    }
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("M4DX_UAV_SCAN").is_ok_and(|v| v == "0")) {
+        return true;
+    }
+    crate::dxil_scan::writes_uavs(container).unwrap_or(true)
+}
+
+/// The shader may read or write UAVs: it declares a UAV binding or indexes the resource descriptor
+/// heap directly. Unknown (DXBC, no PSV0) counts as yes.
+pub fn accesses_uavs(container: &[u8]) -> bool {
     if container.is_empty() {
         return false;
     }
