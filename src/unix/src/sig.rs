@@ -73,6 +73,11 @@ pub fn parse(container: &[u8], kind: Kind) -> Option<Vec<Element>> {
     None
 }
 
+/// Whether a pixel shader's output signature has SV_Coverage (DXBC oMask / DXIL SV_Coverage).
+pub fn exports_coverage(ps: &[u8]) -> bool {
+    parse(ps, Kind::Output).is_some_and(|o| o.iter().any(|e| e.name.eq_ignore_ascii_case("SV_Coverage")))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Stage {
     Vertex,

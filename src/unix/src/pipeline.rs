@@ -638,7 +638,7 @@ fn has_stencil(f: MTLPixelFormat) -> bool {
 /// Colour/depth attachments, sample count and alpha-to-coverage: the same on a vertex
 /// (MTLRenderPipelineDescriptor) and a mesh (MTLMeshRenderPipelineDescriptor) pipeline.
 macro_rules! set_attachments {
-    ($d:expr, $p:expr, $blend:expr, $rts:expr, $dual:expr, $renderable:expr, $depth_fmt:expr) => {{
+    ($d:expr, $p:expr, $blend:expr, $rts:expr, $dual:expr, $renderable:expr, $depth_fmt:expr, $atoc:expr) => {{
         let (d, p) = ($d, $p);
         for i in 0..$rts {
             // Formats that can't be render targets (block-compressed) are accepted by D3D12 and ignored.
@@ -674,7 +674,7 @@ macro_rules! set_attachments {
         }
         #[allow(unused_unsafe)]
         unsafe { d.setRasterSampleCount(p.sample_count.max(1) as _) };
-        d.setAlphaToCoverageEnabled(p.alpha_to_coverage != 0);
+        d.setAlphaToCoverageEnabled($atoc);
     }};
 }
 
@@ -905,6 +905,11 @@ impl Pipeline {
                 return Err(format!("blending enabled on integer render target {i}"));
             }
         }
+        // A pixel shader that exports SV_Coverage turns alpha-to-coverage off: D3D12 then takes the
+        // exported mask as it is (vkd3d test_coverage_export_atoc, alpha 0 with masks 0x2..0xf),
+        // while Metal ANDs its alpha mask into it. vkd3d-proton does the same (state.c,
+        // VKD3D_SHADER_META_FLAG_EXPORTS_SAMPLE_MASK).
+        let atoc = p.alpha_to_coverage != 0 && !crate::sig::exports_coverage(ps_code);
         // Depth-aware mapping (typeless R32 -> Depth32Float...); a non-depth DSVFormat is ignored.
         let depth_fmt = crate::formats::texture_format(p.dsv_format, true).filter(|f| crate::formats::is_depth(*f));
         // DSVFormat UNKNOWN with depth/stencil testing: keep the descriptor for depth-format
@@ -986,7 +991,7 @@ impl Pipeline {
                     gs_instance_count: gi.instance_count.max(1),
                 })
             };
-            set_attachments!(&d, p, blend, rts, dual, renderable, depth_fmt);
+            set_attachments!(&d, p, blend, rts, dual, renderable, depth_fmt, atoc);
             let state = device
                 .mtl
                 .newRenderPipelineStateWithMeshDescriptor_options_reflection_error(&d, MTLPipelineOption::None, None)
@@ -1040,7 +1045,7 @@ impl Pipeline {
                 }
                 d.setVertexDescriptor(Some(&vd));
             }
-            set_attachments!(&d, p, blend, rts, dual, renderable, depth_fmt);
+            set_attachments!(&d, p, blend, rts, dual, renderable, depth_fmt, atoc);
             unsafe {
                 d.setInputPrimitiveTopology(match p.topology_type {
                     1 => MTLPrimitiveTopologyClass::Point,
