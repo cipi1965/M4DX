@@ -123,7 +123,8 @@ pub mod rw {
     pub const VIEW_ID: u32 = 1 << 1;
     /// CalculateLevelOfDetail in CS/MS/AS (MSC returns 0 there), computed from derivatives.
     pub const CALC_LOD: u32 = 1 << 2;
-    /// Per-component bounds of raw-buffer vector loads/stores (MSC checks the start offset only).
+    /// Per-component bounds of raw- and structured-buffer vector loads/stores (MSC checks the
+    /// start only).
     pub const RAW_BOUNDS: u32 = 1 << 3;
     /// GetRenderTargetSampleCount (MSC rejects it) becomes the PSO's sample count, passed in
     /// bits 8-15 of the flags (`rt_samples`).
@@ -149,6 +150,9 @@ pub mod rw {
     /// element offset and count in the size field; the shader adds the offset and checks the
     /// index against the count (MSC only bounds by the Metal view's width).
     pub const TYPED_BOUNDS: u32 = 1 << 19;
+    /// With TYPED_PAD: typed loads of raw/structured descriptors (undefined in D3D12) read the
+    /// view as R32 texels, as native drivers and vkd3d-proton do, instead of 0 (no texture view).
+    pub const TYPED_UNTYPED: u32 = 1 << 21;
     /// Pixel shaders: ddx/ddy that an early return can skip move to the entry block (lanes that
     /// return leave the quad on Metal; D3D keeps them as helpers).
     pub const HOIST_DERIVS: u32 = 1 << 22;
@@ -167,17 +171,19 @@ pub mod rw {
         | MIN_LOD
         | CUSTOM_BORDER
         | TYPED_BOUNDS
+        | TYPED_UNTYPED
         | HOIST_DERIVS
         | STAGE_IO_SV;
     /// Rewrites that cost GPU time in every shader using the feature they fix, for behaviour few
     /// games rely on: off unless their switch (`OPT_IN_ENV`) is `1`, or an explicit
     /// `M4DX_DXIL_REWRITE` mask names them.
-    pub const OPT_IN: u32 = MIN_LOD | CUSTOM_BORDER | TYPED_BOUNDS;
+    pub const OPT_IN: u32 = MIN_LOD | CUSTOM_BORDER | TYPED_BOUNDS | TYPED_UNTYPED;
     /// The environment switch of each OPT_IN rewrite.
     pub const OPT_IN_ENV: &[(u32, &str)] = &[
         (MIN_LOD, "M4DX_MIN_LOD"),
         (CUSTOM_BORDER, "M4DX_CUSTOM_BORDER"),
         (TYPED_BOUNDS, "M4DX_TYPED_BOUNDS"),
+        (TYPED_UNTYPED, "M4DX_TYPED_UNTYPED"),
     ];
     /// Register-space offset of CUSTOM_BORDER's hidden resources (M4DX_BORDER_SPACE).
     pub const BORDER_SPACE: u32 = 0x2000_0000;
