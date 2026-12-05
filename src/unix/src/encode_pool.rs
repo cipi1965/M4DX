@@ -31,11 +31,27 @@ pub fn threads() -> usize {
 }
 
 /// `M4DX_ENCODE_ASYNC=queue`: ExecuteCommandLists and Signal go to a per-queue thread that encodes each
-/// call's lists into one command buffer and commits it (`Queue::enqueue`); Wait drains it first. Lists aren't encoded at
+/// call's lists into one command buffer (in chunks, `queue_chunk`) and commits it (`Queue::enqueue`); Wait drains it first. Lists aren't encoded at
 /// Close (as with M4DX_ENCODE_AT_SUBMIT=1). Read once.
 pub fn deferred_submit() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_ENCODE_ASYNC").is_ok_and(|v| v.trim() == "queue"))
+}
+
+/// `M4DX_ENCODE_ASYNC=queue` chunked commits: (encoders, µs). The queue thread ends and commits the call's
+/// command buffer at a list boundary once at least `M4DX_QUEUE_CHUNK` encoders or `M4DX_QUEUE_CHUNK_US` µs of
+/// encoding have gone into it, and continues the call in a new one, so the GPU starts on the head of a big
+/// ExecuteCommandLists while the tail is still being encoded (the driver processes a command buffer after its
+/// commit before the GPU can start it). Never inside a render pass carried across lists; the call's barrier
+/// stays at the start of the first chunk. Defaults: 8 encoders, no time budget (hzd3 replay, M5 Max: 15 -> 25
+/// command buffers per frame, GPU span -13 %, 4/8/16 within noise of each other). `M4DX_QUEUE_CHUNK=0` with
+/// `M4DX_QUEUE_CHUNK_US` unset or 0: one command buffer per call (#208). Read once.
+pub fn queue_chunk() -> (u32, u64) {
+    static V: OnceLock<(u32, u64)> = OnceLock::new();
+    *V.get_or_init(|| {
+        let get = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(d);
+        (get("M4DX_QUEUE_CHUNK", 8).min(u32::MAX as u64) as u32, get("M4DX_QUEUE_CHUNK_US", 0))
+    })
 }
 
 struct State {
