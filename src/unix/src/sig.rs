@@ -233,6 +233,32 @@ fn has_part(container: &[u8], tag: &[u8; 4]) -> bool {
     (0..parts as usize).any(|i| rd(32 + 4 * i).and_then(|off| container.get(off as usize..off as usize + 4)) == Some(&tag[..]))
 }
 
+/// Whether a shader may read or write shader resources (SRVs, UAVs) whose D3D12 state a barrier
+/// changes: it declares an SRV or UAV binding, or indexes the resource descriptor heap directly
+/// (SM 6.6, SFI0 feature bit). Unknown (DXBC, no PSV0) counts as yes. CBVs don't count: constant
+/// buffers are read in VERTEX_AND_CONSTANT_BUFFER, whose barriers aren't narrowed.
+pub fn reads_resources(container: &[u8]) -> bool {
+    if container.is_empty() {
+        return false;
+    }
+    let rd = |o: usize| -> Option<u32> { container.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())) };
+    // D3D_SHADER_REQUIRES_RESOURCE_DESCRIPTOR_HEAP_INDEXING
+    let heap_indexing = (|| {
+        let parts = rd(28)? as usize;
+        for i in 0..parts {
+            let off = rd(32 + 4 * i)? as usize;
+            if container.get(off..off + 4)? == b"SFI0" {
+                return Some(rd(off + 8)? & 0x0200_0000 != 0);
+            }
+        }
+        Some(false)
+    })();
+    match (bindings(container), heap_indexing) {
+        (Some(b), Some(false)) => b.iter().any(|b| matches!(b.class, Class::Srv | Class::Uav)),
+        _ => true,
+    }
+}
+
 /// The resource bindings of a DXIL container, from its PSV0 part (pipeline state validation
 /// data); None without one (DXBC).
 pub fn bindings(container: &[u8]) -> Option<Vec<Binding>> {

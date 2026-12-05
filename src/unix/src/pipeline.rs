@@ -377,6 +377,10 @@ pub struct Pipeline {
     /// D3D12_INDEX_BUFFER_STRIP_CUT_VALUE (0 disabled, 1 0xFFFF, 2 0xFFFFFFFF). Metal always cuts
     /// strips at the all-ones value of the index type; queue.rs rewrites the indices when they differ.
     pub strip_cut: u32,
+    /// Its vertex-side stages (VS, HS, DS, GS, or their emulation) may access SRVs or UAVs
+    /// (sig::reads_resources): draws with it take the geometry-stage waits that
+    /// M4DX_BARRIER_STAGES=narrow defers (queue.rs Sync).
+    pub geo_reads: bool,
 }
 
 /// The descriptor a pipeline was created from, kept to make variants for other depth formats.
@@ -852,6 +856,9 @@ impl Pipeline {
                 rs.src.check_bindings(code)?;
             }
         }
+        // Stream output writes through UAVs in the vertex-side stages.
+        let geo_reads = p.so_entry_count != 0
+            || [vs_code, slice(p.hs, p.hs_size as u32), slice(p.ds, p.ds_size as u32), gs_code].iter().any(|c| crate::sig::reads_resources(c));
         // Stream output: a generated pass-through GS (so.rs) and a root signature with its UAVs.
         let so_entries: &[wire::m4dx_so_entry] = slice(p.so_entries, p.so_entry_count);
         // What the generated GS reads: the VS outputs and the input topology, or after tessellation
@@ -1242,6 +1249,7 @@ impl Pipeline {
             so: so_state,
             depth_variants,
             strip_cut: p.strip_cut,
+            geo_reads,
         })
     }
 }
