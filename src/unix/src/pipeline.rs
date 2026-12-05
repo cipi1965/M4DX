@@ -702,24 +702,57 @@ impl Pipeline {
         } else {
             (vs_code, Some(p.topology_type).filter(|t| (1..=3).contains(t)))
         };
-        let so_unsupported = !so_entries.is_empty() && (!gs_code.is_empty() || so_topology.is_none());
-        if so_unsupported {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                eprintln!("m4dx: stream output from an application GS, or with an undefined topology type, is not supported yet (ignored)")
-            });
+        let mut strides = [0u32; 4];
+        for i in 0..(p.so_stride_count as usize).min(4) {
+            strides[i] = p.so_strides[i];
         }
-        let (so_gs, so_state, rootsig) = if so_entries.is_empty() || so_unsupported {
+        // An application GS: instrument it to stage its stream-0 vertices (sogs.rs).
+        let app_gs = if so_entries.is_empty() || gs_code.is_empty() {
+            None
+        } else {
+            match crate::sogs::instrument(gs_code, so_entries, &strides) {
+                Ok(i) => Some(i),
+                Err(e) => {
+                    eprintln!("m4dx: stream output after this application GS is not supported ({e}; ignored)");
+                    None
+                }
+            }
+        };
+        let so_unsupported = !so_entries.is_empty() && app_gs.is_none() && (!gs_code.is_empty() || so_topology.is_none());
+        if so_unsupported && gs_code.is_empty() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("m4dx: stream output with an undefined topology type is not supported yet (ignored)"));
+        }
+        // Instanced SO draws are split per instance (queue.rs emu_draw), so primitives land in
+        // instance order: the GS can't see the draw instance. SV_InstanceID then takes the
+        // instance from the info buffer, and per-instance vertex data must step by 1 (the split
+        // draws move the start instance).
+        let so_active = app_gs.is_some() || (!so_entries.is_empty() && !so_unsupported);
+        let inputs_step_1 = slice::<wire::m4dx_input_element>(p.input, p.input_count).iter().all(|e| e.per_instance == 0 || e.step_rate == 1);
+        let (offset_vs, split_instances) = if so_active && inputs_step_1 {
+            match crate::sogs::offset_instance_id(vs_code) {
+                Ok(v) => (v, true),
+                Err(e) => {
+                    eprintln!("m4dx: stream output: SV_InstanceID can't be offset ({e}); instanced SO draws stay unordered");
+                    (None, false)
+                }
+            }
+        } else {
+            (None, false)
+        };
+        let vs_code: &[u8] = offset_vs.as_deref().unwrap_or(vs_code);
+        let (so_gs, so_state, rootsig) = if let Some(g) = app_gs {
+            let rs = rootsig.as_ref().ok_or("stream output needs a root signature")?;
+            let derived = Arc::new(rs.with_root_uavs(crate::so::EXTRA_UAVS, crate::so::SPACE)?);
+            let app = crate::so::AppGs { entries: g.entries, record_bytes: g.record_bytes, verts: g.verts };
+            (Some(g.dxil), Some((crate::so::SoState { strides, verts: g.verts, app_gs: Some(app), split_instances }, rs.param_count())), Some(derived))
+        } else if so_entries.is_empty() || so_unsupported {
             (None, None, rootsig)
         } else {
             let rs = rootsig.as_ref().ok_or("stream output needs a root signature")?;
             let derived = Arc::new(rs.with_root_uavs(crate::so::EXTRA_UAVS, crate::so::SPACE)?);
             let sig = crate::so::output_signature(so_source).ok_or("no VS/DS output signature")?;
             let so_topology = so_topology.unwrap_or(3);
-            let mut strides = [0u32; 4];
-            for i in 0..(p.so_stride_count as usize).min(4) {
-                strides[i] = p.so_strides[i];
-            }
             let rasterize = p.so_rasterized_stream == 0;
             let hlsl = crate::so::passthrough_gs(&sig, so_topology, so_entries, &strides, rasterize)?;
             if crate::env_flags::trace() {
@@ -731,7 +764,7 @@ impl Pipeline {
                 2 => 2,
                 _ => 3,
             };
-            (Some(dxil), Some((crate::so::SoState { strides, verts }, rs.param_count())), Some(derived))
+            (Some(dxil), Some((crate::so::SoState { strides, verts, app_gs: None, split_instances }, rs.param_count())), Some(derived))
         };
         if let Some(g) = &so_gs {
             gs_code = g;
@@ -920,6 +953,11 @@ impl Pipeline {
                 })
             };
             set_attachments!(&d, p, blend, rts, dual, renderable, depth_fmt);
+            // SO after an application GS with no rasterized stream (or another than 0): the GS
+            // still emits to the rasterizer, so turn rasterization off.
+            if so_state.as_ref().is_some_and(|(s, _)| s.app_gs.is_some()) && p.so_rasterized_stream != 0 {
+                d.setRasterizationEnabled(false);
+            }
             let state = device
                 .mtl
                 .newRenderPipelineStateWithMeshDescriptor_options_reflection_error(&d, MTLPipelineOption::None, None)

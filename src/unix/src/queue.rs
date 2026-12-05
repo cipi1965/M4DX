@@ -143,6 +143,19 @@ impl UploadRing {
         self.temps.push((t, retire));
     }
 
+    /// CPU-visible scratch of any size: (cpu pointer, gpu address), valid for the command buffer
+    /// being recorded.
+    fn alloc_any(&mut self, device: &Arc<Device>, size: u64, done: u64, retire: u64) -> Option<(*mut u8, u64)> {
+        if size <= UPLOAD_CHUNK {
+            return self.alloc(device, size, done, retire);
+        }
+        self.big.retain(|(_, r)| *r > done);
+        let b = Buffer::create(device, size.next_multiple_of(4096), wire::M4DX_HEAP_UPLOAD)?;
+        let r = (b.cpu_ptr as *mut u8, b.gpu_va);
+        self.big.push((b, retire));
+        Some(r)
+    }
+
     /// GPU scratch memory for staged copies: (buffer, offset), valid for the command buffer being recorded.
     fn scratch(&mut self, device: &Arc<Device>, size: u64, done: u64, retire: u64) -> Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u64)> {
         if size <= UPLOAD_CHUNK {
@@ -2016,6 +2029,24 @@ impl Encoder {
         addrs[8] = igpu;
         // The index buffer, for strip cuts (emu_draw); 4-byte aligned, the rest in the start index.
         addrs[9] = if it.ib.gpu_va != 0 { it.ib.gpu_va & !3 } else { igpu };
+        // An instrumented application GS stages its vertices (sogs.rs); so_gather sorts them out.
+        it.so_staging = 0;
+        if let Some(g) = p.so.as_ref().and_then(|(s, _)| s.app_gs.as_ref()) {
+            let mut max_vertices = 0u64;
+            for k in 0..4 {
+                let v = &it.so[k];
+                if v.buffer_va != 0 && v.filled_size_va != 0 && p.so.as_ref().unwrap().0.strides[k] != 0 {
+                    max_vertices = max_vertices.max(v.size / p.so.as_ref().unwrap().0.strides[k] as u64);
+                }
+            }
+            let cap = crate::sogs::capacity(max_vertices);
+            let (scpu, sgpu) = up.alloc_any(&self.device, crate::sogs::staging_bytes(cap, g.record_bytes), done, retire).ok_or("SO staging")?;
+            unsafe { std::ptr::copy_nonoverlapping([0u32, 0, cap, 0].as_ptr() as *const u8, scpu, 16) };
+            addrs[10] = sgpu;
+            it.so_staging = sgpu;
+        } else {
+            addrs[10] = igpu;
+        }
         for (k, a) in addrs.iter().enumerate() {
             if let Some(&off) = rs.offsets.get(app_n + k) {
                 data[off as usize..off as usize + 8].copy_from_slice(&a.to_le_bytes());
@@ -2048,11 +2079,33 @@ impl Encoder {
         Ok(e)
     }
 
-    /// An emulated draw (prepare_draw done), plus stream output's bookkeeping. SV_PrimitiveID
-    /// restarts per instance and the GS can't see the instance, so instanced SO draws set the
-    /// info buffer's instanced flag: the GS then takes primitive slots from an atomic counter.
+    /// An emulated draw (prepare_draw done), plus stream output's bookkeeping.
     #[allow(clippy::too_many_arguments)]
     fn emu_draw(
+        &self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64, emu: crate::pipeline::Emu,
+        indexed: Option<(bool, u64, u32, i32)>, count: u32, instances: u32, start_vertex: u32, start_instance: u32,
+    ) -> Result<(), &'static str> {
+        // Instanced SO draws, one instance at a time (so.rs SoState::split_instances): SV_PrimitiveID
+        // restarts per instance and the GS can't see the instance, so this is how primitives land
+        // in instance order. The VS adds the info buffer's instance word to SV_InstanceID.
+        if instances > 1 && it.so_info != 0 && it.pipeline.as_ref().is_some_and(|p| p.so.as_ref().is_some_and(|(s, _)| s.split_instances)) {
+            for i in 0..instances {
+                if i > 0 && !self.prepare_draw(cb, it, up, done, retire) {
+                    return Ok(());
+                }
+                unsafe { std::ptr::write_unaligned((it.so_info as *mut u32).add(crate::so::INFO_INSTANCE_WORD as usize), i) };
+                self.emu_draw_one(cb, it, up, done, retire, emu, indexed, count, 1, start_vertex, start_instance + i)?;
+            }
+            return Ok(());
+        }
+        self.emu_draw_one(cb, it, up, done, retire, emu, indexed, count, instances, start_vertex, start_instance)
+    }
+
+    /// One emulated draw and its SO update. SV_PrimitiveID restarts per instance and the GS can't
+    /// see the instance, so instanced SO draws that aren't split set the info buffer's counted-slot
+    /// flag: the GS then takes primitive slots from an atomic counter (order unspecified).
+    #[allow(clippy::too_many_arguments)]
+    fn emu_draw_one(
         &self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64, emu: crate::pipeline::Emu,
         indexed: Option<(bool, u64, u32, i32)>, count: u32, instances: u32, start_vertex: u32, start_instance: u32,
     ) -> Result<(), &'static str> {
@@ -2102,12 +2155,22 @@ impl Encoder {
         }
         let prims = crate::so::primitive_count(it.topology, count, instances);
         it.end_encoder();
-        let args = crate::so::update_args(filled, size, so.strides, prims, so.verts, mask, it.so_info_gpu, it.so_stats_gpu);
+        let (args, kernel) = match &so.app_gs {
+            Some(g) if it.so_staging != 0 => {
+                let mut bufs = [0u64; 4];
+                for (i, b) in bufs.iter_mut().enumerate() {
+                    *b = it.so[i].buffer_va;
+                }
+                (crate::so::gather_args(it.so_staging, filled, bufs, size, so.strides, mask, g, it.so_stats_gpu), k.gather())
+            }
+            Some(_) => return Ok(()),
+            None => (crate::so::update_args(filled, size, so.strides, prims, so.verts, mask, it.so_info_gpu, it.so_stats_gpu), k.update()),
+        };
         let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
         it.sync.internal(ProtocolObject::from_ref(&*enc));
-        enc.setComputePipelineState(k.update());
+        enc.setComputePipelineState(kernel);
         unsafe { self.table.setAddress_atIndex(gpu, 0) };
         enc.setArgumentTable(Some(&self.table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
@@ -2461,6 +2524,8 @@ struct Interp {
     /// SO statistics counters of this list (u64 written, u64 needed; GPU address), from the first
     /// SO_STATISTICS BeginQuery on.
     so_stats_gpu: u64,
+    /// SO after an application GS: the current draw's staging buffer (GPU address; sogs.rs).
+    so_staging: u64,
     so_stats: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u64)>,
     /// Synchronisation between this list's encoders.
     sync: Sync,

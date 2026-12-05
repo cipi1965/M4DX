@@ -15,6 +15,8 @@ looked into.
 | `test_shader_sm66_compute_derivatives` | branch `dxil-rewrites`: MSC 4.0b3 returns 0 for `CalculateLevelOfDetail{,Unclamped}` in stages with compute derivatives ("CalculateLOD is not supported in stages that support compute derivatives"). The rewrite computes it in CS/MS/AS from coarse derivatives of the coordinate times the texture size (GetDimensions): 0.5 * log2(max(\|ddx\|^2, \|ddy\|^2)); the clamped form clamps to the view's mips (the sampler's MinLOD/MaxLOD/bias aren't visible to the shader). Cubes are left to MSC. |
 | `test_buffers_oob_behavior_{dxbc,dxil}`, `test_buffers_oob_behavior_vectorized_byte_address`, `test_undefined_read_typed_buffer_as_untyped_simple_{dxbc,dxil}` | branch `dxil-rewrites`: MSC bounds a raw (byte-address) access by its *start* offset only (`offset < size`), so the tail of a 2-4 component load/store that crosses the view's end read or wrote past it (a Store3 at byte 24 of a 32-byte view wrote byte 32). D3D checks each component. The rewrite reads the view's byte size once per raw handle (raw GetDimensions) and: loads, each component past the end reads 0 (select); stores, a store that doesn't fit becomes one scalar store per component, which MSC then checks. Handles that may be root descriptors (no size) are skipped. |
 | `test_format_support` | branch `planar-nv12`: NV12/P010/P016 resources are one Metal texture per plane, so NV12 is reported (and `test_planar_video_formats` now runs all 1774 checks instead of skipping) |
+| `test_primitive_id_read_tess_geom` | branch `so-after-app-gs`: SO after an application GS (the GS is instrumented, sogs.rs) |
+| `test_vs_instance_input_nonuniform_workarounds` | branch `so-after-app-gs`: instanced SO draws go one instance at a time, so primitives are in instance order |
 
 ## Metal or MSC limits (investigated)
 | test | reason |
@@ -29,7 +31,6 @@ looked into.
 | `test_shader_get_render_target_sample_count_{dxbc,dxil}` | `GetRenderTargetSampleCount`: MSC rejects the shader. |
 | `test_sample_instructions` | Test 23: hardware LOD from gradients differs. |
 | `test_query_pipeline_statistics` | No per-stage counters in Metal. |
-| `test_vs_instance_input_nonuniform_workarounds` (flaky: passes in some runs) | Instanced stream output: values are right but in another order (slots come from an atomic counter; the GS emulation can't see the instance). |
 | `test_typed_buffers_many_objects_{dxbc,dxil}` | Passes (262k checks) but takes 110 s alone vs 0.9 s native: one Metal texture-buffer view per distinct typed descriptor (13.5 M created). Tried sharing one view per (offset, format) running to the buffer's end, with the exact size only in the descriptor: 12 s, but MSC bounds typed accesses by the view's width, not the descriptor size, so reads past NumElements returned data (131070 failures). Needs MSC to honour the descriptor size, or shader-side bounds. |
 | `test_unknown_dsv_format` | Would need per-depth-format pipeline variants. |
 | `test_static_sampler_dynamic_index` | A native quirk (the first static sampler wins). |
@@ -48,6 +49,7 @@ looked into.
 | test | what's missing |
 |---|---|
 | `test_primitive_id_read_tess_geom` | Stream output after an *application* GS (only the generated pass-through GS has SO). |
+| `test_format_support` | NV12 returns E_FAIL on purpose: reporting it makes `test_planar_video_formats` create NV12 (planar) resources, which M4DX doesn't support yet. |
 | `test_execute_indirect_state_predication` | Predication of state-changing ExecuteIndirect. |
 
 ## Undefined behaviour (investigated)

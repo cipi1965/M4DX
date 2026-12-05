@@ -49,7 +49,7 @@ This is *not* the machine PLAN.md was written on (M2 Pro, with `~/Developer/HZD-
   pipelines always compile with the patch topology. vkd3d GS/tess/SO tests: 2 → 13 of 34 pass (M5 Max, macOS 27.2.1,
   CrossOver 26.3). Open: SV_RenderTargetArrayIndex from the GS (layered rendering, ps_layer), primitive IDs through
   emulation, GS/topology-mismatch validation, stream output (MSC has none; the quad/line/tesslevel tests read their
-  results through SO), emulated ExecuteIndirect draws. Asahi's honeykrisp (Mesa, MIT) runs GS/tess as compute passes
+  results through SO; done, see below), emulated ExecuteIndirect draws. Asahi's honeykrisp (Mesa, MIT) runs GS/tess as compute passes
   and does transform feedback there: a reference for SO and the edge cases MSC's emulation lacks.
 - **Stream output** (`src/unix/src/so.rs`, `dxc.rs`; Matteo's decision B1, 2026-12-04: our own SO, not MSC's private
   SO symbols). For an SO pipeline whose last pre-raster stage is a VS, PSO creation generates a pass-through GS in
@@ -64,8 +64,26 @@ This is *not* the machine PLAN.md was written on (M2 Pro, with `~/Developer/HZD-
   draws). After tessellation the generated GS reads the DS outputs, takes its input primitive from the HS's
   PSV0 (tessellator output primitive), and counts slots atomically (SV_PrimitiveID numbers patches there).
   SO statistics (stream 0) are per-list GPU counters the update kernel advances; BeginQuery snapshots them
-  and EndQuery stores the difference. Not yet: SO after an application GS (logged and ignored), streams 1-3
-  statistics (read 0).
+  and EndQuery stores the difference. Not yet: streams 1-3 (SO entries and statistics; read 0).
+  **SO after an application GS** (`src/unix/src/sogs.rs`, branch `so-after-app-gs`): the app's GS (DXBC through
+  dxilconv first) is disassembled with dxcompiler (`IDxcCompiler3::Disassemble`), rewritten as LLVM assembly text
+  and reassembled (`IDxcAssembler`, not validated; MSC takes it): the stream-0 SO components are shadowed in
+  allocas at each `storeOutput`, and every stream-0 emit appends a record {SV_PrimitiveID, SV_GSInstanceID,
+  invocation id, emit seq | cut bit, data} to a staging root UAV (u10 in the SO space; one atomic per emit,
+  overflow goes to a spare record). The GS still rasterizes stream 0 (rasterization is off when RasterizedStream
+  isn't 0). After the draw a one-thread kernel (`so_gather`) merge-sorts the records into D3D12 order, turns
+  strips into lists (odd triangles swap their first two vertices), writes whole primitives until one doesn't fit
+  in every bound buffer, and advances BufferFilledSize and the statistics. Invocations sharing a primitive ID
+  (after tessellation: SV_PrimitiveID numbers patches) keep their own records together, in an unspecified order
+  between them. Limits: SM 6.6+ GS/VS (`createHandleFromBinding`), dynamically indexed outputs and 16-bit outputs
+  in the SO declaration fall back to "ignored" with a log line. Sorting is serial: fine for tests, slow for big
+  SO draws.
+  **Instanced SO draws** (both paths) now go one instance at a time (`emu_draw`, `SoState::split_instances`), so
+  primitives land in instance order (vkd3d `test_vs_instance_input_nonuniform_workarounds` was flaky because of
+  the atomic slots). *MSC finding:* under GS/tess emulation SV_InstanceID is the object grid's y and ignores the
+  draw's start instance, so the split draws would all see 0: the VS is rewritten the same way to add info word 9
+  (the instance index) to SV_InstanceID. Only done when every per-instance input steps by 1 (the split draws move
+  the start instance, which would break step rates 0 and >1); otherwise the atomic-slot path stays.
   *MSC finding:* the runtime header's `IRRuntimeCalculateDrawInfoForGSEmulation` stores the draw's instance count in
   `gsInstanceCount`, but the object shader launches that many mesh threadgroups per batch (SV_GSInstanceID), so an
   instanced N-instance draw ran the GS N times per primitive. `gsemu.rs` passes the GS's `[instance(n)]` count.
