@@ -399,10 +399,10 @@ index 0000000..fd0f3f8
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
 new file mode 100644
-index 0000000..7fec9b4
+index 0000000..4dcedf4
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
-@@ -0,0 +1,1086 @@
+@@ -0,0 +1,1116 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -447,6 +447,12 @@ index 0000000..7fec9b4
 +//                            (src/asahi/compiler/agx_nir_lower_cull_distance.c, MIT), which feeds
 +//                            it to the fragment shader instead. D3D allows 8 clip + cull distances
 +//                            in all, Metal 8 clip distances, so they fit.
++//   M4DX_REWRITE_F16_RTZ     f32tof16 (dx.op.legacyF32ToF16) rounds toward zero in D3D; on Apple
++//                            GPUs MSC's conversion rounds to nearest (seen on f16 denormals). As
++//                            Mesa's Asahi compiler does (src/asahi/compiler/agx_nir_algebraic.py,
++//                            MIT): when the rounded value converted back is larger in magnitude
++//                            than the input, step the f16 bits one toward zero. Overflow then
++//                            gives 65504 (D3D's RTZ clamp); NaN and infinities are unchanged.
 +//   M4DX_REWRITE_CUSTOM_BORDER Border colours Metal samplers don't have (see borderSample). For
 +//                            every float Sample/SampleBias/SampleLevel/SampleGrad/Gather through a
 +//                            descriptor-table sampler (not static, not comparison) the shader gets
@@ -635,6 +641,28 @@ index 0000000..7fec9b4
 +    for (CallInst *CI : callsOf(M, DXIL::OpCode::ViewID)) {
 +      CI->replaceAllUsesWith(Constant::getNullValue(CI->getType()));
 +      CI->eraseFromParent();
++      changed = true;
++    }
++    return changed;
++  }
++
++  // ---- f32tof16 round toward zero ------------------------------------------------------------
++  bool f16RTZ() {
++    bool changed = false;
++    Type *voidT = Type::getVoidTy(C);
++    for (CallInst *CI : callsOf(M, DXIL::OpCode::LegacyF32ToF16)) {
++      Value *a = CI->getArgOperand(1);
++      IRBuilder<> B(CI->getNextNode());
++      Function *toF32 = op->GetOpFunc(DXIL::OpCode::LegacyF16ToF32, voidT);
++      Value *back = B.CreateCall(toF32, {k((int)DXIL::OpCode::LegacyF16ToF32), CI});
++      Value *gt = B.CreateFCmpOGT(unary(B, DXIL::OpCode::FAbs, back), unary(B, DXIL::OpCode::FAbs, a));
++      Value *dec = B.CreateSub(CI, ConstantInt::get(CI->getType(), 1));
++      Value *r = B.CreateSelect(gt, dec, CI, "m4dx.f16rtz");
++      CI->replaceAllUsesWith(r);
++      // replaceAllUsesWith also rewired the new users of CI: point them back.
++      cast<CallInst>(back)->setArgOperand(1, CI);
++      cast<Instruction>(dec)->setOperand(0, CI);
++      cast<SelectInst>(r)->setOperand(2, CI);
 +      changed = true;
 +    }
 +    return changed;
@@ -1368,7 +1396,7 @@ index 0000000..7fec9b4
 +extern "C" __attribute__((visibility("default"))) uint32_t m4dx_dxil_rewrite_caps() {
 +  return M4DX_REWRITE_TYPED_PAD | M4DX_REWRITE_VIEW_ID | M4DX_REWRITE_CALC_LOD |
 +         M4DX_REWRITE_RAW_BOUNDS | M4DX_REWRITE_RT_SAMPLES | M4DX_REWRITE_TEX1D_AS_2D |
-+         M4DX_REWRITE_CULL_TO_CLIP | M4DX_REWRITE_CUSTOM_BORDER;
++         M4DX_REWRITE_CULL_TO_CLIP | M4DX_REWRITE_F16_RTZ | M4DX_REWRITE_CUSTOM_BORDER;
 +}
 +
 +/// Runs the rewrites selected by `flags` (M4DX_REWRITE_*) on a DXIL container.
@@ -1432,6 +1460,8 @@ index 0000000..7fec9b4
 +    done |= M4DX_REWRITE_CUSTOM_BORDER;
 +  if ((flags & M4DX_REWRITE_CALC_LOD) && X.calcLOD())
 +    done |= M4DX_REWRITE_CALC_LOD;
++  if ((flags & M4DX_REWRITE_F16_RTZ) && X.f16RTZ())
++    done |= M4DX_REWRITE_F16_RTZ;
 +  if ((flags & M4DX_REWRITE_RAW_BOUNDS) && X.rawBounds())
 +    done |= M4DX_REWRITE_RAW_BOUNDS;
 +  unsup += X.unsupported;
@@ -1491,10 +1521,10 @@ index 0000000..7fec9b4
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
 new file mode 100644
-index 0000000..4ed4b3a
+index 0000000..e8d6c7c
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,43 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3 (see m4dx_rewrite.cpp).
 +#pragma once
@@ -1518,6 +1548,7 @@ index 0000000..4ed4b3a
 +  M4DX_REWRITE_RT_SAMPLES = 1u << 4,  // GetRenderTargetSampleCount -> the PSO's sample count
 +  M4DX_REWRITE_TEX1D_AS_2D = 1u << 5, // Texture1D{,Array} SRVs/UAVs -> Texture2D{,Array}, y = 0
 +  M4DX_REWRITE_CULL_TO_CLIP = 1u << 6, // SV_CullDistance outputs -> SV_ClipDistance (+1 / -tiny)
++  M4DX_REWRITE_F16_RTZ = 1u << 7,     // f32tof16 (legacyF32ToF16) rounds toward zero
 +  M4DX_REWRITE_CUSTOM_BORDER = 1u << 17, // sampler border colours Metal lacks (hidden resources)
 +};
 +// Register-space offset of the hidden resources of M4DX_REWRITE_CUSTOM_BORDER.
