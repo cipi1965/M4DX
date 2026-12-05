@@ -107,7 +107,7 @@ valid for builds with the same `M4DX_WIRE_VERSION` (the replayer warns and tries
 - GPU time per frame varies by ~2 % mean / 8 % max between runs (GPU clocks); the total over the window by
   < 1 %. Timing runs with images are ~30 % slower and noisier (each readback idles the GPU, which clocks down):
   gate GPU time on `--no-images` runs, images on a separate run.
-- Sensitivity check: `M4DX_BARRIERS=none` (known wrong) changes ~90 % of pixels from frame ~5 on;
+- Sensitivity check: `M4DX_BARRIERS=none` (known wrong) changes 78-99 % of pixels in every frame;
   `M4DX_SYNC=1` (CPU waits after each submit) shows as +12.5 % GPU busy and fails the gate.
 - Bug found on the way: custom write-back heaps are READBACK heaps in M4DX, and HZD fills one on the CPU. With
   only upload heaps diffed, frame 46 of the first gameplay capture drew a garbage mesh (13 % of pixels off) and
