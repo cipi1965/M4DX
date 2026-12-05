@@ -49,6 +49,15 @@ pub fn count(slot: usize, n: u64) {
     }
 }
 
+/// Barriers by emitting site and stage pair (after>before, MTLStages bits), printed as `barrier_kinds`.
+static KINDS: std::sync::Mutex<Option<std::collections::HashMap<(&'static str, u64, u64), u64>>> = std::sync::Mutex::new(None);
+
+pub fn barrier_kind(kind: &'static str, after: u64, before: u64) {
+    if enabled() {
+        *KINDS.lock().unwrap().get_or_insert_with(Default::default).entry((kind, after, before)).or_default() += 1;
+    }
+}
+
 /// Runs `f`, adding its wall time to `slot` when M4DX_STATS is set.
 pub fn timed<R>(slot: usize, f: impl FnOnce() -> R) -> R {
     let Some(t0) = start() else { return f() };
@@ -80,6 +89,14 @@ fn report(t0: &Instant) {
             } else {
                 line += &format!(" | {} n={}", NAMES[i], n);
             }
+        }
+    }
+    if let Some(k) = KINDS.lock().unwrap().take() {
+        let mut v: Vec<_> = k.into_iter().collect();
+        v.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        line += " | barrier_kinds";
+        for ((kind, a, b), n) in v {
+            line += &format!(" {kind}:{a:#x}>{b:#x}={n}");
         }
     }
     // Render passes ended, by the command that ended them (most frequent first).
