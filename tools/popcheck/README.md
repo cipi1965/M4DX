@@ -33,8 +33,9 @@ it falls back to the old fixed 75 s wait. Each run also saves `NAME.stats`, the 
 tools/popcheck/gate.py ~/popcheck/base_r*.stats -- ~/popcheck/pr_r*.stats
 ```
 Compares the median presented fps of the PR's runs with the base's (void runs skipped, 2 valid runs per side
-needed) and **fails when the PR is more than 3 % slower** (`POPCHECK_GATE_PCT`). Run-to-run spread on HZD is under
-1 %. Merge-pipeline rule from #m4dx (2026-12-05): a PR that fails the gate doesn't merge, even with a clean
+needed) and **fails when the PR is more than 3 % slower** (`POPCHECK_GATE_PCT`). When either side's run-to-run spread
+is as large as the limit it says **INCONCLUSIVE** (exit 3): run more rounds. Runs are uncapped (`record-hzd.sh` sets
+`M4DX_ALLOW_TEARING=1`, as before #151), otherwise presents stop at the refresh rate and hide regressions. Merge-pipeline rule from #m4dx (2026-12-05): a PR that fails the gate doesn't merge, even with a clean
 popcheck. It also takes whole `M4DX_STATS` logs (last 9 windows).
 
 ## Key sender
