@@ -452,6 +452,41 @@ static TexelInfo texel_info(DXGI_FORMAT f)
     }
 }
 
+/* Two-plane 4:2:0 video formats (NV12, P010, P016). Metal has no multi-planar textures for general
+ * use (its biplanar formats can't be rendered to or written), so a resource is one Metal texture per
+ * plane: plane 0 luma at full size (R8 / R16), plane 1 interleaved chroma at half width and height
+ * (R8G8 / R16G16). Subresource index = mip + slice * mips + plane * mips * slices, as for depth-stencil. */
+static bool video_planar(DXGI_FORMAT f)
+{
+    return f == DXGI_FORMAT_NV12 || f == DXGI_FORMAT_P010 || f == DXGI_FORMAT_P016;
+}
+/* The format a plane's texture is created in (views of other formats of the same size reinterpret it). */
+static DXGI_FORMAT video_plane_format(DXGI_FORMAT f, UINT plane)
+{
+    bool wide = f != DXGI_FORMAT_NV12;
+    if (plane)
+        return wide ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
+    return wide ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+}
+/* The format GetCopyableFootprints reports for a plane. */
+static DXGI_FORMAT video_plane_footprint_format(DXGI_FORMAT f, UINT plane)
+{
+    bool wide = f != DXGI_FORMAT_NV12;
+    if (plane)
+        return wide ? DXGI_FORMAT_R16G16_TYPELESS : DXGI_FORMAT_R8G8_TYPELESS;
+    return wide ? DXGI_FORMAT_R16_TYPELESS : DXGI_FORMAT_R8_TYPELESS;
+}
+/* The description of one plane's texture. */
+static D3D12_RESOURCE_DESC video_plane_desc(D3D12_RESOURCE_DESC d, UINT plane)
+{
+    d.Format = video_plane_format(d.Format, plane);
+    if (plane) {
+        d.Width >>= 1;
+        d.Height >>= 1;
+    }
+    return d;
+}
+
 /* ---------------------------------------------------------------- resources */
 
 class Heap final : public ComObject<Stub_ID3D12Heap> {
@@ -534,6 +569,7 @@ public:
         for (auto &v : bviews_)
             release_handle(v.second.handle);
         release_handle(texture_);
+        release_handle(plane1_);
         if (heap_)
             heap_->internal_release(); /* after the resource: the unix side also keeps the MTLHeap alive */
     }
@@ -561,17 +597,20 @@ public:
 
     /* Resource ID of a texture view (the texture itself when the view covers all of it). Views
      * live as long as the resource, like the descriptors that point at them may. */
-    uint64_t view_id(uint32_t format, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, uint32_t view_type, uint32_t swizzle = 0)
+    uint64_t view_id(uint32_t format, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, uint32_t view_type, uint32_t swizzle = 0,
+                     uint32_t plane = 0)
     {
+        if (!plane1_)
+            plane = 0;
         AcquireSRWLockExclusive(&lock_);
         uint64_t id = 0;
         for (auto &v : views_)
             if (v.format == format && v.first_mip == first_mip && v.mips == mips && v.first_slice == first_slice && v.slices == slices &&
-                v.view_type == view_type && v.swizzle == swizzle)
+                v.view_type == view_type && v.swizzle == swizzle && v.plane == plane)
                 id = v.id;
         if (!id) {
             m4dx_view_create_params p = {};
-            p.texture = texture_;
+            p.texture = texture(plane);
             p.dxgi_format = format;
             p.first_mip = first_mip;
             p.mip_count = mips;
@@ -580,7 +619,7 @@ public:
             p.view_type = view_type;
             p.swizzle = swizzle;
             if (!call(M4DX_CALL_VIEW_CREATE, &p)) {
-                views_.push_back({ format, first_mip, mips, first_slice, slices, view_type, swizzle, p.view, p.resource_id });
+                views_.push_back({ format, first_mip, mips, first_slice, slices, view_type, swizzle, plane, p.view, p.resource_id });
                 id = p.resource_id;
             } else {
                 M4DX_LOG("texture view format %u mips %u+%u slices %u+%u not supported", format, first_mip, mips, first_slice, slices);
@@ -647,6 +686,14 @@ public:
         return texture_rw(sub, box, dst, row_pitch, depth_pitch, 0);
     }
     void set_cpu_texture() { cpu_texture_ = true; }
+    bool is_cpu_texture() const { return cpu_texture_; }
+    /* Hands the texture handle over to another resource (planar video creation). */
+    uint64_t take_texture()
+    {
+        uint64_t t = texture_;
+        texture_ = 0;
+        return t;
+    }
 
     /* IUnknown appears twice (two bases); forward both to ComObject. */
     ULONG STDMETHODCALLTYPE AddRef() override { return ComObject::AddRef(); }
@@ -659,7 +706,23 @@ public:
     uint64_t STDMETHODCALLTYPE UnixHandle() override { return texture_; }
 
     uint64_t texture() const { return texture_; }
+    /* The texture holding a plane: plane 1 of a planar video resource has its own (video_planar). */
+    uint64_t texture(uint32_t plane) const { return plane && plane1_ ? plane1_ : texture_; }
+    void set_plane1(uint64_t t) { plane1_ = t; }
+    bool video() const { return plane1_ != 0; }
     const D3D12_RESOURCE_DESC &desc() const { return desc_; }
+    /* Texture, mip, slice (and plane, within that texture) of a subresource index. */
+    uint64_t sub_texture(UINT index, uint32_t *mip, uint32_t *slice, uint32_t *plane = nullptr) const
+    {
+        UINT mips = desc_.MipLevels ? desc_.MipLevels : 1;
+        UINT layers = desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : (desc_.DepthOrArraySize ? desc_.DepthOrArraySize : 1);
+        uint32_t p = index / (mips * layers);
+        *mip = index % mips;
+        *slice = (index / mips) % layers;
+        if (plane)
+            *plane = plane1_ ? 0 : p;
+        return texture(p);
+    }
 
     HRESULT texture_rw(UINT sub, const D3D12_BOX *box, void *data, UINT row_pitch, UINT depth_pitch, uint32_t write)
     {
@@ -668,22 +731,21 @@ public:
         UINT mips = desc_.MipLevels ? desc_.MipLevels : 1;
         UINT layers = desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : (desc_.DepthOrArraySize ? desc_.DepthOrArraySize : 1);
         m4dx_texture_rw_params p = {};
-        p.texture = texture_;
+        p.texture = sub_texture(sub, &p.mip, &p.slice);
         p.data = (uint64_t)(uintptr_t)data;
         p.row_pitch = row_pitch;
         p.depth_pitch = depth_pitch;
-        p.mip = sub % mips;
-        p.slice = (sub / mips) % layers;
         p.write = write;
+        const D3D12_RESOURCE_DESC pd = plane1_ ? video_plane_desc(desc_, sub / (mips * layers)) : desc_; /* the plane's size */
         auto dim = [](UINT64 v, UINT mip) { return (uint32_t)(v >> mip ? v >> mip : 1); };
-        uint32_t w = dim(desc_.Width, p.mip);
-        uint32_t h = desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? 1 : dim(desc_.Height, p.mip);
-        uint32_t d = desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? dim(desc_.DepthOrArraySize, p.mip) : 1;
+        uint32_t w = dim(pd.Width, p.mip);
+        uint32_t h = pd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? 1 : dim(pd.Height, p.mip);
+        uint32_t d = pd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? dim(pd.DepthOrArraySize, p.mip) : 1;
         if (box) {
             /* Out-of-range or inverted boxes are invalid; an empty box inside the subresource is a no-op. */
             if (box->right < box->left || box->bottom < box->top || box->back < box->front || box->right > w || box->bottom > h || box->back > d)
                 return E_INVALIDARG;
-            UINT b = texel_info(desc_.Format).block; /* block-compressed: block-aligned, or ending at the edge */
+            UINT b = texel_info(pd.Format).block; /* block-compressed: block-aligned, or ending at the edge */
             if (b > 1 && (box->left % b || box->top % b || (box->right % b && box->right != w) || (box->bottom % b && box->bottom != h)))
                 return E_INVALIDARG;
             if (box->right == box->left || box->bottom == box->top || box->back == box->front)
@@ -710,6 +772,7 @@ protected:
 private:
     DeviceRef device_;
     uint64_t texture_;
+    uint64_t plane1_ = 0; /* planar video formats: the texture of plane 1 */
     D3D12_RESOURCE_DESC desc_;
     uint64_t gpu_va_ = 0;
     uint64_t cpu_ = 0;
@@ -717,7 +780,7 @@ private:
     Heap *heap_ = nullptr;
     D3D12_HEAP_PROPERTIES heap_props_ = { D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
     D3D12_HEAP_FLAGS heap_flags_ = D3D12_HEAP_FLAG_NONE;
-    struct View { uint32_t format, first_mip, mips, first_slice, slices, view_type, swizzle; uint64_t handle, id; };
+    struct View { uint32_t format, first_mip, mips, first_slice, slices, view_type, swizzle, plane; uint64_t handle, id; };
     /* Typed buffer views by (offset, elements, format, writable): a hash map, as apps create up to
      * millions of views of one buffer (vkd3d-proton test_typed_buffers_many_objects). */
     struct BufferViewKey {
@@ -1838,15 +1901,17 @@ public:
         /* Every subresource, whole. */
         const auto &dd = d->desc();
         UINT layers = dd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : dd.DepthOrArraySize;
-        for (UINT a = 0; a < layers; a++)
-            for (UINT m = 0; m < dd.MipLevels; m++) {
-                m4dx_cmd_copy_texture c = {};
-                c.src = sr->texture();
-                c.dst = d->texture();
-                c.src_mip = c.dst_mip = m;
-                c.src_slice = c.dst_slice = a;
-                append(M4DX_OP_COPY_TEXTURE, &c, sizeof(c));
-            }
+        UINT planes = d->video() && sr->video() ? 2 : 1; /* planar video: one texture per plane */
+        for (UINT p = 0; p < planes; p++)
+            for (UINT a = 0; a < layers; a++)
+                for (UINT m = 0; m < dd.MipLevels; m++) {
+                    m4dx_cmd_copy_texture c = {};
+                    c.src = sr->texture(p);
+                    c.dst = d->texture(p);
+                    c.src_mip = c.dst_mip = m;
+                    c.src_slice = c.dst_slice = a;
+                    append(M4DX_OP_COPY_TEXTURE, &c, sizeof(c));
+                }
     }
     void STDMETHODCALLTYPE CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION *dst, UINT x, UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION *src, const D3D12_BOX *box) override
     {
@@ -1856,11 +1921,9 @@ public:
         if (dst_tex && src_tex) {
             auto *st = static_cast<Resource *>(src->pResource), *dt = static_cast<Resource *>(dst->pResource);
             m4dx_cmd_copy_texture c = {};
-            c.src = st->texture();
-            c.dst = dt->texture();
             uint32_t sp, dp;
-            subresource(st->desc(), src->SubresourceIndex, &c.src_mip, &c.src_slice, &sp);
-            subresource(dt->desc(), dst->SubresourceIndex, &c.dst_mip, &c.dst_slice, &dp);
+            c.src = st->sub_texture(src->SubresourceIndex, &c.src_mip, &c.src_slice, &sp);
+            c.dst = dt->sub_texture(dst->SubresourceIndex, &c.dst_mip, &c.dst_slice, &dp);
             c.planes = sp | dp << 8 | M4DX_COPY_ONE_PLANE;
             c.dx = x; c.dy = y; c.dz = z;
             if (box) {
@@ -1903,8 +1966,7 @@ public:
         c.src_offset = fp.Offset;
         c.row_pitch = fp.Footprint.RowPitch;
         c.rows_per_image = (fp.Footprint.Height * scale + ti.block - 1) / ti.block;
-        c.dst = t->texture();
-        subresource(t->desc(), tl->SubresourceIndex, &c.mip, &c.slice, &c.plane);
+        c.dst = t->sub_texture(tl->SubresourceIndex, &c.mip, &c.slice, &c.plane);
         c.w = fp.Footprint.Width * scale; c.hgt = fp.Footprint.Height * scale; c.d = fp.Footprint.Depth;
         if (dst_tex) {
             /* buffer -> texture at (x, y, z); the box selects part of the footprint */
@@ -2698,7 +2760,7 @@ public:
             return;
         }
         uint32_t fmt = desc && desc->Format ? desc->Format : r->desc().Format;
-        uint32_t first_mip = 0, mips = 0, first_slice = 0, slices = 0, vt = 0;
+        uint32_t first_mip = 0, mips = 0, first_slice = 0, slices = 0, vt = 0, plane = 0;
         float min_lod = 0.0f;
         if (desc) {
             switch (desc->ViewDimension) {
@@ -2706,9 +2768,11 @@ public:
             case D3D12_SRV_DIMENSION_TEXTURE1D: M4DX_MIPS(desc->Texture1D); slices = 1; vt = M4DX_VIEW_1D; break;
             case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
                 M4DX_MIPS(desc->Texture1DArray); first_slice = desc->Texture1DArray.FirstArraySlice; slices = desc->Texture1DArray.ArraySize; vt = M4DX_VIEW_1D_ARRAY; break;
-            case D3D12_SRV_DIMENSION_TEXTURE2D: M4DX_MIPS(desc->Texture2D); slices = 1; vt = M4DX_VIEW_2D; break;
+            case D3D12_SRV_DIMENSION_TEXTURE2D: M4DX_MIPS(desc->Texture2D); slices = 1; vt = M4DX_VIEW_2D; plane = desc->Texture2D.PlaneSlice; break;
             case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
-                M4DX_MIPS(desc->Texture2DArray); first_slice = desc->Texture2DArray.FirstArraySlice; slices = desc->Texture2DArray.ArraySize; vt = M4DX_VIEW_2D_ARRAY; break;
+                M4DX_MIPS(desc->Texture2DArray); first_slice = desc->Texture2DArray.FirstArraySlice; slices = desc->Texture2DArray.ArraySize; vt = M4DX_VIEW_2D_ARRAY;
+                plane = desc->Texture2DArray.PlaneSlice;
+                break;
             case D3D12_SRV_DIMENSION_TEXTURE3D: M4DX_MIPS(desc->Texture3D); vt = M4DX_VIEW_3D; break;
             case D3D12_SRV_DIMENSION_TEXTURECUBE: M4DX_MIPS(desc->TextureCube); slices = 6; vt = M4DX_VIEW_CUBE; break;
             case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY:
@@ -2725,7 +2789,7 @@ public:
         uint32_t swizzle = desc ? desc->Shader4ComponentMapping : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         if (swizzle == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
             swizzle = 0;
-        texture_descriptor(e, r, fmt, first_mip, mips, first_slice, slices, vt, min_lod, swizzle);
+        texture_descriptor(e, r, fmt, first_mip, mips, first_slice, slices, vt, min_lod, swizzle, plane);
     }
     void STDMETHODCALLTYPE CreateUnorderedAccessView(ID3D12Resource *resource, ID3D12Resource *counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
     {
@@ -2751,17 +2815,17 @@ public:
             return;
         }
         uint32_t fmt = desc && desc->Format ? desc->Format : r->desc().Format;
-        uint32_t mip = 0, first_slice = 0, slices = 1, vt = 0;
+        uint32_t mip = 0, first_slice = 0, slices = 1, vt = 0, plane = 0;
         if (desc) {
             switch (desc->ViewDimension) {
             case D3D12_UAV_DIMENSION_TEXTURE1D: mip = desc->Texture1D.MipSlice; vt = M4DX_VIEW_1D; break;
             case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
                 mip = desc->Texture1DArray.MipSlice; first_slice = desc->Texture1DArray.FirstArraySlice; slices = desc->Texture1DArray.ArraySize;
                 vt = M4DX_VIEW_1D_ARRAY; break;
-            case D3D12_UAV_DIMENSION_TEXTURE2D: mip = desc->Texture2D.MipSlice; vt = M4DX_VIEW_2D; break;
+            case D3D12_UAV_DIMENSION_TEXTURE2D: mip = desc->Texture2D.MipSlice; vt = M4DX_VIEW_2D; plane = desc->Texture2D.PlaneSlice; break;
             case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
                 mip = desc->Texture2DArray.MipSlice; first_slice = desc->Texture2DArray.FirstArraySlice; slices = desc->Texture2DArray.ArraySize;
-                vt = M4DX_VIEW_2D_ARRAY; break;
+                vt = M4DX_VIEW_2D_ARRAY; plane = desc->Texture2DArray.PlaneSlice; break;
             case D3D12_UAV_DIMENSION_TEXTURE3D:
                 mip = desc->Texture3D.MipSlice; vt = M4DX_VIEW_3D;
                 if (desc->Texture3D.FirstWSlice || (desc->Texture3D.WSize != UINT(-1) && desc->Texture3D.WSize != (r->desc().DepthOrArraySize >> mip)))
@@ -2773,7 +2837,7 @@ public:
                 return;
             }
         }
-        texture_descriptor(e, r, fmt, mip, 1, first_slice, slices, vt, 0.0f);
+        texture_descriptor(e, r, fmt, mip, 1, first_slice, slices, vt, 0.0f, 0, plane);
         if (!vt) {
             const auto &d = r->desc();
             vt = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? M4DX_VIEW_3D
@@ -2782,7 +2846,7 @@ public:
             slices = 0;
         }
         AcquireSRWLockExclusive(&g_uav_lock);
-        g_uavs[handle.ptr] = { r->texture(), fmt, vt, mip, first_slice, slices, 0, 0 };
+        g_uavs[handle.ptr] = { r->texture(plane), fmt, vt, mip, first_slice, slices, 0, 0 };
         ReleaseSRWLockExclusive(&g_uav_lock);
     }
     void STDMETHODCALLTYPE CreateSampler(const D3D12_SAMPLER_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
@@ -2842,7 +2906,7 @@ public:
     }
     /* D3D12 rules (checked by vkd3d-proton's test_get_copyable_footprints*): offsets are base + an offset relative to
        base aligned to 512; rows are 256-aligned (buffers too), 512 for two-plane depth/stencil formats, whose planes
-       are footprinted as R32_TYPELESS + R8_TYPELESS; widths/heights are rounded up to the block size; an invalid
+       are footprinted as R32_TYPELESS + R8_TYPELESS, and for planar video (NV12: R8 + half-size R8G8); widths/heights are rounded up to the block size; an invalid
        description or subresource range fills every output with ~0. */
     void STDMETHODCALLTYPE GetCopyableFootprints(const D3D12_RESOURCE_DESC *desc, UINT first, UINT count, UINT64 base, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layouts,
                                                  UINT *rows, UINT64 *row_sizes, UINT64 *total) override
@@ -2861,8 +2925,14 @@ public:
             plane_fmt[1] = DXGI_FORMAT_R8_TYPELESS;
             planes = 2;
             break;
+        case DXGI_FORMAT_NV12: case DXGI_FORMAT_P010: case DXGI_FORMAT_P016:
+            plane_fmt[0] = video_plane_footprint_format(desc->Format, 0);
+            plane_fmt[1] = video_plane_footprint_format(desc->Format, 1);
+            planes = 2;
+            break;
         default: break;
         }
+        bool video = video_planar(desc->Format); /* plane 1 is subsampled 2x2 */
         bool invalid = !desc->Width || (UINT64)first + count > (UINT64)mips * layers * planes ||
                        (buffer && (desc->Height != 1 || desc->DepthOrArraySize != 1 || mips != 1 || desc->Format != DXGI_FORMAT_UNKNOWN)) ||
                        (tex1d && desc->Height != 1) || (!buffer && desc->Width > UINT32_MAX);
@@ -2887,8 +2957,9 @@ public:
             DXGI_FORMAT fmt = buffer ? DXGI_FORMAT_UNKNOWN : plane_fmt[plane];
             TexelInfo ti = buffer ? TexelInfo{ 1, 1 } : texel_info(fmt);
             UINT block = ti.block ? ti.block : 1;
-            UINT64 w = buffer ? desc->Width : align_up(std::max<UINT64>(1, desc->Width >> mip), block);
-            UINT h = buffer ? 1 : (UINT)align_up(std::max<UINT>(1, desc->Height >> mip), block);
+            UINT sub_log2 = video && plane ? 1 : 0;
+            UINT64 w = buffer ? desc->Width : align_up(std::max<UINT64>(1, desc->Width >> (mip + sub_log2)), block);
+            UINT h = buffer ? 1 : (UINT)align_up(std::max<UINT>(1, desc->Height >> (mip + sub_log2)), block);
             UINT d = tex3d ? std::max<UINT>(1, desc->DepthOrArraySize >> mip) : 1;
             UINT nrows = h / block;
             UINT64 row = (w / block) * ti.bytes;
@@ -3209,9 +3280,14 @@ public:
             case D3D12_RTV_DIMENSION_TEXTURE1DARRAY:
                 set_range(d, r->desc(), desc->Texture1DArray.MipSlice, desc->Texture1DArray.FirstArraySlice, desc->Texture1DArray.ArraySize);
                 break;
-            case D3D12_RTV_DIMENSION_TEXTURE2D: d->mip = desc->Texture2D.MipSlice; d->slices = 1; break;
+            case D3D12_RTV_DIMENSION_TEXTURE2D:
+                d->mip = desc->Texture2D.MipSlice;
+                d->slices = 1;
+                d->texture = r->texture(desc->Texture2D.PlaneSlice);
+                break;
             case D3D12_RTV_DIMENSION_TEXTURE2DARRAY:
                 set_range(d, r->desc(), desc->Texture2DArray.MipSlice, desc->Texture2DArray.FirstArraySlice, desc->Texture2DArray.ArraySize);
+                d->texture = r->texture(desc->Texture2DArray.PlaneSlice);
                 break;
             case D3D12_RTV_DIMENSION_TEXTURE2DMS: d->slices = 1; break;
             case D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY:
@@ -3448,17 +3524,7 @@ public:
             }
             D3D12_RESOURCE_DESC d = normalized(descs[i]);
             m4dx_allocation_info_params p = {};
-            p.device = device_;
-            p.dimension = d.Dimension;
-            p.dxgi_format = d.Format;
-            p.width = d.Width;
-            p.height = d.Height;
-            p.depth_or_array = d.DepthOrArraySize;
-            p.mip_levels = d.MipLevels;
-            p.sample_count = d.SampleDesc.Count;
-            p.flags = texture_flags(d.Flags);
-            p.heap = M4DX_HEAP_DEFAULT;
-            if (call(M4DX_CALL_ALLOCATION_INFO, &p)) {
+            if (!allocation_info(d, &p)) {
                 ret->SizeInBytes = UINT64_MAX;
                 ret->Alignment = 0;
                 return ret;
@@ -3575,6 +3641,14 @@ public:
                 f->Support1 = D3D12_FORMAT_SUPPORT1_BUFFER;
                 return S_OK;
             }
+            if (video_planar(fmt)) {
+                /* One texture per plane (video_planar): 2D, single mip; views select a plane. */
+                f->Support1 = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE |
+                              D3D12_FORMAT_SUPPORT1_SHADER_GATHER | D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_BLENDABLE |
+                              D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
+                f->Support2 = D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+                return S_OK;
+            }
             m4dx_allocation_info_params p = {};
             p.device = device_;
             p.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -3586,13 +3660,12 @@ public:
                 /* No Metal texture format. D3D12 still answers S_OK for every format the feature level requires
                    (test_format_support); E_FAIL only for optional / unspecified ones (YUV, palette, ASTC, ...). */
                 switch (fmt) {
-                case DXGI_FORMAT_AYUV: case DXGI_FORMAT_Y410: case DXGI_FORMAT_Y416: case DXGI_FORMAT_P010: case DXGI_FORMAT_P016:
+                case DXGI_FORMAT_AYUV: case DXGI_FORMAT_Y410: case DXGI_FORMAT_Y416:
                 case DXGI_FORMAT_Y210: case DXGI_FORMAT_Y216: case DXGI_FORMAT_NV11: case DXGI_FORMAT_AI44: case DXGI_FORMAT_IA44:
                 case DXGI_FORMAT_P8: case DXGI_FORMAT_A8P8: case DXGI_FORMAT_R1_UNORM: case DXGI_FORMAT_P208: case DXGI_FORMAT_V208:
                 case DXGI_FORMAT_V408: case (DXGI_FORMAT)189: case (DXGI_FORMAT)190: /* SAMPLER_FEEDBACK_MIN_MIP / MIP_REGION_USED */
                 case DXGI_FORMAT_R8G8_B8G8_UNORM: case DXGI_FORMAT_G8R8_G8B8_UNORM: case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
                 case DXGI_FORMAT_420_OPAQUE: case DXGI_FORMAT_YUY2:
-                case DXGI_FORMAT_NV12: /* planar video: no NV12 resources yet (test_planar_video_formats would create them) */
                     return E_FAIL;
                 default:
                     if (fmt >= (DXGI_FORMAT)0x85 && fmt <= (DXGI_FORMAT)0xbc) /* undocumented ASTC range */
@@ -3987,6 +4060,34 @@ private:
             return E_INVALIDARG;
         return S_OK;
     }
+    /* Size and alignment of a resource (planar video: both plane textures, plane 1 after plane 0). */
+    bool allocation_info(const D3D12_RESOURCE_DESC &d, m4dx_allocation_info_params *p, UINT64 *plane1_offset = nullptr)
+    {
+        if (video_planar(d.Format) && d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            m4dx_allocation_info_params p1 = {};
+            if (!allocation_info(video_plane_desc(d, 0), p) || !allocation_info(video_plane_desc(d, 1), &p1))
+                return false;
+            UINT64 off = (p->size + p1.alignment - 1) / p1.alignment * p1.alignment;
+            if (plane1_offset)
+                *plane1_offset = off;
+            p->size = off + p1.size;
+            if (p1.alignment > p->alignment)
+                p->alignment = p1.alignment;
+            return true;
+        }
+        *p = {};
+        p->device = device_;
+        p->dimension = d.Dimension;
+        p->dxgi_format = d.Format;
+        p->width = d.Width;
+        p->height = d.Height;
+        p->depth_or_array = d.DepthOrArraySize;
+        p->mip_levels = d.MipLevels;
+        p->sample_count = d.SampleDesc.Count;
+        p->flags = texture_flags(d.Flags);
+        p->heap = M4DX_HEAP_DEFAULT;
+        return !call(M4DX_CALL_ALLOCATION_INFO, p);
+    }
     HRESULT create_resource(uint32_t kind, Heap *heap, UINT64 offset, const D3D12_RESOURCE_DESC &in, Resource **out)
     {
         D3D12_RESOURCE_DESC desc = normalized(in);
@@ -4011,6 +4112,36 @@ private:
         } else {
             if (desc.Dimension < D3D12_RESOURCE_DIMENSION_TEXTURE1D || desc.Dimension > D3D12_RESOURCE_DIMENSION_TEXTURE3D)
                 return E_INVALIDARG;
+            if (video_planar(desc.Format)) {
+                /* 4:2:0 planar video: 2D, one mip, even size, no MSAA (test_planar_video_formats). */
+                if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 ||
+                    (desc.Width & 1) || (desc.Height & 1))
+                    return E_INVALIDARG;
+                UINT64 plane1_offset = 0;
+                if (heap) {
+                    m4dx_allocation_info_params a;
+                    if (!allocation_info(desc, &a, &plane1_offset))
+                        return E_INVALIDARG;
+                }
+                Resource *r0 = nullptr, *r1 = nullptr;
+                HRESULT hr = create_resource(kind, heap, offset, video_plane_desc(desc, 0), &r0);
+                if (SUCCEEDED(hr))
+                    hr = create_resource(kind, heap, offset + plane1_offset, video_plane_desc(desc, 1), &r1);
+                if (FAILED(hr)) {
+                    if (r0) r0->Release();
+                    return hr;
+                }
+                /* Take the plane textures over from the two temporary resources. */
+                *out = new Resource(this, r0->take_texture(), desc);
+                (*out)->set_plane1(r1->take_texture());
+                if (r0->is_cpu_texture())
+                    (*out)->set_cpu_texture();
+                r0->Release();
+                r1->Release();
+                if (heap)
+                    (*out)->set_heap(heap);
+                return S_OK;
+            }
             m4dx_texture_create_params p = {};
             p.device = device_;
             p.width = (uint32_t)desc.Width;
@@ -4076,9 +4207,9 @@ private:
         *e = { va, id, (size & 0xffffffffu) | ((uint64_t)(pad & 0xff) << 32) | ((uint64_t)typed << 63) };
     }
     static void texture_descriptor(GpuDescriptor *e, Resource *r, uint32_t fmt, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, uint32_t view_type, float min_lod,
-                                   uint32_t swizzle = 0)
+                                   uint32_t swizzle = 0, uint32_t plane = 0)
     {
-        uint64_t id = r->view_id(fmt, first_mip, mips, first_slice, slices, view_type, swizzle);
+        uint64_t id = r->view_id(fmt, first_mip, mips, first_slice, slices, view_type, swizzle, plane);
         uint32_t lod;
         std::memcpy(&lod, &min_lod, 4);
         *e = { 0, id, lod };
