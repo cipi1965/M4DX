@@ -238,8 +238,17 @@ impl Queue {
     /// the lists of one call get no implicit barrier between them, so each list's own start only
     /// orders render-target and depth writes (Sync::default). None with M4DX_LIST_SYNC=1 (every list
     /// waits for all earlier work, the old behaviour) or M4DX_BARRIERS=none.
+    /// Also None when everything committed earlier on this queue has completed: there is nothing to
+    /// wait for, and the extra command buffer costs the commit ~30-80 µs of GPU time (frame replay,
+    /// M5 Max), most of it on HZD's many one-copy submissions. M4DX_ECL_IDLE=0: always add it.
+    /// The barrier only ever ordered work on this queue (MTL4 queue barriers don't cross queues).
+    /// Dependencies on other queues come from ID3D12CommandQueue::Wait, a waitForEvent on this queue
+    /// (queue_wait) that holds back every later commit whether or not the barrier is there.
     fn ecl_barrier(&self, st: &mut QueueState) -> Option<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>> {
         if list_sync_full() || barrier_mode() == 2 {
+            return None;
+        }
+        if ecl_idle_skip() && st.timeline.signaledValue() >= st.next_value {
             return None;
         }
         let cb = self.begin(st)?;
@@ -678,6 +687,7 @@ impl Encoder {
             records += 1;
             if records >= RECORDS_PER_CB && it.enc.is_none() {
                 it.end_compute();
+                self.flush_clears(&cur, &mut it);
                 cur = sink.split(&cur, false)?;
                 (done, retire) = sink.window();
                 records = 0;
@@ -699,6 +709,15 @@ impl Encoder {
             // stride, kind), drawn one by one after a GPU round trip.
             let mut emu_indirect: Option<(*const u32, u32, u64, u32)> = None;
             it.op = h.op as u32;
+            if !it.pending_clears.is_empty() && !clear_neutral(h.op as u32) {
+                let keep = h.op as u32 == wire::M4DX_OP_BARRIER && {
+                    let b = read::<wire::m4dx_cmd_barrier>(rec)?;
+                    b.texture != 0 && !it.pending_clears.iter().any(|p| p.texture() == b.texture)
+                } || (matches!(h.op as u32, wire::M4DX_OP_CLEAR_RTV | wire::M4DX_OP_CLEAR_DSV) && defer_clears());
+                if !keep {
+                    self.flush_clears(cb, &mut it);
+                }
+            }
             match h.op as u32 {
                 wire::M4DX_OP_SET_PREDICATION => {
                     let c = read::<wire::m4dx_cmd_set_predication>(rec)?;
@@ -720,6 +739,12 @@ impl Encoder {
                     it.end_encoder();
                     let c = read::<wire::m4dx_cmd_clear_rtv>(rec)?;
                     if c.has_rect != 0 {
+                        self.flush_clears(cb, &mut it);
+                    }
+                    if c.has_rect == 0 && defer_clears() {
+                        it.pending_clears.retain(|p| !matches!(p, PendingClear::Rtv(o) if o.texture == c.texture && o.mip == c.mip && o.slice == c.slice));
+                        it.pending_clears.push(PendingClear::Rtv(c));
+                    } else if c.has_rect != 0 {
                         self.encode_clear_rect(cb, &mut it.sync, up, done, retire, Some(&c), None)?;
                     } else {
                         self.encode_clear_rtv(cb, &mut it.sync, &c);
@@ -1469,6 +1494,20 @@ impl Encoder {
                     let c = read::<wire::m4dx_cmd_clear_dsv>(rec)?;
                     it.end_encoder();
                     if c.has_rect != 0 {
+                        self.flush_clears(cb, &mut it);
+                    }
+                    // A pending clear of the same view with other planes merges into this one.
+                    let merged = it.pending_clears.iter().position(|p| matches!(p, PendingClear::Dsv(o) if o.texture == c.texture && o.mip == c.mip && o.slice == c.slice));
+                    if c.has_rect == 0 && defer_clears() && merged.is_none() {
+                        it.pending_clears.push(PendingClear::Dsv(c));
+                    } else if c.has_rect == 0 && defer_clears() {
+                        let i = merged.unwrap();
+                        if let PendingClear::Dsv(o) = &mut it.pending_clears[i] {
+                            if c.flags & 1 != 0 { o.depth = c.depth; }
+                            if c.flags & 2 != 0 { o.stencil = c.stencil; }
+                            o.flags |= c.flags & 3;
+                        }
+                    } else if c.has_rect != 0 {
                         self.encode_clear_rect(cb, &mut it.sync, up, done, retire, None, Some(&c))?;
                     } else {
                         self.encode_clear_dsv(cb, &mut it.sync, &c);
@@ -1651,10 +1690,25 @@ impl Encoder {
         it.op = crate::stats::PASS_END_LIST;
         let t = timing.then(std::time::Instant::now);
         it.end_encoder();
+        self.flush_clears(&cur, &mut it);
         if let Some(t) = t {
             crate::stats::op_time(crate::stats::OP_LIST_END, t.elapsed().as_nanos() as u64);
         }
         Ok(cur)
+    }
+
+    /// Encodes the pending clears as passes of their own, in recording order.
+    fn flush_clears(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp) {
+        if it.pending_clears.is_empty() {
+            return;
+        }
+        it.end_encoder();
+        for p in std::mem::take(&mut it.pending_clears) {
+            match p {
+                PendingClear::Rtv(c) => self.encode_clear_rtv(cb, &mut it.sync, &c),
+                PendingClear::Dsv(c) => self.encode_clear_dsv(cb, &mut it.sync, &c),
+            }
+        }
     }
 
     fn encode_clear_rtv(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, sync: &mut Sync, c: &wire::m4dx_cmd_clear_rtv) {
@@ -2280,10 +2334,13 @@ impl Encoder {
         let rp = MTL4RenderPassDescriptor::new();
         let (mut w, mut h) = (u32::MAX, u32::MAX);
         let none: wire::m4dx_cmd_set_render_targets = unsafe { std::mem::zeroed() };
-        let rts = it.rts.as_ref().unwrap_or(&none);
+        let rts_v = it.rts.unwrap_or(none);
+        let rts = &rts_v;
         let (mask, placeholders) = color_masks(it.rts.as_ref(), it.pipeline.as_deref());
         // Layered rendering: views covering several slices let SV_RenderTargetArrayIndex pick one.
         let mut layers = u32::MAX;
+        // Pending clears taken over as Clear load actions: (colour slot or -1 for depth, clear, view size).
+        let mut folded: Vec<(i32, PendingClear, u32, u32)> = Vec::new();
         for i in 0..rts.count.min(8) as usize {
             let v = &rts.rt[i];
             if mask & (1 << i) == 0 {
@@ -2305,6 +2362,19 @@ impl Encoder {
                     crate::passlog::ev(|| format!("U c{i} {:x} {}", v.texture, src));
                 }
                 it.undef.written(v.texture, v.mip, v.slice, v.slices, 1);
+            }
+            // A folded clear (below) wins over DontCare: it replaces the load action again.
+            // A pending clear of exactly this view becomes the pass's load action.
+            if v.slices <= 1 {
+                if let Some(k) = it.pending_clears.iter().position(|p| matches!(p, PendingClear::Rtv(c) if c.texture == v.texture && c.mip == v.mip && c.slice == v.slice && c.dxgi_format == v.format)) {
+                    if let PendingClear::Rtv(c) = it.pending_clears.remove(k) {
+                        let f = att.texture().map_or(MTLPixelFormat::Invalid, |t| t.pixelFormat());
+                        let cv = crate::formats::clear_color(f, c.rgba);
+                        att.setLoadAction(MTLLoadAction::Clear);
+                        att.setClearColor(MTLClearColor { red: cv[0], green: cv[1], blue: cv[2], alpha: cv[3] });
+                        folded.push((i as i32, PendingClear::Rtv(c), (tex.width >> v.mip).max(1), (tex.height >> v.mip).max(1)));
+                    }
+                }
             }
             w = w.min(tex.width >> v.mip);
             h = h.min(tex.height >> v.mip);
@@ -2346,9 +2416,44 @@ impl Encoder {
                         it.undef.written(d.texture, d.mip, d.slice, d.slices, planes);
                     }
                 }
+                // A folded clear (below) wins over DontCare.
+                // A pending clear of exactly this depth view becomes the load action(s).
+                if d.slices <= 1 && d.mip == 0 {
+                    if let Some(k) = it.pending_clears.iter().position(|p| matches!(p, PendingClear::Dsv(c) if c.texture == d.texture && c.mip == 0 && c.slice == d.slice)) {
+                        if let PendingClear::Dsv(c) = it.pending_clears.remove(k) {
+                            if c.flags & 1 != 0 {
+                                da.setLoadAction(MTLLoadAction::Clear);
+                                da.setClearDepth(clear_depth_value(tex.mtl.pixelFormat(), c.depth));
+                            }
+                            if has_stencil && c.flags & 2 != 0 {
+                                let sa = rp.stencilAttachment();
+                                sa.setLoadAction(MTLLoadAction::Clear);
+                                sa.setClearStencil(c.stencil);
+                            }
+                            folded.push((-1, PendingClear::Dsv(c), tex.width, tex.height));
+                        }
+                    }
+                }
                 w = w.min(tex.width);
                 h = h.min(tex.height);
             }
+        }
+        // A Clear load action clears only the render area: a view larger than the pass (another
+        // attachment is smaller) keeps Load, and its clear runs as a pass of its own first.
+        for (slot, c, fw, fh) in folded {
+            if (fw, fh) == (w, h) {
+                crate::stats::count(crate::stats::CLEARS_FOLDED, 1);
+                continue;
+            }
+            if slot >= 0 {
+                unsafe { rp.colorAttachments().objectAtIndexedSubscript(slot as usize) }.setLoadAction(MTLLoadAction::Load);
+            } else {
+                rp.depthAttachment().setLoadAction(MTLLoadAction::Load);
+                if rp.stencilAttachment().texture().is_some() {
+                    rp.stencilAttachment().setLoadAction(MTLLoadAction::Load);
+                }
+            }
+            it.pending_clears.insert(0, c);
         }
         if w == u32::MAX {
             // No attachments (UAV-only rendering): the pass covers the viewports, and the raster
@@ -2392,6 +2497,8 @@ impl Encoder {
             unsafe { rp.setVisibilityResultBuffer(Some(b)) };
             rp.setVisibilityResultType(MTLVisibilityResultType::Accumulate);
         }
+        // Clears this pass didn't take over run first: its draws may sample those textures.
+        self.flush_clears(cb, it);
         let t = crate::stats::enabled().then(std::time::Instant::now);
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return false };
         if let Some(t) = t {
@@ -2614,6 +2721,56 @@ impl QueryOps {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PendingClear {
+    Rtv(wire::m4dx_cmd_clear_rtv),
+    Dsv(wire::m4dx_cmd_clear_dsv),
+}
+
+impl PendingClear {
+    fn texture(&self) -> u64 {
+        match self {
+            PendingClear::Rtv(c) => c.texture,
+            PendingClear::Dsv(c) => c.texture,
+        }
+    }
+}
+
+/// `M4DX_DEFER_CLEARS=0`: every clear is its own render pass (the old path), for A/B runs.
+fn defer_clears() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("M4DX_DEFER_CLEARS").is_ok_and(|v| v == "0"))
+}
+
+/// Commands that never read or write a texture's contents: pending clears can stay pending.
+fn clear_neutral(op: u32) -> bool {
+    matches!(
+        op,
+        wire::M4DX_OP_NOP
+            | wire::M4DX_OP_SET_BLEND_FACTOR
+            | wire::M4DX_OP_SET_DEPTH_BIAS
+            | wire::M4DX_OP_SET_DESCRIPTOR_HEAPS
+            | wire::M4DX_OP_SET_INDEX_BUFFER
+            | wire::M4DX_OP_SET_PIPELINE
+            | wire::M4DX_OP_SET_RENDER_TARGETS
+            | wire::M4DX_OP_SET_ROOT_CONSTANTS
+            | wire::M4DX_OP_SET_ROOT_DESCRIPTOR
+            | wire::M4DX_OP_SET_ROOT_SIGNATURE
+            | wire::M4DX_OP_SET_ROOT_TABLE
+            | wire::M4DX_OP_SET_SCISSORS
+            | wire::M4DX_OP_SET_STENCIL_REF
+            | wire::M4DX_OP_SET_STENCIL_REFS
+            | wire::M4DX_OP_SET_TOPOLOGY
+            | wire::M4DX_OP_SET_VERTEX_BUFFERS
+            | wire::M4DX_OP_SET_VIEWPORTS
+            // A clear followed by a discard may still fold: Clear is a valid "undefined".
+            | wire::M4DX_OP_DISCARD
+            // Draws flush in begin_render (the pass may sample a cleared texture it doesn't bind).
+            | wire::M4DX_OP_DRAW
+            | wire::M4DX_OP_DRAW_INDEXED
+    )
+}
+
 /// Per-command-list state of the reference interpreter.
 #[derive(Default)]
 struct Interp {
@@ -2653,6 +2810,10 @@ struct Interp {
     qops: Option<QueryOps>,
     /// Subresources whose contents are undefined (M4DX_OP_DISCARD), for DontCare load actions.
     undef: crate::discard::Undef,
+    /// Full-view ClearRenderTargetView/ClearDepthStencilView not encoded yet: the next render pass
+    /// that binds exactly that view starts with a Clear load action instead of a pass of its own.
+    /// Anything else that may touch the texture flushes them first (flush_clears).
+    pending_clears: Vec<PendingClear>,
     /// Root arguments: [graphics, compute].
     root: [RootState; 2],
     /// SetPredication's condition holds: predicated commands are skipped.
@@ -3089,6 +3250,12 @@ fn cont_any() -> bool {
 }
 
 /// M4DX_LIST_SYNC=1: every command list waits for all earlier work (no per-call barrier).
+/// `M4DX_ECL_IDLE=0`: the ExecuteCommandLists barrier even when the queue is idle (the old path).
+fn ecl_idle_skip() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("M4DX_ECL_IDLE").is_ok_and(|v| v == "0"))
+}
+
 fn list_sync_full() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_LIST_SYNC").is_ok_and(|v| v == "1"))
