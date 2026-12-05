@@ -87,14 +87,77 @@ fn copy_name(dst: &mut [core::ffi::c_char], name: &str) {
     }
 }
 
+/// This build's id (tools/build-id.sh via build.rs), checked against the PE side's in `probe`.
+pub const BUILD_ID: &str = env!("M4DX_BUILD_ID");
+
+fn c_str(src: &[core::ffi::c_char]) -> String {
+    let bytes: Vec<u8> = src.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Path of this unix library (dladdr on one of its own functions).
+fn unix_path() -> String {
+    #[repr(C)]
+    struct DlInfo {
+        fname: *const core::ffi::c_char,
+        fbase: *mut c_void,
+        sname: *const core::ffi::c_char,
+        saddr: *mut c_void,
+    }
+    unsafe extern "C" {
+        fn dladdr(addr: *const c_void, info: *mut DlInfo) -> i32;
+    }
+    let mut info = DlInfo { fname: core::ptr::null(), fbase: core::ptr::null_mut(), sname: core::ptr::null(), saddr: core::ptr::null_mut() };
+    if unsafe { dladdr(unix_path as *const c_void, &mut info) } == 0 || info.fname.is_null() {
+        return "?".into();
+    }
+    unsafe { core::ffi::CStr::from_ptr(info.fname) }.to_string_lossy().into_owned()
+}
+
+/// The build id handshake: logs `pe <id> unix <id>` once per distinct PE id and decides whether a
+/// mismatch may run (M4DX_ALLOW_MIXED_BUILDS=1). Returns true when the PE side may go on.
+fn check_build(pe_id: &str, pe_path: &str, unix_path: &str) -> (bool, bool) {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mixed = pe_id != BUILD_ID;
+    let allow = std::env::var("M4DX_ALLOW_MIXED_BUILDS").is_ok_and(|v| v == "1");
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.iter().any(|s| s == pe_id) {
+        seen.push(pe_id.to_string());
+        log(&format!("pe {pe_id} unix {BUILD_ID}"));
+        if mixed && allow {
+            log(&format!("MIXED BUILDS (allowed by M4DX_ALLOW_MIXED_BUILDS=1): PE {pe_id} ({pe_path}) vs unix {BUILD_ID} ({unix_path})"));
+        } else if mixed {
+            log(&format!(
+                "refusing to initialise: mixed builds: PE side {pe_id} ({pe_path}) but unix side {BUILD_ID} ({unix_path}). \
+                 The unix library comes from WINEDLLPATH (the tree tools/run-in-bottle.sh runs from), the PE DLLs from \
+                 the tree that installed them: run from the tree you installed, or set M4DX_ALLOW_MIXED_BUILDS=1"
+            ));
+        }
+    }
+    (mixed, !mixed || allow)
+}
+
 unsafe extern "C" fn probe(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_probe_params| {
         p.unix_wire_version = wire::M4DX_WIRE_VERSION;
         p.unix_arch = if cfg!(target_arch = "x86_64") { 1 } else if cfg!(target_arch = "aarch64") { 2 } else { 0 };
+        // Another wire version: the struct past device_name may not exist; report ours and stop.
+        let wire_ok = p.wire_version == wire::M4DX_WIRE_VERSION;
+        if wire_ok {
+            let upath = unix_path();
+            copy_name(&mut p.unix_build_id, BUILD_ID);
+            copy_name(&mut p.unix_path, &upath);
+            let (mixed, go_on) = check_build(&c_str(&p.pe_build_id), &c_str(&p.pe_path), &upath);
+            p.mixed = mixed as u32;
+            if !go_on {
+                return wire::M4DX_STATUS_MIXED_BUILDS as NTSTATUS;
+            }
+        }
         let Some(dev) = MTLCreateSystemDefaultDevice() else { return STATUS_NOT_SUPPORTED };
         p.metal4 = dev.supportsFamily(MTLGPUFamily::Metal4) as u32;
         copy_name(&mut p.device_name, &dev.name().to_string());
-        if p.wire_version != wire::M4DX_WIRE_VERSION { STATUS_NOT_SUPPORTED } else { STATUS_SUCCESS }
+        if !wire_ok { STATUS_NOT_SUPPORTED } else { STATUS_SUCCESS }
     })
 }
 
