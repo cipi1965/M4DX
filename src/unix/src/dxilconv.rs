@@ -140,8 +140,20 @@ pub mod rw {
     /// An SRV's ResourceMinLODClamp (in the descriptor, relative to the view's first mip) also
     /// clamps SampleLevel, and a Load below it returns 0 (MSC applies it to implicit LODs only).
     pub const MIN_LOD: u32 = 1 << 16;
-    pub const ALL: u32 =
-        TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS | RT_SAMPLES | TEX1D_AS_2D | CULL_TO_CLIP | F16_RTZ | MIN_LOD;
+    /// With TYPED_PAD: a typed descriptor may name a view shared with other descriptors, its
+    /// element offset and count in the size field; the shader adds the offset and checks the
+    /// index against the count (MSC only bounds by the Metal view's width).
+    pub const TYPED_BOUNDS: u32 = 1 << 19;
+    pub const ALL: u32 = TYPED_PAD
+        | VIEW_ID
+        | CALC_LOD
+        | RAW_BOUNDS
+        | RT_SAMPLES
+        | TEX1D_AS_2D
+        | CULL_TO_CLIP
+        | F16_RTZ
+        | MIN_LOD
+        | TYPED_BOUNDS;
     /// The sample-count field of the flags for RT_SAMPLES.
     pub fn rt_samples(count: u32) -> u32 {
         (count.clamp(1, 255)) << 8
@@ -174,6 +186,13 @@ pub fn rewrite_flags() -> u32 {
         }
         f & c.caps
     })
+}
+
+/// True when shaders bound typed buffer accesses by the descriptor's element count, so the PE side
+/// may share one texture-buffer view between small typed views (M4DX_DEVICE_TYPED_BOUNDS).
+pub fn typed_bounds() -> bool {
+    let need = rw::TYPED_PAD | rw::TYPED_BOUNDS;
+    rewrite_flags() & need == need
 }
 
 /// True when D3D12 1D textures are created as height-1 2D textures: only when shaders get the
