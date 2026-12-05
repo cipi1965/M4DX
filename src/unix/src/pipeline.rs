@@ -825,6 +825,15 @@ impl Pipeline {
         // rasterizer, when it writes any (dxilconv::rw::CULL_TO_CLIP).
         let last_code = if !gs_code.is_empty() { gs_code } else if tess { ds_code } else { vs_code };
         let culls = crate::sig::writes_cull_distance(last_code);
+        // A pixel shader reading SV_CullDistance would see the renamed clip elements (+-1, or an
+        // unlinked varying): leave such pipelines' cull distances alone (ignored, as before).
+        let culls = culls && !crate::sig::reads_cull_distance(ps_code) || {
+            if culls {
+                static PS_READS: std::sync::Once = std::sync::Once::new();
+                PS_READS.call_once(|| eprintln!("m4dx: SV_CullDistance ignored (the pixel shader reads it)"));
+            }
+            false
+        };
         if culls && crate::dxilconv::rewrite_flags() & crate::dxilconv::rw::CULL_TO_CLIP == 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| eprintln!("m4dx: SV_CullDistance ignored (this dxilconv has no CULL_TO_CLIP rewrite)"));
