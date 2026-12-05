@@ -244,7 +244,9 @@ impl Queue {
         let opts = MTL4CommitOptions::new();
         let handler = block2::RcBlock::new(|fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
             static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if let Some(e) = unsafe { fb.as_ref() }.error() {
+            let fb = unsafe { fb.as_ref() };
+            crate::stats::gpu_span(fb.GPUStartTime(), fb.GPUEndTime());
+            if let Some(e) = fb.error() {
                 if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
                     eprintln!("m4dx: GPU error {}: {}", e.code(), e.localizedDescription());
                 }
