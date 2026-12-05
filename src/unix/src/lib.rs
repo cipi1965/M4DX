@@ -13,6 +13,7 @@ use objc2_metal::*;
 pub mod capture;
 pub mod clear;
 pub mod device;
+pub mod discard;
 pub mod dxc;
 pub mod dxilconv;
 pub mod encode_pool;

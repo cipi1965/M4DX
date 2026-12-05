@@ -102,6 +102,12 @@ def analyse(ev):
             between.add('wait')
         elif k == 'G':
             st['signals'] += 1
+        elif k == 'Z':
+            st['discard_op_kind' + t[2]] += 1
+        elif k == 'N':
+            st['dontcare_load_src' + t[3]] += 1
+        elif k == 'O':
+            st['dontcare_store_why' + t[3]] += 1
     # same-attachment consecutive render encoders
     same = collections.Counter()
     prevR = None
