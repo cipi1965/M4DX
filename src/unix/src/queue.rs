@@ -668,8 +668,8 @@ impl Encoder {
         // watchdog in one command buffer (MTL4CommandQueueError timeout): split them between encoders.
         const RECORDS_PER_CB: u32 = 8192;
         let mut records = 0u32;
-        // M4DX_STATS: CPU time per opcode, from one record's start to the next.
-        let timing = crate::stats::enabled();
+        // M4DX_STATS=2 (or M4DX_STATS_OPS=1): CPU time per opcode, from one record's start to the next.
+        let timing = crate::stats::ops_enabled();
         let mut op_start: Option<(u32, std::time::Instant)> = None;
         while bytes.len() >= size_of::<wire::m4dx_cmd_header>() {
             if timing {
@@ -803,7 +803,7 @@ impl Encoder {
                         }
                         self.bind_draw_params(&it, up, done, retire, [c.vertex_count, c.instance_count, c.start_vertex, c.start_instance, 0], 0);
                         let enc = it.enc.as_ref().unwrap();
-                        let t = crate::stats::enabled().then(std::time::Instant::now);
+                        let t = crate::stats::ops_enabled().then(std::time::Instant::now);
                         unsafe {
                             enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                                 it.prim(), c.start_vertex as _, c.vertex_count as _, c.instance_count as _, c.start_instance as _,
@@ -849,7 +849,7 @@ impl Encoder {
                         let start = c.start_index as u64 * isz;
                         let len = (ib.size as u64).saturating_sub(start);
                         let enc = it.enc.as_ref().unwrap();
-                        let t = crate::stats::enabled().then(std::time::Instant::now);
+                        let t = crate::stats::ops_enabled().then(std::time::Instant::now);
                         unsafe {
                             enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferLength_instanceCount_baseVertex_baseInstance(
                                 it.prim(), c.index_count as _, ty, ib.gpu_va + start, len as _, c.instance_count as _, c.base_vertex as _, c.start_instance as _,
@@ -2460,7 +2460,7 @@ impl Encoder {
         }
         // Clears this pass didn't take over run first: its draws may sample those textures.
         self.flush_clears(cb, it);
-        let t = crate::stats::enabled().then(std::time::Instant::now);
+        let t = crate::stats::ops_enabled().then(std::time::Instant::now);
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return false };
         if let Some(t) = t {
             crate::stats::op_time(crate::stats::OP_RENDER_OPEN, t.elapsed().as_nanos() as u64);
@@ -2536,7 +2536,7 @@ impl Encoder {
             return false;
         }
         it.pl_draws += 1;
-        let t_state = crate::stats::enabled().then(std::time::Instant::now);
+        let t_state = crate::stats::ops_enabled().then(std::time::Instant::now);
         let enc = it.enc.as_ref().unwrap();
         // m4dx_cmd_set_render_targets.has_depth bits 1-2: the DSV's read-only depth/stencil flags.
         let ro = it.rts.as_ref().map_or(0, |r| (r.has_depth >> 1) & 3) as usize;
@@ -2600,7 +2600,7 @@ impl Encoder {
         };
         unsafe { enc.setScissorRects_count(std::ptr::NonNull::new(rects.as_mut_ptr()).unwrap(), rects.len()) };
         crate::stats::lap(t_state, crate::stats::OP_DRAW_STATE);
-        let t_bind = crate::stats::enabled().then(std::time::Instant::now);
+        let t_bind = crate::stats::ops_enabled().then(std::time::Instant::now);
         let stages = if p.emu.is_some() {
             // Emulated pipelines fetch vertices in software: an IRRuntimeVertexBuffers array
             // ({ address, length, stride } per input slot) at kIRVertexBufferBindPoint.
@@ -2831,7 +2831,7 @@ impl Interp {
         if let Some(e) = self.enc.take() {
             crate::stats::pass_end(self.op);
             crate::passlog::ev(|| format!("r {} {}", self.pl_draws, crate::stats::pass_end_name(self.op)));
-            let t = crate::stats::enabled().then(std::time::Instant::now);
+            let t = crate::stats::ops_enabled().then(std::time::Instant::now);
             self.sync.end(ProtocolObject::from_ref(&*e), Sync::RENDER);
             e.endEncoding();
             self.pass_vis = false;
@@ -2870,7 +2870,7 @@ impl Interp {
     fn end_compute(&mut self) {
         if let Some(e) = self.cenc.take() {
             crate::passlog::ev(|| format!("c {} {}", self.pl_cops, crate::stats::pass_end_name(self.op)));
-            let t = crate::stats::enabled().then(std::time::Instant::now);
+            let t = crate::stats::ops_enabled().then(std::time::Instant::now);
             self.sync.end(ProtocolObject::from_ref(&*e), Sync::COMPUTE);
             e.endEncoding();
             if let Some(t) = t {
