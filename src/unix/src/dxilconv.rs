@@ -149,6 +149,9 @@ pub mod rw {
     /// element offset and count in the size field; the shader adds the offset and checks the
     /// index against the count (MSC only bounds by the Metal view's width).
     pub const TYPED_BOUNDS: u32 = 1 << 19;
+    /// Pixel shaders: ddx/ddy that an early return can skip move to the entry block (lanes that
+    /// return leave the quad on Metal; D3D keeps them as helpers).
+    pub const HOIST_DERIVS: u32 = 1 << 22;
     pub const ALL: u32 = TYPED_PAD
         | VIEW_ID
         | CALC_LOD
@@ -159,7 +162,8 @@ pub mod rw {
         | F16_RTZ
         | MIN_LOD
         | CUSTOM_BORDER
-        | TYPED_BOUNDS;
+        | TYPED_BOUNDS
+        | HOIST_DERIVS;
     /// Register-space offset of CUSTOM_BORDER's hidden resources (M4DX_BORDER_SPACE).
     pub const BORDER_SPACE: u32 = 0x2000_0000;
     /// The sample-count field of the flags for RT_SAMPLES.
