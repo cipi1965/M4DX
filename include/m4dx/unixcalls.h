@@ -430,6 +430,10 @@ struct m4dx_cmd_header {
 };
 /* Header flag: SetPredication doesn't apply (copies the layer records for ResolveQueryData). */
 #define M4DX_CMD_UNPREDICATED 1u
+/* Header flag on M4DX_OP_COPY_BUFFER: a TIMESTAMP ResolveQueryData into CPU-read (READBACK) memory.
+ * Nothing later in the list can read the destination on the GPU, so the copy may wait until the
+ * end of the list and be batched with the others there. */
+#define M4DX_CMD_DEFERRABLE_RESOLVE 2u
 enum m4dx_cmd_op {
     M4DX_OP_NOP = 0,
     M4DX_OP_BARRIER,            /* struct m4dx_cmd_barrier (recorded; hazards are tracked later) */

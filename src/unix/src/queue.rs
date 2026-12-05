@@ -624,6 +624,7 @@ impl Encoder {
             }
             records += 1;
             if records >= RECORDS_PER_CB && it.enc.is_none() {
+                self.flush_deferred_resolves(&cur, &mut it)?;
                 it.end_compute();
                 cur = sink.split(&cur, false)?;
                 (done, retire) = sink.window();
@@ -781,6 +782,10 @@ impl Encoder {
                 }
                 wire::M4DX_OP_COPY_TEXTURE_TO_BUFFER => {
                     let c = read::<wire::m4dx_cmd_copy_buffer_to_texture>(rec)?;
+                    // `src` is the destination buffer here (the struct is shared with the reverse copy).
+                    if it.deferred_resolves.iter().any(|d| d.dst == c.src) {
+                        self.flush_deferred_resolves(cb, &mut it)?;
+                    }
                     it.end_render();
                     let (Some(t), Some(b)) = (unsafe { handles::texture(c.dst) }, unsafe { handles::buffer(c.src) }) else { return Err("bad copy texture->buffer") };
                     if !sub_ok(&t, c.mip, c.slice) {
@@ -949,6 +954,10 @@ impl Encoder {
                             bytes = &bytes[size..];
                             continue;
                         }
+                    }
+                    // A pending deferred resolve still has to read this query slot's old value.
+                    if it.deferred_resolves.iter().any(|d| d.src == c.buffer && c.offset >= d.src_offset && c.offset < d.src_offset + d.size) {
+                        self.flush_deferred_resolves(cb, &mut it)?;
                     }
                     // Timestamps written in the open encoder must not end it.
                     if !(c.kind == wire::M4DX_QUERY_TIMESTAMP && ts_in_encoder()) {
@@ -1237,6 +1246,8 @@ impl Encoder {
                 }
                 wire::M4DX_OP_WRITE_IMMEDIATE => {
                     let c = read::<wire::m4dx_cmd_write_immediate>(rec)?;
+                    // It addresses memory by GPU VA, which may be a deferred resolve's destination.
+                    self.flush_deferred_resolves(cb, &mut it)?;
                     it.end_encoder();
                     let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
                     let Ok(k) = k else { return Err("write kernel") };
@@ -1490,6 +1501,17 @@ impl Encoder {
                 }
                 wire::M4DX_OP_COPY_BUFFER => {
                     let c = read::<wire::m4dx_cmd_copy_buffer>(rec)?;
+                    // A TIMESTAMP ResolveQueryData into READBACK memory: no GPU work later in the list
+                    // can read the destination, so it waits for the end of the list (or a hazard) and
+                    // goes there with the others, after one ts_settle. No pass end, no drain now.
+                    if h.flags as u32 & wire::M4DX_CMD_DEFERRABLE_RESOLVE != 0 && defer_resolves() {
+                        it.deferred_resolves.push(c);
+                        bytes = &bytes[size..];
+                        continue;
+                    }
+                    if it.deferred_resolves.iter().any(|d| d.dst == c.dst) {
+                        self.flush_deferred_resolves(cb, &mut it)?;
+                    }
                     it.end_render();
                     self.ts_settle(cb, &mut it)?;
                     let (Some(d), Some(s)) = (unsafe { handles::buffer(c.dst) }, unsafe { handles::buffer(c.src) }) else { return Err("bad copy buffer") };
@@ -1612,6 +1634,7 @@ impl Encoder {
         }
         it.op = crate::stats::PASS_END_LIST;
         let t = timing.then(std::time::Instant::now);
+        self.flush_deferred_resolves(&cur, &mut it)?;
         it.end_encoder();
         self.ts_flush_waiting(&cur, &mut it)?;
         if let Some(t) = t {
@@ -2154,6 +2177,31 @@ impl Encoder {
         Ok(())
     }
 
+    /// The deferred TIMESTAMP resolves: every timestamp so far written and resolved (one
+    /// ts_settle), then all the copies in one transfer encoder. A copy whose destination range
+    /// overlaps an earlier one of the batch gets an encoder barrier first, so the later copy wins.
+    fn flush_deferred_resolves(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp) -> Result<(), &'static str> {
+        if it.deferred_resolves.is_empty() {
+            return Ok(());
+        }
+        let list = std::mem::take(&mut it.deferred_resolves);
+        it.end_render();
+        self.ts_settle(cb, it)?;
+        let mut enc = self.transfer_encoder(cb, it)?;
+        let mut done: Vec<(u64, u64, u64)> = Vec::with_capacity(list.len()); // (dst handle, start, end)
+        for c in &list {
+            let (Some(d), Some(s)) = (unsafe { handles::buffer(c.dst) }, unsafe { handles::buffer(c.src) }) else { return Err("bad copy buffer") };
+            let (lo, hi) = (c.dst_offset, c.dst_offset + c.size);
+            if done.iter().any(|&(h, a, b)| h == c.dst && lo < b && a < hi) {
+                enc = self.transfer_encoder(cb, it)?; // transfer_continue: an encoder barrier
+                done.clear();
+            }
+            unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&s.mtl, c.src_offset as _, &d.mtl, c.dst_offset as _, c.size as _) };
+            done.push((c.dst, lo, hi));
+        }
+        Ok(())
+    }
+
     /// A compute encoder for a copy (or a copy's fix-up kernel): the open one of consecutive
     /// dispatches/copies, or a new one. Copies stay fully ordered (Sync::transfer); between work in
     /// one encoder that takes an encoder barrier as well, not a new encoder.
@@ -2561,6 +2609,13 @@ fn ts_granularity() -> MTL4TimestampGranularity {
 
 /// The old timestamp path (`M4DX_TS_IN_ENCODER=0`): end the encoder, write at command-buffer level
 /// and resolve behind a queue barrier.
+/// `M4DX_DEFER_RESOLVES=0`: TIMESTAMP resolves into READBACK memory are copied where the app put
+/// them (each one settles the timestamps first) instead of together at the end of the list.
+fn defer_resolves() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M4DX_DEFER_RESOLVES").map(|v| v != "0").unwrap_or(true))
+}
+
 fn ts_in_encoder() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("M4DX_TS_IN_ENCODER").map(|v| v != "0").unwrap_or(true))
@@ -2603,6 +2658,9 @@ struct Interp {
     occlusion_seen: bool,
     pass_vis: bool,
     qops: Option<QueryOps>,
+    /// TIMESTAMP ResolveQueryData copies into READBACK memory, waiting for the end of the list
+    /// (Encoder::flush_deferred_resolves).
+    deferred_resolves: Vec<wire::m4dx_cmd_copy_buffer>,
     /// Timestamp queries (ts-in-encoder): EndQuery(TIMESTAMP) with no encoder open waits here
     /// (slot, destination) for the next encoder, which writes it before its first command; written
     /// ones (in the open encoder) are resolved when it ends, after it updates `ts_fence`.
