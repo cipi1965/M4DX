@@ -678,8 +678,10 @@ pub struct Sampler {
 impl Sampler {
     pub fn create(device: &Device, p: &wire::m4dx_sampler_create_params) -> Option<Sampler> {
         let d = MTLSamplerDescriptor::new();
-        // D3D12_FILTER: bit 0 mip linear, bit 2 mag linear, bit 4 min linear, 0x40 anisotropic, 0x80 comparison.
+        // D3D12_FILTER: bit 0 mip linear, bit 2 mag linear, bit 4 min linear, 0x40 anisotropic, and the
+        // reduction type in bits 7-8: 0 standard, 1 comparison, 2 minimum, 3 maximum.
         let f = p.filter;
+        let reduction = (f >> 7) & 3;
         let aniso = f & 0x40 != 0;
         d.setMinFilter(if f & 0x10 != 0 || aniso { MTLSamplerMinMagFilter::Linear } else { MTLSamplerMinMagFilter::Nearest });
         d.setMagFilter(if f & 0x04 != 0 || aniso { MTLSamplerMinMagFilter::Linear } else { MTLSamplerMinMagFilter::Nearest });
@@ -702,13 +704,26 @@ impl Sampler {
         d.setBorderColor(if b[3] == 0.0 { MTLSamplerBorderColor::TransparentBlack } else if b[0] >= 0.5 { MTLSamplerBorderColor::OpaqueWhite } else { MTLSamplerBorderColor::OpaqueBlack });
         d.setLodMinClamp(p.min_lod.max(0.0));
         d.setLodMaxClamp(if p.max_lod.is_finite() { p.max_lod } else { f32::MAX });
-        if f & 0x80 != 0 {
-            d.setCompareFunction(crate::pipeline::compare(p.comparison_func));
+        match reduction {
+            1 => d.setCompareFunction(crate::pipeline::compare(p.comparison_func)),
+            // Min/max filtering (depth pyramids, for example). Metal applies it only with linear min, mag and
+            // mip filters. M4DX_SAMPLER_REDUCTION=0 filters them as standard samplers (A/B).
+            2 | 3 if reduction_enabled() => {
+                d.setReductionMode(if reduction == 2 { MTLSamplerReductionMode::Minimum } else { MTLSamplerReductionMode::Maximum });
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| eprintln!("m4dx: min/max reduction sampler (filter 0x{f:x})"));
+            }
+            _ => {}
         }
         d.setSupportArgumentBuffers(true);
         let s = device.mtl.newSamplerStateWithDescriptor(&d)?;
         Some(Sampler { mtl: Mtl(s) })
     }
+}
+
+fn reduction_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M4DX_SAMPLER_REDUCTION").map(|v| v != "0").unwrap_or(true))
 }
 
 pub fn view_mtl_type(view_type: u32) -> Option<MTLTextureType> {
