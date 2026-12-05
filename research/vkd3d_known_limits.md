@@ -14,6 +14,7 @@ looked into.
 | `test_view_instancing` (crash) | branch `dxil-rewrites`: MSC 4.0b3 rejected `dx.op.viewID` ("unsupported instruction"), even in a shader that reads `SV_ViewID` with view instancing off. The DXIL rewrite before MSC replaces it with 0 (ViewInstancingTier is reported as not supported, so the rest of the test skips). |
 | `test_shader_sm66_compute_derivatives` | branch `dxil-rewrites`: MSC 4.0b3 returns 0 for `CalculateLevelOfDetail{,Unclamped}` in stages with compute derivatives ("CalculateLOD is not supported in stages that support compute derivatives"). The rewrite computes it in CS/MS/AS from coarse derivatives of the coordinate times the texture size (GetDimensions): 0.5 * log2(max(\|ddx\|^2, \|ddy\|^2)); the clamped form clamps to the view's mips (the sampler's MinLOD/MaxLOD/bias aren't visible to the shader). Cubes are left to MSC. |
 | `test_buffers_oob_behavior_{dxbc,dxil}`, `test_buffers_oob_behavior_vectorized_byte_address`, `test_undefined_read_typed_buffer_as_untyped_simple_{dxbc,dxil}` | branch `dxil-rewrites`: MSC bounds a raw (byte-address) access by its *start* offset only (`offset < size`), so the tail of a 2-4 component load/store that crosses the view's end read or wrote past it (a Store3 at byte 24 of a 32-byte view wrote byte 32). D3D checks each component. The rewrite reads the view's byte size once per raw handle (raw GetDimensions) and: loads, each component past the end reads 0 (select); stores, a store that doesn't fit becomes one scalar store per component, which MSC then checks. Handles that may be root descriptors (no size) are skipped. |
+| `test_format_support` | branch `planar-nv12`: NV12/P010/P016 resources are one Metal texture per plane, so NV12 is reported (and `test_planar_video_formats` now runs all 1774 checks instead of skipping) |
 
 ## Metal or MSC limits (investigated)
 | test | reason |
@@ -46,7 +47,6 @@ looked into.
 ## Not supported yet (investigated)
 | test | what's missing |
 |---|---|
-| `test_format_support` | NV12 returns E_FAIL on purpose: reporting it makes `test_planar_video_formats` create NV12 (planar) resources, which M4DX doesn't support yet. |
 | `test_primitive_id_read_tess_geom` | Stream output after an *application* GS (only the generated pass-through GS has SO). |
 | `test_execute_indirect_state_predication` | Predication of state-changing ExecuteIndirect. |
 
