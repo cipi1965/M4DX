@@ -526,6 +526,10 @@ Adapter::Adapter(Factory *f) : factory_(f)
         std::memcpy(name_, p.name, sizeof(name_));
         memory_ = p.dedicated_video_memory;
         release_handle(p.device);
+        if (const char *e = std::getenv("M4DX_VRAM_MB")) { /* debug A/B: report this much video memory and budget */
+            memory_ = (uint64_t)std::strtoull(e, nullptr, 0) << 20;
+            M4DX_LOG("adapter: reporting %llu MB video memory (M4DX_VRAM_MB)", (unsigned long long)(memory_ >> 20));
+        }
     }
 }
 Adapter::~Adapter() { factory_->Release(); }

@@ -3638,6 +3638,8 @@ public:
             f->TypedUAVLoadAdditionalFormats = TRUE;
             f->OutputMergerLogicOp = FALSE;
             f->MaxGPUVirtualAddressBitsPerResource = 40;
+            if (const char *e = std::getenv("M4DX_VA_BITS")) /* debug A/B (native AMD: 47) */
+                f->MaxGPUVirtualAddressBitsPerResource = (UINT)std::strtoul(e, nullptr, 0);
             f->CrossNodeSharingTier = D3D12_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
             f->ConservativeRasterizationTier = D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
             return S_OK;
