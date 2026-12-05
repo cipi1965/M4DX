@@ -501,10 +501,14 @@ pub struct Heap {
     pub pad: u64,
     /// Size the application asked for.
     pub size: u64,
+    /// GPU address of heap offset 0 (base + pad); 0 for host heaps. Frame capture/replay maps VAs with it.
+    pub va: u64,
 }
 
 pub fn storage_options(kind: u32) -> MTLResourceOptions {
     match kind {
+        // Frame capture reads upload memory back on the CPU (diffs), which is very slow when write-combined.
+        wire::M4DX_HEAP_UPLOAD if crate::capture::on() => MTLResourceOptions::StorageModeShared,
         wire::M4DX_HEAP_UPLOAD => MTLResourceOptions::StorageModeShared | MTLResourceOptions::CPUCacheModeWriteCombined,
         wire::M4DX_HEAP_READBACK => MTLResourceOptions::StorageModeShared,
         _ => MTLResourceOptions::StorageModePrivate,
@@ -524,7 +528,7 @@ impl Heap {
         let base = unsafe { h.newBufferWithLength_options_offset(256, opts, 0) }.map_or(0, |b| b.gpuAddress());
         let pad = base.next_multiple_of(VA_ALIGN) - base;
         device.add_resident(ProtocolObject::from_ref(&*h));
-        Some(Heap { device: device.clone(), mtl: Some(Mtl(h)), host: 0, kind, pad, size: size.max(1) })
+        Some(Heap { device: device.clone(), mtl: Some(Mtl(h)), host: 0, kind, pad, size: size.max(1), va: base + pad })
     }
 
     /// A heap over existing application memory (Wine shares the address space): nothing is
@@ -533,7 +537,7 @@ impl Heap {
         if ptr == 0 || ptr % HOST_PAGE != 0 || size == 0 {
             return None;
         }
-        Some(Heap { device: device.clone(), mtl: None, host: ptr, kind, pad: 0, size })
+        Some(Heap { device: device.clone(), mtl: None, host: ptr, kind, pad: 0, size, va: 0 })
     }
 }
 

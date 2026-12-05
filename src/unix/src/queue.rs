@@ -43,6 +43,12 @@ pub struct QueueState {
 
 const UPLOAD_CHUNK: u64 = 1 << 20;
 
+/// Frame replay (tools/replay): called on completion of every commit with (COMMIT_TAG at commit time, GPU start,
+/// GPU end in seconds, command buffers in the commit). Unset in the layer: one check per commit.
+pub type CommitTimingHook = Box<dyn Fn(u64, f64, f64, usize) + Send + std::marker::Sync>;
+pub static COMMIT_TIMING: std::sync::OnceLock<CommitTimingHook> = std::sync::OnceLock::new();
+pub static COMMIT_TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Debug (M4DX_VERIFY_COPIES): a buffer-to-texture copy with a snapshot of its source bytes.
 /// Blit option selecting one plane of a combined depth-stencil texture (none for other formats).
 fn plane_option(t: &crate::device::Texture, plane: u32) -> MTLBlitOption {
@@ -242,12 +248,18 @@ impl Queue {
         let mut ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(*c)).collect();
         // GPU-side failures (faults, invalid resources) are otherwise silent: log the first ones.
         let opts = MTL4CommitOptions::new();
-        let handler = block2::RcBlock::new(|fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
+        // Frame replay: GPU start/end of every commit, tagged with the frame it was committed in.
+        let timing = COMMIT_TIMING.get().map(|_| (COMMIT_TAG.load(std::sync::atomic::Ordering::Relaxed), ptrs.len()));
+        let handler = block2::RcBlock::new(move |fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
             static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if let Some(e) = unsafe { fb.as_ref() }.error() {
+            let fb = unsafe { fb.as_ref() };
+            if let Some(e) = fb.error() {
                 if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
                     eprintln!("m4dx: GPU error {}: {}", e.code(), e.localizedDescription());
                 }
+            }
+            if let (Some((tag, n)), Some(hook)) = (timing, COMMIT_TIMING.get()) {
+                hook(tag, fb.GPUStartTime(), fb.GPUEndTime(), n);
             }
         });
         unsafe {
