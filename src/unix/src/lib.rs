@@ -19,6 +19,7 @@ pub mod formats;
 pub mod gsemu;
 pub mod handles;
 pub mod msc;
+pub mod passlog;
 pub mod pipeline;
 pub mod queue;
 pub mod resolve;
@@ -322,6 +323,7 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
             return STATUS_SUCCESS;
         }
         q.flush_for_signal(&mut st);
+        passlog::line(|| format!("G {:x} {:x} {}", p.queue, p.fence, p.value));
         q.mtl.signalEvent_value(objc2::runtime::ProtocolObject::from_ref(&*ev), p.value);
         f.note_gpu_signal(&ev, p.value);
         STATUS_SUCCESS
@@ -333,6 +335,7 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
         let Some(q) = (unsafe { handles::queue(p.queue) }) else { return STATUS_INVALID_HANDLE };
         let _st = q.lock();
+        passlog::line(|| format!("W {:x} {:x} {}", p.queue, p.fence, p.value));
         q.mtl.waitForEvent_value(objc2::runtime::ProtocolObject::from_ref(&*f.event()), p.value);
         STATUS_SUCCESS
     })

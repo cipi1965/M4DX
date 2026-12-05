@@ -243,6 +243,7 @@ impl Queue {
             return None;
         }
         let cb = self.begin(st)?;
+        crate::passlog::line(|| "X".to_string());
         let enc = cb.computeCommandEncoder()?;
         enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Dispatch | MTLStages::Blit, MTL4VisibilityOptions::Device);
         enc.barrierAfterStages_beforeQueueStages_visibilityOptions(MTLStages::Dispatch | MTLStages::Blit, MTLStages::All, MTL4VisibilityOptions::Device);
@@ -362,6 +363,7 @@ impl Queue {
         let mut cb: Option<Retained<ProtocolObject<dyn MTL4CommandBuffer>>> = None;
         // Command buffers of consecutive lists encoded at Close, committed together with one commit.
         let mut pending: Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>> = Vec::new();
+        crate::passlog::line(|| format!("S {:x} {}", self as *const _ as usize, COMMIT_TAG.load(std::sync::atomic::Ordering::Relaxed)));
         pending.extend(self.ecl_barrier(&mut st));
         let mut held: Vec<Arc<Encoded>> = Vec::new();
         let flush = |q: &Queue, st: &mut QueueState, pending: &mut Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>>, held: &mut Vec<Arc<Encoded>>| {
@@ -382,6 +384,10 @@ impl Queue {
                         if let Some(c) = cb.take() {
                             self.end_and_commit(&mut st, &c);
                         }
+                        if crate::passlog::on() {
+                            crate::passlog::write(&["L".to_string()]);
+                            crate::passlog::write(&e.log);
+                        }
                         pending.extend(cbs);
                         held.push(e);
                         continue;
@@ -400,6 +406,10 @@ impl Queue {
             let mut up = std::mem::take(&mut st.upload);
             let r = self.enc.encode_stream(&mut up, &mut QueueSink { q: self, st: &mut st }, c, bytes);
             st.upload = up;
+            if crate::passlog::on() {
+                crate::passlog::write(&["L s".to_string()]);
+                crate::passlog::write(&crate::passlog::take());
+            }
             cb = Some(r?);
         }
         flush(self, &mut st, &mut pending, &mut held);
@@ -466,6 +476,8 @@ unsafe impl Send for AllocCtx {}
 /// are single-commit); a second submission of the list re-encodes from its stream.
 pub struct Encoded {
     cbs: Mutex<Option<Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>>>>,
+    /// M4DX_PASSLOG lines of the list, written when it is committed.
+    log: Vec<String>,
     /// Keeps the allocator (its MTL4 allocator and arena) alive while the buffers may run.
     _alloc: Arc<Allocator>,
 }
@@ -519,9 +531,12 @@ impl Allocator {
                 last.endCommandBuffer();
                 sink.out.push(Mtl(last));
                 crate::stats::count(crate::stats::ENCODED_AT_CLOSE, 1);
-                Ok(Some(Arc::new(Encoded { cbs: Mutex::new(Some(sink.out)), _alloc: self.clone() })))
+                Ok(Some(Arc::new(Encoded { cbs: Mutex::new(Some(sink.out)), log: crate::passlog::take(), _alloc: self.clone() })))
             }
-            Err(e) if e == DEFERRED => Ok(None),
+            Err(e) if e == DEFERRED => {
+                crate::passlog::take();
+                Ok(None)
+            }
             Err(e) => Err(e),
         }
     }
@@ -1423,6 +1438,7 @@ impl Encoder {
                         }
                     }
                     let enc = cb.renderCommandEncoderWithDescriptor(&rp).ok_or("no resolve encoder")?;
+                    crate::passlog::ev(|| "K m".to_string());
                     it.sync.transfer(ProtocolObject::from_ref(&*enc));
                     enc.endEncoding();
                     if let Some(t) = &region {
@@ -1579,6 +1595,7 @@ impl Encoder {
                 // interpreter puts a full queue barrier in front of every encoder instead.
                 wire::M4DX_OP_BARRIER => {
                     let c = read::<wire::m4dx_cmd_barrier>(rec)?;
+                    crate::passlog::ev(|| format!("B {:x} {:x} {:x}", c.texture, c.state_before, c.state_after));
                     it.sync.barrier(c.texture, c.state_before, c.state_after);
                     if it.enc.is_some() && !it.sync.in_pass(ProtocolObject::from_ref(&**it.enc.as_ref().unwrap())) {
                         it.end_render();
@@ -1646,6 +1663,7 @@ impl Encoder {
         let v = crate::formats::clear_color(att.texture().map_or(MTLPixelFormat::Invalid, |t| t.pixelFormat()), c.rgba);
         att.setClearColor(MTLClearColor { red: v[0], green: v[1], blue: v[2], alpha: v[3] });
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
+        crate::passlog::ev(|| format!("K c {:x}:{}:{}:{} {}x{}", c.texture, c.mip, c.slice, att.texture().map_or(0, |t| t.pixelFormat().0), tex.width >> c.mip, tex.height >> c.mip));
         sync.pass(ProtocolObject::from_ref(&*enc), &[c.texture]);
         sync.end(ProtocolObject::from_ref(&*enc), Sync::RENDER);
         enc.endEncoding();
@@ -1717,6 +1735,7 @@ impl Encoder {
         let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return Ok(()) };
+        crate::passlog::ev(|| "K x".to_string());
         sync.pass(ProtocolObject::from_ref(&*enc), &[handle]);
         enc.setRenderPipelineState(&pipeline);
         if let Some(ds) = &depth_state {
@@ -1802,6 +1821,7 @@ impl Encoder {
         let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return Ok(()) };
+        crate::passlog::ev(|| "K x".to_string());
         sync.transfer(ProtocolObject::from_ref(&*enc));
         enc.setRenderPipelineState(&pipeline);
         if depth {
@@ -1840,6 +1860,7 @@ impl Encoder {
             sa.setClearStencil(c.stencil);
         }
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
+        crate::passlog::ev(|| format!("K d {:x}:{}:{}:{} {}x{} f{}", c.texture, c.mip, c.slice, tex.mtl.pixelFormat().0, tex.width >> c.mip, tex.height >> c.mip, c.flags));
         sync.pass(ProtocolObject::from_ref(&*enc), &[c.texture]);
         sync.end(ProtocolObject::from_ref(&*enc), Sync::RENDER);
         enc.endEncoding();
@@ -1862,10 +1883,13 @@ impl Encoder {
             Some(e) => {
                 let e = e.clone();
                 it.sync.app_continue(ProtocolObject::from_ref(&*e));
+                it.pl_cops += 1;
                 e
             }
             None => {
                 let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                crate::passlog::ev(|| "C d".to_string());
+                it.pl_cops = 1;
                 it.sync.app(ProtocolObject::from_ref(&*e));
                 it.cenc = Some(e.clone());
                 e
@@ -2134,10 +2158,14 @@ impl Encoder {
     fn transfer_encoder(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp) -> Result<Retained<ProtocolObject<dyn MTL4ComputeCommandEncoder>>, &'static str> {
         if let Some(e) = &it.cenc {
             let e = e.clone();
+            crate::passlog::ev(|| format!("T {}", crate::stats::pass_end_name(it.op)));
             it.sync.transfer_continue(ProtocolObject::from_ref(&*e));
+            it.pl_cops += 1;
             return Ok(e);
         }
         let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+        crate::passlog::ev(|| format!("C t {}", crate::stats::pass_end_name(it.op)));
+        it.pl_cops = 1;
         it.sync.transfer(ProtocolObject::from_ref(&*e));
         it.cenc = Some(e.clone());
         Ok(e)
@@ -2329,6 +2357,31 @@ impl Encoder {
         if let Some(t) = t {
             crate::stats::op_time(crate::stats::OP_RENDER_OPEN, t.elapsed().as_nanos() as u64);
         }
+        if crate::passlog::on() {
+            let mut l = format!("R {w} {h}");
+            let la = |a: MTLLoadAction| match a { MTLLoadAction::Load => "L", MTLLoadAction::Clear => "C", _ => "D" };
+            let sa = |a: MTLStoreAction| match a { MTLStoreAction::Store => "S", _ => "D" };
+            for i in 0..8 {
+                let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(i) };
+                if let Some(t) = att.texture() {
+                    let tex = if i < rts.count.min(8) as usize && mask & (1 << i) != 0 { rts.rt[i].texture } else { 0 };
+                    l += &format!(" c{i}:{tex:x}:{}:{}:{}:{}{}", att.level(), att.slice() + att.depthPlane(), t.pixelFormat().0, la(att.loadAction()), sa(att.storeAction()));
+                }
+            }
+            let da = rp.depthAttachment();
+            if let Some(t) = da.texture() {
+                l += &format!(" d:{:x}:{}:{}:{}:{}{}", rts.depth.texture, da.level(), da.slice(), t.pixelFormat().0, la(da.loadAction()), sa(da.storeAction()));
+            }
+            let st = rp.stencilAttachment();
+            if st.texture().is_some() {
+                l += &format!(" s:{}{}", la(st.loadAction()), sa(st.storeAction()));
+            }
+            if it.rts.as_ref().is_some_and(|r| r.has_depth & 6 != 0) {
+                l += " ro";
+            }
+            crate::passlog::ev(|| l);
+        }
+        it.pl_draws = 0;
         it.sync.pass(ProtocolObject::from_ref(&*enc), &attachments(it.rts.as_ref()));
         if let Some((_, off, _)) = &it.visibility {
             unsafe { enc.setVisibilityResultMode_offset(MTLVisibilityResultMode::Counting, *off as _) };
@@ -2374,6 +2427,7 @@ impl Encoder {
         if it.enc.is_none() && !self.begin_render(cb, it) {
             return false;
         }
+        it.pl_draws += 1;
         let t_state = crate::stats::enabled().then(std::time::Instant::now);
         let enc = it.enc.as_ref().unwrap();
         // m4dx_cmd_set_render_targets.has_depth bits 1-2: the DSV's read-only depth/stencil flags.
@@ -2574,6 +2628,9 @@ struct Interp {
     sync: Sync,
     /// Opcode being encoded (or a stats::PASS_END_* reason): what ended a render pass, for M4DX_STATS.
     op: u32,
+    /// M4DX_PASSLOG: draws in the open render pass, commands in the open compute encoder.
+    pl_draws: u32,
+    pl_cops: u32,
 }
 
 /// A root signature and the CPU copy of its top-level argument buffer.
@@ -2613,6 +2670,7 @@ impl Interp {
     fn end_render(&mut self) {
         if let Some(e) = self.enc.take() {
             crate::stats::pass_end(self.op);
+            crate::passlog::ev(|| format!("r {} {}", self.pl_draws, crate::stats::pass_end_name(self.op)));
             let t = crate::stats::enabled().then(std::time::Instant::now);
             self.sync.end(ProtocolObject::from_ref(&*e), Sync::RENDER);
             e.endEncoding();
@@ -2651,6 +2709,7 @@ impl Interp {
 
     fn end_compute(&mut self) {
         if let Some(e) = self.cenc.take() {
+            crate::passlog::ev(|| format!("c {} {}", self.pl_cops, crate::stats::pass_end_name(self.op)));
             let t = crate::stats::enabled().then(std::time::Instant::now);
             self.sync.end(ProtocolObject::from_ref(&*e), Sync::COMPUTE);
             e.endEncoding();
@@ -2794,6 +2853,7 @@ impl Sync {
         if let Some((after, before)) = self.pending.take() {
             let now = before & stages;
             if !now.is_empty() {
+                crate::passlog::ev(|| format!("Q {:x} {:x}", after.0, now.0));
                 barrier(enc, after, now);
             }
             self.producer |= before & (Sync::COMPUTE | Sync::RENDER);
@@ -2812,6 +2872,7 @@ impl Sync {
         }
         let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
         crate::stats::count(crate::stats::BARRIERS, 1);
+        crate::passlog::ev(|| format!("P {:x}", before.0));
         enc.barrierAfterStages_beforeQueueStages_visibilityOptions(stages, before, vis);
     }
 
@@ -2835,6 +2896,7 @@ impl Sync {
         self.pending = if rest.is_empty() { None } else { Some((after, rest)) };
         self.producer |= before & (Sync::COMPUTE | Sync::RENDER);
         if before.intersects(render) {
+            crate::passlog::ev(|| format!("q {:x} {:x}", after.0, (before & render).0));
             barrier(enc, after, before & render);
         }
         if after.intersects(MTLStages::Fragment) && before.intersects(MTLStages::Fragment) && barrier_mode() != 2 {
@@ -2902,6 +2964,7 @@ impl Sync {
 
     /// M4DX's own work: waits for everything before it; everything after it waits for it.
     fn internal(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
+        crate::passlog::ev(|| "I".to_string());
         full_barrier(enc);
         self.attachments.clear();
         self.pending = Some((MTLStages::All, MTLStages::All));

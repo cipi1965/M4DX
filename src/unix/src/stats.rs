@@ -180,7 +180,7 @@ pub fn pass_end(op: u32) {
     }
 }
 
-fn pass_end_name(op: u32) -> String {
+pub fn pass_end_name(op: u32) -> String {
     use crate::wire::*;
     let n = match op {
         PASS_END_ATTACHMENTS => "draw_new_attachments",
