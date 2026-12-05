@@ -7,7 +7,8 @@
 //! reason>` (it ended), `C`/`c <n> <end reason>` (compute encoder: dispatches and copies), `K ...`
 //! (a clear pass), `B <tex> <before> <after>` (a D3D12 barrier), `Q <after> <before>` (a queue
 //! barrier taken by an encoder), `P <stages>` (a producer barrier), `W`/`G` (fence wait / signal
-//! on a queue), `F <frame>` (Present).
+//! on a queue), `U <encoders>` (M4DX_QUEUE_CHUNK: the call's command buffer committed here), `F <frame>`
+//! (Present).
 use std::cell::RefCell;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
