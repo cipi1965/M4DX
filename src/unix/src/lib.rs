@@ -315,7 +315,9 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
         stats::count(stats::QUEUE_SIGNAL, 1);
         passlog::line(|| format!("G {:x} {:x} {}", p.queue, p.fence, p.value));
         // M4DX_ENCODE_ASYNC=queue: after the queue's queued submissions, on its thread.
-        if encode_pool::deferred_submit() && !capture::on() {
+        // A value below the fence's current one is a rewind, decided now as without the thread; it runs
+        // here once the queue's earlier operations have.
+        if encode_pool::deferred_submit() && !capture::on() && p.value >= f.event().signaledValue() {
             q.enqueue(queue::DeferredOp::Signal(f, p.value));
             return STATUS_SUCCESS;
         }
@@ -330,10 +332,11 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
         let Some(q) = (unsafe { handles::queue(p.queue) }) else { return STATUS_INVALID_HANDLE };
         passlog::line(|| format!("W {:x} {:x} {}", p.queue, p.fence, p.value));
-        if encode_pool::deferred_submit() && !capture::on() {
-            q.enqueue(queue::DeferredOp::Wait(f, p.value));
-            return STATUS_SUCCESS;
-        }
+        // M4DX_ENCODE_ASYNC=queue: not queued. The queue's thread first runs what was queued before
+        // (q.lock drains it), then the wait is scheduled here, on the caller's thread. Queued waits
+        // deadlocked vkd3d's test_fence_ping_pong_deadlock_stress (two queues ping-ponging one fence
+        // through 4096 waits and signals; Metal's submission threads ended up both blocked in the
+        // kernel). Waits are rare (HZD: about 1 per frame).
         let _st = q.lock();
         q.mtl.waitForEvent_value(objc2::runtime::ProtocolObject::from_ref(&*f.event()), p.value);
         STATUS_SUCCESS

@@ -30,8 +30,8 @@ pub fn threads() -> usize {
     *N.get_or_init(|| std::env::var("M4DX_ENCODE_ASYNC").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(32))
 }
 
-/// `M4DX_ENCODE_ASYNC=queue`: ExecuteCommandLists, Signal and Wait go to a per-queue thread that encodes
-/// each call's lists into one command buffer and commits it (`Queue::enqueue`). Lists aren't encoded at
+/// `M4DX_ENCODE_ASYNC=queue`: ExecuteCommandLists and Signal go to a per-queue thread that encodes each
+/// call's lists into one command buffer and commits it (`Queue::enqueue`); Wait drains it first. Lists aren't encoded at
 /// Close (as with M4DX_ENCODE_AT_SUBMIT=1). Read once.
 pub fn deferred_submit() -> bool {
     static V: OnceLock<bool> = OnceLock::new();

@@ -27,8 +27,8 @@ pub struct Queue {
     deferred: Arc<Deferred>,
 }
 
-/// M4DX_ENCODE_ASYNC=queue: ExecuteCommandLists, Signal and Wait of one queue, run in order on the queue's
-/// own thread. Each op carries an encode_pool ticket, so handles released after the call stay valid
+/// M4DX_ENCODE_ASYNC=queue: ExecuteCommandLists and Signal of one queue, run in order on the queue's own
+/// thread (Wait drains it and runs on the caller's thread, lib.rs queue_wait). Each op carries an encode_pool ticket, so handles released after the call stay valid
 /// until it ran.
 #[derive(Default)]
 pub struct Deferred {
@@ -48,7 +48,6 @@ pub enum DeferredOp {
     /// The streams of one ExecuteCommandLists call (copied: the app may reset its lists right away).
     Submit(Vec<Vec<u8>>),
     Signal(Arc<crate::device::Fence>, u64),
-    Wait(Arc<crate::device::Fence>, u64),
 }
 
 // SAFETY: fences and streams are only used by the queue's thread once queued.
@@ -309,12 +308,10 @@ impl Queue {
                 }
             }
             DeferredOp::Signal(f, v) => {
+                // The rewind check ran at the call (queue_signal): the GPU may have passed `v` since, through
+                // another queue's later signal, and that must not turn this one into a CPU rewind.
                 let mut st = self.lock_now();
-                self.signal_locked(&mut st, &f, v);
-            }
-            DeferredOp::Wait(f, v) => {
-                let _st = self.lock_now();
-                self.mtl.waitForEvent_value(ProtocolObject::from_ref(&*f.event()), v);
+                self.signal_gpu(&mut st, &f, v);
             }
         }
     }
@@ -331,6 +328,12 @@ impl Queue {
             f.cpu_signal(value);
             return;
         }
+        self.signal_gpu(st, f, value);
+    }
+
+    /// The GPU-side part of `signal_locked`.
+    fn signal_gpu(&self, st: &mut QueueState, f: &crate::device::Fence, value: u64) {
+        let ev = f.event();
         self.flush_for_signal(st);
         self.mtl.signalEvent_value(ProtocolObject::from_ref(&*ev), value);
         f.note_gpu_signal(&ev, value);
