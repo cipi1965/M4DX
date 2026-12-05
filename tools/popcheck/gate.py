@@ -6,8 +6,8 @@
 # its presented fps over those windows. Runs with a NAME.void next to them are skipped. The gate compares the median
 # of the new runs with the median of the base runs and fails when the new one is more than POPCHECK_GATE_PCT (3)
 # percent slower. When the run-to-run spread on either side is as large as the limit, the verdict would be noise:
-# INCONCLUSIVE, run more rounds. Runs must be uncapped (record-hzd.sh sets M4DX_ALLOW_TEARING=1), or a regression
-# below the refresh rate is invisible.
+# INCONCLUSIVE, run more rounds. Runs must be uncapped, or a regression below the refresh rate is invisible: use
+# record-hzd.sh's speed runs (--mode speed). Its pop runs are display-synced, and their NAME.stats are skipped.
 # Exit 0 pass, 1 fail, 2 not enough valid runs (2 per side), 3 inconclusive.
 import os, re, statistics, sys
 
@@ -20,7 +20,10 @@ def run_fps(path):
     if os.path.exists(path.rsplit(".", 1)[0] + ".void"):
         return None
     with open(path, errors="replace") as f:
-        wins = re.findall(r"m4dx stats: .*?window=(\d+)ms.*?\| present n=(\d+)", f.read())
+        text = f.read()
+    if text.startswith("# record-hzd mode=pop"):
+        return "capped"
+    wins = re.findall(r"m4dx stats: .*?window=(\d+)ms.*?\| present n=(\d+)", text)
     if not path.endswith(".stats"):
         wins = wins[-last_n:]
     if len(wins) < 3:
@@ -32,8 +35,12 @@ def side(logs):
     out = []
     for log in logs:
         v = run_fps(log)
-        print(f"  {os.path.basename(log):48} {'void' if v is None else f'{v:6.2f} fps'}")
-        if v is not None:
+        if v == "capped":
+            print(f"  {os.path.basename(log):48} skipped: a display-synced pop run, not a speed run")
+        elif v is None:
+            print(f"  {os.path.basename(log):48} void")
+        else:
+            print(f"  {os.path.basename(log):48} {v:6.2f} fps")
             out.append(v)
     return out
 
