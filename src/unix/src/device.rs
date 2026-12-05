@@ -147,6 +147,35 @@ impl Device {
         drop(done);
     }
 
+    /// The app released its device: wait (bounded) for the GPU and free every parked resource.
+    /// Parked resources hold `Arc<Device>`, so a device whose last act was "submit, then release"
+    /// would otherwise keep itself alive (Device -> graveyard -> Parked -> Arc<Device>). If the GPU
+    /// doesn't finish within the deadline, the resources are leaked rather than freed under it.
+    pub fn drain_released(&self) {
+        let parked = std::mem::take(&mut *self.graveyard.lock().unwrap());
+        if parked.is_empty() {
+            return;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let done = parked.iter().all(|(_, waits)| {
+            waits.iter().all(|(e, v)| {
+                while e.signaledValue() < *v {
+                    if std::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                true
+            })
+        });
+        if done {
+            drop(parked);
+        } else {
+            eprintln!("m4dx: device released with GPU work still pending; leaking {} parked resources", parked.len());
+            std::mem::forget(parked);
+        }
+    }
+
     /// Frees parked resources whose GPU work has completed (called after each submit).
     pub fn reap_released(&self) {
         let done: Vec<_> = {

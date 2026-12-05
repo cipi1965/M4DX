@@ -56,6 +56,11 @@ pub unsafe fn release(h: u64) {
         Object::Heap(hp) => Some(hp.device.clone()),
         Object::View(v) => Some(v.texture.device.clone()),
         Object::BufferView(v) => Some(v.buffer.device.clone()),
+        // The app's device reference: free what it parked, which would otherwise keep it alive.
+        Object::Device(d) => {
+            d.drain_released();
+            None
+        }
         _ => None,
     };
     match device {
