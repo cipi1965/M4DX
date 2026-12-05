@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! M4DX_STATS=1: CPU time spent in the layer's entry points, printed every 2 s to stderr
-//! (`m4dx stats: <slot> n=<calls> ms=<total> max=<longest call>` per slot with calls in the window).
+//! (`m4dx stats: <slot> n=<calls> ms=<total> max=<longest call>` per slot with calls in the window),
+//! plus `gpu busy_ms=<GPU busy time> ms_per_frame=<busy / presents>` from commit feedback.
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -50,6 +51,23 @@ pub fn count(slot: usize, n: u64) {
     }
 }
 
+/// GPU busy time: commit feedback reports each commit's GPU start and end (seconds, host clock).
+/// Spans are merged with the previous end so overlapping commits (several queues) count once;
+/// feedback arrives roughly in completion order, so this is a close approximation of busy time.
+static GPU: std::sync::Mutex<(f64, u64)> = std::sync::Mutex::new((0.0, 0)); // (last end, busy ns in window)
+
+pub fn gpu_span(start: f64, end: f64) {
+    if !enabled() || !(end > start) || start <= 0.0 {
+        return;
+    }
+    let mut g = GPU.lock().unwrap();
+    let s = start.max(g.0);
+    if end > s {
+        g.1 += ((end - s) * 1e9) as u64;
+    }
+    g.0 = g.0.max(end);
+}
+
 /// Runs `f`, adding its wall time to `slot` when M4DX_STATS is set.
 pub fn timed<R>(slot: usize, f: impl FnOnce() -> R) -> R {
     let Some(t0) = start() else { return f() };
@@ -84,6 +102,8 @@ pub fn flush() {
 
 fn write_report(now: u64, last: u64) {
     let mut line = format!("m4dx stats: t={:.1}s window={}ms", now as f64 / 1e3, now - last);
+    let presents = SLOTS[PRESENT].n.load(Relaxed);
+    let gpu_ns = std::mem::take(&mut GPU.lock().unwrap().1);
     for (i, s) in SLOTS.iter().enumerate() {
         let n = s.n.swap(0, Relaxed);
         let ns = s.ns.swap(0, Relaxed);
@@ -94,6 +114,14 @@ fn write_report(now: u64, last: u64) {
             } else {
                 line += &format!(" | {} n={}", NAMES[i], n);
             }
+        }
+    }
+    // GPU busy time in the window, and per presented frame (what a speed gate should compare when
+    // the CPU or vsync limits presented fps).
+    if gpu_ns > 0 {
+        line += &format!(" | gpu busy_ms={:.1}", gpu_ns as f64 / 1e6);
+        if presents > 0 {
+            line += &format!(" ms_per_frame={:.2}", gpu_ns as f64 / 1e6 / presents as f64);
         }
     }
     // Render passes ended, by the command that ended them (most frequent first).
