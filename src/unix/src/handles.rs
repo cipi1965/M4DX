@@ -48,7 +48,34 @@ pub unsafe fn release(h: u64) {
     if h == 0 {
         return;
     }
+    // M4DX_ENCODE_ASYNC: an encode queued before this release may still look the handle up.
+    if crate::encode_pool::active()
+        && matches!(unsafe { get(h) }, Some(
+            Object::Buffer(_)
+                | Object::Texture(_)
+                | Object::Pipeline(_)
+                | Object::ComputePipeline(_)
+                | Object::RootSig(_)
+                | Object::Heap(_)
+                | Object::View(_)
+                | Object::BufferView(_)
+        ))
+        && crate::encode_pool::defer_release(h)
+    {
+        return;
+    }
+    unsafe { release_now(h) }
+}
+
+/// `release` without the encode pool's deferral.
+/// # Safety
+/// Same as `release`.
+pub(crate) unsafe fn release_now(h: u64) {
     let obj = *unsafe { Box::from_raw(h as *mut Object) };
+    // M4DX_ENCODE_ASYNC=queue: run the queue's pending submissions first.
+    if let Object::Queue(q) = &obj {
+        q.drain();
+    }
     // GPU resources may still be in use by submitted work: the device frees them later.
     let device = match &obj {
         Object::Buffer(b) => Some(b.device.clone()),

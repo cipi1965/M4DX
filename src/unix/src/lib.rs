@@ -15,6 +15,7 @@ pub mod clear;
 pub mod device;
 pub mod dxc;
 pub mod dxilconv;
+pub mod encode_pool;
 pub mod formats;
 pub mod gsemu;
 pub mod handles;
@@ -312,21 +313,14 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
         }
         let Some(q) = (unsafe { handles::queue(p.queue) }) else { return STATUS_INVALID_HANDLE };
         stats::count(stats::QUEUE_SIGNAL, 1);
-        let mut st = q.lock(); // keep ordering with submissions
-        let ev = f.event();
-        if p.value < ev.signaledValue() {
-            // A GPU rewind: Metal can't lower an event, so let the queue's earlier work finish and
-            // rewind on the CPU (rare: tests, and apps that reuse fences from 0).
-            if !q.wait_idle(&st) {
-                log("queue Signal with a lower fence value: the queue didn't go idle within 5 s");
-            }
-            f.cpu_signal(p.value);
+        passlog::line(|| format!("G {:x} {:x} {}", p.queue, p.fence, p.value));
+        // M4DX_ENCODE_ASYNC=queue: after the queue's queued submissions, on its thread.
+        if encode_pool::deferred_submit() && !capture::on() {
+            q.enqueue(queue::DeferredOp::Signal(f, p.value));
             return STATUS_SUCCESS;
         }
-        q.flush_for_signal(&mut st);
-        passlog::line(|| format!("G {:x} {:x} {}", p.queue, p.fence, p.value));
-        q.mtl.signalEvent_value(objc2::runtime::ProtocolObject::from_ref(&*ev), p.value);
-        f.note_gpu_signal(&ev, p.value);
+        let mut st = q.lock(); // keep ordering with submissions
+        q.signal_locked(&mut st, &f, p.value);
         STATUS_SUCCESS
     })
 }
@@ -335,8 +329,12 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_queue_fence_params| {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
         let Some(q) = (unsafe { handles::queue(p.queue) }) else { return STATUS_INVALID_HANDLE };
-        let _st = q.lock();
         passlog::line(|| format!("W {:x} {:x} {}", p.queue, p.fence, p.value));
+        if encode_pool::deferred_submit() && !capture::on() {
+            q.enqueue(queue::DeferredOp::Wait(f, p.value));
+            return STATUS_SUCCESS;
+        }
+        let _st = q.lock();
         q.mtl.waitForEvent_value(objc2::runtime::ProtocolObject::from_ref(&*f.event()), p.value);
         STATUS_SUCCESS
     })
@@ -666,6 +664,11 @@ unsafe extern "C" fn list_encode(args: *mut c_void) -> NTSTATUS {
             return STATUS_SUCCESS;
         }
         let bytes = unsafe { std::slice::from_raw_parts(p.data as *const u8, p.size as usize) };
+        // M4DX_ENCODE_ASYNC: queue it for the pool (not while capturing: the capture serialises calls).
+        if encode_pool::threads() > 0 && !capture::on() {
+            p.enc = handles::into_handle(Object::Encoded(a.encode_async(bytes)));
+            return STATUS_SUCCESS;
+        }
         match a.encode(bytes) {
             Ok(Some(e)) => p.enc = handles::into_handle(Object::Encoded(e)),
             Ok(None) => {}
@@ -678,6 +681,9 @@ unsafe extern "C" fn list_encode(args: *mut c_void) -> NTSTATUS {
 
 unsafe extern "C" fn list_release(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_list_release_params| {
+        if let Some(e) = unsafe { handles::encoded(p.enc) } {
+            e.cancel();
+        }
         unsafe { handles::release(p.enc) };
         STATUS_SUCCESS
     })

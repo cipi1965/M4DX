@@ -42,11 +42,20 @@ pub const PSO_DEDUPE: usize = 21;
 pub const PSO_ARCHIVE: usize = 22;
 pub const PSO_ARCHIVE_MISS: usize = 23;
 pub const PSO_ARCHIVE_STORE: usize = 24;
-const N_SLOTS: usize = 25;
+// Command-list encoding (timed): at Close on the app's thread; on the M4DX_ENCODE_ASYNC pool (or in a
+// submit that took a queued job); ExecuteCommandLists waiting for its lists' encodes.
+pub const ENCODE_CLOSE: usize = 25;
+pub const ENCODE_ASYNC: usize = 26;
+pub const ECL_WAIT: usize = 27;
+// M4DX_ENCODE_ASYNC=queue: ops run on the queues' submit threads (encode + commit); Present and other
+// queue users waiting for them.
+pub const SUBMIT_THREAD: usize = 28;
+pub const QUEUE_DRAIN: usize = 29;
+const N_SLOTS: usize = 30;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
-    "pso_variant", "pso_dedupe", "pso_archive", "pso_archive_miss", "pso_archive_store"];
+    "pso_variant", "pso_dedupe", "pso_archive", "pso_archive_miss", "pso_archive_store", "encode_close", "encode_async", "ecl_wait", "submit_thread", "queue_drain"];
 
 struct Slot {
     n: AtomicU64,
@@ -106,6 +115,16 @@ pub fn gpu_span(start: f64, end: f64) {
         g.1 += ((end - s) * 1e9) as u64;
     }
     g.0 = g.0.max(end);
+}
+
+/// Adds a measured time to a timed slot.
+pub fn add_time(slot: usize, ns: u64) {
+    let Some(t0) = start() else { return };
+    let s = &SLOTS[slot];
+    s.n.fetch_add(1, Relaxed);
+    s.ns.fetch_add(ns, Relaxed);
+    s.max.fetch_max(ns, Relaxed);
+    report(t0);
 }
 
 /// Runs `f`, adding its wall time to `slot` when M4DX_STATS is set.
