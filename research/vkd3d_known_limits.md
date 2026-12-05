@@ -49,7 +49,9 @@ looked into.
 | `test_primitive_id_read_tess_geom` | Stream output after an *application* GS (only the generated pass-through GS has SO). |
 
 ## Undefined behaviour (investigated)
-`test_undefined_structured_raw_alias_{dxbc,dxil}`, `test_undefined_structured_raw_read_typed_{dxbc,dxil}`, `test_undefined_descriptor_heap_mismatch_types`: buffers read through a descriptor of another kind (raw as structured, typed as raw, ...). They match what native AMD/NVIDIA happen to do. Ours differ at the edges: vector loads/stores that straddle the end of the view are bounds-checked per component by MSC where native drops or keeps the whole vector (e.g. structured_raw_alias: 8 of 4267 checks). Same family as the raw OOB store limit above; not worth emulating unless a game needs it.
+`test_undefined_structured_raw_read_typed_{dxbc,dxil}`: typed loads (`Buffer<T>`) of structured descriptors. M4DX reports the Apple vendor ID, so the test expects the NVIDIA rule: the structured view becomes a texel buffer whose format follows the stride (4: R32, 8: RG32, 12: RGB32, 16: RGBA32, 20/28: R32, 24: RGB32, 32: RGBA32). The shader can't see the stride (MSC's descriptor has no field for it), and Metal has no RGB32 texel format, so strides 8-32 (except 20 and 28) stay wrong: 112 of 1195 checks (M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3). Raw descriptors read as typed, and structured stride 4/20/28, pass since the TYPED_UNTYPED rewrite (dxilconv `m4dx_typed_pad.cpp`). Native AMD passes through its own `is_amd_win` branch of the test.
+
+Fixed (same branch): `test_undefined_structured_raw_alias_*` (a raw view read and written as structured: the RAW_BOUNDS rewrite now checks structured vector accesses per component, MSC only checks their start) and `test_undefined_descriptor_heap_mismatch_types` (raw/structured descriptors read as typed now read R32 texels instead of 0). An earlier note here blamed "whole-vector vs per-component" edge checks; the test expects per-component checks for non-AMD vendors.
 
 ## Not investigated yet
 Nothing left among the natively-passing tests.
