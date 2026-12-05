@@ -48,6 +48,8 @@ impl RootSig {
                 4 => Some([1, p.space, p.shader_register]),
                 _ => None,
             })
+            // Static samplers as [3 (Sampler), space, register]: the custom-border rewrite leaves them alone.
+            .chain(self.src.samplers.iter().map(|s| [3, s.space, s.shader_register]))
             .collect()
     }
 
@@ -147,6 +149,47 @@ fn tlab_layout(params: &[wire::m4dx_root_param], static_samplers: bool) -> (Vec<
     (offsets, slot, off.next_multiple_of(8))
 }
 
+/// Table offset of the opaque-white twin of a sampler-heap entry, and of its border-colour raw SRV
+/// (M4DX's shader-visible sampler heaps hold 2048 entries, then these two shadow regions:
+/// d3d12_main.cpp, DescriptorHeap).
+pub const BORDER_WHITE_OFFSET: u32 = 2048;
+pub const BORDER_COLOUR_OFFSET: u32 = 4096;
+
+/// The hidden ranges of the custom-border-colour rewrite (dxilconv::rw::CUSTOM_BORDER), in
+/// register space + BORDER_SPACE of the table's own ranges: a sampler range gets a sampler range
+/// at +BORDER_WHITE_OFFSET and a raw-SRV range at +BORDER_COLOUR_OFFSET; an SRV range gets a CBV
+/// range at the same entries (the texture descriptor's gpuVA points at its swizzle record). MSC
+/// 4.0b3 accepts mixed tables and does not bound table indices (checked with a native harness).
+fn border_ranges(r: &[wire::m4dx_root_range], v: &mut Vec<IRDescriptorRange1>) {
+    let space = crate::dxilconv::rw::BORDER_SPACE;
+    let mut next = 0u32; // resolves D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND
+    for d in r {
+        let off = if d.offset == u32::MAX { next } else { d.offset };
+        next = if d.count == u32::MAX { u32::MAX } else { off.saturating_add(d.count) };
+        if d.space >= space {
+            continue;
+        }
+        let mut add = |ty, offset| {
+            v.push(IRDescriptorRange1 {
+                RangeType: ty,
+                NumDescriptors: d.count,
+                BaseShaderRegister: d.base_register,
+                RegisterSpace: d.space + space,
+                Flags: d.flags as _,
+                OffsetInDescriptorsFromTableStart: offset,
+            })
+        };
+        match d.type_ {
+            3 => {
+                add(IRDescriptorRangeTypeSampler, off.saturating_add(BORDER_WHITE_OFFSET));
+                add(IRDescriptorRangeTypeSRV, off.saturating_add(BORDER_COLOUR_OFFSET));
+            }
+            0 => add(IRDescriptorRangeTypeCBV, off),
+            _ => {}
+        }
+    }
+}
+
 /// Creates the sampler states of a root signature's static samplers and the descriptor table MSC
 /// reads them from: per sampler { gpuResourceID, 0, MipLODBias bits }.
 fn static_sampler_table(device: &Arc<Device>, samplers: &[wire::m4dx_static_sampler]) -> Result<(crate::device::Buffer, Vec<crate::device::Sampler>), String> {
@@ -185,6 +228,7 @@ impl RootSig {
         let ranges: &[wire::m4dx_root_range] = slice(p.ranges, p.range_count);
         let samplers: &[wire::m4dx_static_sampler] = slice(p.samplers, p.sampler_count);
         let mut ir_ranges: Vec<Vec<IRDescriptorRange1>> = Vec::new();
+        let border = crate::dxilconv::rewrite_flags() & crate::dxilconv::rw::CUSTOM_BORDER != 0;
         for rp in params {
             let mut v = Vec::new();
             if rp.type_ == 0 {
@@ -198,6 +242,9 @@ impl RootSig {
                         Flags: d.flags as _,
                         OffsetInDescriptorsFromTableStart: d.offset,
                     });
+                }
+                if border {
+                    border_ranges(r, &mut v);
                 }
             }
             ir_ranges.push(v);
@@ -241,6 +288,9 @@ impl RootSig {
             }
             let mut h = crate::shader_cache::Fnv128::new();
             h.field(raw(params)).field(raw(ranges)).field(raw(samplers)).field(&p.flags.to_le_bytes());
+            if border {
+                h.field(b"m4dx-border-ranges-1");
+            }
             h.finish() as u64
         };
         let ir = msc::get()?.root_signature(&desc, hash)?;
@@ -450,10 +500,15 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     let roots = match rootsig {
         Some(r) => r.root_descriptors(),
         None => {
-            flags &= !crate::dxilconv::rw::RAW_BOUNDS;
+            // Both need the root signature: raw bounds its root descriptors, custom borders its
+            // hidden table ranges.
+            flags &= !(crate::dxilconv::rw::RAW_BOUNDS | crate::dxilconv::rw::CUSTOM_BORDER);
             Vec::new()
         }
     };
+    if !opts.cull_to_clip {
+        flags &= !crate::dxilconv::rw::CULL_TO_CLIP;
+    }
     match opts.rt_samples {
         Some(n) if flags & crate::dxilconv::rw::RT_SAMPLES != 0 => flags |= crate::dxilconv::rw::rt_samples(n),
         _ => flags &= !crate::dxilconv::rw::RT_SAMPLES,
@@ -638,7 +693,7 @@ fn has_stencil(f: MTLPixelFormat) -> bool {
 /// Colour/depth attachments, sample count and alpha-to-coverage: the same on a vertex
 /// (MTLRenderPipelineDescriptor) and a mesh (MTLMeshRenderPipelineDescriptor) pipeline.
 macro_rules! set_attachments {
-    ($d:expr, $p:expr, $blend:expr, $rts:expr, $dual:expr, $renderable:expr, $depth_fmt:expr) => {{
+    ($d:expr, $p:expr, $blend:expr, $rts:expr, $dual:expr, $renderable:expr, $depth_fmt:expr, $atoc:expr) => {{
         let (d, p) = ($d, $p);
         for i in 0..$rts {
             // Formats that can't be render targets (block-compressed) are accepted by D3D12 and ignored.
@@ -674,7 +729,7 @@ macro_rules! set_attachments {
         }
         #[allow(unused_unsafe)]
         unsafe { d.setRasterSampleCount(p.sample_count.max(1) as _) };
-        d.setAlphaToCoverageEnabled(p.alpha_to_coverage != 0);
+        d.setAlphaToCoverageEnabled($atoc);
     }};
 }
 
@@ -818,11 +873,29 @@ impl Pipeline {
         // pipelines always take patches.
         let emulation = emulated.then_some(if tess { 4 } else { p.topology_type });
         let layout = if emulated { Some(stage_in_layout(inputs)?) } else { None };
+        // Cull distances (Metal has none) become clip distances in the last stage before the
+        // rasterizer, when it writes any (dxilconv::rw::CULL_TO_CLIP).
+        let last_code = if !gs_code.is_empty() { gs_code } else if tess { ds_code } else { vs_code };
+        let culls = crate::sig::writes_cull_distance(last_code);
+        // A pixel shader reading SV_CullDistance would see the renamed clip elements (+-1, or an
+        // unlinked varying): leave such pipelines' cull distances alone (ignored, as before).
+        let culls = culls && !crate::sig::reads_cull_distance(ps_code) || {
+            if culls {
+                static PS_READS: std::sync::Once = std::sync::Once::new();
+                PS_READS.call_once(|| eprintln!("m4dx: SV_CullDistance ignored (the pixel shader reads it)"));
+            }
+            false
+        };
+        if culls && crate::dxilconv::rewrite_flags() & crate::dxilconv::rw::CULL_TO_CLIP == 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("m4dx: SV_CullDistance ignored (this dxilconv has no CULL_TO_CLIP rewrite)"));
+        }
+        let cull_in = |code: &[u8]| culls && std::ptr::eq(code.as_ptr(), last_code.as_ptr());
         let vs = convert_with(
             device,
             vs_code,
             rootsig.as_deref(),
-            &msc::Options { emulation, stage_in: layout.as_ref().map(|l| &*l.0), ..Default::default() },
+            &msc::Options { emulation, stage_in: layout.as_ref().map(|l| &*l.0), cull_to_clip: cull_in(vs_code), ..Default::default() },
         )?;
         let int_rt_mask = (0..(p.rt_count as usize).min(8))
             .filter(|&i| mtl_format(p.rt_formats[i]).is_some_and(|f| crate::formats::component_kind(f) != 'f'))
@@ -835,7 +908,7 @@ impl Pipeline {
             let samples = p.sample_count.clamp(1, 32);
             let all = if samples >= 32 { u32::MAX } else { (1u32 << samples) - 1 };
             let sample_mask = if p.sample_mask & all != all { Some(p.sample_mask) } else { None };
-            let o = msc::Options { int_rt_mask, dual_source, emulation, stage_in: None, sample_mask, rt_samples: Some(samples) };
+            let o = msc::Options { int_rt_mask, dual_source, emulation, stage_in: None, sample_mask, rt_samples: Some(samples), cull_to_clip: false };
             match convert_with(device, ps_code, rootsig.as_deref(), &o) {
                 // MSC only forces dual-source blending on shaders writing SV_Target0/1. D3D12 also
                 // accepts a PS writing more targets when only RT 0 is bound (vkd3d
@@ -850,7 +923,11 @@ impl Pipeline {
             }
         };
         let other = |code: &[u8]| -> Result<Option<Stage>, String> {
-            if code.is_empty() { Ok(None) } else { convert_with(device, code, rootsig.as_deref(), &msc::Options { emulation, ..Default::default() }).map(Some) }
+            if code.is_empty() {
+                Ok(None)
+            } else {
+                convert_with(device, code, rootsig.as_deref(), &msc::Options { emulation, cull_to_clip: cull_in(code), ..Default::default() }).map(Some)
+            }
         };
         let gs = other(gs_code)?;
         let hs = other(hs_code)?;
@@ -905,6 +982,11 @@ impl Pipeline {
                 return Err(format!("blending enabled on integer render target {i}"));
             }
         }
+        // A pixel shader that exports SV_Coverage turns alpha-to-coverage off: D3D12 then takes the
+        // exported mask as it is (vkd3d test_coverage_export_atoc, alpha 0 with masks 0x2..0xf),
+        // while Metal ANDs its alpha mask into it. vkd3d-proton does the same (state.c,
+        // VKD3D_SHADER_META_FLAG_EXPORTS_SAMPLE_MASK).
+        let atoc = p.alpha_to_coverage != 0 && !crate::sig::exports_coverage(ps_code);
         // Depth-aware mapping (typeless R32 -> Depth32Float...); a non-depth DSVFormat is ignored.
         let depth_fmt = crate::formats::texture_format(p.dsv_format, true).filter(|f| crate::formats::is_depth(*f));
         // DSVFormat UNKNOWN with depth/stencil testing: keep the descriptor for depth-format
@@ -986,7 +1068,7 @@ impl Pipeline {
                     gs_instance_count: gi.instance_count.max(1),
                 })
             };
-            set_attachments!(&d, p, blend, rts, dual, renderable, depth_fmt);
+            set_attachments!(&d, p, blend, rts, dual, renderable, depth_fmt, atoc);
             let state = device
                 .mtl
                 .newRenderPipelineStateWithMeshDescriptor_options_reflection_error(&d, MTLPipelineOption::None, None)
@@ -1040,7 +1122,7 @@ impl Pipeline {
                 }
                 d.setVertexDescriptor(Some(&vd));
             }
-            set_attachments!(&d, p, blend, rts, dual, renderable, depth_fmt);
+            set_attachments!(&d, p, blend, rts, dual, renderable, depth_fmt, atoc);
             unsafe {
                 d.setInputPrimitiveTopology(match p.topology_type {
                     1 => MTLPrimitiveTopologyClass::Point,
