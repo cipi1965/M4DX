@@ -14,11 +14,37 @@ export KEYSAFE=/path/to/keysafe POPCHECK_OUT=~/popcheck   # see "Key sender"
 tools/popcheck/record-hzd.sh m4dx                          # the M4DX build installed by tools/hzd.sh install
 tools/popcheck/record-hzd.sh d3dm "WINEDLLOVERRIDES=d3d12,dxgi=b;nvapi64,nvapi=d"   # D3DMetal, same bottle
 tools/popcheck/record-hzd.sh sync M4DX_SYNC=1              # any M4DX_* knob
+tools/popcheck/record-hzd.sh pr_r1 --mode speed            # a speed run for the gate (below)
 ```
-Each run launches the game, presses Continue (keycode 3), waits for the scene, then records `NAME_still.mkv` (10 s,
-camera still) and `NAME_walk.mkv` (8 s holding W, keycode 13). Needs ffmpeg with avfoundation and Screen Recording
+Each run launches the game, presses Continue (keycode 3), waits until the game is in gameplay, then 10 s with the
+camera still and 8 s holding W (keycode 13). There are two kinds of run (`--mode`, or `POPCHECK_MODE`):
+- **pop** (default): presents are display-synced, as the game asks for (`M4DX_ALLOW_TEARING=0`), and the two phases
+  are recorded as `NAME_still.mkv` and `NAME_walk.mkv` for popcheck. Never score pops on a tearing run: tearing
+  alone gives hundreds of pop tiles per clip and hides real one-frame pops.
+- **speed**: uncapped (`M4DX_ALLOW_TEARING=1`), same phases, nothing recorded (ffmpeg's CPU load would skew the
+  numbers). For the speed gate. Needs ffmpeg with avfoundation and Screen Recording
 permission for the terminal. Set `POPCHECK_DEV` (capture device index) and `POPCHECK_CROP` (ffmpeg crop/scale) for
 other displays.
+
+### Waiting for gameplay, void runs
+`record-hzd.sh` runs the game with `M4DX_STATS=1` and, after Continue, waits for real gameplay instead of a fixed
+time (`wait-gameplay.py`): three stats windows in a row with no pipeline or shader compiles and at least 100 barriers
+per presented frame (menus and loading screens: 30-50; HZD gameplay: ~560, on the M2 Pro and the M5 Max alike).
+A first load after a shader-cache change can take minutes. If gameplay isn't reached within `POPCHECK_LOAD_MAX`
+seconds (600), the run is **void**: `NAME.void` is written and nothing is recorded. Without M4DX stats (D3DMetal)
+it falls back to the old fixed 75 s wait. Each run also saves `NAME.stats`, the stats windows logged during the two
+phases; its first line names the mode.
+
+## Speed gate
+```sh
+tools/popcheck/gate.py ~/popcheck/base_r*.stats -- ~/popcheck/pr_r*.stats   # speed runs
+```
+Compares the median presented fps of the PR's runs with the base's (void runs skipped, 2 valid runs per side
+needed) and **fails when the PR is more than 3 % slower** (`POPCHECK_GATE_PCT`). When either side's run-to-run spread
+is as large as the limit it says **INCONCLUSIVE** (exit 3): run more rounds. Only speed runs count: they are uncapped
+(`M4DX_ALLOW_TEARING=1`), otherwise presents stop at the refresh rate and hide regressions. Pop runs' `.stats` are
+skipped. Merge-pipeline rule from #m4dx (2026-12-05): a PR that fails the gate doesn't merge, even with a clean
+popcheck. It also takes whole `M4DX_STATS` logs (last 9 windows).
 
 ## Key sender
 `$KEYSAFE PID KEYCODE HOLD_MS COUNT` must press a macOS virtual keycode in the game, and must send nothing when the

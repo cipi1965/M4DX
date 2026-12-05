@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use objc2_metal::*;
 
+pub mod capture;
 pub mod clear;
 pub mod device;
 pub mod dxc;
@@ -55,7 +56,7 @@ pub mod wire {
 
 use handles::Object;
 
-type NTSTATUS = u32;
+pub type NTSTATUS = u32;
 const STATUS_SUCCESS: NTSTATUS = 0;
 const STATUS_UNSUCCESSFUL: NTSTATUS = 0xC000_0001;
 const STATUS_INVALID_HANDLE: NTSTATUS = 0xC000_0008;
@@ -64,7 +65,7 @@ const STATUS_NO_MEMORY: NTSTATUS = 0xC000_0017;
 const STATUS_NOT_SUPPORTED: NTSTATUS = 0xC000_00BB;
 const STATUS_TIMEOUT: NTSTATUS = 0x0000_0102;
 
-type UnixEntry = unsafe extern "C" fn(*mut c_void) -> NTSTATUS;
+pub type UnixEntry = unsafe extern "C" fn(*mut c_void) -> NTSTATUS;
 
 fn log(msg: &str) {
     eprintln!("m4dx: {msg}");
@@ -103,6 +104,9 @@ unsafe extern "C" fn device_create(args: *mut c_void) -> NTSTATUS {
         p.metal4 = d.mtl.supportsFamily(MTLGPUFamily::Metal4) as u32;
         p.dedicated_video_memory = d.mtl.recommendedMaxWorkingSetSize();
         p.timestamp_frequency = d.mtl.queryTimestampFrequency();
+        if crate::dxilconv::rewrite_flags() & crate::dxilconv::rw::CUSTOM_BORDER != 0 {
+            p.flags |= wire::M4DX_DEVICE_CUSTOM_BORDER;
+        }
         copy_name(&mut p.name, &d.mtl.name().to_string());
         p.device = handles::into_handle(Object::Device(Arc::new(d)));
         STATUS_SUCCESS
@@ -491,9 +495,25 @@ unsafe extern "C" fn swapchain_resize(args: *mut c_void) -> NTSTATUS {
     })
 }
 
-/// Wine's unix call table. Order must match `enum m4dx_unix_call` in unixcalls.h.
+/// Wine's unix call table: REAL behind the frame-capture check (one branch per call when M4DX_CAPTURE is unset).
 #[unsafe(no_mangle)]
 pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] = [
+    entry::<0>, entry::<1>, entry::<2>, entry::<3>, entry::<4>, entry::<5>, entry::<6>, entry::<7>, entry::<8>, entry::<9>,
+    entry::<10>, entry::<11>, entry::<12>, entry::<13>, entry::<14>, entry::<15>, entry::<16>, entry::<17>, entry::<18>,
+    entry::<19>, entry::<20>, entry::<21>, entry::<22>, entry::<23>, entry::<24>, entry::<25>, entry::<26>, entry::<27>,
+    entry::<28>, entry::<29>,
+];
+
+unsafe extern "C" fn entry<const ID: usize>(args: *mut c_void) -> NTSTATUS {
+    if capture::on() {
+        return capture::call(ID as u32, args, REAL[ID]);
+    }
+    unsafe { REAL[ID](args) }
+}
+
+/// The unix calls themselves. Order must match `enum m4dx_unix_call` in unixcalls.h. The frame replayer
+/// (tools/replay) calls these directly.
+pub static REAL: [UnixEntry; wire::M4DX_CALL_COUNT as usize] = [
     probe,
     device_create,
     object_release,
