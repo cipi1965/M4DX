@@ -238,8 +238,15 @@ impl Queue {
     /// the lists of one call get no implicit barrier between them, so each list's own start only
     /// orders render-target and depth writes (Sync::default). None with M4DX_LIST_SYNC=1 (every list
     /// waits for all earlier work, the old behaviour) or M4DX_BARRIERS=none.
+    /// Also None when everything committed earlier on this queue has completed: there is nothing to
+    /// wait for, and the extra command buffer costs the commit ~30-80 µs of GPU time (frame replay,
+    /// M5 Max), most of it on HZD's many one-copy submissions. M4DX_ECL_IDLE=0: always add it.
     fn ecl_barrier(&self, st: &mut QueueState) -> Option<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>> {
         if list_sync_full() || barrier_mode() == 2 {
+            return None;
+        }
+        if ecl_idle_skip() && st.timeline.signaledValue() >= st.next_value {
+            crate::passlog::line(|| "X idle".to_string());
             return None;
         }
         let cb = self.begin(st)?;
@@ -3197,6 +3204,12 @@ fn cont_any() -> bool {
 }
 
 /// M4DX_LIST_SYNC=1: every command list waits for all earlier work (no per-call barrier).
+/// `M4DX_ECL_IDLE=0`: the ExecuteCommandLists barrier even when the queue is idle (the old path).
+fn ecl_idle_skip() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("M4DX_ECL_IDLE").is_ok_and(|v| v == "0"))
+}
+
 fn list_sync_full() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_LIST_SYNC").is_ok_and(|v| v == "1"))
