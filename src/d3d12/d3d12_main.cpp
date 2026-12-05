@@ -13,6 +13,7 @@
 #include <cctype>
 #include <cstring>
 #include <new>
+#include <array>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -93,6 +94,46 @@ struct GpuDescriptor {
 };
 static_assert(sizeof(GpuDescriptor) == sizeof(Descriptor), "one increment size for every heap type");
 constexpr UINT kDescriptorSize = sizeof(Descriptor);
+
+/* Custom sampler border colours (the DXIL custom-border rewrite in tools/dxilconv, m4dx_rewrite.cpp;
+ * technique from Mesa's Asahi driver, hk_sampler.c, MIT). Metal samplers only have transparent black,
+ * opaque black and opaque white borders, so a sampler with another colour is made twice: its
+ * descriptor holds the transparent-black sampler and, in texture_view_id (unused by MSC for
+ * samplers), a pointer to its BorderInfo. Shader-visible sampler heaps hold kBorderShadow more
+ * entries per descriptor: entry i + 2048 is the opaque-white twin (a sampler entry) and entry
+ * i + 4096 a 16-byte raw SRV holding the colour, or zero (size 0) when the sampler has no custom
+ * border; shaders read the size as the flag (pipeline.rs, border_ranges). Opt-in: all of this only
+ * with M4DX_CUSTOM_BORDER=1 (Device::custom_border_). */
+struct BorderInfo {
+    uint64_t white_id;  /* gpuResourceID of the opaque-white twin */
+    uint64_t colour_va; /* float4 border colour */
+};
+constexpr size_t kBorderWhite = 2048, kBorderColour = 4096; /* = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE */
+struct SamplerHeapRange { uintptr_t begin, end; };
+static std::vector<SamplerHeapRange> g_sampler_heaps; /* shader-visible sampler heaps with shadows */
+static SRWLOCK g_sampler_heap_lock = SRWLOCK_INIT;
+
+/* Writes the shadow entries of `n` sampler descriptors at `dst` when they lie in a shader-visible
+ * sampler heap. */
+static void sampler_shadows(uintptr_t dst, size_t n)
+{
+    bool in = false;
+    AcquireSRWLockShared(&g_sampler_heap_lock);
+    for (auto &h : g_sampler_heaps)
+        if (dst >= h.begin && dst < h.end) {
+            in = true;
+            break;
+        }
+    ReleaseSRWLockShared(&g_sampler_heap_lock);
+    if (!in)
+        return;
+    auto *e = reinterpret_cast<GpuDescriptor *>(dst);
+    for (size_t i = 0; i < n; i++) {
+        const auto *b = reinterpret_cast<const BorderInfo *>(e[i].texture_view_id);
+        e[i + kBorderWhite] = b ? GpuDescriptor{ b->white_id, 0, e[i].metadata } : GpuDescriptor{};
+        e[i + kBorderColour] = b ? GpuDescriptor{ b->colour_va, 0, 16 } : GpuDescriptor{};
+    }
+}
 
 /* What ClearUnorderedAccessView* needs beyond the 24-byte descriptor, keyed by the CPU descriptor
  * address that CreateUnorderedAccessView wrote (the API passes that CPU handle to the clear). */
@@ -341,10 +382,23 @@ static bool null_view_handle(const char *what, SIZE_T ptr, ID3D12Resource *resou
 class DescriptorHeap final : public ComObject<Stub_ID3D12DescriptorHeap> {
 public:
     DescriptorHeap(Device *dev, const D3D12_DESCRIPTOR_HEAP_DESC &d) : device_(dev), desc_(d) {}
-    ~DescriptorHeap() override { release_handle(buffer_); }
+    ~DescriptorHeap() override
+    {
+        if (registered_) {
+            AcquireSRWLockExclusive(&g_sampler_heap_lock);
+            for (size_t i = 0; i < g_sampler_heaps.size(); i++)
+                if (g_sampler_heaps[i].begin == (uintptr_t)cpu_) {
+                    g_sampler_heaps.erase(g_sampler_heaps.begin() + i);
+                    break;
+                }
+            ReleaseSRWLockExclusive(&g_sampler_heap_lock);
+        }
+        release_handle(buffer_);
+    }
 
     /* Shader-visible heaps live in a shared MTLBuffer; the others in plain memory. */
-    bool init(uint64_t device)
+    /* border_shadows: the device has custom border colours on (M4DX_DEVICE_CUSTOM_BORDER). */
+    bool init(uint64_t device, bool border_shadows)
     {
         size_t n = desc_.NumDescriptors ? desc_.NumDescriptors : 1;
         bool gpu = (desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
@@ -354,9 +408,11 @@ public:
             cpu_ = (uint64_t)entries_.data();
             return true;
         }
+        /* Sampler heaps (at most 2048 shader-visible descriptors): the custom-border shadow entries. */
+        bool shadows = border_shadows && desc_.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && n <= kBorderWhite;
         m4dx_buffer_create_params b = {};
         b.device = device;
-        b.size = n * kDescriptorSize;
+        b.size = (shadows ? kBorderColour + kBorderWhite : n) * kDescriptorSize;
         b.heap = M4DX_HEAP_UPLOAD;
         if (call(M4DX_CALL_BUFFER_CREATE, &b))
             return false;
@@ -364,6 +420,12 @@ public:
         cpu_ = b.cpu_ptr;
         gpu_ = b.gpu_va;
         std::memset(reinterpret_cast<void *>(cpu_), 0, b.size);
+        if (shadows) {
+            AcquireSRWLockExclusive(&g_sampler_heap_lock);
+            g_sampler_heaps.push_back({ (uintptr_t)cpu_, (uintptr_t)cpu_ + n * kDescriptorSize });
+            ReleaseSRWLockExclusive(&g_sampler_heap_lock);
+            registered_ = true;
+        }
         return true;
     }
     uint64_t gpu_base() const { return gpu_; }
@@ -395,6 +457,7 @@ private:
     D3D12_DESCRIPTOR_HEAP_DESC desc_;
     std::vector<Descriptor> entries_;
     uint64_t buffer_ = 0, cpu_ = 0, gpu_ = 0;
+    bool registered_ = false;
 };
 
 static bool is_typeless(DXGI_FORMAT f)
@@ -2421,12 +2484,21 @@ static bool create_unix_rootsig(uint64_t device, const RootSignatureData &rs, ui
 
 class Device final : public ComObject<Stub_ID3D12Device10>, public IM4DXDevice, public IM4DXUnixObject {
 public:
-    Device(const m4dx_device_create_params &p) : device_(p.device), timestamp_frequency_(p.timestamp_frequency ? p.timestamp_frequency : 1000000000ull) {}
+    Device(const m4dx_device_create_params &p)
+        : device_(p.device), timestamp_frequency_(p.timestamp_frequency ? p.timestamp_frequency : 1000000000ull),
+          custom_border_(p.flags & M4DX_DEVICE_CUSTOM_BORDER)
+    {
+    }
     uint64_t timestamp_frequency() const { return timestamp_frequency_; }
     ~Device() override
     {
         for (auto &s : samplers_)
             release_handle(s.handle);
+        for (auto &b : borders_)
+            delete b.second;
+        for (uint64_t b : border_buffers_)
+            release_handle(b);
+        release_handle(swizzle_buffer_);
         release_handle(device_);
     }
 
@@ -2725,7 +2797,7 @@ public:
             (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV))
             return E_INVALIDARG;
         auto *h = new DescriptorHeap(this, *desc);
-        if (!h->init(device_)) {
+        if (!h->init(device_, custom_border_)) {
             M4DX_LOG("CreateDescriptorHeap: type %u, %u descriptors, flags %#x: out of memory", (unsigned)desc->Type, desc->NumDescriptors,
                      (unsigned)desc->Flags);
             h->Release();
@@ -2749,8 +2821,13 @@ public:
             return;
         auto *e = reinterpret_cast<GpuDescriptor *>(handle.ptr);
         *e = {};
-        if (!resource)
-            return; /* null descriptor: reads return 0 (MSC checks for a zero entry) */
+        if (!resource) {
+            /* null descriptor: reads return 0 (MSC checks textureViewID / the size). Texture views
+             * still get a swizzle record: a custom-border sample reads it. */
+            if (custom_border_ && desc && desc->ViewDimension != D3D12_SRV_DIMENSION_BUFFER)
+                e->gpu_va = swizzle_va(D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+            return;
+        }
         auto *r = static_cast<Resource *>(resource);
         if (r->is_buffer()) {
             if (!desc || desc->ViewDimension != D3D12_SRV_DIMENSION_BUFFER)
@@ -2787,9 +2864,42 @@ public:
         }
         /* Component mapping: 0 = identity (the default mapping), so views without one are shared. */
         uint32_t swizzle = desc ? desc->Shader4ComponentMapping : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        uint32_t mapping = swizzle;
         if (swizzle == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
             swizzle = 0;
         texture_descriptor(e, r, fmt, first_mip, mips, first_slice, slices, vt, min_lod, swizzle, plane);
+        /* MSC doesn't read gpuVA for textures: the custom-border rewrite reads it as a CBV holding the
+         * view's component mapping, to swizzle the border colour like the texels. */
+        if (custom_border_)
+            e->gpu_va = swizzle_va(mapping);
+    }
+    /* GPU address of the swizzle record of a D3D12 4-component mapping: uint4, one
+     * D3D12_SHADER_COMPONENT_MAPPING per output component. 4096 records, one per mapping. */
+    uint64_t swizzle_va(uint32_t mapping)
+    {
+        AcquireSRWLockShared(&swizzle_lock_);
+        uint64_t va = swizzle_gpu_;
+        ReleaseSRWLockShared(&swizzle_lock_);
+        if (!va) {
+            AcquireSRWLockExclusive(&swizzle_lock_);
+            if (!swizzle_gpu_) {
+                m4dx_buffer_create_params b = {};
+                b.device = device_;
+                b.size = 4096 * 16;
+                b.heap = M4DX_HEAP_UPLOAD;
+                if (!call(M4DX_CALL_BUFFER_CREATE, &b)) {
+                    auto *rec = reinterpret_cast<uint32_t *>(b.cpu_ptr);
+                    for (uint32_t m = 0; m < 4096; m++)
+                        for (uint32_t c = 0; c < 4; c++)
+                            rec[m * 4 + c] = (m >> (3 * c)) & 7;
+                    swizzle_buffer_ = b.buffer;
+                    swizzle_gpu_ = b.gpu_va;
+                }
+            }
+            va = swizzle_gpu_;
+            ReleaseSRWLockExclusive(&swizzle_lock_);
+        }
+        return va ? va + (mapping & 0xfff) * 16 : 0;
     }
     void STDMETHODCALLTYPE CreateUnorderedAccessView(ID3D12Resource *resource, ID3D12Resource *counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
     {
@@ -2855,42 +2965,98 @@ public:
             return;
         auto *e = reinterpret_cast<GpuDescriptor *>(handle.ptr);
         *e = {};
-        if (!desc)
-            return;
-        uint64_t id = 0;
-        AcquireSRWLockExclusive(&sampler_lock_);
-        for (auto &s : samplers_)
-            if (!std::memcmp(&s.desc, desc, sizeof(*desc)))
-                id = s.id;
-        if (!id) {
-            m4dx_sampler_create_params p = {};
-            p.device = device_;
-            p.filter = desc->Filter;
-            p.address_u = desc->AddressU;
-            p.address_v = desc->AddressV;
-            p.address_w = desc->AddressW;
-            p.mip_lod_bias = desc->MipLODBias;
-            p.max_anisotropy = desc->MaxAnisotropy;
-            p.comparison_func = desc->ComparisonFunc;
-            std::memcpy(p.border_color, desc->BorderColor, sizeof(p.border_color));
-            p.min_lod = desc->MinLOD;
-            p.max_lod = desc->MaxLOD;
-            if (!call(M4DX_CALL_SAMPLER_CREATE, &p)) {
-                samplers_.push_back({ *desc, p.sampler, p.resource_id });
-                id = p.resource_id;
-            }
+        if (desc) {
+            uint32_t bias;
+            std::memcpy(&bias, &desc->MipLODBias, 4);
+            AcquireSRWLockExclusive(&sampler_lock_);
+            const BorderInfo *border = custom_border_ ? custom_border(*desc) : nullptr;
+            D3D12_SAMPLER_DESC d = *desc;
+            if (border) /* the descriptor holds the transparent-black sampler */
+                std::memset(d.BorderColor, 0, sizeof(d.BorderColor));
+            *e = { sampler_id(d), (uint64_t)(uintptr_t)border, bias };
+            ReleaseSRWLockExclusive(&sampler_lock_);
         }
-        ReleaseSRWLockExclusive(&sampler_lock_);
-        uint32_t bias;
-        std::memcpy(&bias, &desc->MipLODBias, 4);
-        *e = { id, 0, bias };
+        if (custom_border_)
+            sampler_shadows(handle.ptr, 1);
     }
-    void STDMETHODCALLTYPE CopyDescriptorsSimple(UINT count, D3D12_CPU_DESCRIPTOR_HANDLE dst, D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE) override
+    /* gpuResourceID of a sampler state for `desc` (shared between equal descriptions); 0 on failure.
+     * Called with sampler_lock_ held. */
+    uint64_t sampler_id(const D3D12_SAMPLER_DESC &desc)
+    {
+        for (auto &s : samplers_)
+            if (!std::memcmp(&s.desc, &desc, sizeof(desc)))
+                return s.id;
+        m4dx_sampler_create_params p = {};
+        p.device = device_;
+        p.filter = desc.Filter;
+        p.address_u = desc.AddressU;
+        p.address_v = desc.AddressV;
+        p.address_w = desc.AddressW;
+        p.mip_lod_bias = desc.MipLODBias;
+        p.max_anisotropy = desc.MaxAnisotropy;
+        p.comparison_func = desc.ComparisonFunc;
+        std::memcpy(p.border_color, desc.BorderColor, sizeof(p.border_color));
+        p.min_lod = desc.MinLOD;
+        p.max_lod = desc.MaxLOD;
+        if (call(M4DX_CALL_SAMPLER_CREATE, &p))
+            return 0;
+        samplers_.push_back({ desc, p.sampler, p.resource_id });
+        return p.resource_id;
+    }
+    /* The BorderInfo of a sampler whose border colour Metal can't represent (null otherwise:
+     * no border addressing, a transparent black / opaque black / opaque white colour, or a
+     * comparison sampler, which the shader rewrite leaves alone). Called with sampler_lock_ held. */
+    const BorderInfo *custom_border(const D3D12_SAMPLER_DESC &desc)
+    {
+        if (desc.AddressU != D3D12_TEXTURE_ADDRESS_MODE_BORDER && desc.AddressV != D3D12_TEXTURE_ADDRESS_MODE_BORDER &&
+            desc.AddressW != D3D12_TEXTURE_ADDRESS_MODE_BORDER)
+            return nullptr;
+        if (((desc.Filter >> 7) & 3) == 1)
+            return nullptr;
+        const float *c = desc.BorderColor;
+        bool rgb0 = c[0] == 0.0f && c[1] == 0.0f && c[2] == 0.0f, rgb1 = c[0] == 1.0f && c[1] == 1.0f && c[2] == 1.0f;
+        if ((rgb0 && (c[3] == 0.0f || c[3] == 1.0f)) || (rgb1 && c[3] == 1.0f))
+            return nullptr;
+        D3D12_SAMPLER_DESC white = desc;
+        for (float &v : white.BorderColor)
+            v = 1.0f;
+        uint64_t white_id = sampler_id(white);
+        if (!white_id)
+            return nullptr;
+        std::array<uint32_t, 6> key;
+        std::memcpy(key.data(), c, 16);
+        key[4] = (uint32_t)white_id;
+        key[5] = (uint32_t)(white_id >> 32);
+        auto it = borders_.find(key);
+        if (it != borders_.end())
+            return it->second;
+        /* Colours: 16 bytes each in upload buffers of 4096. */
+        if (border_used_ == kBorderChunk || !border_cpu_) {
+            m4dx_buffer_create_params b = {};
+            b.device = device_;
+            b.size = kBorderChunk * 16;
+            b.heap = M4DX_HEAP_UPLOAD;
+            if (call(M4DX_CALL_BUFFER_CREATE, &b))
+                return nullptr;
+            border_buffers_.push_back(b.buffer);
+            border_cpu_ = b.cpu_ptr;
+            border_gpu_ = b.gpu_va;
+            border_used_ = 0;
+        }
+        std::memcpy(reinterpret_cast<void *>(border_cpu_ + border_used_ * 16), c, 16);
+        auto *info = new BorderInfo{ white_id, border_gpu_ + border_used_ * 16 };
+        border_used_++;
+        borders_[key] = info;
+        return info;
+    }
+    void STDMETHODCALLTYPE CopyDescriptorsSimple(UINT count, D3D12_CPU_DESCRIPTOR_HANDLE dst, D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE type) override
     {
         std::memmove(reinterpret_cast<void *>(dst.ptr), reinterpret_cast<const void *>(src.ptr), (size_t)count * kDescriptorSize);
+        if (custom_border_ && type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+            sampler_shadows(dst.ptr, count);
     }
     void STDMETHODCALLTYPE CopyDescriptors(UINT dst_count, const D3D12_CPU_DESCRIPTOR_HANDLE *dst, const UINT *dst_sizes, UINT src_count,
-                                           const D3D12_CPU_DESCRIPTOR_HANDLE *src, const UINT *src_sizes, D3D12_DESCRIPTOR_HEAP_TYPE) override
+                                           const D3D12_CPU_DESCRIPTOR_HANDLE *src, const UINT *src_sizes, D3D12_DESCRIPTOR_HEAP_TYPE type) override
     {
         UINT di = 0, dk = 0, si = 0, sk = 0;
         while (di < dst_count && si < src_count) {
@@ -2898,6 +3064,8 @@ public:
             UINT n = dn - dk < sn - sk ? dn - dk : sn - sk;
             std::memmove(reinterpret_cast<uint8_t *>(dst[di].ptr) + (size_t)dk * kDescriptorSize,
                          reinterpret_cast<const uint8_t *>(src[si].ptr) + (size_t)sk * kDescriptorSize, (size_t)n * kDescriptorSize);
+            if (custom_border_ && type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+                sampler_shadows(dst[di].ptr + (size_t)dk * kDescriptorSize, n);
             dk += n;
             sk += n;
             if (dk == dn) { di++; dk = 0; }
@@ -4224,9 +4392,21 @@ private:
 
     uint64_t device_;
     uint64_t timestamp_frequency_;
+    /* Custom sampler border colours (opt-in, M4DX_CUSTOM_BORDER=1, decided by the unix side): twin
+     * samplers, sampler-heap shadow entries and SRV swizzle records. Off: as without the feature. */
+    bool custom_border_;
     struct Sampler { D3D12_SAMPLER_DESC desc; uint64_t handle, id; };
     std::vector<Sampler> samplers_;
     SRWLOCK sampler_lock_ = SRWLOCK_INIT;
+    /* Custom border colours (custom_border): by colour and white twin, and their upload buffers. */
+    static constexpr size_t kBorderChunk = 4096;
+    std::map<std::array<uint32_t, 6>, BorderInfo *> borders_;
+    std::vector<uint64_t> border_buffers_;
+    uint64_t border_cpu_ = 0, border_gpu_ = 0;
+    size_t border_used_ = 0;
+    /* Swizzle records (swizzle_va), built on first use. */
+    uint64_t swizzle_buffer_ = 0, swizzle_gpu_ = 0;
+    SRWLOCK swizzle_lock_ = SRWLOCK_INIT;
 };
 
 static void device_removed(Device *dev, HRESULT reason)
