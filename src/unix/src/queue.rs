@@ -2540,6 +2540,7 @@ impl Encoder {
         it.pl_draws += 1;
         let t_state = crate::stats::ops_enabled().then(std::time::Instant::now);
         let enc = it.enc.as_ref().unwrap();
+        it.sync.draw(ProtocolObject::from_ref(&**enc), p.geo_reads);
         // m4dx_cmd_set_render_targets.has_depth bits 1-2: the DSV's read-only depth/stencil flags.
         let ro = it.rts.as_ref().map_or(0, |r| (r.has_depth >> 1) & 3) as usize;
         // A pipeline created with DSVFormat UNKNOWN takes the bound DSV's format (a variant).
@@ -2965,6 +2966,18 @@ struct Sync {
     producer: MTLStages,
     /// Attachments (texture handles) render passes wrote since the last barrier covering fragment work.
     attachments: Vec<u64>,
+    /// M4DX_BARRIER_STAGES=narrow: the 'after' stages of deferred geometry-stage waits. A barrier to a
+    /// shader-resource or UAV state only needs the vertex-side stages to wait if a draw's vertex-side
+    /// shaders access SRVs or UAVs (Pipeline::geo_reads). Those draws take the wait (a queue barrier
+    /// before the draw, `draw`); other render passes keep only the fragment wait, so their vertex work
+    /// can overlap the fragment work of the pass before. It stays until a draw takes it (that
+    /// encoder's end then carries it on to later vertex-side work) or a full barrier covers it.
+    geo_wait: MTLStages,
+    /// Deferred geometry waits recorded since the open render pass began (in_pass folds them back).
+    geo_recent: MTLStages,
+    /// The open render encoder took deferred geometry waits: it ends with a producer barrier from its
+    /// vertex-side stages to later vertex-side stages, which then carries them.
+    geo_pass: bool,
 }
 
 impl Default for Sync {
@@ -2974,7 +2987,11 @@ impl Default for Sync {
         // D3D12. Render-target and depth writes stay ordered across lists, so the first render pass
         // still waits for earlier fragment work. M4DX_LIST_SYNC=1: every list waits for everything.
         let start = if list_sync_full() || barrier_mode() == 2 { (MTLStages::All, MTLStages::All) } else { (MTLStages::Fragment, MTLStages::Fragment) };
-        Sync { pending: Some(start), producer: MTLStages::empty(), attachments: Vec::new() }
+        // Narrow: earlier lists of the same ExecuteCommandLists call may have left geometry waits
+        // deferred, and their producer barriers don't carry them: the first draws that need one wait
+        // for everything.
+        let geo_wait = if narrow_stages() { MTLStages::All } else { MTLStages::empty() };
+        Sync { pending: Some(start), producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_recent: MTLStages::empty(), geo_pass: false }
     }
 }
 
@@ -2992,13 +3009,53 @@ impl Sync {
     fn barrier(&mut self, resource: u64, before: u32, after: u32) {
         // A UAV barrier (texture 0, both states UNORDERED_ACCESS) orders UAV accesses, which only shaders
         // make: shader stages on both sides. M4DX_UAV_FULL=1: a full barrier, as before.
-        if resource == 0 && before == 0x8 && after == 0x8 && !uav_full() {
-            self.need(state_stages(0x8), state_stages(0x8));
+        let (a, b) = if resource == 0 && before == 0x8 && after == 0x8 && !uav_full() {
+            (state_stages(0x8), state_stages(0x8))
         } else if resource == 0 {
-            self.need(MTLStages::All, MTLStages::All);
+            (MTLStages::All, MTLStages::All)
         } else {
-            self.need(state_stages(before), state_stages(after));
+            (state_stages(before), state_stages(after))
+        };
+        if !narrow_stages() || after == 0 || b == MTLStages::All || Sync::full() || barrier_mode() == 2 {
+            self.need(a, b);
+            return;
         }
+        // Narrow: vertex-side stages reach SRV (NON_PIXEL_SHADER_RESOURCE) and UAV states only
+        // through shader accesses, which `draw` waits for where a pipeline makes them. Other states
+        // that include them (vertex/constant/index buffers, indirect arguments, stream output) keep
+        // the wait on the whole pass.
+        let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
+        let other = after & !0x48;
+        let strict = if other == 0 { MTLStages::empty() } else { state_stages(other) };
+        let defer = b & geometry & !strict;
+        if !defer.is_empty() {
+            self.geo_wait |= a;
+            self.geo_recent |= a;
+        }
+        self.need(a, b & !defer);
+    }
+
+    /// Narrow: a draw whose vertex-side shaders may access SRVs or UAVs takes the deferred geometry
+    /// wait. A queue barrier in the open encoder orders the draws after it against earlier encoders
+    /// (bench/ovbarrier.m: Fragment -> Vertex this way is honoured); the waits deferred here were all
+    /// recorded before the pass began (in_pass folds the others back). The encoder's end passes the
+    /// wait on to later vertex-side work (`end`, geo_pass).
+    fn draw(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, geo_reads: bool) {
+        if !geo_reads || self.geo_wait.is_empty() {
+            return;
+        }
+        let after = std::mem::replace(&mut self.geo_wait, MTLStages::empty());
+        self.geo_pass = true;
+        let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
+        crate::passlog::ev(|| format!("v {:x} {:x}", after.0, geometry.0));
+        barrier("geo_draw", enc, after, geometry);
+    }
+
+    /// A full barrier on the next encoder covers every deferred geometry wait: that encoder waits for
+    /// everything and its producer barrier orders all later work.
+    fn geo_clear(&mut self) {
+        self.geo_wait = MTLStages::empty();
+        self.geo_recent = MTLStages::empty();
     }
 
     /// Stages a compute encoder runs (dispatches, copies).
@@ -3033,6 +3090,16 @@ impl Sync {
     /// The open app encoder (running `stages`) ends: the producer barrier, if it waited for one.
     fn end(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, stages: MTLStages) {
         let before = std::mem::replace(&mut self.producer, MTLStages::empty());
+        let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
+        if std::mem::take(&mut self.geo_pass) && !before.contains(geometry) && !Sync::full() && barrier_mode() != 2 {
+            // Narrow: this encoder's vertex-side stages took the deferred geometry wait (`draw`); later
+            // vertex-side work waits for them only, not for this encoder's fragment work.
+            let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
+            crate::stats::count(crate::stats::BARRIERS, 1);
+            crate::stats::barrier_kind("end_geo", geometry.bits() as u64, geometry.bits() as u64);
+            crate::passlog::ev(|| format!("p {:x}", geometry.0));
+            enc.barrierAfterStages_beforeQueueStages_visibilityOptions(geometry, geometry, vis);
+        }
         if before.is_empty() || Sync::full() || barrier_mode() == 2 {
             return;
         }
@@ -3049,6 +3116,12 @@ impl Sync {
     /// inside one render encoder (bench/fvbarrier.m). Returns false when the pass has to end (the
     /// pending barrier then goes on the next encoder).
     fn in_pass(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) -> bool {
+        // Narrow: waits deferred while this pass is open may be on its own earlier draws, which a
+        // queue barrier doesn't order: they go back to the pending barrier, as without narrowing.
+        if !self.geo_recent.is_empty() {
+            let a = std::mem::replace(&mut self.geo_recent, MTLStages::empty());
+            self.need(a, MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh);
+        }
         let Some((after, before)) = self.pending else { return true };
         let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
         if before.intersects(geometry) && after.intersects(MTLStages::Fragment) {
@@ -3114,16 +3187,24 @@ impl Sync {
         }
         barrier("transfer_cont", enc, MTLStages::All, MTLStages::All);
         self.attachments.clear();
+        self.geo_clear();
         self.pending = Some((MTLStages::All, MTLStages::All));
     }
 
     /// A render pass writing `attachments` (texture handles).
     fn pass(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, attachments: &[u64]) {
         if attachments.iter().any(|a| *a != 0 && self.attachments.contains(a)) {
-            self.need(MTLStages::All, MTLStages::All);
+            // Narrow: only render passes wrote them (copies and M4DX's own passes clear the list), and
+            // attachment loads and stores belong to the fragment stage (bench/ovbarrier.m, RT reuse).
+            if narrow_stages() {
+                self.need(MTLStages::Fragment, MTLStages::Fragment);
+            } else {
+                self.need(MTLStages::All, MTLStages::All);
+            }
         }
         crate::stats::count(crate::stats::ENCODERS, 1);
         self.emit(enc, Sync::RENDER);
+        self.geo_recent = MTLStages::empty();
         for a in attachments {
             if *a != 0 && !self.attachments.contains(a) {
                 self.attachments.push(*a);
@@ -3136,6 +3217,7 @@ impl Sync {
         crate::passlog::ev(|| "I".to_string());
         full_barrier(enc);
         self.attachments.clear();
+        self.geo_clear();
         self.pending = Some((MTLStages::All, MTLStages::All));
     }
 }
@@ -3213,6 +3295,13 @@ pub fn full_barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
 fn cont_any() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_CONT_ANY").is_ok_and(|v| v == "1"))
+}
+
+/// M4DX_BARRIER_STAGES=narrow: geometry-stage waits for SRV and UAV states only where a draw's
+/// vertex-side shaders access SRVs or UAVs (Sync::barrier, Sync::draw). Off: as before.
+fn narrow_stages() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_BARRIER_STAGES").is_ok_and(|v| v == "narrow"))
 }
 
 /// M4DX_UAV_FULL=1: UAV barriers are full barriers (the old behaviour).
