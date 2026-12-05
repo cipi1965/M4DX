@@ -1000,11 +1000,12 @@ impl Encoder {
                                     let (cpu, gpu) = up.alloc(&self.device, 8, done, retire).ok_or("upload ring")?;
                                     unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, 8) };
                                     let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
-                                    it.sync.internal(ProtocolObject::from_ref(&*enc));
+                                    it.sync.query_begin(ProtocolObject::from_ref(&*enc));
                                     enc.setComputePipelineState(&p);
                                     unsafe { self.table.setAddress_atIndex(gpu, 0) };
                                     enc.setArgumentTable(Some(&self.table));
                                     enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
+                                    it.sync.query_end(ProtocolObject::from_ref(&*enc));
                                     enc.endEncoding();
                                 }
                             }
@@ -1048,8 +1049,12 @@ impl Encoder {
                     }
                     unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), cpu, size) };
                     let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
-                    it.sync.internal(ProtocolObject::from_ref(&*enc));
+                    // Zeroing an occlusion slot is query work (see Sync::query_begin); timestamps and
+                    // the rest keep the full barrier.
+                    let occl_begin = c.kind == wire::M4DX_QUERY_OCCLUSION_BEGIN;
+                    if occl_begin { it.sync.query_begin(ProtocolObject::from_ref(&*enc)) } else { it.sync.internal(ProtocolObject::from_ref(&*enc)) }
                     unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&chunk, off as _, &dst.mtl, c.offset as _, size) };
+                    if occl_begin { it.sync.query_end(ProtocolObject::from_ref(&*enc)) }
                     enc.endEncoding();
                 }
                 wire::M4DX_OP_EXECUTE_INDIRECT => {
@@ -1936,7 +1941,7 @@ impl Encoder {
         let Ok(k) = k else { return Err("query kernels") };
         let p = k.pipeline(&self.device, "query_add").ok_or("query kernel")?;
         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
-        it.sync.internal(ProtocolObject::from_ref(&*enc));
+        it.sync.query_begin(ProtocolObject::from_ref(&*enc));
         enc.setComputePipelineState(&p);
         for &q in &it.occlusion {
             let mut args = [0u8; 16];
@@ -1948,6 +1953,7 @@ impl Encoder {
             enc.setArgumentTable(Some(&self.table));
             enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
         }
+        it.sync.query_end(ProtocolObject::from_ref(&*enc));
         enc.endEncoding();
         Ok(())
     }
@@ -2582,11 +2588,12 @@ impl Interp {
             // Occlusion work recorded inside the pass: one 1-thread kernel, right after it.
             if let Some(q) = self.qops.take() {
                 if let Some(enc) = q.cb.computeCommandEncoder() {
-                    self.sync.internal(ProtocolObject::from_ref(&*enc));
+                    self.sync.query_begin(ProtocolObject::from_ref(&*enc));
                     enc.setComputePipelineState(&q.pso);
                     unsafe { q.table.setAddress_atIndex(q.gpu, 0) };
                     enc.setArgumentTable(Some(&q.table));
                     enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
+                    self.sync.query_end(ProtocolObject::from_ref(&*enc));
                     enc.endEncoding();
                 }
             }
@@ -2858,6 +2865,29 @@ impl Sync {
     }
 
     /// M4DX's own work: waits for everything before it; everything after it waits for it.
+    /// M4DX's occlusion-query kernels and copies (slot zeroing, per-segment sums, query_bool, the
+    /// kernel after a pass with in-pass queries). They read visibility results the fragment stage
+    /// wrote, and read/write query-heap slots that only earlier query work writes. The application
+    /// reads those slots only through ResolveQueryData (a copy, ordered on both sides) or
+    /// predication (a full barrier). So they wait for fragment, dispatch and blit work, take the
+    /// application's pending compute barrier like any dispatch, and make nothing later wait for them,
+    /// instead of a full barrier on both sides (`internal`). M4DX_QUERY_FULL_SYNC=1: the old way.
+    fn query_begin(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
+        if Sync::full() || query_full_sync() {
+            self.internal(enc);
+            return;
+        }
+        self.need(MTLStages::Fragment | Sync::COMPUTE, Sync::COMPUTE);
+        self.emit(enc, Sync::COMPUTE);
+    }
+
+    fn query_end(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
+        if Sync::full() || query_full_sync() {
+            return;
+        }
+        self.end(enc, Sync::COMPUTE);
+    }
+
     fn internal(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
         full_barrier(enc);
         self.attachments.clear();
@@ -2938,6 +2968,12 @@ pub fn full_barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
 fn cont_any() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_CONT_ANY").is_ok_and(|v| v == "1"))
+}
+
+/// M4DX_QUERY_FULL_SYNC=1: occlusion-query work takes a full barrier on both sides, as before.
+fn query_full_sync() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_QUERY_FULL_SYNC").is_ok_and(|v| v == "1"))
 }
 
 /// M4DX_BARRIERS: 0 full (default: barriers where Sync needs them), 1 novis, 2 none, 3 always (a full
