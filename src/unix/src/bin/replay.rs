@@ -284,6 +284,12 @@ impl Replay {
                     let n = self.cur.get(&v).copied().unwrap_or(0);
                     set_u64(rec, o, n);
                 }
+                M4DX_OP_DISCARD => {
+                    // A hint for load actions; an unknown resource becomes 0 (ignored).
+                    let o = offset_of!(m4dx_cmd_discard, texture);
+                    let n = self.cur.get(&u64_at(rec, o)).copied().unwrap_or(0);
+                    set_u64(rec, o, n);
+                }
                 M4DX_OP_CLEAR_RTV => hf!(offset_of!(m4dx_cmd_clear_rtv, texture)),
                 M4DX_OP_CLEAR_DSV => hf!(offset_of!(m4dx_cmd_clear_dsv, texture)),
                 M4DX_OP_SET_PIPELINE => hf!(offset_of!(m4dx_cmd_set_handle, handle)),
@@ -821,6 +827,7 @@ fn run(cap: &Path, out: &Path, images: bool) -> std::io::Result<()> {
     let wire = rd_.u32()?;
     let _ = rd_.u32()?;
     // Wire v28 changed only the probe params, which captures do not record: v27 captures replay as is.
+    // v29 added a stream op (M4DX_OP_DISCARD); older captures just have none.
     const SAME_CAPTURE_FORMAT_SINCE: u32 = 27;
     if !(SAME_CAPTURE_FORMAT_SINCE..=M4DX_WIRE_VERSION).contains(&wire) {
         eprintln!("m4dx-replay: capture wire version {wire}, this build {M4DX_WIRE_VERSION}: trying anyway");

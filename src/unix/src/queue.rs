@@ -1601,6 +1601,14 @@ impl Encoder {
                         it.end_render();
                     }
                 }
+                wire::M4DX_OP_DISCARD => {
+                    if crate::discard::mode() != 0 {
+                        let c = read::<wire::m4dx_cmd_discard>(rec)?;
+                        crate::passlog::ev(|| format!("Z {:x} {} {}", c.texture, c.kind, if c.mip == wire::M4DX_DISCARD_ALL { "all".to_string() } else { format!("{}/{}/{}", c.mip, c.slice, c.planes) }));
+                        let open = if it.enc.is_some() { attachments(it.rts.as_ref()) } else { Vec::new() };
+                        it.undef.record(&c, &open);
+                    }
+                }
                 wire::M4DX_OP_NOP => {}
                 _ => return Err("unknown command"),
             }
@@ -1634,6 +1642,7 @@ impl Encoder {
                 cur = next;
                 (done, retire) = sink.window();
             }
+            it.undef.after_op(h.op as u32, rec);
             bytes = &bytes[size..];
         }
         if let Some((op, t)) = op_start {
@@ -2288,6 +2297,15 @@ impl Encoder {
             set_layer(&att, &tex, v.slice);
             att.setLoadAction(MTLLoadAction::Load);
             att.setStoreAction(MTLStoreAction::Store);
+            // Contents undefined since a DiscardResource (or aliasing barrier): nothing to load.
+            if !it.undef.is_empty() {
+                let src = it.undef.undefined(v.texture, v.mip, v.slice, v.slices, 1);
+                if src != 0 {
+                    att.setLoadAction(MTLLoadAction::DontCare);
+                    crate::passlog::ev(|| format!("U c{i} {:x} {}", v.texture, src));
+                }
+                it.undef.written(v.texture, v.mip, v.slice, v.slices, 1);
+            }
             w = w.min(tex.width >> v.mip);
             h = h.min(tex.height >> v.mip);
         }
@@ -2299,12 +2317,34 @@ impl Encoder {
                 layers = layers.min(rts.depth.slices.max(1));
                 da.setLoadAction(MTLLoadAction::Load);
                 da.setStoreAction(MTLStoreAction::Store);
-                if tex.mtl.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
+                let has_stencil = tex.mtl.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8;
+                if has_stencil {
                     let sa = rp.stencilAttachment();
                     sa.setTexture(Some(&tex.mtl));
                     sa.setSlice(rts.depth.slice as _);
                     sa.setLoadAction(MTLLoadAction::Load);
                     sa.setStoreAction(MTLStoreAction::Store);
+                }
+                // Undefined planes (DiscardResource / aliasing barrier): nothing to load. The depth
+                // attachment is always level 0 here, so only views of mip 0 qualify (and a view of
+                // another mip writes level 0 too).
+                let d = &rts.depth;
+                if !it.undef.is_empty() {
+                    let planes = if has_stencil { 3 } else { 1 };
+                    for (bit, plane) in [(1u8, 'd'), (2u8, 's')] {
+                        if d.mip != 0 || planes & bit == 0 {
+                            continue;
+                        }
+                        let src = it.undef.undefined(d.texture, 0, d.slice, d.slices, bit);
+                        if src != 0 {
+                            if bit == 1 { da.setLoadAction(MTLLoadAction::DontCare) } else { rp.stencilAttachment().setLoadAction(MTLLoadAction::DontCare) }
+                            crate::passlog::ev(|| format!("U {plane} {:x} {}", d.texture, src));
+                        }
+                    }
+                    it.undef.written(d.texture, 0, d.slice, d.slices, planes);
+                    if d.mip != 0 {
+                        it.undef.written(d.texture, d.mip, d.slice, d.slices, planes);
+                    }
                 }
                 w = w.min(tex.width);
                 h = h.min(tex.height);
@@ -2611,6 +2651,8 @@ struct Interp {
     occlusion_seen: bool,
     pass_vis: bool,
     qops: Option<QueryOps>,
+    /// Subresources whose contents are undefined (M4DX_OP_DISCARD), for DontCare load actions.
+    undef: crate::discard::Undef,
     /// Root arguments: [graphics, compute].
     root: [RootState; 2],
     /// SetPredication's condition holds: predicated commands are skipped.

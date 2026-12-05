@@ -7,7 +7,8 @@
 //! reason>` (it ended), `C`/`c <n> <end reason>` (compute encoder: dispatches and copies), `K ...`
 //! (a clear pass), `B <tex> <before> <after>` (a D3D12 barrier), `Q <after> <before>` (a queue
 //! barrier taken by an encoder), `P <stages>` (a producer barrier), `W`/`G` (fence wait / signal
-//! on a queue), `F <frame>` (Present).
+//! on a queue), `F <frame>` (Present), `Z <tex> <kind> <all|mip/slice/planes>` (a discard op),
+//! `U <attachment> <tex> <src>` (a load became DontCare: src 1 DiscardResource, 2 aliasing).
 use std::cell::RefCell;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
