@@ -8,8 +8,8 @@ origin/main has commits this Mac hasn't tested yet. A run:
      tools/dxilconv/dxilconv-unix.patch changed; outputs cached per patch hash in the state dir);
   2. runs the vkd3d-proton suite (tools/run-vkd3d.py) in a test bottle and diffs it with the last good run on this
      machine; new failures get a solo rerun, so flaky tests don't count;
-  3. runs each configured game N times (record script, M4DX_STATS windows, .void marker), compares fps with
-     tools/popcheck/gate.py and pop tiles (tools/popcheck/popcheck.py) with the last good run;
+  3. runs each configured game: N uncapped speed runs compared with tools/popcheck/gate.py, and separately N
+     display-synced pop runs scored with tools/popcheck/popcheck.py, both against the last good run (.void = retry);
   4. on a regression, bisects the first-parent merges between the last good commit and today's main, rerunning only
      the failing check, and proposes a revert (it never pushes anything);
   5. writes <results>/<date>-<sha>/ (results.json, summary.md, raw CSVs and logs) and prints a one-paragraph summary.
@@ -432,10 +432,14 @@ def mock_is_bad(builder, args):
 
 
 class Game:
-    """One game from [[games]]. The record command does one run and leaves, in {gamedir} (passed in the out_env
-    variable): stats = the M4DX_STATS windows of the measured stretch (gate.py input), void = marker written when
-    gameplay was never reached, and, if pops = true, clip = the still-camera video for popcheck.py.
-    record-hzd.sh (POPCHECK_OUT) and returnal-ab.sh (M4DX_RET_OUT) both follow that contract."""
+    """One game from [[games]]. Two kinds of run, never mixed (#175):
+    speed runs (record_speed): uncapped, nothing recorded; stats = the M4DX_STATS windows of the measured stretch,
+      compared with tools/popcheck/gate.py;
+    pop runs (record_pop, when pops = true): display-synced as the game asks (tearing alone scores hundreds of pop
+      tiles), clip = the still-camera video for popcheck.py.
+    Each record command does one run and leaves its files in {gamedir} (passed in the out_env variable), with a void
+    marker when gameplay was never reached. record-hzd.sh --mode speed|pop (POPCHECK_OUT) and returnal-ab.sh
+    (M4DX_RET_OUT, speed only) follow that contract."""
 
     def __init__(self, gcfg, cfg, builder, rundir, args):
         self.g, self.cfg, self.b, self.rundir, self.args = gcfg, cfg, builder, rundir, args
@@ -479,14 +483,23 @@ class Game:
         else:
             sh(self.cmd("kill"), cwd=self.b.wt, check=False, logfile=os.path.join(self.rundir, "logs", f"{self.g['name']}-kill.log"))
 
-    def one_run(self, out, run):
-        """One recorded run. Returns a dict; void=True if gameplay wasn't reached."""
-        cmd = self.cmd("record", run=run, gamedir=out, root=self.b.wt)
+    def record_cmd(self, mode):
+        key = "record_speed" if mode == "speed" else "record_pop"
+        if key not in self.g and not (mode == "speed" and "record" in self.g):
+            raise RuntimeError(f"{self.name}: no {key} command configured")
+        return self.g.get(key) or self.g["record"]
+
+    def do_pops(self):
+        return bool(self.g.get("pops", False) and self.g.get("record_pop"))
+
+    def one_run(self, out, run, mode):
+        """One run of the given mode (speed/pop). Returns a dict; void=True if gameplay wasn't reached."""
+        cmd = expand(self.record_cmd(mode), run=run, gamedir=out, root=self.b.wt)
         env = self.env(out, run)
         stats = os.path.join(out, expand(self.stats_t, run=run))
         if self.mock:
             log(f"[mock] would run in {self.b.wt}: {' '.join(f'{k}={shlex.quote(v)}' for k, v in env.items())} {cmd}")
-            rc, text = self.mock_run(out, run, stats)
+            rc, text = self.mock_run(out, run, stats, mode, cmd)
         else:
             try:
                 rc, text = sh(cmd, cwd=self.b.wt, env=env, check=False, timeout=self.g.get("run_timeout", 1500),
@@ -494,7 +507,7 @@ class Game:
             except subprocess.TimeoutExpired:
                 rc, text = -1, "timeout"
                 self.kill()
-        r = {"run": run, "rc": rc}
+        r = {"run": run, "mode": mode, "rc": rc}
         m = AB_RE.search(text or "")
         if m:                                       # returnal-ab.sh also prints the Metal HUD's GPU ms (informational)
             r["gpu_ms"], r["hud_fps"] = float(m.group(1)), float(m.group(2))
@@ -505,7 +518,7 @@ class Game:
             return r
         r["stats"] = os.path.relpath(stats, self.rundir)
         clip = os.path.join(out, expand(self.clip_t, run=run))
-        if self.g.get("pops", False) and (os.path.exists(clip) or self.mock):
+        if mode == "pop" and (os.path.exists(clip) or self.mock):
             if self.mock:
                 text = self.mock_pop(run)
             else:
@@ -521,7 +534,7 @@ class Game:
         return r
 
     # --- mock: same files and output formats as the real scripts, synthetic numbers -------------------------
-    def mock_run(self, out, run, stats):
+    def mock_run(self, out, run, stats, mode, cmd):
         bad = mock_is_bad(self.b, self.args)
         if self.args.mock_void_first and not getattr(self, "_voided", False):
             self._voided = True
@@ -530,7 +543,11 @@ class Game:
             return 2, f"{run} VOID: no gameplay"
         rnd = random.Random(f"{self.b.current}{run}")
         fps = 62.0 * (0.9 if bad and self.args.mock_bad_kind == "fps" else 1.0) * (1 + rnd.uniform(-0.004, 0.004))
+        if mode == "pop":
+            fps = min(fps, 60.0)                    # display-synced
         with open(stats, "w") as f:
+            if "record-hzd.sh" in cmd:
+                f.write(f"# record-hzd mode={mode}\n")   # as record-hzd.sh writes it; gate.py skips mode=pop
             for i in range(9):
                 f.write(f"m4dx stats: t={100 + 2 * i:.1f}s window=2000ms | submit n=400 ms=30.0 max=1.00 | "
                         f"present n={round(fps * 2)} ms=5.0 max=0.30 | barriers n=70000\n")
@@ -543,18 +560,19 @@ class Game:
                 f"frames with >=3 pop tiles {min(n, 3):3}  worst {n}")
 
     # --- measuring -------------------------------------------------------------------------------------------
-    def series(self, out, prefix, n, results=None):
-        """Runs until n valid runs (each void run retried once; a second void in a row makes the whole check void)."""
+    def series(self, out, prefix, n, mode, results=None):
+        """Runs of one mode until n valid ones (each void run retried once; a second void in a row makes the whole
+        check void)."""
         results = results if results is not None else []
         i = len(results)
         while sum(1 for r in results if not r["void"]) < n:
             i += 1
-            r = self.one_run(out, f"{prefix}{i}")
+            r = self.one_run(out, f"{prefix}{i}", mode)
             results.append(r)
             if r["void"]:
                 log(f"{self.name} {r['run']}: VOID (no gameplay), retrying once")
                 i += 1
-                r2 = self.one_run(out, f"{prefix}{i}")
+                r2 = self.one_run(out, f"{prefix}{i}", mode)
                 results.append(r2)
                 if r2["void"]:
                     self.kill()
@@ -563,9 +581,12 @@ class Game:
         return results
 
     def speed(self, base_runs, base_dir, runs, out):
-        """tools/popcheck/gate.py, baseline's .stats vs today's. Returns (pass/fail/inconclusive/None, info)."""
+        """tools/popcheck/gate.py on speed runs only, baseline's .stats vs today's.
+        Returns (pass/fail/inconclusive/None, info)."""
+        is_speed = lambda r: r.get("mode", "speed") == "speed"
+        runs = [r for r in runs if is_speed(r)]
         new = [os.path.join(self.rundir, r["stats"]) for r in runs if not r["void"]]
-        old = [os.path.join(base_dir, r["stats"]) for r in base_runs if not r.get("void") and r.get("stats")]
+        old = [os.path.join(base_dir, r["stats"]) for r in base_runs if is_speed(r) and not r.get("void") and r.get("stats")]
         old = [p for p in old if os.path.exists(p)]
         info = {"gpu_ms_median": median([r["gpu_ms"] for r in runs if not r["void"] and "gpu_ms" in r])}
         if len(old) < 2:
@@ -590,17 +611,24 @@ class Game:
         info["prev_pops_max"] = max(bp)
         return ("fail" if median(p) > max(bp) + self.th["pop_slack"] else "pass"), info
 
-    def measure(self, base, base_dir, out, prefix, n, criteria=("speed", "pops")):
-        runs = self.series(out, prefix, n)
-        extra = 0
-        while True:
-            sv, sinfo = self.speed(base.get("runs", []), base_dir, runs, out) if "speed" in criteria and base else (None, {})
-            if sv != "inconclusive" or extra >= self.th["max_extra_runs"]:
-                break
-            extra += 1      # gate.py: spread as large as the limit -> measure more instead of deciding on noise
-            log(f"{self.name}: gate INCONCLUSIVE (spread {sinfo.get('spread_pct')} %), extra round {extra}")
-            runs = self.series(out, prefix, n + extra, runs)
-        pv, pinfo = self.pops(base, runs) if "pops" in criteria else (None, {})
+    def measure(self, base, base_dir, out, prefix, n, n_pop, criteria):
+        """Speed runs (gate.py, extra rounds while INCONCLUSIVE), then separate pop runs (popcheck)."""
+        runs, sv, sinfo = [], None, {}
+        if "speed" in criteria:
+            runs = self.series(out, prefix + "s", n, "speed")
+            extra = 0
+            while True:
+                sv, sinfo = self.speed(base.get("runs", []), base_dir, runs, out) if base else (None, {})
+                if sv != "inconclusive" or extra >= self.th["max_extra_runs"]:
+                    break
+                extra += 1  # gate.py: spread as large as the limit -> measure more instead of deciding on noise
+                log(f"{self.name}: gate INCONCLUSIVE (spread {sinfo.get('spread_pct')} %), extra round {extra}")
+                runs = self.series(out, prefix + "s", n + extra, "speed", runs)
+        pv, pinfo = None, {}
+        if "pops" in criteria and self.do_pops():
+            pop_runs = self.series(out, prefix + "p", n_pop, "pop")
+            runs += pop_runs
+            pv, pinfo = self.pops(base, pop_runs)
         return runs, sv, pv, dict(sinfo, **pinfo)
 
     def full(self, prev):
@@ -609,7 +637,8 @@ class Game:
             raise Void(f"{self.name}: {why}")
         self.install()
         base = (prev or {}).get("games", {}).get(self.g["name"])
-        runs, sv, pv, info = self.measure(base, (prev or {}).get("_dir", ""), self.gamedir(), "r", self.g.get("runs", 3))
+        runs, sv, pv, info = self.measure(base, (prev or {}).get("_dir", ""), self.gamedir(), "", self.g.get("runs", 3),
+                                          self.g.get("pop_runs", self.g.get("runs", 3)), ("speed", "pops"))
         verdicts = [v for v in (sv, pv) if v]
         r = {"runs": runs, "speed_verdict": sv, "pops_verdict": pv, **info,
              "verdict": "fail" if "fail" in verdicts else ("inconclusive" if "inconclusive" in verdicts else
@@ -622,8 +651,8 @@ class Game:
         self.install()
         base = (prev or {}).get("games", {}).get(self.g["name"])
         out = self.gamedir(f"bisect-{sha[:9]}")
-        runs, sv, pv, info = self.measure(base, prev["_dir"], out, "b", self.g.get("bisect_runs", self.g.get("runs", 3)),
-                                          criteria=failing)
+        n = self.g.get("bisect_runs", self.g.get("runs", 3))
+        runs, sv, pv, info = self.measure(base, prev["_dir"], out, "b", n, n, failing)
         bad = ("speed" in failing and sv == "fail") or ("pops" in failing and pv == "fail")
         if "speed" in failing and sv in ("inconclusive", None):
             bad = None
@@ -784,7 +813,7 @@ def markdown(res):
         if v["new_tests"]:
             L.append(f"- new tests ({len(v['new_tests'])}): " + ", ".join(f"`{t}`" for t in v["new_tests"][:20]))
     if res.get("games"):
-        L += ["", "## Games", "| game | verdict | speed | prev | delta | spread | pop tiles (median / max) | prev max | runs (void) |",
+        L += ["", "## Games", "| game | verdict | speed | prev | delta | spread | pop tiles (median / max) | prev max | runs speed+pop (void) |",
               "|---|---|---|---|---|---|---|---|---|"]
         for name, g in res["games"].items():
             if "fps_median" in g:
@@ -795,7 +824,8 @@ def markdown(res):
             L.append(f"| {name} | {g.get('verdict')} | {sp} | {pr if pr is not None else '-'} | "
                      f"{f'{d:+.1f} %' if d is not None else '-'} | {dash(g.get('spread_pct'))} | "
                      f"{dash(g.get('pops_median'))} / {dash(g.get('pops_max'))} | {dash(g.get('prev_pops_max'))} | "
-                     f"{len(runs)} ({sum(1 for r in runs if r['void'])}) |")
+                     f"{sum(1 for r in runs if r.get('mode', 'speed') == 'speed')}+{sum(1 for r in runs if r.get('mode') == 'pop')} "
+                     f"({sum(1 for r in runs if r['void'])}) |")
     for name, g in res.get("games", {}).items():
         if g.get("gate"):
             L.append(f"\n`{name}` gate.py: {g['gate']}")

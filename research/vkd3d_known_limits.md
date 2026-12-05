@@ -21,7 +21,16 @@ looked into.
 | `test_format_support` | branch `planar-nv12`: NV12/P010/P016 resources are one Metal texture per plane, so NV12 is reported (and `test_planar_video_formats` now runs all 1774 checks instead of skipping) |
 | `test_fp16_rounding_behavior_legacy` | branch `fp16-rtz-d16-clear`: legacy `f32tof16` (`dx.op.legacyF32ToF16`) rounded to nearest on Metal (2.98e-8 -> 5.96e-8; D3D rounds toward zero). DXIL rewrite `F16_RTZ` (Asahi's formula): convert back; when larger in magnitude than the input, step the f16 bits one toward zero. |
 | `test_depth_stencil_sampling` | branch `fp16-rtz-d16-clear`: Metal's clear load action truncates a Depth16Unorm clear value (D3D rounds to nearest); clears now pass the nearest UNORM step plus a quarter step. |
-| `test_view_min_lod` | branch `min-lod-clamp`: MSC applied `ResourceMinLODClamp` to implicit-LOD sampling only, and M4DX wrote it relative to the resource rather than the view. The PE side now stores it rounded to 8 fractional bits, relative to the view's first mip, and writes a null descriptor when it is past the view's last mip. DXIL rewrite `MIN_LOD`: the shader reads the clamp through a raw-buffer GetDimensions of the same descriptor; SampleLevel's LOD becomes max(LOD, clamp) and a Load below floor(clamp) gets an out-of-range mip (returns 0), as Asahi does. |
+
+## Fixed only with an opt-in rewrite
+These rewrites cost GPU time in every shader that uses the feature they fix (HZD replay A/B, Matteo,
+2026-12-05), so they are off unless their switch is `1` (`dxilconv::rw::OPT_IN`); an explicit
+`M4DX_DXIL_REWRITE` mask that names the bit also turns one on. Off, the shaders are the same as without
+the rewrite.
+| test | switch | what it does |
+|---|---|---|
+| `test_view_min_lod` | `M4DX_MIN_LOD=1` (bit 16, MIN_LOD) | MSC applies `ResourceMinLODClamp` to implicit-LOD sampling only. The rewrite reads the clamp from the descriptor: SampleLevel's LOD becomes max(LOD, clamp) and a Load below floor(clamp) returns 0 (as Asahi does). The PE-side part is always on (no GPU cost): the clamp is stored rounded to 8 fractional bits, relative to the view's first mip, and a clamp past the view's last mip writes a null descriptor. That alone takes the test from 21 failed checks to 7 (Test 6+: SampleLevel/Load below the clamp); with the switch it passes. |
+| `test_sampler_border_color`, `test_custom_border_color_limits{,_compute}`, `test_custom_border_color_srgb` | `M4DX_CUSTOM_BORDER=1` (bit 17, CUSTOM_BORDER) | Metal has only three border colours; the rewrite blends an opaque-white twin sampler's sample with the transparent-black one by the border colour (#168). Off, root signatures and descriptors are also as without it. |
 
 ## Metal or MSC limits (investigated)
 | test | reason |
@@ -37,12 +46,10 @@ looked into.
 | `test_static_sampler_dynamic_index` | A native quirk (the first static sampler wins). |
 | `test_descriptor_heap_rebind_invalidation` | Undefined behaviour (heap rebind); native-specific result. |
 | `test_coverage_export_atoc_{dxbc,dxil}` | Test 9 only: exported coverage 0x2 with alpha-to-coverage on; Metal's alpha-to-coverage sample pattern differs from native's (0 samples left instead of 1). |
-| `test_unusual_builtin_stage_io_dxil` | MSC converts it, but Metal's AGX compiler fails the mesh (GS emulation) pipeline: "Failed to materializeAll" (code 3). |
 | `test_line_rasterization` | Test 1 only: `AntialiasedLineEnable` (smooth, alpha-antialiased lines). Metal has no smooth lines; emulation would need line-to-quad expansion and a PS alpha rewrite. vkd3d-proton marks it a bug on drivers without smooth lines. |
 | `test_shader_sm62_denorm` | Test 1 (`-denorm preserve`): Apple GPUs flush fp32 denormals in add/fma even with `MTLMathModeSafe` (measured in plain MSL, M5 Max: 10 + 10 as denormal bits gives 0). No way to preserve them. |
 | `test_sampler_rounding` | Linear filtering at the wrap edge: for u*256 in [255.61, 255.66] D3D's 8-bit sub-texel snap gives full weight to texel 255; Apple's sampler gives it to the wrapped texel 0 (25 of 4160 checks). Hardware sampler precision. |
-| `test_derivative_hoisting_{dxbc,dxil}` | `ddx_fine`/`ddy_fine` of an input after half the quad has returned: D3D keeps returned lanes as helpers (11, -14); on Metal they drop out and the derivative comes out (6, -6.5). vkd3d-proton hoists such derivatives above the branch in its shader compiler; MSC doesn't. Native NVIDIA fails it too (the test marks it a bug there). |
-| `test_shader_sm66_is_helper_lane` | 2x2 full-coverage quad: before any `discard`, `QuadReadLaneAt(v, 3)` sees lane 3 as a helper (`IsHelperLane()` true) although that pixel is live (its `InterlockedAdd` lands, so the atomics check passes). Looks like MSC's `IsHelperLane`/quad-read lowering, not coverage. Not fixable here without a shader rewrite. |
+| `test_shader_sm66_is_helper_lane` | Not a shader bug: MSC lowers `IsHelperLane` to `air.simd_is_helper_thread()` and `QuadReadLaneAt` to `air.quad_shuffle`, both correct. Metal clips the full-screen triangle to the 2x2 viewport in x/y (no guard band) and the clipped square is drawn as two triangles split along the y = x diagonal, so the D3D quad is shaded as two hardware quads: pixels 0-2 in lanes 0-2 with a helper in lane 3, pixel 3 alone in lane 7 with helpers in lanes 4-6 (native Metal probe, M5 Max 40-core GPU, macOS 27.2.1: same split with a 2x2 viewport on an 8x8 target; none when the triangle lies inside the viewport). Would need guard-band emulation (a larger Metal viewport, the D3D viewport folded into the last vertex stage, scissor to the D3D viewport). |
 
 ## Not supported yet (investigated)
 | test | what's missing |

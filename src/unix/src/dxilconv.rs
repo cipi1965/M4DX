@@ -145,6 +145,13 @@ pub mod rw {
     /// Needs the hidden root-signature ranges (`pipeline::border_ranges`) and M4DX's sampler-heap
     /// shadow entries (d3d12_main.cpp, CreateSampler).
     pub const CUSTOM_BORDER: u32 = 1 << 17;
+    /// Pixel shaders: ddx/ddy that an early return can skip move to the entry block (lanes that
+    /// return leave the quad on Metal; D3D keeps them as helpers).
+    pub const HOIST_DERIVS: u32 = 1 << 22;
+    /// HS/DS/GS inputs that are SV_RenderTargetArrayIndex/SV_ViewportArrayIndex become arbitrary
+    /// semantics: MSC 4.0b3 miscompiles them under GS/tessellation emulation (wrong value in the
+    /// HS, AIR Metal can't load in the DS, a Metal compiler crash in the GS). Runs last.
+    pub const STAGE_IO_SV: u32 = 1 << 24;
     pub const ALL: u32 = TYPED_PAD
         | VIEW_ID
         | CALC_LOD
@@ -154,7 +161,15 @@ pub mod rw {
         | CULL_TO_CLIP
         | F16_RTZ
         | MIN_LOD
-        | CUSTOM_BORDER;
+        | CUSTOM_BORDER
+        | HOIST_DERIVS
+        | STAGE_IO_SV;
+    /// Rewrites that cost GPU time in every shader using the feature they fix, for behaviour few
+    /// games rely on: off unless their switch (`OPT_IN_ENV`) is `1`, or an explicit
+    /// `M4DX_DXIL_REWRITE` mask names them.
+    pub const OPT_IN: u32 = MIN_LOD | CUSTOM_BORDER;
+    /// The environment switch of each OPT_IN rewrite.
+    pub const OPT_IN_ENV: &[(u32, &str)] = &[(MIN_LOD, "M4DX_MIN_LOD"), (CUSTOM_BORDER, "M4DX_CUSTOM_BORDER")];
     /// Register-space offset of CUSTOM_BORDER's hidden resources (M4DX_BORDER_SPACE).
     pub const BORDER_SPACE: u32 = 0x2000_0000;
     /// The sample-count field of the flags for RT_SAMPLES.
@@ -163,13 +178,20 @@ pub mod rw {
     }
 }
 
-/// The rewrites that run: all of them, or the mask in `M4DX_DXIL_REWRITE` (decimal or 0x hex);
+/// The rewrites that run: all of them except the opt-in ones (`rw::OPT_IN`, each turned on by its
+/// switch in `rw::OPT_IN_ENV` set to `1`), or exactly the mask in `M4DX_DXIL_REWRITE` (decimal or
+/// 0x hex; it wins over the switches, so a mask that names an opt-in bit turns that rewrite on).
 /// `M4DX_TYPED_PAD=0` still turns the typed pad off. An older dxilconv without
-/// `m4dx_dxil_rewrite` only has the typed pad. CUSTOM_BORDER runs only with `M4DX_CUSTOM_BORDER=1`.
+/// `m4dx_dxil_rewrite` only has the typed pad.
 pub fn rewrite_flags() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
     *FLAGS.get_or_init(|| {
         let Ok(c) = get() else { return 0 };
+        let opt_in = rw::OPT_IN_ENV
+            .iter()
+            .filter(|(_, env)| std::env::var(env).map(|v| v == "1").unwrap_or(false))
+            .fold(0, |f, (bit, _)| f | bit);
+        let default = (rw::ALL & !rw::OPT_IN) | opt_in;
         let mut f = match std::env::var("M4DX_DXIL_REWRITE") {
             Ok(v) => {
                 let v = v.trim();
@@ -177,9 +199,9 @@ pub fn rewrite_flags() -> u32 {
                     Some(h) => u32::from_str_radix(h, 16),
                     None => v.parse(),
                 };
-                n.unwrap_or(rw::ALL)
+                n.unwrap_or(default)
             }
-            Err(_) => rw::ALL,
+            Err(_) => default,
         };
         if std::env::var("M4DX_TYPED_PAD").map(|v| v == "0").unwrap_or(false) {
             f &= !rw::TYPED_PAD;
@@ -187,12 +209,9 @@ pub fn rewrite_flags() -> u32 {
         if c.rewrite.is_none() {
             f &= if c.typed_pad.is_some() { rw::TYPED_PAD } else { 0 };
         }
-        // Custom border colours are opt-in (M4DX_CUSTOM_BORDER=1): off, shaders, root signatures
-        // and descriptors are as without the feature (the device reports it to the PE side,
+        // Off, an opt-in rewrite leaves shaders as without it. CUSTOM_BORDER off also leaves root
+        // signatures and descriptors alone (the device reports it to the PE side,
         // M4DX_DEVICE_CUSTOM_BORDER).
-        if std::env::var("M4DX_CUSTOM_BORDER").map(|v| v != "1").unwrap_or(true) {
-            f &= !rw::CUSTOM_BORDER;
-        }
         f & c.caps
     })
 }
