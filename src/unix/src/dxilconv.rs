@@ -147,7 +147,7 @@ pub mod rw {
 
 /// The rewrites that run: all of them, or the mask in `M4DX_DXIL_REWRITE` (decimal or 0x hex);
 /// `M4DX_TYPED_PAD=0` still turns the typed pad off. An older dxilconv without
-/// `m4dx_dxil_rewrite` only has the typed pad.
+/// `m4dx_dxil_rewrite` only has the typed pad. CUSTOM_BORDER runs only with `M4DX_CUSTOM_BORDER=1`.
 pub fn rewrite_flags() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
     *FLAGS.get_or_init(|| {
@@ -168,6 +168,12 @@ pub fn rewrite_flags() -> u32 {
         }
         if c.rewrite.is_none() {
             f &= if c.typed_pad.is_some() { rw::TYPED_PAD } else { 0 };
+        }
+        // Custom border colours are opt-in (M4DX_CUSTOM_BORDER=1): off, shaders, root signatures
+        // and descriptors are as without the feature (the device reports it to the PE side,
+        // M4DX_DEVICE_CUSTOM_BORDER).
+        if std::env::var("M4DX_CUSTOM_BORDER").map(|v| v != "1").unwrap_or(true) {
+            f &= !rw::CUSTOM_BORDER;
         }
         f & c.caps
     })

@@ -62,11 +62,13 @@ struct m4dx_probe_params {
 };
 
 /* M4DX_CALL_DEVICE_CREATE */
+/* m4dx_device_create_params.flags: features the unix side turned on for this device. */
+#define M4DX_DEVICE_CUSTOM_BORDER (1u << 1) /* custom sampler border colours (M4DX_CUSTOM_BORDER=1) */
 struct m4dx_device_create_params {
     uint64_t device;            /* out */
     uint64_t dedicated_video_memory; /* out: recommendedMaxWorkingSetSize */
     uint32_t metal4;            /* out */
-    uint32_t pad;
+    uint32_t flags;             /* out: M4DX_DEVICE_* */
     char name[128];             /* out */
     uint64_t timestamp_frequency; /* out: GPU timestamp ticks per second (query timestamps) */
 };
