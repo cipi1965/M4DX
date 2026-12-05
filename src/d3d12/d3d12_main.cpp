@@ -4428,9 +4428,30 @@ private:
     static void texture_descriptor(GpuDescriptor *e, Resource *r, uint32_t fmt, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, uint32_t view_type, float min_lod,
                                    uint32_t swizzle = 0, uint32_t plane = 0)
     {
+        /* ResourceMinLODClamp: D3D keeps 8 fractional bits (rounded: vkd3d-proton test_view_min_lod). Past the
+         * view's last mip every read returns 0: a null descriptor. Otherwise the clamp goes in relative to the
+         * view's first mip (Metal LODs are), for MSC's implicit-LOD sampling and the DXIL rewrite
+         * (dxilconv::rw::MIN_LOD: SampleLevel and Load). */
+        float rel = 0.0f;
+        if (min_lod > 0.0f) {
+            float q = std::floor(min_lod * 256.0f + 0.5f) / 256.0f;
+            const D3D12_RESOURCE_DESC &rd = r->desc();
+            uint32_t total = rd.MipLevels;
+            if (!total) {
+                uint64_t m = std::max<uint64_t>({ rd.Width, rd.Height, rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? rd.DepthOrArraySize : 1u });
+                for (total = 1; m > 1; m >>= 1)
+                    total++;
+            }
+            uint32_t count = mips ? mips : (total > first_mip ? total - first_mip : 1);
+            if (q > (float)(first_mip + count - 1)) {
+                *e = {};
+                return;
+            }
+            rel = std::max(0.0f, q - (float)first_mip);
+        }
         uint64_t id = r->view_id(fmt, first_mip, mips, first_slice, slices, view_type, swizzle, plane);
         uint32_t lod;
-        std::memcpy(&lod, &min_lod, 4);
+        std::memcpy(&lod, &rel, 4);
         *e = { 0, id, lod };
     }
 
