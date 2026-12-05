@@ -131,7 +131,11 @@ pub mod rw {
     /// Texture1D/Texture1DArray SRVs and UAVs become Texture2D/Texture2DArray with y = 0: D3D12
     /// 1D textures are height-1 2D Metal textures (Metal 1D textures have no mips).
     pub const TEX1D_AS_2D: u32 = 1 << 5;
-    pub const ALL: u32 = TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS | RT_SAMPLES | TEX1D_AS_2D;
+    /// HS/DS/GS inputs that are SV_RenderTargetArrayIndex/SV_ViewportArrayIndex become arbitrary
+    /// semantics: MSC 4.0b3 miscompiles them under GS/tessellation emulation (wrong value in the
+    /// HS, AIR Metal can't load in the DS, a Metal compiler crash in the GS).
+    pub const STAGE_IO_SV: u32 = 1 << 24;
+    pub const ALL: u32 = TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS | RT_SAMPLES | TEX1D_AS_2D | STAGE_IO_SV;
     /// The sample-count field of the flags for RT_SAMPLES.
     pub fn rt_samples(count: u32) -> u32 {
         (count.clamp(1, 255)) << 8
