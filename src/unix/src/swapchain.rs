@@ -298,6 +298,7 @@ impl Swapchain {
                 v.poll(d);
             }
         }
+        crate::stereo::on_present(&self.back_buffers);
         Ok(())
     }
 }
