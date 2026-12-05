@@ -102,5 +102,10 @@ compiles. The costs:
 - the first run spends ~17 ms per Metal pipeline writing archives (in the background, competing with the load);
 - ~70 KB per pipeline on disk, so ~1.5 GB for HZD's ~22k Metal pipelines.
 
-Leave `M4DX_PSO_ARCHIVE` off. Turning `M4DX_PSO_CACHE` on by default is the remaining decision. It is a 3x CPU
-win on PSO creation, and vkd3d is unchanged with it on (563/599).
+Leave `M4DX_PSO_ARCHIVE` off.
+
+## Default (2026-12-05)
+
+`M4DX_PSO_CACHE` is on by default (Matteo's decision); `M4DX_PSO_CACHE=0` turns it off. The first run after
+updating to such a build converts every shader once more, because the cache key changed: it costs as much as
+an empty MSC cache (run B above: 391 s of PSO call time, gameplay at 151 s). Runs after that are run C.

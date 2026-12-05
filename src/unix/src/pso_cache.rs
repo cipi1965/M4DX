@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-//! Pipeline-creation caches (`M4DX_PSO_CACHE=1`, `M4DX_PSO_ARCHIVE`; both off by default).
+//! Pipeline-creation caches (`M4DX_PSO_CACHE`, on by default, `=0` turns it off; `M4DX_PSO_ARCHIVE`, off by
+//! default).
 //!
 //! Measured on HZD's 25,330 pipelines (m4dx-replay --pso-bench, M5 Max): with every cache warm, ~65 % of
 //! PSO creation time is the DXIL rewrites, which run before the MSC cache lookup; 23-40 % of the D3D12
 //! PSOs differ only in state Metal sets per draw and map to a Metal pipeline that already exists; and a
-//! Metal compiler-cache miss costs ~20 ms per pipeline on one thread. `M4DX_PSO_CACHE=1`:
+//! Metal compiler-cache miss costs ~20 ms per pipeline on one thread. `M4DX_PSO_CACHE` (unless `0`):
 //!
 //! - shader_cache keys conversions on the application's bytecode (`shader_cache::key_pre`), so a hit
 //!   skips DXBC conversion and the rewrites as well as MSC;
@@ -44,6 +45,10 @@ enum Mode {
 fn mode() -> &'static Mode {
     static M: OnceLock<Mode> = OnceLock::new();
     M.get_or_init(|| {
+        // M4DX_PSO_CACHE is on unless set to 0 (default since 2026-12-05); 0 also turns the archive off.
+        if std::env::var("M4DX_PSO_CACHE").is_ok_and(|v| v == "0") {
+            return Mode::Off;
+        }
         let on = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty() && v != "0");
         if let Some(v) = on("M4DX_PSO_ARCHIVE") {
             let d = if v == "1" {
@@ -60,15 +65,11 @@ fn mode() -> &'static Mode {
                 Mode::Memory
             };
         }
-        if on("M4DX_PSO_CACHE").is_some() {
-            Mode::Memory
-        } else {
-            Mode::Off
-        }
+        Mode::Memory
     })
 }
 
-/// M4DX_PSO_CACHE or M4DX_PSO_ARCHIVE is on.
+/// The PSO caches are on (M4DX_PSO_CACHE isn't 0).
 pub fn enabled() -> bool {
     !matches!(mode(), Mode::Off)
 }
