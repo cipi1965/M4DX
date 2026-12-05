@@ -69,6 +69,19 @@ fn report(t0: &Instant) {
     if now < last + 2000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
         return;
     }
+    write_report(now, last);
+}
+
+/// Writes the report now and starts a new period (the replayer's window boundaries).
+pub fn flush() {
+    if let Some(t0) = start() {
+        let now = t0.elapsed().as_millis() as u64;
+        let last = LAST.swap(now, Relaxed);
+        write_report(now, last);
+    }
+}
+
+fn write_report(now: u64, last: u64) {
     let mut line = format!("m4dx stats: t={:.1}s window={}ms", now as f64 / 1e3, now - last);
     for (i, s) in SLOTS.iter().enumerate() {
         let n = s.n.swap(0, Relaxed);
