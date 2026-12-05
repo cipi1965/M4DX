@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 28u
+#define M4DX_WIRE_VERSION 29u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -49,6 +49,8 @@ enum m4dx_unix_call {
     M4DX_CALL_LIST_ENCODE,
     M4DX_CALL_LIST_RELEASE,
     M4DX_CALL_GPU_TIMESTAMP,
+    M4DX_CALL_FENCE_NOTIFY,         /* wire v29 */
+    M4DX_CALL_FENCE_NOTIFY_WAIT,    /* wire v29 */
     M4DX_CALL_COUNT
 };
 
@@ -236,6 +238,24 @@ struct m4dx_fence_wait_params {
     uint64_t value;             /* in */
     uint32_t timeout_ms;        /* in: 0xffffffff = infinite */
     uint32_t reached;           /* out: 1 if reached */
+};
+
+/* M4DX_CALL_FENCE_NOTIFY (wire v29): ask for a wake of the fence-event waiter (FENCE_NOTIFY_WAIT) once
+ * the fence reaches `value`. Every request is one wake, however many there are for the same value; one
+ * already reached wakes it at once. Kept across a fence rewind. Not recorded by frame captures. */
+struct m4dx_fence_notify_params {
+    uint64_t fence;             /* in */
+    uint64_t value;             /* in */
+};
+
+/* M4DX_CALL_FENCE_NOTIFY_WAIT (wire v29): blocks until the process-wide wake count differs from `seq`
+ * (a FENCE_NOTIFY value was reached since the caller last looked) or timeout. Returns STATUS_TIMEOUT
+ * on timeout. The PE side's one fence-event thread waits here, then sets the events of every fence
+ * value reached. Not recorded by frame captures. */
+struct m4dx_fence_notify_wait_params {
+    uint64_t seq;               /* in: the count last seen; out: the count now */
+    uint32_t timeout_ms;        /* in: 0xffffffff = infinite */
+    uint32_t pad;
 };
 
 /* M4DX_CALL_DEBUG_READ_PIXEL: test hook; waits for the GPU and reads one texel as RGBA8. */

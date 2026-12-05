@@ -573,6 +573,44 @@ struct FenceState {
     event: Mtl<ProtocolObject<dyn MTLSharedEvent>>,
     /// Values of GPU signals queued against `event` (pruned as they complete).
     pending: Vec<u64>,
+    /// Values with a waiter wake (FENCE_NOTIFY) pending on `event`, one entry per request (pruned
+    /// as they're reached), so a rewind can move them to the fresh event.
+    watches: Vec<u64>,
+}
+
+/// The process-wide wake count of the PE side's fence-event thread (FENCE_NOTIFY / FENCE_NOTIFY_WAIT).
+static WAKE_SEQ: Mutex<u64> = Mutex::new(0);
+static WAKE_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+fn wake_waiter() {
+    *WAKE_SEQ.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    WAKE_CV.notify_all();
+}
+
+/// Wakes the fence-event thread once `event` reaches `value` (at once if it already has).
+fn watch(event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+    let block = block2::RcBlock::new(|_ev: std::ptr::NonNull<ProtocolObject<dyn MTLSharedEvent>>, _value: u64| wake_waiter());
+    unsafe { event.notifyListener_atValue_block(&fence_listener().0, value, block2::RcBlock::as_ptr(&block)) };
+}
+
+/// FENCE_NOTIFY_WAIT: blocks until the wake count differs from `seen` or `timeout_ms` passes
+/// (u32::MAX: no timeout). Returns the count now and whether it changed.
+pub fn wait_waiter_wake(seen: u64, timeout_ms: u32) -> (u64, bool) {
+    let deadline = (timeout_ms != u32::MAX).then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64));
+    let mut seq = WAKE_SEQ.lock().unwrap_or_else(|e| e.into_inner());
+    while *seq == seen {
+        match deadline {
+            None => seq = WAKE_CV.wait(seq).unwrap_or_else(|e| e.into_inner()),
+            Some(d) => {
+                let now = std::time::Instant::now();
+                if now >= d {
+                    return (*seq, false);
+                }
+                seq = WAKE_CV.wait_timeout(seq, d - now).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        }
+    }
+    (*seq, true)
 }
 
 /// Listener for forwarding GPU signals across a fence rewind (see Fence::cpu_signal).
@@ -585,7 +623,7 @@ impl Fence {
     pub fn create(device: &Device, initial: u64) -> Option<Fence> {
         let event = device.mtl.newSharedEvent()?;
         event.setSignaledValue(initial);
-        Some(Fence { state: std::sync::Arc::new(Mutex::new(FenceState { event: Mtl(event), pending: Vec::new() })), device: Mtl(device.mtl.0.clone()) })
+        Some(Fence { state: std::sync::Arc::new(Mutex::new(FenceState { event: Mtl(event), pending: Vec::new(), watches: Vec::new() })), device: Mtl(device.mtl.0.clone()) })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, FenceState> {
@@ -607,6 +645,22 @@ impl Fence {
         }
     }
 
+    /// FENCE_NOTIFY: wake the fence-event thread when the fence reaches `value`.
+    pub fn notify(&self, value: u64) {
+        let mut st = self.lock();
+        let done = st.event.signaledValue();
+        if done >= value {
+            drop(st);
+            wake_waiter();
+            return;
+        }
+        st.watches.retain(|&v| v > done);
+        st.watches.push(value);
+        // Registered under the lock, so a rewind either sees this watch or runs after it is on `event`.
+        // The block only takes WAKE_SEQ, never the fence lock.
+        watch(&st.event, value);
+    }
+
     /// ID3D12Fence::Signal from the CPU. A lower value (a rewind) can't be set on an
     /// MTLSharedEvent, so a fresh event takes over at that value. GPU signals still pending on the
     /// old event are forwarded to the fence's current event when they land (a GPU signal sets the
@@ -624,6 +678,12 @@ impl Fence {
         let done = old.signaledValue();
         let mut pending = std::mem::take(&mut st.pending);
         pending.retain(|&v| v > done);
+        // Waiter wakes still pending move to the fresh event (all are above `done`, so above the
+        // rewound value too). Their old registrations fire early, at u64::MAX: a spurious wake only.
+        st.watches.retain(|&v| v > done);
+        for &v in &st.watches {
+            watch(&st.event, v);
+        }
         drop(st);
         let Some(&last) = pending.iter().max() else {
             old.setSignaledValue(u64::MAX);
