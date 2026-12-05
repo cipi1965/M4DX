@@ -49,6 +49,10 @@ pub mod env_flags {
         static F: OnceLock<bool> = OnceLock::new();
         flag(&F, "M4DX_SYNC")
     }
+    pub fn wait_reached() -> bool {
+        static F: OnceLock<bool> = OnceLock::new();
+        *F.get_or_init(|| std::env::var("M4DX_WAIT_REACHED").is_ok_and(|v| v == "1"))
+    }
 }
 
 pub mod wire {
@@ -335,8 +339,17 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
         let Some(q) = (unsafe { handles::queue(p.queue) }) else { return STATUS_INVALID_HANDLE };
         let _st = q.lock();
+        let ev = f.event();
+        // Already reached (seen on the CPU): the GPU wait would pass at once, so leave it out.
+        // Events only move up (a rewind swaps in a new event), so this is exact. HZD: ~3 of its 6
+        // waits per frame. M4DX_WAIT_REACHED=1 encodes them anyway.
+        if ev.signaledValue() >= p.value && !env_flags::wait_reached() {
+            stats::count(stats::WAIT_SKIPPED, 1);
+            passlog::line(|| format!("w {:x} {:x} {}", p.queue, p.fence, p.value));
+            return STATUS_SUCCESS;
+        }
         passlog::line(|| format!("W {:x} {:x} {}", p.queue, p.fence, p.value));
-        q.mtl.waitForEvent_value(objc2::runtime::ProtocolObject::from_ref(&*f.event()), p.value);
+        q.mtl.waitForEvent_value(objc2::runtime::ProtocolObject::from_ref(&*ev), p.value);
         STATUS_SUCCESS
     })
 }
