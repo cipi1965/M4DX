@@ -259,6 +259,29 @@ pub fn reads_resources(container: &[u8]) -> bool {
     }
 }
 
+/// The shader may write UAVs: it declares a UAV binding or indexes the resource descriptor heap
+/// directly. Unknown (DXBC, no PSV0) counts as yes.
+pub fn writes_uavs(container: &[u8]) -> bool {
+    if container.is_empty() {
+        return false;
+    }
+    let rd = |o: usize| -> Option<u32> { container.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())) };
+    let heap_indexing = (|| {
+        let parts = rd(28)? as usize;
+        for i in 0..parts {
+            let off = rd(32 + 4 * i)? as usize;
+            if container.get(off..off + 4)? == b"SFI0" {
+                return Some(rd(off + 8)? & 0x0200_0000 != 0);
+            }
+        }
+        Some(false)
+    })();
+    match (bindings(container), heap_indexing) {
+        (Some(b), Some(false)) => b.iter().any(|b| matches!(b.class, Class::Uav)),
+        _ => true,
+    }
+}
+
 /// The resource bindings of a DXIL container, from its PSV0 part (pipeline state validation
 /// data); None without one (DXBC).
 pub fn bindings(container: &[u8]) -> Option<Vec<Binding>> {
