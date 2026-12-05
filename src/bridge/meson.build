@@ -17,4 +17,5 @@ custom_target('m4dxbridge_builtin',
   capture : true,
 )
 
-m4dxbridge_dep = declare_dependency(link_with : m4dxbridge_dll, include_directories : m4dx_inc)
+m4dxbridge_dep = declare_dependency(link_with : m4dxbridge_dll, include_directories : m4dx_inc,
+  sources : m4dx_build_id_h)

@@ -11,6 +11,7 @@
 #include <cstdint>
 
 #include "m4dx_bridge.h"
+#include "m4dx/build_id.h"
 
 /* PE-side log lines go to stderr and to OutputDebugString: a game started by Steam has no usable
  * stderr, but WINEDEBUG=+debugstr shows debug strings in the Wine log. */
@@ -29,6 +30,35 @@ inline void m4dx_log_line(const char *line)
 namespace m4dx {
 
 inline LONG call(UINT code, void *params) { return m4dx_unix_call(code, params); }
+
+/* The build id handshake (include/m4dx/unixcalls.h, M4DX_CALL_PROBE), once per DLL before its first
+ * device or factory: false when the unix side is another wire version or another build (the unix side
+ * logs `pe <id> unix <id>` and the refusal; M4DX_ALLOW_MIXED_BUILDS=1 lets a mixed build run). */
+inline bool build_handshake()
+{
+    static std::atomic<int> state{ 0 }; /* 0 not yet, 1 ok, 2 refused */
+    if (int s = state.load(std::memory_order_acquire))
+        return s == 1;
+    m4dx_probe_params p = {};
+    p.wire_version = M4DX_WIRE_VERSION;
+    std::snprintf(p.pe_build_id, sizeof(p.pe_build_id), "%s", M4DX_BUILD_ID);
+    HMODULE self = nullptr;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       (LPCSTR)&build_handshake, &self);
+    GetModuleFileNameA(self, p.pe_path, sizeof(p.pe_path) - 1);
+    LONG st = call(M4DX_CALL_PROBE, &p);
+    bool ok = true;
+    if (p.unix_wire_version != M4DX_WIRE_VERSION) {
+        M4DX_LOG("refusing to initialise: mixed builds: PE side %s (%s) is wire v%u but the unix side is wire v%u. The unix "
+                 "library comes from WINEDLLPATH (the tree tools/run-in-bottle.sh runs from): run from the tree you installed",
+                 M4DX_BUILD_ID, p.pe_path, M4DX_WIRE_VERSION, p.unix_wire_version);
+        ok = false;
+    } else if ((ULONG)st == M4DX_STATUS_MIXED_BUILDS) {
+        ok = false; /* the unix side logged both ids and paths */
+    }
+    state.store(ok ? 1 : 2, std::memory_order_release);
+    return ok;
+}
 
 inline void release_handle(uint64_t h)
 {

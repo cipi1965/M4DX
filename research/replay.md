@@ -33,8 +33,16 @@ Capture variables:
 
 Replay output (`OUT/`): `frame_NNN.png` (back buffer at each Present, 8-bit RGBA, alpha forced to 255),
 `frames.csv` (frame, GPU busy ms = union of the frame's commit intervals, GPU span ms, commits, CPU ms without
-pipeline creation), `gpu.csv` (every commit: GPU start/end from `MTL4CommitFeedback`), `summary.json`.
+pipeline creation, bridge ms, encode ms), `gpu.csv` (every commit: GPU start/end from `MTL4CommitFeedback`),
+`summary.json` (with `window_calls`: calls and ms per unix call id over the window).
 `--no-images` skips the readbacks.
+CPU ms is the frame's wall time: it includes the replayer's own work (reading the capture, patching streams, about
+1.5 ms/frame on HZD) and time the CPU waits for the GPU. For the unix side's CPU cost use **bridge ms** (time inside
+unix calls, pipeline creation and fence waits excluded) and **encode ms** (LIST_ENCODE, encoding at Close, alone).
+HZD hzd3 on main (M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3): bridge ~5.0 ms/frame, encode ~4.3, cpu ~13.
+With `M4DX_STATS=1` the report is flushed at window start, after frame 5 and at the end: the last one covers frames
+5 to the end (per-op CPU times in `op_ms` with `M4DX_STATS=2`; `M4DX_STATS=1` leaves the per-op timers off
+because they add to bridge ms).
 
 compare.py: per frame max/mean absolute RGB difference and % of pixels where a channel differs by more than
 `--tol` (8); fails above `--max-changed` (0.5 %) in any frame, or when the median per-frame GPU busy time is more
@@ -84,7 +92,8 @@ extra = heap VA, params, blobs), MEM (region seq, offset, bytes), SNAP (aux = he
 bytes), TEX (`TexHeader` + bytes), FENCE (seq, value), BBID (swapchain seq, index, old resource ID), MARK
 (window start / end). Objects are referred to by the seq of the call that created them. `meta.json` has sizes,
 timings and the `M4DX_*` environment of the live run. The format follows the wire format: a capture is only
-valid for builds with the same `M4DX_WIRE_VERSION` (the replayer warns and tries anyway).
+valid for builds with the same `M4DX_WIRE_VERSION` (the replayer warns and tries anyway; v27 and v28 captures
+are the same format, v28 only changed the probe). `meta.json` also has the capturing build's `build_id` (from v28).
 
 ## Results (M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3; HZD 1728x1117 window, default settings)
 

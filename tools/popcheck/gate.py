@@ -3,7 +3,7 @@
 # gate.py BASE_LOG... -- NEW_LOG...: speed gate for a PR (merge-pipeline rule 2, #m4dx 2026-12-05).
 # Arguments are NAME.stats files that record-hzd.sh writes (the M4DX_STATS windows logged while the clips were
 # recorded), or whole M4DX_STATS logs, of which the last POPCHECK_GATE_WINDOWS (9) windows count. A run's speed is
-# its presented fps over those windows. Runs with a NAME.void next to them are skipped. The gate compares the median
+# its GPU time per presented frame over those windows when every run has the gpu field, else its presented fps. Runs with a NAME.void next to them are skipped. The gate compares the median
 # of the new runs with the median of the base runs and fails when the new one is more than POPCHECK_GATE_PCT (3)
 # percent slower. When the run-to-run spread on either side is as large as the limit, the verdict would be noise:
 # INCONCLUSIVE, run more rounds. Runs must be uncapped, or a regression below the refresh rate is invisible: use
@@ -15,7 +15,8 @@ pct = float(os.environ.get("POPCHECK_GATE_PCT", "3"))
 last_n = int(os.environ.get("POPCHECK_GATE_WINDOWS", "9"))
 
 
-def run_fps(path):
+def run_speed(path):
+    """(presented fps, GPU ms per presented frame or None) of one run, None when void/too short, "capped" for a pop run."""
     # NAME.stats -> NAME.void (record-hzd.sh's naming); for a whole log, LOG.log -> LOG.void.
     if os.path.exists(path.rsplit(".", 1)[0] + ".void"):
         return None
@@ -23,24 +24,34 @@ def run_fps(path):
         text = f.read()
     if text.startswith("# record-hzd mode=pop"):
         return "capped"
-    wins = re.findall(r"m4dx stats: .*?window=(\d+)ms.*?\| present n=(\d+)", text)
+    lines = [l for l in text.splitlines() if "m4dx stats:" in l]
     if not path.endswith(".stats"):
-        wins = wins[-last_n:]
+        lines = lines[-last_n:]
+    wins = []
+    for l in lines:
+        m = re.search(r"window=(\d+)ms.*?\| present n=(\d+)", l)
+        if m:
+            g = re.search(r"\| gpu busy_ms=([\d.]+)", l)
+            wins.append((int(m[1]), int(m[2]), float(g[1]) if g else None))
     if len(wins) < 3:
         return None
-    return sum(int(p) for _, p in wins) * 1000.0 / sum(int(w) for w, _ in wins)
+    fps = sum(p for _, p, _ in wins) * 1000.0 / sum(w for w, _, _ in wins)
+    gpu = None
+    if all(g is not None for _, _, g in wins):
+        gpu = sum(g for _, _, g in wins) / sum(p for _, p, _ in wins)
+    return fps, gpu
 
 
 def side(logs):
     out = []
     for log in logs:
-        v = run_fps(log)
+        v = run_speed(log)
         if v == "capped":
             print(f"  {os.path.basename(log):48} skipped: a display-synced pop run, not a speed run")
-        elif v is None:
-            print(f"  {os.path.basename(log):48} void")
-        else:
-            print(f"  {os.path.basename(log):48} {v:6.2f} fps")
+            continue
+        desc = "void" if v is None else f"{v[0]:6.2f} fps" + (f"  {v[1]:6.2f} GPU ms/frame" if v[1] is not None else "")
+        print(f"  {os.path.basename(log):48} {desc}")
+        if v is not None:
             out.append(v)
     return out
 
@@ -56,11 +67,19 @@ new = side(args[i + 1 :])
 if len(base) < 2 or len(new) < 2:
     print(f"NOT ENOUGH RUNS: {len(base)} base, {len(new)} new valid (need 2 each)")
     sys.exit(2)
-b, n = statistics.median(base), statistics.median(new)
-d = (n - b) / b * 100
-spread = max((max(x) - min(x)) / statistics.median(x) * 100 for x in (base, new))
+# GPU time per frame when every run has it (M4DX_STATS with commit feedback): it isn't capped by vsync
+# or hidden by a CPU bottleneck. Otherwise presented fps. d > 0 means the new build is faster.
+if all(r[1] is not None for r in base + new):
+    unit, B, N = "GPU ms/frame", [r[1] for r in base], [r[1] for r in new]
+    b, n = statistics.median(B), statistics.median(N)
+    d = (b - n) / b * 100
+else:
+    unit, B, N = "fps", [r[0] for r in base], [r[0] for r in new]
+    b, n = statistics.median(B), statistics.median(N)
+    d = (n - b) / b * 100
+spread = max((max(x) - min(x)) / statistics.median(x) * 100 for x in (B, N))
 verdict = "INCONCLUSIVE" if spread >= pct else "FAIL" if d < -pct else "PASS"
-print(f"{verdict}: new {n:.2f} fps vs base {b:.2f} fps ({d:+.1f} %, limit -{pct:g} %; run-to-run spread up to {spread:.1f} %)")
+print(f"{verdict}: new {n:.2f} vs base {b:.2f} {unit} ({d:+.1f} % speed, limit -{pct:g} %; run-to-run spread up to {spread:.1f} %)")
 if verdict == "INCONCLUSIVE":
     print("  the spread is as large as the limit: run more rounds")
 sys.exit({"PASS": 0, "FAIL": 1, "INCONCLUSIVE": 3}[verdict])

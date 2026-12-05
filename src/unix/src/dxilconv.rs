@@ -23,6 +23,7 @@ struct DxilConv {
     rewrite: Option<RewriteFn>,
     /// The rewrites this build has (`m4dx_dxil_rewrite_caps`; older builds: the first four).
     caps: u32,
+    path: PathBuf,
 }
 unsafe impl Send for DxilConv {}
 unsafe impl Sync for DxilConv {}
@@ -60,7 +61,7 @@ fn get() -> Result<&'static DxilConv, &'static str> {
                         Ok(f) => f(),
                         Err(_) => rw::TYPED_PAD | rw::VIEW_ID | rw::CALC_LOD | rw::RAW_BOUNDS,
                     };
-                    return Ok(DxilConv { _lib: lib, convert, free, typed_pad, rewrite, caps });
+                    return Ok(DxilConv { _lib: lib, convert, free, typed_pad, rewrite, caps, path: path.clone() });
                 },
                 Err(e) => last = format!("{}: {e}", path.display()),
             }
@@ -69,6 +70,25 @@ fn get() -> Result<&'static DxilConv, &'static str> {
     })
     .as_ref()
     .map_err(|e| e.as_str())
+}
+
+/// Identity of the loaded libdxilconv (path, size, mtime) for cache keys over pre-conversion bytecode;
+/// empty when it isn't available.
+pub fn identity() -> &'static [u8] {
+    static ID: OnceLock<Vec<u8>> = OnceLock::new();
+    ID.get_or_init(|| {
+        let mut v = Vec::new();
+        if let Ok(c) = get() {
+            v.extend_from_slice(c.path.to_string_lossy().as_bytes());
+            if let Ok(md) = std::fs::metadata(&c.path) {
+                v.extend_from_slice(&md.len().to_le_bytes());
+                if let Ok(t) = md.modified().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other)) {
+                    v.extend_from_slice(&t.as_nanos().to_le_bytes());
+                }
+            }
+        }
+        v
+    })
 }
 
 /// Finds a part in a DXBC container.
@@ -123,7 +143,8 @@ pub mod rw {
     pub const VIEW_ID: u32 = 1 << 1;
     /// CalculateLevelOfDetail in CS/MS/AS (MSC returns 0 there), computed from derivatives.
     pub const CALC_LOD: u32 = 1 << 2;
-    /// Per-component bounds of raw-buffer vector loads/stores (MSC checks the start offset only).
+    /// Per-component bounds of raw- and structured-buffer vector loads/stores (MSC checks the
+    /// start only).
     pub const RAW_BOUNDS: u32 = 1 << 3;
     /// GetRenderTargetSampleCount (MSC rejects it) becomes the PSO's sample count, passed in
     /// bits 8-15 of the flags (`rt_samples`).
@@ -145,6 +166,13 @@ pub mod rw {
     /// Needs the hidden root-signature ranges (`pipeline::border_ranges`) and M4DX's sampler-heap
     /// shadow entries (d3d12_main.cpp, CreateSampler).
     pub const CUSTOM_BORDER: u32 = 1 << 17;
+    /// With TYPED_PAD: a typed descriptor may name a view shared with other descriptors, its
+    /// element offset and count in the size field; the shader adds the offset and checks the
+    /// index against the count (MSC only bounds by the Metal view's width).
+    pub const TYPED_BOUNDS: u32 = 1 << 19;
+    /// With TYPED_PAD: typed loads of raw/structured descriptors (undefined in D3D12) read the
+    /// view as R32 texels, as native drivers and vkd3d-proton do, instead of 0 (no texture view).
+    pub const TYPED_UNTYPED: u32 = 1 << 21;
     /// Pixel shaders: ddx/ddy that an early return can skip move to the entry block (lanes that
     /// return leave the quad on Metal; D3D keeps them as helpers).
     pub const HOIST_DERIVS: u32 = 1 << 22;
@@ -162,14 +190,21 @@ pub mod rw {
         | F16_RTZ
         | MIN_LOD
         | CUSTOM_BORDER
+        | TYPED_BOUNDS
+        | TYPED_UNTYPED
         | HOIST_DERIVS
         | STAGE_IO_SV;
     /// Rewrites that cost GPU time in every shader using the feature they fix, for behaviour few
     /// games rely on: off unless their switch (`OPT_IN_ENV`) is `1`, or an explicit
     /// `M4DX_DXIL_REWRITE` mask names them.
-    pub const OPT_IN: u32 = MIN_LOD | CUSTOM_BORDER;
+    pub const OPT_IN: u32 = MIN_LOD | CUSTOM_BORDER | TYPED_BOUNDS | TYPED_UNTYPED;
     /// The environment switch of each OPT_IN rewrite.
-    pub const OPT_IN_ENV: &[(u32, &str)] = &[(MIN_LOD, "M4DX_MIN_LOD"), (CUSTOM_BORDER, "M4DX_CUSTOM_BORDER")];
+    pub const OPT_IN_ENV: &[(u32, &str)] = &[
+        (MIN_LOD, "M4DX_MIN_LOD"),
+        (CUSTOM_BORDER, "M4DX_CUSTOM_BORDER"),
+        (TYPED_BOUNDS, "M4DX_TYPED_BOUNDS"),
+        (TYPED_UNTYPED, "M4DX_TYPED_UNTYPED"),
+    ];
     /// Register-space offset of CUSTOM_BORDER's hidden resources (M4DX_BORDER_SPACE).
     pub const BORDER_SPACE: u32 = 0x2000_0000;
     /// The sample-count field of the flags for RT_SAMPLES.
@@ -214,6 +249,13 @@ pub fn rewrite_flags() -> u32 {
         // M4DX_DEVICE_CUSTOM_BORDER).
         f & c.caps
     })
+}
+
+/// True when shaders bound typed buffer accesses by the descriptor's element count, so the PE side
+/// may share one texture-buffer view between small typed views (M4DX_DEVICE_TYPED_BOUNDS).
+pub fn typed_bounds() -> bool {
+    let need = rw::TYPED_PAD | rw::TYPED_BOUNDS;
+    rewrite_flags() & need == need
 }
 
 /// True when D3D12 1D textures are created as height-1 2D textures: only when shaders get the

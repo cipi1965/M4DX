@@ -2,7 +2,11 @@
 //! m4dx-replay: re-runs a frame capture (M4DX_CAPTURE, src/capture.rs) through this build of the unix side,
 //! natively, without Wine or the game. Writes the presented images and GPU times. See research/replay.md.
 //!
-//! Usage: m4dx-replay <capture dir> <out dir> [--no-images]
+//! Usage: m4dx-replay <capture dir> <out dir> [--no-images] [--pso-bench THREADS[:LIMIT]]
+//!
+//! --pso-bench: at the window start, creates the pipelines that existed before the window (HZD: 25,330;
+//! at most LIMIT, in a fixed order) on THREADS threads, prints the wall time and exits: a load-time test
+//! of pipeline creation. Run it twice to see warm caches.
 //!
 //! Handles, GPU virtual addresses and gpuResourceIDs differ between the live run and the replay, so the replayer
 //! keeps old -> new maps and rewrites them in call params, command streams and shader-visible descriptor heaps.
@@ -23,6 +27,40 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 
 type Timing = Vec<(u64, f64, f64, usize)>;
+static PSO_BENCH: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+
+/// --pso-bench: creates the deferred pipelines on `threads` threads; returns (created, failed, wall s).
+fn pso_bench(pend: Vec<PendingPipe>, threads: usize) -> (usize, usize, f64) {
+    let n = pend.len();
+    let queue = Mutex::new(pend);
+    let made = Mutex::new(Vec::new());
+    let failed = std::sync::atomic::AtomicUsize::new(0);
+    let t = Instant::now();
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| loop {
+                let Some(mut p) = queue.lock().unwrap().pop() else { break };
+                set_blob_ptrs(p.call, &mut p.params, &p.blobs);
+                let st = unsafe { m4dxbridge::REAL[p.call as usize](p.params.as_mut_ptr() as *mut _) };
+                let h = u64_at(&p.params, handle_fields(p.call).1[0]);
+                if st != 0 || h == 0 {
+                    failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    made.lock().unwrap().push(h);
+                }
+            });
+        }
+    });
+    let wall = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    m4dxbridge::pso_cache::wait_stores();
+    eprintln!("m4dx-replay: pso-bench archive stores drained in {:.3} s", t.elapsed().as_secs_f64());
+    m4dxbridge::stats::flush();
+    for &h in &made.into_inner().unwrap() {
+        unsafe { handles::release(h) };
+    }
+    (n - failed.load(std::sync::atomic::Ordering::Relaxed), failed.into_inner(), wall)
+}
 static TIMES: Mutex<Timing> = Mutex::new(Vec::new());
 
 struct Region {
@@ -76,6 +114,12 @@ struct Replay {
     frame_t0: Instant,
     frame_excluded: f64,
     frame_cpu: Vec<f64>,
+    /// Time inside unix calls this frame (pipeline creation and fence waits excluded), and inside
+    /// LIST_ENCODE alone: the unix side's own CPU cost, without the replayer's or the GPU's.
+    frame_bridge: (f64, f64),
+    frame_bridge_all: Vec<(f64, f64)>,
+    /// Window totals per call id: (calls, seconds).
+    call_secs: Vec<(u64, f64)>,
     out: PathBuf,
     images: bool,
     stats: Stats,
@@ -113,6 +157,20 @@ impl Replay {
         self.stats.unknown_handles += 1;
         warn(self, "unknown handle", format!("{old:#x}"));
         0
+    }
+
+    /// Adds a unix call's time to the frame's bridge_ms (and encode_ms for LIST_ENCODE).
+    fn bridge_time(&mut self, call: u32, dt: f64) {
+        if !self.in_window {
+            return;
+        }
+        self.frame_bridge.0 += dt;
+        if call == M4DX_CALL_LIST_ENCODE {
+            self.frame_bridge.1 += dt;
+        }
+        let c = &mut self.call_secs[call as usize];
+        c.0 += 1;
+        c.1 += dt;
     }
 
     fn create_pipeline(&mut self, mut p: PendingPipe) -> u64 {
@@ -483,7 +541,9 @@ impl Replay {
                 let mut p: m4dx_queue_submit_params = rd(&params);
                 p.lists = lists.as_ptr() as u64;
                 p.count = lists.len() as u32;
+                let t = Instant::now();
                 let st = unsafe { m4dxbridge::REAL[call as usize](&mut p as *mut _ as *mut _) };
+                self.bridge_time(call, t.elapsed().as_secs_f64());
                 if st != 0 {
                     self.stats.failed_calls += 1;
                     warn(self, "submit failed", format!("{st:#x}"));
@@ -535,10 +595,12 @@ impl Replay {
         }
         let t = Instant::now();
         let st = unsafe { m4dxbridge::REAL[call as usize](params.as_mut_ptr() as *mut _) };
+        let dt = t.elapsed().as_secs_f64();
         if matches!(call, M4DX_CALL_PIPELINE_CREATE_GRAPHICS | M4DX_CALL_PIPELINE_CREATE_COMPUTE) {
-            let dt = t.elapsed().as_secs_f64();
             self.stats.pipeline_secs += dt;
             self.frame_excluded += dt;
+        } else if call != M4DX_CALL_FENCE_WAIT {
+            self.bridge_time(call, dt);
         }
         drop(keep);
         if st != 0 && call != M4DX_CALL_FENCE_WAIT {
@@ -652,6 +714,7 @@ impl Replay {
         }
         let cpu = self.frame_t0.elapsed().as_secs_f64() - self.frame_excluded;
         self.frame_cpu.push(cpu);
+        self.frame_bridge_all.push(std::mem::take(&mut self.frame_bridge));
         if self.images {
             if let Some((w, h, px)) = read_back_buffer(&sc, index) {
                 let path = self.out.join(format!("frame_{:03}.png", self.frame));
@@ -662,6 +725,10 @@ impl Replay {
         }
         let _ = t_img;
         self.frame += 1;
+        if self.frame == 5 {
+            // M4DX_STATS: report the cold first frames apart; the final report covers frames 5 to the end.
+            m4dxbridge::stats::flush();
+        }
         m4dxbridge::queue::COMMIT_TAG.store(self.frame, std::sync::atomic::Ordering::Relaxed);
         self.frame_t0 = Instant::now();
         self.frame_excluded = 0.0;
@@ -773,6 +840,13 @@ fn main() {
     let cap = PathBuf::from(&args[1]);
     let out = PathBuf::from(&args[2]);
     let images = !args.iter().any(|a| a == "--no-images");
+    let bench = args.iter().position(|a| a == "--pso-bench").and_then(|i| args.get(i + 1)).map(|v| {
+        let mut it = v.split(':');
+        let t = it.next().and_then(|x| x.parse().ok()).unwrap_or(1usize).max(1);
+        let l = it.next().and_then(|x| x.parse().ok()).unwrap_or(usize::MAX);
+        (t, l)
+    });
+    let _ = PSO_BENCH.set(bench);
     std::fs::create_dir_all(&out).expect("out dir");
     if let Err(e) = run(&cap, &out, images) {
         eprintln!("m4dx-replay: {e}");
@@ -791,7 +865,9 @@ fn run(cap: &Path, out: &Path, images: bool) -> std::io::Result<()> {
     }
     let wire = rd_.u32()?;
     let _ = rd_.u32()?;
-    if wire != M4DX_WIRE_VERSION {
+    // Wire v28 changed only the probe params, which captures do not record: v27 captures replay as is.
+    const SAME_CAPTURE_FORMAT_SINCE: u32 = 27;
+    if !(SAME_CAPTURE_FORMAT_SINCE..=M4DX_WIRE_VERSION).contains(&wire) {
         eprintln!("m4dx-replay: capture wire version {wire}, this build {M4DX_WIRE_VERSION}: trying anyway");
     }
     let mut r = Replay {
@@ -813,6 +889,9 @@ fn run(cap: &Path, out: &Path, images: bool) -> std::io::Result<()> {
         frame_t0: Instant::now(),
         frame_excluded: 0.0,
         frame_cpu: Vec::new(),
+        frame_bridge: (0.0, 0.0),
+        frame_bridge_all: Vec::new(),
+        call_secs: vec![(0, 0.0); M4DX_CALL_COUNT as usize],
         out: out.to_path_buf(),
         images,
         stats: Stats::default(),
@@ -858,6 +937,19 @@ fn run(cap: &Path, out: &Path, images: bool) -> std::io::Result<()> {
                 }
                 r.aliases.clear();
                 t_setup = t_total.elapsed().as_secs_f64();
+                if let Some(Some((threads, limit))) = PSO_BENCH.get().copied() {
+                    let mut pend: Vec<PendingPipe> = r.pend.drain().map(|(_, p)| p).collect();
+                    // Same order every run: by the shaders and other blobs (params hold this run's handles).
+                    pend.sort_by(|a, b| (a.call, &a.blobs).cmp(&(b.call, &b.blobs)));
+                    pend.truncate(limit);
+                    m4dxbridge::stats::flush();
+                    let (ok, failed, wall) = pso_bench(pend, threads);
+                    eprintln!(
+                        "m4dx-replay: pso-bench threads={threads} pipelines={ok} failed={failed} wall_s={wall:.3} per_pipeline_ms={:.3}",
+                        wall * 1e3 / ok.max(1) as f64
+                    );
+                    return Ok(());
+                }
                 eprintln!(
                     "m4dx-replay: setup {:.2} s ({} objects, {} pipelines deferred, {} CPU regions)",
                     t_setup,
@@ -868,6 +960,7 @@ fn run(cap: &Path, out: &Path, images: bool) -> std::io::Result<()> {
                 let _ = m4dxbridge::queue::COMMIT_TIMING.set(Box::new(|tag, s, e, n| TIMES.lock().unwrap().push((tag, s, e, n))));
                 m4dxbridge::queue::COMMIT_TAG.store(0, std::sync::atomic::Ordering::Relaxed);
                 r.in_window = true;
+                m4dxbridge::stats::flush();
                 r.frame_t0 = Instant::now();
                 t_window = Instant::now();
             }
@@ -876,6 +969,8 @@ fn run(cap: &Path, out: &Path, images: bool) -> std::io::Result<()> {
         }
     }
     let window_secs = t_window.elapsed().as_secs_f64();
+    m4dxbridge::pso_cache::wait_stores();
+    m4dxbridge::stats::flush();
     for &q in &r.queues {
         if let Some(q) = unsafe { handles::queue(q) } {
             let st = q.lock();
@@ -884,11 +979,12 @@ fn run(cap: &Path, out: &Path, images: bool) -> std::io::Result<()> {
     }
     std::thread::sleep(std::time::Duration::from_millis(200)); // commit feedback handlers
     let times = TIMES.lock().unwrap().clone();
-    write_timing(out, &times, &r.frame_cpu)?;
+    write_timing(out, &times, &r.frame_cpu, &r.frame_bridge_all)?;
     let s = &r.stats;
     let summary = format!(
-        "{{\n  \"frames\": {},\n  \"setup_secs\": {:.3},\n  \"window_secs\": {:.3},\n  \"pipelines_on_first_use\": {},\n  \"pipeline_secs\": {:.3},\n  \"unknown_handles\": {},\n  \"unknown_gpu_addresses\": {},\n  \"indirect_with_root_patches\": {},\n  \"failed_calls\": {}\n}}\n",
-        r.frame, t_setup, window_secs, s.pipelines_lazy, s.pipeline_secs, s.unknown_handles, s.unknown_vas, s.indirect_patches, s.failed_calls
+        "{{\n  \"frames\": {},\n  \"setup_secs\": {:.3},\n  \"window_secs\": {:.3},\n  \"pipelines_on_first_use\": {},\n  \"pipeline_secs\": {:.3},\n  \"unknown_handles\": {},\n  \"unknown_gpu_addresses\": {},\n  \"indirect_with_root_patches\": {},\n  \"failed_calls\": {},\n  \"window_calls\": {{{}}}\n}}\n",
+        r.frame, t_setup, window_secs, s.pipelines_lazy, s.pipeline_secs, s.unknown_handles, s.unknown_vas, s.indirect_patches, s.failed_calls,
+        r.call_secs.iter().enumerate().filter(|c| c.1.0 > 0).map(|(i, c)| format!("\"{i}\": [{}, {:.4}]", c.0, c.1 * 1e3)).collect::<Vec<_>>().join(", ")
     );
     std::fs::write(out.join("summary.json"), &summary)?;
     eprint!("m4dx-replay: {summary}");
@@ -903,7 +999,7 @@ fn run(cap: &Path, out: &Path, images: bool) -> std::io::Result<()> {
 
 /// frames.csv: per frame GPU busy time (union of commit intervals), GPU span and CPU time (without pipeline
 /// creation on first use). gpu.csv: every commit.
-fn write_timing(out: &Path, times: &[(u64, f64, f64, usize)], cpu: &[f64]) -> std::io::Result<()> {
+fn write_timing(out: &Path, times: &[(u64, f64, f64, usize)], cpu: &[f64], bridge: &[(f64, f64)]) -> std::io::Result<()> {
     let t0 = times.iter().map(|t| t.1).filter(|&s| s > 0.0).fold(f64::INFINITY, f64::min);
     let mut g = BufWriter::new(std::fs::File::create(out.join("gpu.csv"))?);
     writeln!(g, "frame,commit,cbs,gpu_start_ms,gpu_end_ms,gpu_ms")?;
@@ -920,7 +1016,7 @@ fn write_timing(out: &Path, times: &[(u64, f64, f64, usize)], cpu: &[f64]) -> st
         }
     }
     let mut fcsv = BufWriter::new(std::fs::File::create(out.join("frames.csv"))?);
-    writeln!(fcsv, "frame,gpu_busy_ms,gpu_span_ms,commits,cpu_ms")?;
+    writeln!(fcsv, "frame,gpu_busy_ms,gpu_span_ms,commits,cpu_ms,bridge_ms,encode_ms")?;
     for (frame, c) in cpu.iter().enumerate() {
         let mut iv = by_frame.get(&(frame as u64)).cloned().unwrap_or_default();
         iv.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -939,7 +1035,8 @@ fn write_timing(out: &Path, times: &[(u64, f64, f64, usize)], cpu: &[f64]) -> st
             busy += ce - cs;
         }
         let span = if iv.is_empty() { 0.0 } else { iv.iter().map(|x| x.1).fold(0.0, f64::max) - iv[0].0 };
-        writeln!(fcsv, "{},{:.4},{:.4},{},{:.4}", frame, busy * 1e3, span * 1e3, iv.len(), c * 1e3)?;
+        let b = bridge.get(frame).copied().unwrap_or_default();
+        writeln!(fcsv, "{},{:.4},{:.4},{},{:.4},{:.4},{:.4}", frame, busy * 1e3, span * 1e3, iv.len(), c * 1e3, b.0 * 1e3, b.1 * 1e3)?;
     }
     Ok(())
 }
