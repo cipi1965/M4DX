@@ -73,3 +73,34 @@ shader lookups (two per graphics PSO) go to 16-17k distinct shaders.
 
 hzd3 replay images with the cache on (cold and warm): worst frame 0.003 % of pixels changed vs main, same as
 main vs main (0.004 %).
+
+## Live HZD with M4DX_PSO_CACHE (main 8792252, msync on, same save and launch flow)
+
+Load windows before t=200 s; call time = summed wall time per call over all threads.
+
+| run | PSOs | PSO call time | per PSO | rewrites | mtl_pipeline | last PSO | gameplay |
+|---|---|---|---|---|---|---|---|
+| A, flags off | 41,259 | 198 s | 4.8 ms | 75,017 calls, 64.7 s | 41,259 calls, 99.3 s (2.4 ms) | t=112 s | 149 s |
+| B, `M4DX_PSO_CACHE=1`, first run (fills pre-rewrite keys) | 46,606 | 391 s | 8.4 ms | 17,389, 23.2 s (+ MSC 274 s) | 22,219, 38.8 s | t=114 s | 151 s |
+| C, `M4DX_PSO_CACHE=1`, warm | 47,282 | 66 s | 1.39 ms | 459, 0.5 s | 22,748, 37.6 s (1.65 ms) | t=108 s | 146 s |
+
+- The cache cuts PSO call time 3x (198 s -> 66 s). The dedupe roughly halves Metal pipeline calls (24.5k hits),
+  and the rewrites are gone.
+- Load time moves much less: last PSO 4 s earlier, gameplay 3 s earlier (149 -> 146 s, single runs). So once the
+  caches are warm, PSO creation is not what bounds HZD's load.
+- With the flag on, a first run costs as much as a cold MSC run, because every shader is converted again under
+  the new key.
+
+### M4DX_PSO_ARCHIVE: not worth turning on
+
+In run C, Metal pipeline calls are 1.65 ms each (37.6 s of call time). Offline, an archive hit costs ~0.5 ms
+including the open, against ~0.44 ms for a Metal compiler-cache hit at 16 threads. Live calls are slower than
+either, which points to CPU contention with the game's loading more than to compiles. At best an archive saves
+~25 s of call time spread over ~17 threads, about 1-2 s of wall time, and only if those calls really are
+compiles. The costs:
+
+- the first run spends ~17 ms per Metal pipeline writing archives (in the background, competing with the load);
+- ~70 KB per pipeline on disk, so ~1.5 GB for HZD's ~22k Metal pipelines.
+
+Leave `M4DX_PSO_ARCHIVE` off. Turning `M4DX_PSO_CACHE` on by default is the remaining decision. It is a 3x CPU
+win on PSO creation, and vkd3d is unchanged with it on (563/599).
