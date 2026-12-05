@@ -18,9 +18,22 @@ install)
     echo "installed into $BOTTLE" ;;
 launch)
     shift; for a in "$@"; do export "$a"; done
-    "$0" kill >/dev/null 2>&1 || true
     # CrossOver's nvapi64 (made for D3DMetal) hands HZD a null function pointer: disable it.
     export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-d3d12,dxgi,d3d11=n,b;nvapi64,nvapi=d}"
+    # The PE DLLs come from the tree that ran `install`, the unix side from this tree's out/ (run-in-bottle.sh sets
+    # WINEDLLPATH). Launching from another checkout mixes two builds, and M4DX may still come up, so the numbers
+    # look valid (#m4dx 2026-12-05: two A/Bs measured one unix side against itself). Refuse unless they match;
+    # M4DX_HZD_ANY_TREE=1 skips the check. Runs with the DLLs overridden to builtin (D3DMetal) aren't checked.
+    case "$WINEDLLOVERRIDES" in *d3d12*=n*)
+        if [ "${M4DX_HZD_ANY_TREE:-0}" != 1 ]; then
+            for f in "$GAME/d3d12.dll" "$GAME/dxgi.dll" "$PFX/drive_c/windows/system32/m4dxbridge.dll"; do
+                cmp -s "$f" "$ROOT/out/x86_64-windows/$(basename "$f")" || {
+                    echo "hzd.sh launch: $(basename "$f") in $BOTTLE isn't this tree's build ($ROOT/out). Run '$0 install' from this tree, or launch from the tree you installed." >&2
+                    exit 1; }
+            done
+        fi ;;
+    esac
+    "$0" kill >/dev/null 2>&1 || true
     export WINEDEBUG="${WINEDEBUG:--all,err+module}"
     nohup perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' "$ROOT/tools/run-in-bottle.sh" --bottle "$BOTTLE" \
         "C:\\Program Files (x86)\\Steam\\steam.exe" -silent -applaunch 1151640 > "$LOG" 2>&1 &
