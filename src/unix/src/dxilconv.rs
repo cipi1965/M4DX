@@ -142,6 +142,9 @@ pub mod rw {
     /// Needs the hidden root-signature ranges (`pipeline::border_ranges`) and M4DX's sampler-heap
     /// shadow entries (d3d12_main.cpp, CreateSampler).
     pub const CUSTOM_BORDER: u32 = 1 << 17;
+    /// Pixel shaders: ddx/ddy that an early return can skip move to the entry block (lanes that
+    /// return leave the quad on Metal; D3D keeps them as helpers).
+    pub const HOIST_DERIVS: u32 = 1 << 22;
     pub const ALL: u32 = TYPED_PAD
         | VIEW_ID
         | CALC_LOD
@@ -150,7 +153,8 @@ pub mod rw {
         | TEX1D_AS_2D
         | CULL_TO_CLIP
         | F16_RTZ
-        | CUSTOM_BORDER;
+        | CUSTOM_BORDER
+        | HOIST_DERIVS;
     /// Register-space offset of CUSTOM_BORDER's hidden resources (M4DX_BORDER_SPACE).
     pub const BORDER_SPACE: u32 = 0x2000_0000;
     /// The sample-count field of the flags for RT_SAMPLES.
