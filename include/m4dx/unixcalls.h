@@ -604,6 +604,8 @@ struct m4dx_cmd_copy_texture {
 #define M4DX_QUERY_BINARY_END      6u /* EndQuery (BINARY_OCCLUSION): stop counting, store 0 or 1 */
 #define M4DX_QUERY_SO_BEGIN        7u /* BeginQuery (SO_STATISTICS_STREAM0): snapshot the list's SO counters */
 #define M4DX_QUERY_SO_END          8u /* EndQuery (SO_STATISTICS_STREAM0): store counters - snapshot */
+#define M4DX_QUERY_PSTATS_BEGIN    9u /* BeginQuery (PIPELINE_STATISTICS[1]): zero the slot, start counting into it */
+#define M4DX_QUERY_PSTATS_END     10u /* EndQuery (PIPELINE_STATISTICS[1]): stop counting (size: 88 or 112 bytes) */
 struct m4dx_cmd_write_query {
     struct m4dx_cmd_header h;
     uint64_t buffer;            /* unix buffer handle of the query heap */
