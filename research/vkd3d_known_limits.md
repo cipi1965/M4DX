@@ -10,6 +10,8 @@ looked into.
 | test | PR |
 |---|---|
 | `test_resource_retain_workaround` | #107 (deferred resource release; waiting for an HZD popcheck) |
+| `test_unknown_dsv_format` | branch `ei-predication-dsv`: PSOs with DSVFormat UNKNOWN and depth/stencil testing get pipeline variants for the bound DSV's format (lazy, cached). |
+| `test_execute_indirect_state_predication` | branch `ei-predication-dsv`: predication itself already worked; the compute half failed because each dispatch of a dispatch ExecuteIndirect had its own encoder, and the list's ~800k dispatches overran the GPU watchdog (MTL4CommandQueueError 1). They now share one compute encoder. |
 | `test_bindless_heap_sm66` | #142 (DXIL typed-pad rewrite: unaligned typed buffer views) |
 | `test_view_instancing` (crash) | branch `dxil-rewrites`: MSC 4.0b3 rejected `dx.op.viewID` ("unsupported instruction"), even in a shader that reads `SV_ViewID` with view instancing off. The DXIL rewrite before MSC replaces it with 0 (ViewInstancingTier is reported as not supported, so the rest of the test skips). |
 | `test_shader_sm66_compute_derivatives` | branch `dxil-rewrites`: MSC 4.0b3 returns 0 for `CalculateLevelOfDetail{,Unclamped}` in stages with compute derivatives ("CalculateLOD is not supported in stages that support compute derivatives"). The rewrite computes it in CS/MS/AS from coarse derivatives of the coordinate times the texture size (GetDimensions): 0.5 * log2(max(\|ddx\|^2, \|ddy\|^2)); the clamped form clamps to the view's mips (the sampler's MinLOD/MaxLOD/bias aren't visible to the shader). Cubes are left to MSC. |
@@ -30,7 +32,6 @@ looked into.
 | `test_query_pipeline_statistics` | No per-stage counters in Metal. |
 | `test_vs_instance_input_nonuniform_workarounds` (flaky: passes in some runs) | Instanced stream output: values are right but in another order (slots come from an atomic counter; the GS emulation can't see the instance). |
 | `test_typed_buffers_many_objects_{dxbc,dxil}` | Passes (262k checks) but takes 110 s alone vs 0.9 s native: one Metal texture-buffer view per distinct typed descriptor (13.5 M created). Tried sharing one view per (offset, format) running to the buffer's end, with the exact size only in the descriptor: 12 s, but MSC bounds typed accesses by the view's width, not the descriptor size, so reads past NumElements returned data (131070 failures). Needs MSC to honour the descriptor size, or shader-side bounds. |
-| `test_unknown_dsv_format` | Would need per-depth-format pipeline variants. |
 | `test_static_sampler_dynamic_index` | A native quirk (the first static sampler wins). |
 | `test_descriptor_heap_rebind_invalidation` | Undefined behaviour (heap rebind); native-specific result. |
 | `test_coverage_export_atoc_{dxbc,dxil}` | Test 9 only: exported coverage 0x2 with alpha-to-coverage on; Metal's alpha-to-coverage sample pattern differs from native's (0 samples left instead of 1). |
@@ -46,7 +47,6 @@ looked into.
 | test | what's missing |
 |---|---|
 | `test_primitive_id_read_tess_geom` | Stream output after an *application* GS (only the generated pass-through GS has SO). |
-| `test_execute_indirect_state_predication` | Predication of state-changing ExecuteIndirect. |
 
 ## Undefined behaviour (investigated)
 `test_undefined_structured_raw_alias_{dxbc,dxil}`, `test_undefined_structured_raw_read_typed_{dxbc,dxil}`, `test_undefined_typed_read_structured_raw_{dxbc,dxil}`, `test_undefined_descriptor_heap_mismatch_types`: buffers read through a descriptor of another kind (raw as structured, typed as raw, ...). They match what native AMD/NVIDIA happen to do. Ours differ at the edges: vector loads/stores that straddle the end of the view are bounds-checked per component by MSC where native drops or keeps the whole vector (e.g. structured_raw_alias: 8 of 4267 checks). Same family as the raw OOB store limit above; not worth emulating unless a game needs it.
