@@ -186,6 +186,10 @@ pub fn plan(c: &wire::m4dx_cmd_clear_uav, tex: Option<&crate::device::Texture>) 
         (0, 0, w, h)
     };
     let (ds, grid) = match c.view_type {
+        // 1D views are 2D views of height-1 textures (device::view_mtl_type) when the shaders
+        // get the TEX1D_AS_2D rewrite.
+        wire::M4DX_VIEW_1D if crate::dxilconv::tex1d_as_2d() => ("2d", (w, 1, 1)),
+        wire::M4DX_VIEW_1D_ARRAY if crate::dxilconv::tex1d_as_2d() => ("2da", (w, 1, slices)),
         wire::M4DX_VIEW_1D => ("1d", (w, 1, 1)),
         wire::M4DX_VIEW_1D_ARRAY => ("1da", (w, slices, 1)),
         wire::M4DX_VIEW_2D_ARRAY => ("2da", (w, h, slices)),

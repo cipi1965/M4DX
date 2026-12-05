@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 type ConvertFn = unsafe extern "C" fn(*const c_void, u32, *mut *mut c_void, *mut u32, *mut *mut c_char) -> i32;
 type FreeFn = unsafe extern "C" fn(*mut c_void);
 type TypedPadFn = unsafe extern "C" fn(*const c_void, u32, *mut *mut c_void, *mut u32, *mut u32, *mut *mut c_char) -> i32;
+type CapsFn = unsafe extern "C" fn() -> u32;
 type RewriteFn =
     unsafe extern "C" fn(*const c_void, u32, u32, *const u32, u32, *mut *mut c_void, *mut u32, *mut u32, *mut u32, *mut *mut c_char) -> i32;
 
@@ -20,6 +21,8 @@ struct DxilConv {
     free: FreeFn,
     typed_pad: Option<TypedPadFn>,
     rewrite: Option<RewriteFn>,
+    /// The rewrites this build has (`m4dx_dxil_rewrite_caps`; older builds: the first four).
+    caps: u32,
 }
 unsafe impl Send for DxilConv {}
 unsafe impl Sync for DxilConv {}
@@ -53,7 +56,11 @@ fn get() -> Result<&'static DxilConv, &'static str> {
                     let free = *lib.get::<FreeFn>(b"m4dx_dxilconv_free\0").map_err(|e| e.to_string())?;
                     let typed_pad = lib.get::<TypedPadFn>(b"m4dx_dxil_typed_pad\0").ok().map(|f| *f);
                     let rewrite = lib.get::<RewriteFn>(b"m4dx_dxil_rewrite\0").ok().map(|f| *f);
-                    return Ok(DxilConv { _lib: lib, convert, free, typed_pad, rewrite });
+                    let caps = match lib.get::<CapsFn>(b"m4dx_dxil_rewrite_caps\0") {
+                        Ok(f) => f(),
+                        Err(_) => rw::TYPED_PAD | rw::VIEW_ID | rw::CALC_LOD | rw::RAW_BOUNDS,
+                    };
+                    return Ok(DxilConv { _lib: lib, convert, free, typed_pad, rewrite, caps });
                 },
                 Err(e) => last = format!("{}: {e}", path.display()),
             }
@@ -121,7 +128,10 @@ pub mod rw {
     /// GetRenderTargetSampleCount (MSC rejects it) becomes the PSO's sample count, passed in
     /// bits 8-15 of the flags (`rt_samples`).
     pub const RT_SAMPLES: u32 = 1 << 4;
-    pub const ALL: u32 = TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS | RT_SAMPLES;
+    /// Texture1D/Texture1DArray SRVs and UAVs become Texture2D/Texture2DArray with y = 0: D3D12
+    /// 1D textures are height-1 2D Metal textures (Metal 1D textures have no mips).
+    pub const TEX1D_AS_2D: u32 = 1 << 5;
+    pub const ALL: u32 = TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS | RT_SAMPLES | TEX1D_AS_2D;
     /// The sample-count field of the flags for RT_SAMPLES.
     pub fn rt_samples(count: u32) -> u32 {
         (count.clamp(1, 255)) << 8
@@ -152,8 +162,15 @@ pub fn rewrite_flags() -> u32 {
         if c.rewrite.is_none() {
             f &= if c.typed_pad.is_some() { rw::TYPED_PAD } else { 0 };
         }
-        f
+        f & c.caps
     })
+}
+
+/// True when D3D12 1D textures are created as height-1 2D textures: only when shaders get the
+/// matching rewrite (rw::TEX1D_AS_2D in this dxilconv and not masked off by M4DX_DXIL_REWRITE).
+/// Otherwise 1D textures stay Metal 1D textures (level 0 only).
+pub fn tex1d_as_2d() -> bool {
+    rewrite_flags() & rw::TEX1D_AS_2D != 0
 }
 
 /// Runs the DXIL rewrites in `flags` (`rw::*`). `root_descs` lists the root signature's root
