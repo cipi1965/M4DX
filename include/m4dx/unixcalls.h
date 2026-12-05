@@ -63,6 +63,9 @@ struct m4dx_probe_params {
 
 /* M4DX_CALL_DEVICE_CREATE */
 /* m4dx_device_create_params.flags: features the unix side turned on for this device. */
+/* Shaders bound typed buffer accesses by the element count in the descriptor (DXIL rewrite
+ * M4DX_REWRITE_TYPED_BOUNDS), so small typed views may share one Metal texture-buffer view. */
+#define M4DX_DEVICE_TYPED_BOUNDS (1u << 0)
 #define M4DX_DEVICE_CUSTOM_BORDER (1u << 1) /* custom sampler border colours (M4DX_CUSTOM_BORDER=1) */
 struct m4dx_device_create_params {
     uint64_t device;            /* out */

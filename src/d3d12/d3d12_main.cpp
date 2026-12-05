@@ -723,6 +723,14 @@ public:
         ReleaseSRWLockExclusive(&lock_);
         return ok;
     }
+    /* Distinct texture-buffer views of this buffer so far. */
+    size_t buffer_view_count()
+    {
+        AcquireSRWLockShared(&lock_);
+        size_t n = bviews_.size();
+        ReleaseSRWLockShared(&lock_);
+        return n;
+    }
 
     HRESULT STDMETHODCALLTYPE Map(UINT sub, const D3D12_RANGE *, void **data) override
     {
@@ -2486,6 +2494,7 @@ class Device final : public ComObject<Stub_ID3D12Device10>, public IM4DXDevice, 
 public:
     Device(const m4dx_device_create_params &p)
         : device_(p.device), timestamp_frequency_(p.timestamp_frequency ? p.timestamp_frequency : 1000000000ull),
+          typed_bounds_((p.flags & M4DX_DEVICE_TYPED_BOUNDS) != 0),
           custom_border_(p.flags & M4DX_DEVICE_CUSTOM_BORDER)
     {
     }
@@ -4356,11 +4365,16 @@ private:
              * low 4 bits of the byte size through a raw alias of this descriptor (raw GetDimensions).
              * MSC bounds typed views by the texture view, so the size field is free for this; reads
              * of a typed view as raw (undefined in D3D12) see the size rounded up to 16 bytes. */
+            if (shared_typed_view(e, r, fmt, first, n, elem, writable))
+                return;
             if (!r->buffer_view(offset, n, fmt, writable, &id, &pad)) {
                 /* No Metal texture-buffer format (R32G32B32_*): typed loads can't work, but keep the
                  * address and exact byte size, so the descriptor read as raw or structured (undefined
                  * in D3D12, but native and D3DMetal give the view's bytes:
-                 * vkd3d-proton test_undefined_typed_read_structured_raw) still sees the view. */
+                 * vkd3d-proton test_undefined_typed_read_structured_raw) still sees the view.
+                 * With shared views bit 31 marks the shared form: keep a >= 2 GiB size below it. */
+                if (typed_bounds_)
+                    size = std::min<uint64_t>(size, 0x7ffffffcull);
                 *e = { va, 0, size & 0xffffffffu };
                 return;
             }
@@ -4371,6 +4385,10 @@ private:
                 u = unaligned.fetch_add(1) + 1;
             if ((v & (v - 1)) == 0 && v >= 64)
                 M4DX_LOG("typed buffer views: %u created, %u at an unaligned element", v, u);
+            /* With shared views bit 31 marks the shared form, so an exact view's size (>= 2 GiB)
+             * is clamped below it; only the pad and raw reads (undefined behaviour) look at it. */
+            if (typed_bounds_)
+                size = std::min<uint64_t>(size, 0x7ffffff0ull);
             if (pad < 16)
                 size = ((size + 15) & ~15ull) | pad;
             else
@@ -4380,6 +4398,32 @@ private:
                 return;
         }
         *e = { va, id, (size & 0xffffffffu) | ((uint64_t)(pad & 0xff) << 32) | ((uint64_t)typed << 63) };
+    }
+    /* A buffer with many typed views (vkd3d-proton test_typed_buffers_many_objects writes 13.5 M
+     * descriptors of one buffer; a Metal view each took 110 s): small views past the first
+     * kExactTypedViews share a view per 16384-element window, running up to 65535 elements past
+     * the window. The size field then holds bit 31, the element offset in the view (bits 16-30)
+     * and the element count (bits 0-15); the DXIL rewrite (M4DX_REWRITE_TYPED_BOUNDS) adds the
+     * offset and bounds the index by the count, as MSC bounds typed accesses by the view's width.
+     * Only when the loaded dxilconv has that rewrite (M4DX_DEVICE_TYPED_BOUNDS). */
+    bool shared_typed_view(GpuDescriptor *e, Resource *r, DXGI_FORMAT fmt, UINT64 first, UINT n, UINT elem, bool writable)
+    {
+        constexpr size_t kExactTypedViews = 1024;
+        constexpr uint64_t kWindow = 16384, kMaxCount = 0xffff;
+        if (!typed_bounds_ || n > kMaxCount || !elem || r->buffer_view_count() < kExactTypedViews)
+            return false;
+        uint64_t total = r->desc().Width / elem;
+        if (first + n > total)
+            return false;
+        uint64_t base = first & ~(kWindow - 1);
+        uint64_t width = std::min<uint64_t>(kWindow + kMaxCount, total - base);
+        uint64_t id = 0;
+        uint32_t pad = 0;
+        if (!r->buffer_view(base * elem, (uint32_t)width, fmt, writable, &id, &pad) || pad)
+            return false;
+        uint64_t size = 0x80000000ull | (first - base) << 16 | n;
+        *e = { r->GetGPUVirtualAddress() + first * elem, id, size | ((uint64_t)1 << 63) };
+        return true;
     }
     static void texture_descriptor(GpuDescriptor *e, Resource *r, uint32_t fmt, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, uint32_t view_type, float min_lod,
                                    uint32_t swizzle = 0, uint32_t plane = 0)
@@ -4413,6 +4457,7 @@ private:
 
     uint64_t device_;
     uint64_t timestamp_frequency_;
+    bool typed_bounds_ = false;
     /* Custom sampler border colours (opt-in, M4DX_CUSTOM_BORDER=1, decided by the unix side): twin
      * samplers, sampler-heap shadow entries and SRV swizzle records. Off: as without the feature. */
     bool custom_border_;

@@ -145,6 +145,10 @@ pub mod rw {
     /// Needs the hidden root-signature ranges (`pipeline::border_ranges`) and M4DX's sampler-heap
     /// shadow entries (d3d12_main.cpp, CreateSampler).
     pub const CUSTOM_BORDER: u32 = 1 << 17;
+    /// With TYPED_PAD: a typed descriptor may name a view shared with other descriptors, its
+    /// element offset and count in the size field; the shader adds the offset and checks the
+    /// index against the count (MSC only bounds by the Metal view's width).
+    pub const TYPED_BOUNDS: u32 = 1 << 19;
     /// Pixel shaders: ddx/ddy that an early return can skip move to the entry block (lanes that
     /// return leave the quad on Metal; D3D keeps them as helpers).
     pub const HOIST_DERIVS: u32 = 1 << 22;
@@ -162,14 +166,19 @@ pub mod rw {
         | F16_RTZ
         | MIN_LOD
         | CUSTOM_BORDER
+        | TYPED_BOUNDS
         | HOIST_DERIVS
         | STAGE_IO_SV;
     /// Rewrites that cost GPU time in every shader using the feature they fix, for behaviour few
     /// games rely on: off unless their switch (`OPT_IN_ENV`) is `1`, or an explicit
     /// `M4DX_DXIL_REWRITE` mask names them.
-    pub const OPT_IN: u32 = MIN_LOD | CUSTOM_BORDER;
+    pub const OPT_IN: u32 = MIN_LOD | CUSTOM_BORDER | TYPED_BOUNDS;
     /// The environment switch of each OPT_IN rewrite.
-    pub const OPT_IN_ENV: &[(u32, &str)] = &[(MIN_LOD, "M4DX_MIN_LOD"), (CUSTOM_BORDER, "M4DX_CUSTOM_BORDER")];
+    pub const OPT_IN_ENV: &[(u32, &str)] = &[
+        (MIN_LOD, "M4DX_MIN_LOD"),
+        (CUSTOM_BORDER, "M4DX_CUSTOM_BORDER"),
+        (TYPED_BOUNDS, "M4DX_TYPED_BOUNDS"),
+    ];
     /// Register-space offset of CUSTOM_BORDER's hidden resources (M4DX_BORDER_SPACE).
     pub const BORDER_SPACE: u32 = 0x2000_0000;
     /// The sample-count field of the flags for RT_SAMPLES.
@@ -214,6 +223,13 @@ pub fn rewrite_flags() -> u32 {
         // M4DX_DEVICE_CUSTOM_BORDER).
         f & c.caps
     })
+}
+
+/// True when shaders bound typed buffer accesses by the descriptor's element count, so the PE side
+/// may share one texture-buffer view between small typed views (M4DX_DEVICE_TYPED_BOUNDS).
+pub fn typed_bounds() -> bool {
+    let need = rw::TYPED_PAD | rw::TYPED_BOUNDS;
+    rewrite_flags() & need == need
 }
 
 /// True when D3D12 1D textures are created as height-1 2D textures: only when shaders get the

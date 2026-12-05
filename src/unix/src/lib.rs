@@ -104,6 +104,9 @@ unsafe extern "C" fn device_create(args: *mut c_void) -> NTSTATUS {
         p.metal4 = d.mtl.supportsFamily(MTLGPUFamily::Metal4) as u32;
         p.dedicated_video_memory = d.mtl.recommendedMaxWorkingSetSize();
         p.timestamp_frequency = d.mtl.queryTimestampFrequency();
+        if crate::dxilconv::typed_bounds() {
+            p.flags |= wire::M4DX_DEVICE_TYPED_BOUNDS;
+        }
         if crate::dxilconv::rewrite_flags() & crate::dxilconv::rw::CUSTOM_BORDER != 0 {
             p.flags |= wire::M4DX_DEVICE_CUSTOM_BORDER;
         }

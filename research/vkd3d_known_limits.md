@@ -31,6 +31,7 @@ the rewrite.
 |---|---|---|
 | `test_view_min_lod` | `M4DX_MIN_LOD=1` (bit 16, MIN_LOD) | MSC applies `ResourceMinLODClamp` to implicit-LOD sampling only. The rewrite reads the clamp from the descriptor: SampleLevel's LOD becomes max(LOD, clamp) and a Load below floor(clamp) returns 0 (as Asahi does). The PE-side part is always on (no GPU cost): the clamp is stored rounded to 8 fractional bits, relative to the view's first mip, and a clamp past the view's last mip writes a null descriptor. That alone takes the test from 21 failed checks to 7 (Test 6+: SampleLevel/Load below the clamp); with the switch it passes. |
 | `test_sampler_border_color`, `test_custom_border_color_limits{,_compute}`, `test_custom_border_color_srgb` | `M4DX_CUSTOM_BORDER=1` (bit 17, CUSTOM_BORDER) | Metal has only three border colours; the rewrite blends an opaque-white twin sampler's sample with the transparent-black one by the border colour (#168). Off, root signatures and descriptors are also as without it. |
+| `test_typed_buffers_many_objects_{dxbc,dxil}` | `M4DX_TYPED_BOUNDS=1` (bit 19, TYPED_BOUNDS) | Functionally right without it, but one Metal texture-buffer view per distinct typed descriptor (13.5 M) takes ~110 s and times out. With the switch, once a buffer has 1024 views, small typed views share one Metal view per 16384-element window and carry their element offset and count in the descriptor's size field; the typed-pad pass adds the offset and bounds the index by the count (~1 % GPU on HZD: every typed access pays it). The device's shared-view mode (`M4DX_DEVICE_TYPED_BOUNDS`) follows the bit; off, descriptors and shaders are as without it. Both tests then take ~1.2 s. |
 
 ## Metal or MSC limits (investigated)
 | test | reason |
@@ -41,7 +42,6 @@ the rewrite.
 | `test_sample_instructions` | Test 23: hardware LOD from gradients differs. |
 | `test_query_pipeline_statistics` | No per-stage counters in Metal. |
 | `test_vs_instance_input_nonuniform_workarounds` (flaky: passes in some runs) | Instanced stream output: values are right but in another order (slots come from an atomic counter; the GS emulation can't see the instance). |
-| `test_typed_buffers_many_objects_{dxbc,dxil}` | Passes (262k checks) but takes 110 s alone vs 0.9 s native: one Metal texture-buffer view per distinct typed descriptor (13.5 M created). Tried sharing one view per (offset, format) running to the buffer's end, with the exact size only in the descriptor: 12 s, but MSC bounds typed accesses by the view's width, not the descriptor size, so reads past NumElements returned data (131070 failures). Needs MSC to honour the descriptor size, or shader-side bounds. |
 | `test_static_sampler_dynamic_index` | A native quirk (the first static sampler wins). |
 | `test_descriptor_heap_rebind_invalidation` | Undefined behaviour (heap rebind); native-specific result. |
 | `test_coverage_export_atoc_{dxbc,dxil}` | Test 9 only: exported coverage 0x2 with alpha-to-coverage on; Metal's alpha-to-coverage sample pattern differs from native's (0 samples left instead of 1). |
