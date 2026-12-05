@@ -7,6 +7,8 @@
 # (HZD: ~560 on M2 Pro and M5 Max alike), so the rule doesn't depend on the machine's speed.
 # Exit 0: gameplay. Exit 2: not reached within POPCHECK_LOAD_MAX seconds (default 600): the run is void.
 # Exit 3: no stats lines at all within 60 s (not an M4DX run, or M4DX_STATS unset): the caller falls back to a fixed wait.
+# Exit 2 as well when Wine says M4DX's bridge failed to initialise: the game then runs on another D3D12 (e.g.
+# CrossOver's), which a fixed wait would silently measure (it happens when hzd.sh runs from a tree without a build).
 import os, re, sys, time
 
 log, start = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 0
@@ -17,6 +19,17 @@ compile_re = re.compile(r"\| (pso_graphics|pso_compute|msc) n=")
 num = lambda key, line: int(m.group(1)) if (m := re.search(rf"\| {key} n=(\d+)", line)) else 0
 
 t0, seen, good, pos, buf = time.time(), 0, 0, start, ""
+BRIDGE_FAIL = '"m4dxbridge.dll" failed to initialize'
+def bridge_failed():
+    print("VOID: M4DX's bridge failed to initialise (m4dxbridge.dll): the game isn't running on M4DX")
+    sys.exit(2)
+try:
+    # The bridge fails at launch, before START_BYTE (Continue).
+    with open(log, "r", errors="replace") as f:
+        if BRIDGE_FAIL in f.read(start):
+            bridge_failed()
+except FileNotFoundError:
+    pass
 while True:
     try:
         with open(log, "r", errors="replace") as f:
@@ -27,6 +40,8 @@ while True:
         pass
     *lines, buf = buf.split("\n")
     for line in lines:
+        if BRIDGE_FAIL in line:
+            bridge_failed()
         if "m4dx stats:" not in line:
             continue
         seen += 1
