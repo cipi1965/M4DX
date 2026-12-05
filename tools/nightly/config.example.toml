@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# M4DX nightly config: copy to ~/.config/m4dx-nightly/config.toml and edit for this Mac.
+# Every key is optional; the values shown are the defaults. "~" is expanded.
+
+[paths]
+repo = "~/Developer/d3d12-metal-layer"     # clone with an 'origin' remote; the nightly adds its own worktree from it
+worktree = "~/m4dx-nightly/worktree"        # the nightly builds here (detached); never point it at your own checkout
+state = "~/m4dx-nightly/state"              # dxilconv builds per patch hash, DXC clone + build dir, lock
+results = "~/m4dx-nightly"                  # one directory per run: <results>/<date>-<sha7>/
+crossover = "/Applications/CrossOver.app"
+dxc_seed = "~/Developer/_ref/DirectXShaderCompiler"   # cloned once with cp -c (APFS, cheap); left untouched
+
+[git]
+remote = "origin"
+branch = "main"
+github_repo = "cipi1965/M4DX"               # for --publish / --coverage (gh CLI)
+
+[machine]
+id = ""                                     # default "<chip>-<LocalHostName>", e.g. "M5-Max-matteos-mbp"
+
+[idle]                                      # --when-idle: run only if all of this holds
+max_load_per_cpu = 0.15                     # 1-minute load average / CPU count
+busy_processes = ["HorizonZeroDawn", "Returnal", "wineloader", "wineserver", "run-vkd3d.py",
+                  "cargo", "ninja", "rustc", "ffmpeg", "xcodebuild"]
+
+[vkd3d]
+enabled = true
+bottle = "m4dx-nightly"                     # a test bottle only the nightly uses (tools/install-bottle.sh writes to it)
+tests_dir = "~/Developer/m4dx-wintests/x/vkd3d-proton"   # d3d12.exe + d3d12_tests.h
+native_csv = ""                             # default <tests_dir>/vkd3d_native_results.csv
+jobs = 6
+timeout = 60
+watchdog = true                             # tools/bottle-watchdog.sh during the run
+rerun_all_new_failures = true               # false: only known_flaky tests get the solo rerun
+max_reruns = 40
+known_flaky = ["^test_sdk_configuration", "^test_device_factory", "^test_unused_attachments_mix_and_match$"]
+
+[thresholds]
+fps_drop_pct = 3.0                          # tools/popcheck/gate.py limit (and its INCONCLUSIVE spread)
+pop_slack = 0                               # fail when today's median pop tiles > baseline max-of-N + slack
+max_extra_runs = 3                          # gate.py INCONCLUSIVE: add up to this many rounds before giving up
+
+[bisect]
+enabled = true
+max_steps = 8
+
+# Games. Contract for a record command: one run per call, writes into $<out_env> (the run's game dir):
+#   stats  the M4DX_STATS windows of the measured stretch (tools/popcheck/gate.py input)
+#   void   a marker when gameplay was never reached (the run is retried once, then the check is VOID, never failed)
+#   clip   (pops = true) the still-camera clip for tools/popcheck/popcheck.py
+# Placeholders: {run} run name, {gamedir} output dir, {root} nightly worktree. Commands run in the worktree.
+
+[[games]]
+name = "hzd"
+enabled = false                             # true on Macs with the m4dx-hzd bottle (Steam app 1151640)
+runs = 3                                    # N valid runs per night (median fps; pop baseline = max of N)
+bisect_runs = 3
+install = "tools/hzd.sh install"
+record = "tools/popcheck/record-hzd.sh {run}"   # launches with M4DX_STATS=1 M4DX_ALLOW_TEARING=1 itself
+kill = "tools/hzd.sh kill"
+out_env = "POPCHECK_OUT"
+stats = "{run}.stats"
+void = "{run}.void"
+clip = "{run}_still.mkv"
+pops = true
+keep_clips = false                          # lossless clips are ~1 GB; the _popK.png strips are kept
+busy_pattern = "^C:.*HorizonZeroDawn.exe"   # someone is playing/testing: the check is VOID, nothing is killed
+run_timeout = 1500
+[games.env]
+M4DX_HZD_BOTTLE = "m4dx-hzd"
+M4DX_HZD_LOG = "{gamedir}/{run}.log"
+KEYSAFE = "~/Developer/toolchains/keysafe"
+POPCHECK_SELECT = "click@180,678"           # Continua at 1920x1080 fullscreen; adjust per display
+# POPCHECK_DEV = "4"                        # ffmpeg avfoundation screen index on this Mac
+# POPCHECK_CROP = "crop=3024:1900:0:64,scale=1512:-2"
+
+[[games]]
+name = "returnal"
+enabled = false                             # true only on Macs with the m4dx-returnal bottle (M2 Pro today)
+runs = 3
+bisect_runs = 3
+install = "tools/returnal.sh install"
+record = "tools/returnal-ab.sh {run}=M4DX_ALLOW_TEARING=1"   # one spec = one run, files {run}-1.*
+kill = "tools/returnal.sh kill"
+out_env = "M4DX_RET_OUT"
+stats = "{run}-1.stats"
+void = "{run}-1.void"
+pops = false                                # no clip recorded
+busy_pattern = "Returnal-Win64-Shipping"
+run_timeout = 900
+[games.env]
+M4DX_RET_BOTTLE = "m4dx-returnal"
+M4DX_RET_LOG = "{gamedir}/{run}.log"
+
+# Hellblade, Satisfactory, ...: add a [[games]] block with a record script that follows the contract above
+# (copy record-hzd.sh's wait-gameplay.py + .stats/.void handling).
