@@ -29,6 +29,8 @@ pub struct QueueState {
     /// GPU timeline of this queue: value N is signalled after the Nth commit completes.
     timeline: Mtl<ProtocolObject<dyn MTLSharedEvent>>,
     next_value: u64,
+    /// next_value as the device sees it, for deferred resource release (Device::release_after_gpu).
+    submitted: Arc<std::sync::atomic::AtomicU64>,
     /// Command allocators with the timeline value after which they can be reset.
     allocators: Vec<(Mtl<ProtocolObject<dyn MTL4CommandAllocator>>, u64)>,
     /// Per-draw data written by the CPU (top-level argument buffers).
@@ -174,11 +176,12 @@ impl Queue {
         let mtl = device.mtl.newMTL4CommandQueue()?;
         mtl.addResidencySet(&device.residency);
         let timeline = device.mtl.newSharedEvent()?;
+        let submitted = device.register_timeline(&timeline);
         Some(Queue {
             device: device.clone(),
             mtl: Mtl(mtl),
             enc: Encoder::create(device)?,
-            state: Mutex::new(QueueState { timeline: Mtl(timeline), next_value: 0, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new() }),
+            state: Mutex::new(QueueState { timeline: Mtl(timeline), next_value: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new() }),
         })
     }
 
@@ -254,6 +257,8 @@ impl Queue {
         crate::stats::count(crate::stats::COMMITS, 1);
         st.next_value += 1;
         self.mtl.signalEvent_value(ProtocolObject::from_ref(&*st.timeline.0), st.next_value);
+        st.submitted.store(st.next_value, std::sync::atomic::Ordering::Release);
+        self.device.reap_released();
     }
 
     /// Encodes the lists of one submission in parallel, each in its own encode context, then commits
@@ -1791,7 +1796,7 @@ impl Encoder {
         da.setSlice(c.slice as _);
         da.setLoadAction(if c.flags & 1 != 0 { MTLLoadAction::Clear } else { MTLLoadAction::Load });
         da.setStoreAction(MTLStoreAction::Store);
-        da.setClearDepth(c.depth as f64);
+        da.setClearDepth(clear_depth_value(tex.mtl.pixelFormat(), c.depth));
         if has_stencil {
             let sa = rp.stencilAttachment();
             sa.setTexture(Some(&tex.mtl));
@@ -2966,6 +2971,20 @@ fn barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>, after: MTLStages, befor
             enc.barrierAfterQueueStages_beforeStages_visibilityOptions(after, before, MTL4VisibilityOptions::Device)
         }
     }
+}
+
+/// The depth clear value for a Metal clear load action. Depth16Unorm: Metal's clear load action
+/// converts the value to 16-bit UNORM by truncating (observed: a clear of 1/64 + 2^-16 tested as
+/// 1024/65535, not 1025), where D3D, and a depth written by a draw, rounds to nearest
+/// (vkd3d-proton test_depth_bias_formats, D16 with no bias). The value passed is the nearest
+/// UNORM step plus a quarter step, which gives that step under either rule.
+fn clear_depth_value(format: MTLPixelFormat, depth: f32) -> f64 {
+    let d = (depth as f64).clamp(0.0, 1.0);
+    if format == MTLPixelFormat::Depth16Unorm {
+        const MAX: f64 = 65535.0;
+        return (((d * MAX).round() + 0.25) / MAX).min(1.0);
+    }
+    depth as f64
 }
 
 /// Metal restarts strips at the all-ones value of the index type; D3D12 at the PSO's IBStripCutValue

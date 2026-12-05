@@ -20,6 +20,8 @@ looked into.
 | `test_undefined_typed_read_structured_raw_{dxbc,dxil}` | branch `typed-read-structured`: not a bounds issue. Typed SRVs of R32G32B32_{UINT,SINT,FLOAT} have no Metal texture-buffer format, so the view creation failed and the descriptor was left empty; reading it as raw/structured (what the test does) returned 0. The descriptor now keeps the GPU address and exact byte size (no texture view), so raw/structured reads see the view's bytes. Typed loads of RGB32 buffer views still have no texture. |
 | `test_typed_buffers_many_objects_{dxbc,dxil}` | branch `typed-many-objects`: took 110 s alone (one Metal texture-buffer view per distinct typed descriptor, 13.5 M). Once a buffer has 1024 typed views, small ones (<= 65535 elements) share a view per 16384-element window, with the element offset and count in the descriptor's size field; the DXIL rewrite (`M4DX_REWRITE_TYPED_BOUNDS`) adds the offset and bounds the index by the count (MSC bounds typed accesses by the view's width only). Now 1.0-1.6 s (M5 Max, macOS 27.2.1, CrossOver 26.3). Needs a libdxilconv built from this patch. |
 | `test_format_support` | branch `planar-nv12`: NV12/P010/P016 resources are one Metal texture per plane, so NV12 is reported (and `test_planar_video_formats` now runs all 1774 checks instead of skipping) |
+| `test_fp16_rounding_behavior_legacy` | branch `fp16-rtz-d16-clear`: legacy `f32tof16` (`dx.op.legacyF32ToF16`) rounded to nearest on Metal (2.98e-8 -> 5.96e-8; D3D rounds toward zero). DXIL rewrite `F16_RTZ` (Asahi's formula): convert back; when larger in magnitude than the input, step the f16 bits one toward zero. |
+| `test_depth_stencil_sampling` | branch `fp16-rtz-d16-clear`: Metal's clear load action truncates a Depth16Unorm clear value (D3D rounds to nearest); clears now pass the nearest UNORM step plus a quarter step. |
 
 ## Metal or MSC limits (investigated)
 | test | reason |
@@ -28,8 +30,7 @@ looked into.
 | `test_combined_clip_and_cull_distances_{dxbc,dxil}` | Metal has clip distances but no cull distances. |
 | `test_view_min_lod` | Test 6+: `Load` below `ResourceMinLODClamp` must return 0. `IRCompatibilityFlagTextureMinLODClamp` is on, but MSC applies the clamp to sampling only. |
 | `test_suballocate_small_textures_size` | Asks for D3D12's 4 KiB small-resource alignment; Apple GPU heaps align textures to at least 16 KiB. |
-| `test_depth_stencil_sampling` | Test 3 (D16): comparison precision; would need D16 stored as float. |
-| `test_depth_bias_formats` | D24 depth bias: Metal applies the bias at float depth scale. |
+| `test_depth_bias_formats` | Test 4 only (D24, DepthBias 1); the D16 cases pass with the D16 clear fix (branch `fp16-rtz-d16-clear`). D24 is Depth32Float_Stencil8 on Apple GPUs, and Metal's constant depth bias for float formats scales with the primitive's depth: one unit is 2^(e-23) for exponent e (the D32 cases confirm 2^-29 at depth 1/64). D3D's D24 bias is a fixed 2^-24 per unit, so no constant scale matches across depths (passing the test needs ~32x at 1/64, which is 32x too much in [0.5, 1)). Asahi switches the hardware to integer (UNORM) bias for this; Metal doesn't expose that mode. Only a per-draw bias of z in the last pre-raster stage could match, and D3D clips before biasing. |
 | `test_sample_instructions` | Test 23: hardware LOD from gradients differs. |
 | `test_query_pipeline_statistics` | No per-stage counters in Metal. |
 | `test_vs_instance_input_nonuniform_workarounds` (flaky: passes in some runs) | Instanced stream output: values are right but in another order (slots come from an atomic counter; the GS emulation can't see the instance). |
@@ -40,7 +41,6 @@ looked into.
 | `test_line_rasterization` | Test 1 only: `AntialiasedLineEnable` (smooth, alpha-antialiased lines). Metal has no smooth lines; emulation would need line-to-quad expansion and a PS alpha rewrite. vkd3d-proton marks it a bug on drivers without smooth lines. |
 | `test_shader_sm62_denorm` | Test 1 (`-denorm preserve`): Apple GPUs flush fp32 denormals in add/fma even with `MTLMathModeSafe` (measured in plain MSL, M5 Max: 10 + 10 as denormal bits gives 0). No way to preserve them. |
 | `test_sampler_rounding` | Linear filtering at the wrap edge: for u*256 in [255.61, 255.66] D3D's 8-bit sub-texel snap gives full weight to texel 255; Apple's sampler gives it to the wrapped texel 0 (25 of 4160 checks). Hardware sampler precision. |
-| `test_fp16_rounding_behavior_legacy` | 1 value of 3.3 M: legacy (round-toward-zero) f32->f16 of a denormal result (2.98e-8 -> 0) rounds to nearest (5.96e-8) on Metal. |
 | `test_derivative_hoisting_{dxbc,dxil}` | `ddx_fine`/`ddy_fine` of an input after half the quad has returned: D3D keeps returned lanes as helpers (11, -14); on Metal they drop out and the derivative comes out (6, -6.5). vkd3d-proton hoists such derivatives above the branch in its shader compiler; MSC doesn't. Native NVIDIA fails it too (the test marks it a bug there). |
 | `test_shader_sm66_is_helper_lane` | 2x2 full-coverage quad: before any `discard`, `QuadReadLaneAt(v, 3)` sees lane 3 as a helper (`IsHelperLane()` true) although that pixel is live (its `InterlockedAdd` lands, so the atomics check passes). Looks like MSC's `IsHelperLane`/quad-read lowering, not coverage. Not fixable here without a shader rewrite. |
 
