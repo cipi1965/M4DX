@@ -121,6 +121,12 @@ are the same format, v28 only changed the probe). `meta.json` also has the captu
   only upload heaps diffed, frame 46 of the first gameplay capture drew a garbage mesh (13 % of pixels off) and
   TAA smeared it over the next frames. Readback heaps are now snapshotted and diffed too.
 
+- Texture compression (`M4DX_TEX_COMPRESS`, experimental): a capture made without it holds uncompressed layouts in
+  its raw heap contents and placements sized for them. When the replay compresses a placed texture the live run
+  didn't, the texture gets its own allocation ("detached"; its captured contents are copied in from an uncompressed
+  alias at window start), so D3D12 aliasing with other placed resources is dropped for it. Decided from the live
+  run's environment in `meta.json`; `M4DX_REPLAY_DETACH=0/1` overrides.
+
 ## Limits and known gaps
 
 - GPU addresses stored *inside GPU memory* are not rewritten: ExecuteIndirect argument buffers that patch root

@@ -513,7 +513,7 @@ unsafe extern "C" fn allocation_info(args: *mut c_void) -> NTSTATUS {
                 dxgi_format: p.dxgi_format,
                 flags: p.flags,
             };
-            let Some((desc, ..)) = shape.descriptor() else { return STATUS_NOT_SUPPORTED };
+            let Some((desc, ..)) = shape.descriptor(true) else { return STATUS_NOT_SUPPORTED };
             desc.setStorageMode(objc2_metal::MTLStorageMode::Private);
             dev.mtl.heapTextureSizeAndAlignWithDescriptor(&desc)
         };
