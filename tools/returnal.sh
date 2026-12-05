@@ -17,9 +17,17 @@ case "${1:-}" in
 install)
     cp "$ROOT/out/x86_64-windows/d3d12.dll" "$ROOT/out/x86_64-windows/dxgi.dll" "$ROOT/out/x86_64-windows/d3d11.dll" "$WIN64/"
     cp "$ROOT/out/x86_64-windows/m4dxbridge.dll" "$PFX/drive_c/windows/system32/"
+    # The bridge loads the unix library from WINEDLLPATH=$ROOT/out of the tree that LAUNCHES (run-in-bottle.sh),
+    # so record which tree installed the PE side; launch refuses a different tree.
+    echo "$ROOT $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null)" > "$PFX/drive_c/m4dx-installed.txt"
     echo "installed into $BOTTLE" ;;
 launch)
     shift; for a in "$@"; do export "$a"; done
+    inst="$(cut -d' ' -f1 "$PFX/drive_c/m4dx-installed.txt" 2>/dev/null || true)"
+    if [ -n "$inst" ] && [ "$inst" != "$ROOT" ] && [ -z "${M4DX_ALLOW_MIXED_TREES:-}" ]; then
+        echo "returnal.sh: $BOTTLE was installed from $inst but this launch would load the unix library from $ROOT/out." >&2
+        echo "Launch with $inst/tools/returnal.sh (or set M4DX_ALLOW_MIXED_TREES=1)." >&2; exit 1
+    fi
     "$0" kill >/dev/null 2>&1 || true
     export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-d3d12,dxgi,d3d11=n,b}"
     export WINEDEBUG="${WINEDEBUG:--all,err+module}"
