@@ -10,8 +10,8 @@ looked into.
 | test | PR |
 |---|---|
 | `test_resource_retain_workaround` | #107 (deferred resource release; waiting for an HZD popcheck) |
-| `test_unknown_dsv_format` | branch `ei-predication-dsv`: PSOs with DSVFormat UNKNOWN and depth/stencil testing get pipeline variants for the bound DSV's format (lazy, cached). |
-| `test_execute_indirect_state_predication` | branch `ei-predication-dsv`: predication itself already worked; the compute half failed because each dispatch of a dispatch ExecuteIndirect had its own encoder, and the list's ~800k dispatches overran the GPU watchdog (MTL4CommandQueueError 1). They now share one compute encoder. |
+| `test_unknown_dsv_format` | #143: PSOs with DSVFormat UNKNOWN and depth/stencil testing get pipeline variants for the bound DSV's format (lazy, cached). |
+| `test_execute_indirect_state_predication` | #143: predication itself already worked; the compute half failed because each dispatch of a dispatch ExecuteIndirect had its own encoder, and the list's ~800k dispatches overran the GPU watchdog (MTL4CommandQueueError 1). They now share one compute encoder. |
 | `test_bindless_heap_sm66` | #142 (DXIL typed-pad rewrite: unaligned typed buffer views) |
 | `test_view_instancing` (crash) | branch `dxil-rewrites`: MSC 4.0b3 rejected `dx.op.viewID` ("unsupported instruction"), even in a shader that reads `SV_ViewID` with view instancing off. The DXIL rewrite before MSC replaces it with 0 (ViewInstancingTier is reported as not supported, so the rest of the test skips). |
 | `test_shader_sm66_compute_derivatives` | branch `dxil-rewrites`: MSC 4.0b3 returns 0 for `CalculateLevelOfDetail{,Unclamped}` in stages with compute derivatives ("CalculateLOD is not supported in stages that support compute derivatives"). The rewrite computes it in CS/MS/AS from coarse derivatives of the coordinate times the texture size (GetDimensions): 0.5 * log2(max(\|ddx\|^2, \|ddy\|^2)); the clamped form clamps to the view's mips (the sampler's MinLOD/MaxLOD/bias aren't visible to the shader). Cubes are left to MSC. |
