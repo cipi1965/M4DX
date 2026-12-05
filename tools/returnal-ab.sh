@@ -12,7 +12,13 @@ for spec in "$@"; do
   until [ "$(grep -c metal-HUD $L)" -gt 60 ]; do sleep 3; done
   osascript -e "tell application \"System Events\" to set frontmost of (first process whose unix id is $P) to true" >/dev/null 2>&1; sleep 2
   KS_FRONT_ONLY=1 ~/Developer/toolchains/keysafe $P 49 5000 1 >/dev/null 2>&1
-  sleep 75; n0=$(grep -c metal-HUD $L); sleep 60
+  # Wait for gameplay (GPU time per frame above M4DX_RET_GAMEPLAY_MS, default 15; title/loading are lighter),
+  # at most 300 s: a cold shader cache can make the first load much slower. Then 20 s to settle.
+  for i in $(seq 100); do
+    g=$(grep metal-HUD $L | tail -1 | awk -F'metal-HUD: ' '{print $2}' | awk -F, '{s=0;n=0;for(i=5;i<=NF;i+=2){s+=$i;n++}; if(n) printf "%d", s/n}')
+    [ "${g:-0}" -ge "${M4DX_RET_GAMEPLAY_MS:-15}" ] && break; sleep 3
+  done
+  sleep 20; n0=$(grep -c metal-HUD $L); sleep 60
   med=$(grep metal-HUD $L | tail -n +$n0 | awk -F'metal-HUD: ' '{print $2}' | awk -F, '{for(i=5;i<=NF;i+=2)print $i}' | sort -n | awk '{a[NR]=$1}END{print a[int(NR/2)+1]}')
   fps=$(grep metal-HUD $L | tail -n +$n0 | awk -F'metal-HUD: ' '{print $2}' | awk -F, '{for(i=4;i<=NF;i+=2)print $i}' | sort -n | awk '{a[NR]=$1}END{print 1000/a[int(NR/2)+1]}')
   echo "$(date +%T) $label gpu_median_ms=$med fps_median=$fps"
