@@ -140,6 +140,11 @@ pub mod rw {
     /// An SRV's ResourceMinLODClamp (in the descriptor, relative to the view's first mip) also
     /// clamps SampleLevel, and a Load below it returns 0 (MSC applies it to implicit LODs only).
     pub const MIN_LOD: u32 = 1 << 16;
+    /// Sampler border colours Metal lacks: float samples and gathers through descriptor-table
+    /// samplers blend an opaque-white twin with the transparent-black sample by the border colour.
+    /// Needs the hidden root-signature ranges (`pipeline::border_ranges`) and M4DX's sampler-heap
+    /// shadow entries (d3d12_main.cpp, CreateSampler).
+    pub const CUSTOM_BORDER: u32 = 1 << 17;
     /// With TYPED_PAD: a typed descriptor may name a view shared with other descriptors, its
     /// element offset and count in the size field; the shader adds the offset and checks the
     /// index against the count (MSC only bounds by the Metal view's width).
@@ -153,7 +158,10 @@ pub mod rw {
         | CULL_TO_CLIP
         | F16_RTZ
         | MIN_LOD
+        | CUSTOM_BORDER
         | TYPED_BOUNDS;
+    /// Register-space offset of CUSTOM_BORDER's hidden resources (M4DX_BORDER_SPACE).
+    pub const BORDER_SPACE: u32 = 0x2000_0000;
     /// The sample-count field of the flags for RT_SAMPLES.
     pub fn rt_samples(count: u32) -> u32 {
         (count.clamp(1, 255)) << 8

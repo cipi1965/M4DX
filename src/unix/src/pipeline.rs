@@ -48,6 +48,8 @@ impl RootSig {
                 4 => Some([1, p.space, p.shader_register]),
                 _ => None,
             })
+            // Static samplers as [3 (Sampler), space, register]: the custom-border rewrite leaves them alone.
+            .chain(self.src.samplers.iter().map(|s| [3, s.space, s.shader_register]))
             .collect()
     }
 
@@ -147,6 +149,47 @@ fn tlab_layout(params: &[wire::m4dx_root_param], static_samplers: bool) -> (Vec<
     (offsets, slot, off.next_multiple_of(8))
 }
 
+/// Table offset of the opaque-white twin of a sampler-heap entry, and of its border-colour raw SRV
+/// (M4DX's shader-visible sampler heaps hold 2048 entries, then these two shadow regions:
+/// d3d12_main.cpp, DescriptorHeap).
+pub const BORDER_WHITE_OFFSET: u32 = 2048;
+pub const BORDER_COLOUR_OFFSET: u32 = 4096;
+
+/// The hidden ranges of the custom-border-colour rewrite (dxilconv::rw::CUSTOM_BORDER), in
+/// register space + BORDER_SPACE of the table's own ranges: a sampler range gets a sampler range
+/// at +BORDER_WHITE_OFFSET and a raw-SRV range at +BORDER_COLOUR_OFFSET; an SRV range gets a CBV
+/// range at the same entries (the texture descriptor's gpuVA points at its swizzle record). MSC
+/// 4.0b3 accepts mixed tables and does not bound table indices (checked with a native harness).
+fn border_ranges(r: &[wire::m4dx_root_range], v: &mut Vec<IRDescriptorRange1>) {
+    let space = crate::dxilconv::rw::BORDER_SPACE;
+    let mut next = 0u32; // resolves D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND
+    for d in r {
+        let off = if d.offset == u32::MAX { next } else { d.offset };
+        next = if d.count == u32::MAX { u32::MAX } else { off.saturating_add(d.count) };
+        if d.space >= space {
+            continue;
+        }
+        let mut add = |ty, offset| {
+            v.push(IRDescriptorRange1 {
+                RangeType: ty,
+                NumDescriptors: d.count,
+                BaseShaderRegister: d.base_register,
+                RegisterSpace: d.space + space,
+                Flags: d.flags as _,
+                OffsetInDescriptorsFromTableStart: offset,
+            })
+        };
+        match d.type_ {
+            3 => {
+                add(IRDescriptorRangeTypeSampler, off.saturating_add(BORDER_WHITE_OFFSET));
+                add(IRDescriptorRangeTypeSRV, off.saturating_add(BORDER_COLOUR_OFFSET));
+            }
+            0 => add(IRDescriptorRangeTypeCBV, off),
+            _ => {}
+        }
+    }
+}
+
 /// Creates the sampler states of a root signature's static samplers and the descriptor table MSC
 /// reads them from: per sampler { gpuResourceID, 0, MipLODBias bits }.
 fn static_sampler_table(device: &Arc<Device>, samplers: &[wire::m4dx_static_sampler]) -> Result<(crate::device::Buffer, Vec<crate::device::Sampler>), String> {
@@ -185,6 +228,7 @@ impl RootSig {
         let ranges: &[wire::m4dx_root_range] = slice(p.ranges, p.range_count);
         let samplers: &[wire::m4dx_static_sampler] = slice(p.samplers, p.sampler_count);
         let mut ir_ranges: Vec<Vec<IRDescriptorRange1>> = Vec::new();
+        let border = crate::dxilconv::rewrite_flags() & crate::dxilconv::rw::CUSTOM_BORDER != 0;
         for rp in params {
             let mut v = Vec::new();
             if rp.type_ == 0 {
@@ -198,6 +242,9 @@ impl RootSig {
                         Flags: d.flags as _,
                         OffsetInDescriptorsFromTableStart: d.offset,
                     });
+                }
+                if border {
+                    border_ranges(r, &mut v);
                 }
             }
             ir_ranges.push(v);
@@ -241,6 +288,9 @@ impl RootSig {
             }
             let mut h = crate::shader_cache::Fnv128::new();
             h.field(raw(params)).field(raw(ranges)).field(raw(samplers)).field(&p.flags.to_le_bytes());
+            if border {
+                h.field(b"m4dx-border-ranges-1");
+            }
             h.finish() as u64
         };
         let ir = msc::get()?.root_signature(&desc, hash)?;
@@ -450,7 +500,9 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     let roots = match rootsig {
         Some(r) => r.root_descriptors(),
         None => {
-            flags &= !crate::dxilconv::rw::RAW_BOUNDS;
+            // Both need the root signature: raw bounds its root descriptors, custom borders its
+            // hidden table ranges.
+            flags &= !(crate::dxilconv::rw::RAW_BOUNDS | crate::dxilconv::rw::CUSTOM_BORDER);
             Vec::new()
         }
     };
