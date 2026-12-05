@@ -131,11 +131,32 @@ pub mod rw {
     /// Texture1D/Texture1DArray SRVs and UAVs become Texture2D/Texture2DArray with y = 0: D3D12
     /// 1D textures are height-1 2D Metal textures (Metal 1D textures have no mips).
     pub const TEX1D_AS_2D: u32 = 1 << 5;
-    // Bits 6-7: CULL_TO_CLIP, F16_RTZ (other branches); bits 8-15: the RT_SAMPLES count.
+    /// SV_CullDistance outputs become SV_ClipDistance outputs (d >= 0 ? 1 : -tiny): Metal has no
+    /// cull distances. Only for the last stage before the rasterizer (msc::Options::cull_to_clip).
+    pub const CULL_TO_CLIP: u32 = 1 << 6;
+    /// f32tof16 (`dx.op.legacyF32ToF16`) rounds toward zero as in D3D (MSC rounds to nearest).
+    pub const F16_RTZ: u32 = 1 << 7;
+    // Bits 8-15: the RT_SAMPLES count (never flags).
     /// An SRV's ResourceMinLODClamp (in the descriptor, relative to the view's first mip) also
     /// clamps SampleLevel, and a Load below it returns 0 (MSC applies it to implicit LODs only).
     pub const MIN_LOD: u32 = 1 << 16;
-    pub const ALL: u32 = TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS | RT_SAMPLES | TEX1D_AS_2D | MIN_LOD;
+    /// Sampler border colours Metal lacks: float samples and gathers through descriptor-table
+    /// samplers blend an opaque-white twin with the transparent-black sample by the border colour.
+    /// Needs the hidden root-signature ranges (`pipeline::border_ranges`) and M4DX's sampler-heap
+    /// shadow entries (d3d12_main.cpp, CreateSampler).
+    pub const CUSTOM_BORDER: u32 = 1 << 17;
+    pub const ALL: u32 = TYPED_PAD
+        | VIEW_ID
+        | CALC_LOD
+        | RAW_BOUNDS
+        | RT_SAMPLES
+        | TEX1D_AS_2D
+        | CULL_TO_CLIP
+        | F16_RTZ
+        | MIN_LOD
+        | CUSTOM_BORDER;
+    /// Register-space offset of CUSTOM_BORDER's hidden resources (M4DX_BORDER_SPACE).
+    pub const BORDER_SPACE: u32 = 0x2000_0000;
     /// The sample-count field of the flags for RT_SAMPLES.
     pub fn rt_samples(count: u32) -> u32 {
         (count.clamp(1, 255)) << 8
@@ -144,7 +165,7 @@ pub mod rw {
 
 /// The rewrites that run: all of them, or the mask in `M4DX_DXIL_REWRITE` (decimal or 0x hex);
 /// `M4DX_TYPED_PAD=0` still turns the typed pad off. An older dxilconv without
-/// `m4dx_dxil_rewrite` only has the typed pad.
+/// `m4dx_dxil_rewrite` only has the typed pad. CUSTOM_BORDER runs only with `M4DX_CUSTOM_BORDER=1`.
 pub fn rewrite_flags() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
     *FLAGS.get_or_init(|| {
@@ -165,6 +186,12 @@ pub fn rewrite_flags() -> u32 {
         }
         if c.rewrite.is_none() {
             f &= if c.typed_pad.is_some() { rw::TYPED_PAD } else { 0 };
+        }
+        // Custom border colours are opt-in (M4DX_CUSTOM_BORDER=1): off, shaders, root signatures
+        // and descriptors are as without the feature (the device reports it to the PE side,
+        // M4DX_DEVICE_CUSTOM_BORDER).
+        if std::env::var("M4DX_CUSTOM_BORDER").map(|v| v != "1").unwrap_or(true) {
+            f &= !rw::CUSTOM_BORDER;
         }
         f & c.caps
     })
