@@ -7,14 +7,15 @@
 # Output: ~/Developer/toolchains/dxilconv-<arch>/libdxilconv.dylib and dxcompiler-<arch>/libdxcompiler.dylib
 # (nothing goes into git).
 # Usage: tools/dxilconv/build.sh [x86_64|arm64]
+# Overrides (for a side build): DXC (source tree), DXC_BUILD, DXILCONV_OUT, DXCOMPILER_OUT.
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ARCH="${1:-x86_64}"
 REF="${REF:-$HOME/Developer/_ref}"
-DXC="$REF/DirectXShaderCompiler"
+DXC="${DXC:-$REF/DirectXShaderCompiler}"
 COMMIT=4488d1caffcd10dc9400378a2552317b00122632   # the patch is made against this commit
-BUILD="$HOME/Developer/toolchains/dxc-build-$ARCH"
-OUT="$HOME/Developer/toolchains/dxilconv-$ARCH"
+BUILD="${DXC_BUILD:-$HOME/Developer/toolchains/dxc-build-$ARCH}"
+OUT="${DXILCONV_OUT:-$HOME/Developer/toolchains/dxilconv-$ARCH}"
 
 if [ ! -d "$DXC" ]; then
   git clone -q https://github.com/microsoft/DirectXShaderCompiler.git "$DXC"
@@ -37,7 +38,7 @@ mkdir -p "$OUT"
 cp "$BUILD/lib/libdxilconv.dylib" "$OUT/"
 echo "built $OUT/libdxilconv.dylib"
 # dxcompiler (HLSL -> DXIL): stream output compiles a generated pass-through GS per pipeline (dxc.rs).
-OUT2="$HOME/Developer/toolchains/dxcompiler-$ARCH"
+OUT2="${DXCOMPILER_OUT:-$HOME/Developer/toolchains/dxcompiler-$ARCH}"
 mkdir -p "$OUT2"
 cp "$BUILD/lib/libdxcompiler.dylib" "$OUT2/"
 echo "built $OUT2/libdxcompiler.dylib"

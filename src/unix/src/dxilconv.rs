@@ -216,6 +216,13 @@ pub fn rewrite_flags() -> u32 {
     })
 }
 
+/// True when shaders bound typed buffer accesses by the descriptor's element count, so the PE side
+/// may share one texture-buffer view between small typed views (M4DX_DEVICE_TYPED_BOUNDS).
+pub fn typed_bounds() -> bool {
+    let need = rw::TYPED_PAD | rw::TYPED_BOUNDS;
+    rewrite_flags() & need == need
+}
+
 /// True when D3D12 1D textures are created as height-1 2D textures: only when shaders get the
 /// matching rewrite (rw::TEX1D_AS_2D in this dxilconv and not masked off by M4DX_DXIL_REWRITE).
 /// Otherwise 1D textures stay Metal 1D textures (level 0 only).
