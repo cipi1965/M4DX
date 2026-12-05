@@ -26,9 +26,27 @@ pub const LISTS: usize = 12; // count only: command lists submitted
 pub const PARALLEL: usize = 13; // count only: submissions encoded in parallel
 pub const ENCODED_AT_CLOSE: usize = 14; // count only: lists encoded at Close
 pub const CLEARS_FOLDED: usize = 15; // count only: RTV/DSV clears that became a pass's Clear load action
-const NAMES: [&str; 16] = [
+// Pipeline creation, by phase (inside pso_graphics/pso_compute): DXBC->DXIL and DXIL rewrites, MSC
+// cache file reads, MTLLibrary creation, Metal pipeline state creation (compiles on a Metal
+// compiler-cache miss); and depth-format variants created at draw time (outside PSO creation, on the
+// encoding thread).
+pub const SHADER_REWRITE: usize = 16;
+pub const MSC_CACHE_LOAD: usize = 17;
+pub const MTL_LIBRARY: usize = 18;
+pub const MTL_PIPELINE: usize = 19;
+pub const PSO_VARIANT: usize = 20;
+// M4DX_PSO_CACHE / M4DX_PSO_ARCHIVE (pso_cache.rs): Metal pipelines reused in-process (count), archive
+// lookups (timed; a miss then compiles under mtl_pipeline), archive misses (count), archives written
+// (timed, background threads).
+pub const PSO_DEDUPE: usize = 21;
+pub const PSO_ARCHIVE: usize = 22;
+pub const PSO_ARCHIVE_MISS: usize = 23;
+pub const PSO_ARCHIVE_STORE: usize = 24;
+const N_SLOTS: usize = 25;
+const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
-    "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded"];
+    "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
+    "pso_variant", "pso_dedupe", "pso_archive", "pso_archive_miss", "pso_archive_store"];
 
 struct Slot {
     n: AtomicU64,
@@ -37,7 +55,7 @@ struct Slot {
 }
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: Slot = Slot { n: AtomicU64::new(0), ns: AtomicU64::new(0), max: AtomicU64::new(0) };
-static SLOTS: [Slot; 16] = [ZERO; 16];
+static SLOTS: [Slot; N_SLOTS] = [ZERO; N_SLOTS];
 static LAST: AtomicU64 = AtomicU64::new(0);
 
 fn start() -> Option<&'static Instant> {

@@ -14,7 +14,7 @@ use crate::msc::{Converted, DsInfo, GsInfo, HsInfo};
 
 const FORMAT: &[u8] = b"m4dx-msc-cache-1";
 
-pub struct Fnv128(u128);
+pub struct Fnv128(pub u128);
 impl Fnv128 {
     pub fn new() -> Self {
         Fnv128(0x6c62272e07bb014262b821756295c58d)
@@ -76,6 +76,25 @@ pub fn key(dxil: &[u8], root_sig_hash: u64, flags: u32, int_rt_mask: u8, dual_so
     if let Some(m) = sample_mask {
         h.field(b"sample_mask").field(&m.to_le_bytes());
     }
+    Some(h.finish())
+}
+
+/// M4DX_PSO_CACHE: a key over the application's bytecode (before DXBC conversion and the DXIL
+/// rewrites) and everything those depend on, so a hit skips them too (~0.4 ms per shader).
+pub fn key_pre(code: &[u8], root_sig_hash: u64, rewrite_flags: u32, roots: &[[u32; 3]], o: &crate::msc::Options) -> Option<u128> {
+    dir()?;
+    let mut h = Fnv128::new();
+    h.field(FORMAT).field(b"pre-rewrite").field(msc_identity()).field(crate::dxilconv::identity());
+    h.field(&crate::msc::compat_flags().to_le_bytes()).field(&rewrite_flags.to_le_bytes());
+    h.field(&roots.iter().flatten().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+    h.field(&[o.int_rt_mask, o.dual_source as u8, o.cull_to_clip as u8]);
+    for v in [o.emulation, o.sample_mask, o.rt_samples] {
+        h.field(&v.map_or(u64::MAX, |t| t as u64).to_le_bytes());
+    }
+    h.field(&root_sig_hash.to_le_bytes());
+    // The bytecode through SipHash (pso_cache::library_id): byte-wise FNV-128 over ~20 KB per shader
+    // was a third of a warm PSO creation.
+    h.field(&crate::pso_cache::library_id(code, "").to_le_bytes());
     Some(h.finish())
 }
 
