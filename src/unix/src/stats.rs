@@ -82,6 +82,15 @@ pub fn count(slot: usize, n: u64) {
     }
 }
 
+/// Barriers by emitting site and stage pair (after>before, MTLStages bits), printed as `barrier_kinds`.
+static KINDS: std::sync::Mutex<Option<std::collections::HashMap<(&'static str, u64, u64), u64>>> = std::sync::Mutex::new(None);
+
+pub fn barrier_kind(kind: &'static str, after: u64, before: u64) {
+    if enabled() {
+        *KINDS.lock().unwrap().get_or_insert_with(Default::default).entry((kind, after, before)).or_default() += 1;
+    }
+}
+
 /// GPU busy time: commit feedback reports each commit's GPU start and end (seconds, host clock).
 /// Spans are merged with the previous end so overlapping commits (several queues) count once;
 /// feedback arrives roughly in completion order, so this is a close approximation of busy time.
@@ -145,6 +154,14 @@ fn write_report(now: u64, last: u64) {
             } else {
                 line += &format!(" | {} n={}", NAMES[i], n);
             }
+        }
+    }
+    if let Some(k) = KINDS.lock().unwrap().take() {
+        let mut v: Vec<_> = k.into_iter().collect();
+        v.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        line += " | barrier_kinds";
+        for ((kind, a, b), n) in v {
+            line += &format!(" {kind}:{a:#x}>{b:#x}={n}");
         }
     }
     // GPU busy time in the window, and per presented frame (what a speed gate should compare when
