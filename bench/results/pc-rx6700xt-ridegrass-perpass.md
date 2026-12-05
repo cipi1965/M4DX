@@ -19,3 +19,12 @@ each), the deferred sun-light pass b5b3e24d (gid 2632, 0.66 ms), compute 6979044
 Caveats: per-draw timestamps add a little overhead and serialize back-to-back draws; copies and clears aren't timed;
 this is the AMD's cost profile, which differs from Apple's (see HZD-silicon perframe/README.md). Use it to rank and to
 match passes, not as an absolute target.
+
+## Per-frame API counts (same capture)
+
+`pc-rx6700xt-ridegrass-frame.csv`: what HZD itself asks D3D12 for in one `ridegrass` frame, counted from the PIX
+export-to-cpp (`CommandLists_*.cpp`, `RenderFrameWorker_000.cpp`; Windows 11 Pro 26100, RX 6700 XT, native D3D12).
+For comparing the replay's encoder/pass/barrier/commit structure with the app's own: 168 RT/DSV bindings, 26 clears,
+37 discards, 300 `ResourceBarrier` calls (1020 entries: 772 transition, 188 UAV, 60 aliasing), no `BeginRenderPass`,
+2390 draws, 86 dispatches, 16 single-query timestamp resolves; 14 `ExecuteCommandLists` (graphics 10 calls / 70 lists,
+async compute 4 / 1 each), 20 signals, 1 cross-queue wait, 1 present. Per pass in the CSV above: 199 R, 23 C, 14 B.
