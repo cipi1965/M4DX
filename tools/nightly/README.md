@@ -24,20 +24,25 @@ revert. It never pushes, never posts to Slack, and never touches your own checko
   (3) solo reruns (`-j 1`); if it passes in any of them it's listed as flaky (`known_flaky`) or unstable and doesn't count. Only reproducible
   failures are regressions. A `known_flaky` test that still fails after the reruns is a warning, not a
   regression (`known_flaky_can_regress`): its pass rate is too low for a few reruns to decide. `rerun_all_new_failures = false` limits the reruns to `known_flaky`.
-- **Games.** For each enabled `[[games]]` entry: install, then N runs of the record command. The record contract:
-  `{run}.stats` (M4DX_STATS windows of the measured stretch), `{run}.void` when gameplay wasn't reached, and
-  for `pops = true` the still clip. Speed: `tools/popcheck/gate.py baseline-stats -- today-stats` (median presented
-  fps, fails beyond `fps_drop_pct`, default 3 %); gate.py's INCONCLUSIVE (run-to-run spread as large as the limit)
-  adds rounds, up to `max_extra_runs`, instead of deciding on noise. Pops: `tools/popcheck/popcheck.py` on the
-  still clip; fails when today's median pop tiles exceed the baseline's max-of-N (+ `pop_slack`). Runs are
-  uncapped (`record-hzd.sh` sets `M4DX_ALLOW_TEARING=1`; Returnal gets it in its record spec). M4DX_STATS has no
-  per-frame GPU time yet, so the gate uses fps; Returnal's Metal-HUD GPU ms is recorded for information.
+- **Games.** For each enabled `[[games]]` entry: install, then two separate series (#175):
+  - **speed runs** (`record_speed`, `runs` of them; HZD: `record-hzd.sh --mode speed`): uncapped
+    (`M4DX_ALLOW_TEARING=1`), nothing recorded. `tools/popcheck/gate.py baseline-stats -- today-stats` compares
+    them (median presented fps, or GPU ms per frame once the stats lines carry it, #173; fails beyond
+    `fps_drop_pct`, default 3 %). gate.py's INCONCLUSIVE (run-to-run spread as large as the limit) adds speed
+    rounds, up to `max_extra_runs`, instead of deciding on noise.
+  - **pop runs** (`record_pop`, `pop_runs` of them, only with `pops = true`; HZD: `--mode pop`): display-synced as
+    the game asks (never forced to tear: tearing alone scores hundreds of pop tiles), still clip recorded,
+    `tools/popcheck/popcheck.py` on it; fails when today's median pop tiles exceed the baseline's max-of-N
+    (+ `pop_slack`).
+  The record contract: `{run}.stats` (M4DX_STATS windows of the measured stretch), `{run}.void` when gameplay
+  wasn't reached, and for pop runs the still clip. Returnal has speed runs only (`returnal-ab.sh` with
+  `M4DX_ALLOW_TEARING=1` in its spec; its Metal-HUD GPU ms is recorded for information).
 - **Void, never a failure.** A void run is retried once; two in a row make that check VOID. If the Mac sleeps
   during a run (wall clock vs monotonic clock), the run is interrupted, or the game is already running
   (`busy_pattern`: someone is using it; nothing is killed), the run is VOID: recorded, main is not marked as
   tested, and the next hourly attempt retries.
 - **Bisect.** Over `git rev-list --first-parent baseline..main` (squash merges), binary search rerunning only
-  the failing check (the regressed vkd3d tests, or the game's failing criterion). During the bisect the test
+  the failing check (the regressed vkd3d tests, or only the game's speed runs or only its pop runs). During the bisect the test
   harness (`build.harness`: popcheck tools, game scripts, run-vkd3d, ...) is kept at today's main, so only the
   layer changes between steps. A void/inconclusive step stops the bisect and reports the range instead of
   guessing. The culprit goes in the summary as a ready-to-paste `proposed revert: <sha> <title>` line.

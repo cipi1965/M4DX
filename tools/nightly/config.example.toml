@@ -47,19 +47,25 @@ max_extra_runs = 3                          # gate.py INCONCLUSIVE: add up to th
 enabled = true
 max_steps = 8
 
-# Games. Contract for a record command: one run per call, writes into $<out_env> (the run's game dir):
-#   stats  the M4DX_STATS windows of the measured stretch (tools/popcheck/gate.py input)
+# Games. Speed runs and pop runs are separate (#175), never mixed:
+#   record_speed  uncapped (M4DX_ALLOW_TEARING=1), nothing recorded; its stats go to tools/popcheck/gate.py
+#   record_pop    (pops = true) display-synced as the game asks; its clip goes to tools/popcheck/popcheck.py.
+#                 Never force M4DX_ALLOW_TEARING=1 here: tearing alone scores hundreds of pop tiles.
+# Contract for a record command: one run per call, writes into $<out_env> (the run's game dir):
+#   stats  the M4DX_STATS windows of the measured stretch
 #   void   a marker when gameplay was never reached (the run is retried once, then the check is VOID, never failed)
-#   clip   (pops = true) the still-camera clip for tools/popcheck/popcheck.py
+#   clip   (pop runs) the still-camera clip
 # Placeholders: {run} run name, {gamedir} output dir, {root} nightly worktree. Commands run in the worktree.
 
 [[games]]
 name = "hzd"
 enabled = false                             # true on Macs with the m4dx-hzd bottle (Steam app 1151640)
-runs = 3                                    # N valid runs per night (median fps; pop baseline = max of N)
-bisect_runs = 3
+runs = 3                                    # N valid speed runs per night (gate.py medians)
+pop_runs = 3                                # N valid pop runs per night (pop baseline = max of N)
+bisect_runs = 3                             # per bisect step, of the failing kind only
 install = "tools/hzd.sh install"
-record = "tools/popcheck/record-hzd.sh {run}"   # launches with M4DX_STATS=1 M4DX_ALLOW_TEARING=1 itself
+record_speed = "tools/popcheck/record-hzd.sh {run} --mode speed"   # uncapped, no ffmpeg
+record_pop = "tools/popcheck/record-hzd.sh {run} --mode pop"       # display-synced, records the clips
 kill = "tools/hzd.sh kill"
 out_env = "POPCHECK_OUT"
 stats = "{run}.stats"
@@ -83,12 +89,12 @@ enabled = false                             # true only on Macs with the m4dx-re
 runs = 3
 bisect_runs = 3
 install = "tools/returnal.sh install"
-record = "tools/returnal-ab.sh {run}=M4DX_ALLOW_TEARING=1"   # one spec = one run, files {run}-1.*
+record_speed = "tools/returnal-ab.sh {run}=M4DX_ALLOW_TEARING=1"   # one spec = one run, files {run}-1.*
 kill = "tools/returnal.sh kill"
 out_env = "M4DX_RET_OUT"
 stats = "{run}-1.stats"
 void = "{run}-1.void"
-pops = false                                # no clip recorded
+pops = false                                # no pop mode: speed runs only
 busy_pattern = "Returnal-Win64-Shipping"
 run_timeout = 900
 [games.env]
@@ -96,4 +102,4 @@ M4DX_RET_BOTTLE = "m4dx-returnal"
 M4DX_RET_LOG = "{gamedir}/{run}.log"
 
 # Hellblade, Satisfactory, ...: add a [[games]] block with a record script that follows the contract above
-# (copy record-hzd.sh's wait-gameplay.py + .stats/.void handling).
+# (copy record-hzd.sh's wait-gameplay.py, --mode speed|pop and .stats/.void handling).
