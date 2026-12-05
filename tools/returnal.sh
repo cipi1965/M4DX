@@ -23,10 +23,14 @@ install)
     echo "installed into $BOTTLE" ;;
 launch)
     shift; for a in "$@"; do export "$a"; done
-    inst="$(cut -d' ' -f1 "$PFX/drive_c/m4dx-installed.txt" 2>/dev/null || true)"
-    if [ -n "$inst" ] && [ "$inst" != "$ROOT" ] && [ -z "${M4DX_ALLOW_MIXED_TREES:-}" ]; then
-        echo "returnal.sh: $BOTTLE was installed from $inst but this launch would load the unix library from $ROOT/out." >&2
-        echo "Launch with $inst/tools/returnal.sh (or set M4DX_ALLOW_MIXED_TREES=1)." >&2; exit 1
+    # Also refuse when the bottle's PE DLLs aren't byte-identical to this tree's out/: catches a stale out/
+    # in the right tree too (same check as hzd.sh, #181).
+    if [ -z "${M4DX_ALLOW_MIXED_TREES:-}" ]; then
+        for f in "$WIN64/d3d12.dll" "$WIN64/dxgi.dll" "$PFX/drive_c/windows/system32/m4dxbridge.dll"; do
+            if ! cmp -s "$f" "$ROOT/out/x86_64-windows/$(basename "$f")"; then
+                echo "returnal.sh: $f differs from $ROOT/out: run install from this tree (or M4DX_ALLOW_MIXED_TREES=1)." >&2; exit 1
+            fi
+        done
     fi
     "$0" kill >/dev/null 2>&1 || true
     export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-d3d12,dxgi,d3d11=n,b}"
