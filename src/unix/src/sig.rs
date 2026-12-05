@@ -73,6 +73,21 @@ pub fn parse(container: &[u8], kind: Kind) -> Option<Vec<Element>> {
     None
 }
 
+/// Whether a pixel shader's output signature has SV_Coverage (DXBC oMask / DXIL SV_Coverage).
+pub fn exports_coverage(ps: &[u8]) -> bool {
+    parse(ps, Kind::Output).is_some_and(|o| o.iter().any(|e| e.name.eq_ignore_ascii_case("SV_Coverage")))
+}
+
+/// Whether a pixel shader's input signature has SV_CullDistance (D3D_NAME_CULL_DISTANCE = 3).
+pub fn reads_cull_distance(ps: &[u8]) -> bool {
+    parse(ps, Kind::Input).is_some_and(|i| i.iter().any(|e| e.sysval == 3 || e.name.eq_ignore_ascii_case("SV_CullDistance")))
+}
+
+/// Whether a VS/DS/GS output signature has SV_CullDistance (D3D_NAME_CULL_DISTANCE = 3).
+pub fn writes_cull_distance(code: &[u8]) -> bool {
+    parse(code, Kind::Output).is_some_and(|o| o.iter().any(|e| e.sysval == 3 || e.name.eq_ignore_ascii_case("SV_CullDistance")))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Stage {
     Vertex,
