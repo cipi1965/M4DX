@@ -314,8 +314,8 @@ pub fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> std::io
     let mut e = png::Encoder::new(f, w, h);
     e.set_color(png::ColorType::Rgba);
     e.set_depth(png::BitDepth::Eight);
+    e.set_compression(png::Compression::Fast); // sets a filter too: override it after
     e.set_filter(png::Filter::NoFilter);
-    e.set_compression(png::Compression::Fast);
     let mut wr = e.write_header().map_err(std::io::Error::other)?;
     wr.write_image_data(rgba).map_err(std::io::Error::other)?;
     Ok(())

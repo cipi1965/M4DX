@@ -40,32 +40,27 @@ def read_png(path):
         pos += 12 + n
     raw = np.frombuffer(zlib.decompress(b"".join(idat)), dtype=np.uint8).reshape(h, 1 + w * bpp)
     filters, rows = raw[:, 0], raw[:, 1:].astype(np.int32)
-    if filters.any():  # undo PNG filters row by row (m4dx-replay writes none)
-        out = np.zeros_like(rows)
-        for y in range(h):
-            f, r = filters[y], rows[y]
-            up = out[y - 1] if y else np.zeros_like(r)
-            if f == 0:
-                out[y] = r
-            elif f == 2:
-                out[y] = (r + up) & 255
-            else:
-                cur = np.zeros_like(r)
-                for x in range(len(r)):
-                    a = cur[x - bpp] if x >= bpp else 0
-                    b = up[x]
-                    c = up[x - bpp] if x >= bpp else 0
-                    if f == 1:
-                        p = a
-                    elif f == 3:
-                        p = (a + b) // 2
-                    else:
-                        pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
-                        p = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
-                    cur[x] = (r[x] + p) & 255
-                out[y] = cur
-        rows = out
+    if filters.any():  # filtered PNG (not written by M4DX): let macOS decode it
+        return read_via_sips(path)
     return rows.reshape(h, w, bpp)[:, :, :3].astype(np.int16)
+
+
+def read_via_sips(path):
+    import subprocess
+    import tempfile
+    with tempfile.TemporaryDirectory() as t:
+        out = os.path.join(t, "x.bmp")
+        subprocess.run(["sips", "-s", "format", "bmp", path, "--out", out], check=True, capture_output=True)
+        b = open(out, "rb").read()
+    (off,) = struct.unpack("<I", b[10:14])
+    w, h = struct.unpack("<ii", b[18:26])
+    (bits,) = struct.unpack("<H", b[28:30])
+    bpp = bits // 8
+    stride = (w * bpp + 3) & ~3
+    a = np.frombuffer(b, dtype=np.uint8, offset=off, count=stride * abs(h)).reshape(abs(h), stride)[:, : w * bpp].reshape(abs(h), w, bpp)
+    if h > 0:
+        a = a[::-1]
+    return a[:, :, 2::-1].astype(np.int16)  # BGR(A) -> RGB
 
 
 def frames(d):
