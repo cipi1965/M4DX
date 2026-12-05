@@ -1232,9 +1232,24 @@ public:
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **out) override { return ComObject::QueryInterface(riid, out); }
     uint64_t STDMETHODCALLTYPE UnixHandle() override { return fence_; }
 
+    /* Debug (M4DX_QUEUE_STATS): fences a COMPUTE queue signals, and what the app sees of them. */
+    std::atomic<bool> dbg_watch{false};
+    std::atomic<uint64_t> dbg_signalled{0}, dbg_last_seen{0};
+    std::atomic<uint32_t> dbg_logs{0};
+    void dbg_seen(const char *what, uint64_t asked, uint64_t v)
+    {
+        uint32_t k = dbg_logs++;
+        if (k < 80 || k % 1000 == 0)
+            M4DX_LOG("watched fence %p: %s asked %llu, completed %llu, last GPU signal queued %llu (#%u)", (void *)this, what,
+                     (unsigned long long)asked, (unsigned long long)v, (unsigned long long)dbg_signalled.load(), k);
+        if (v > dbg_last_seen.exchange(v) && (k < 80 || k % 200 == 0))
+            dbg_readback_dump();
+    }
     UINT64 STDMETHODCALLTYPE GetCompletedValue() override
     {
         UINT64 v = completed();
+        if (dbg_watch.load(std::memory_order_relaxed))
+            dbg_seen("GetCompletedValue", 0, v);
         /* Reaching a value here must also set the events of fences signalled before it. */
         if (g_waiting_count.load(std::memory_order_relaxed))
             fire_all();
@@ -1257,6 +1272,8 @@ public:
     }
     HRESULT STDMETHODCALLTYPE SetEventOnCompletion(UINT64 value, HANDLE event) override
     {
+        if (dbg_watch.load(std::memory_order_relaxed))
+            dbg_seen(event ? "SetEventOnCompletion" : "SetEventOnCompletion(null: blocking)", value, completed());
         if (!event) {
             m4dx_fence_wait_params p = { fence_, value, 0xffffffffu, 0 };
             call(M4DX_CALL_FENCE_WAIT, &p);
@@ -2378,6 +2395,11 @@ public:
     HRESULT STDMETHODCALLTYPE Signal(ID3D12Fence *fence, UINT64 value) override
     {
         tally(stats_.signals);
+        if (stats_on() && desc_.Type == D3D12_COMMAND_LIST_TYPE_COMPUTE && fence) {
+            auto *f = static_cast<Fence *>(fence);
+            f->dbg_watch = true;
+            f->dbg_signalled = value;
+        }
         if (stats_on() && stats_.fence_logs++ < 60)
             M4DX_LOG("queue %#llx type %u: Signal(fence %p, %llu)", (unsigned long long)queue_, (unsigned)desc_.Type, (void *)fence,
                      (unsigned long long)value);
