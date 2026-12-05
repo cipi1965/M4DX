@@ -454,6 +454,9 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
             Vec::new()
         }
     };
+    if !opts.cull_to_clip {
+        flags &= !crate::dxilconv::rw::CULL_TO_CLIP;
+    }
     match opts.rt_samples {
         Some(n) if flags & crate::dxilconv::rw::RT_SAMPLES != 0 => flags |= crate::dxilconv::rw::rt_samples(n),
         _ => flags &= !crate::dxilconv::rw::RT_SAMPLES,
@@ -638,7 +641,7 @@ fn has_stencil(f: MTLPixelFormat) -> bool {
 /// Colour/depth attachments, sample count and alpha-to-coverage: the same on a vertex
 /// (MTLRenderPipelineDescriptor) and a mesh (MTLMeshRenderPipelineDescriptor) pipeline.
 macro_rules! set_attachments {
-    ($d:expr, $p:expr, $blend:expr, $rts:expr, $dual:expr, $renderable:expr, $depth_fmt:expr) => {{
+    ($d:expr, $p:expr, $blend:expr, $rts:expr, $dual:expr, $renderable:expr, $depth_fmt:expr, $atoc:expr) => {{
         let (d, p) = ($d, $p);
         for i in 0..$rts {
             // Formats that can't be render targets (block-compressed) are accepted by D3D12 and ignored.
@@ -674,7 +677,7 @@ macro_rules! set_attachments {
         }
         #[allow(unused_unsafe)]
         unsafe { d.setRasterSampleCount(p.sample_count.max(1) as _) };
-        d.setAlphaToCoverageEnabled(p.alpha_to_coverage != 0);
+        d.setAlphaToCoverageEnabled($atoc);
     }};
 }
 
@@ -818,11 +821,29 @@ impl Pipeline {
         // pipelines always take patches.
         let emulation = emulated.then_some(if tess { 4 } else { p.topology_type });
         let layout = if emulated { Some(stage_in_layout(inputs)?) } else { None };
+        // Cull distances (Metal has none) become clip distances in the last stage before the
+        // rasterizer, when it writes any (dxilconv::rw::CULL_TO_CLIP).
+        let last_code = if !gs_code.is_empty() { gs_code } else if tess { ds_code } else { vs_code };
+        let culls = crate::sig::writes_cull_distance(last_code);
+        // A pixel shader reading SV_CullDistance would see the renamed clip elements (+-1, or an
+        // unlinked varying): leave such pipelines' cull distances alone (ignored, as before).
+        let culls = culls && !crate::sig::reads_cull_distance(ps_code) || {
+            if culls {
+                static PS_READS: std::sync::Once = std::sync::Once::new();
+                PS_READS.call_once(|| eprintln!("m4dx: SV_CullDistance ignored (the pixel shader reads it)"));
+            }
+            false
+        };
+        if culls && crate::dxilconv::rewrite_flags() & crate::dxilconv::rw::CULL_TO_CLIP == 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("m4dx: SV_CullDistance ignored (this dxilconv has no CULL_TO_CLIP rewrite)"));
+        }
+        let cull_in = |code: &[u8]| culls && std::ptr::eq(code.as_ptr(), last_code.as_ptr());
         let vs = convert_with(
             device,
             vs_code,
             rootsig.as_deref(),
-            &msc::Options { emulation, stage_in: layout.as_ref().map(|l| &*l.0), ..Default::default() },
+            &msc::Options { emulation, stage_in: layout.as_ref().map(|l| &*l.0), cull_to_clip: cull_in(vs_code), ..Default::default() },
         )?;
         let int_rt_mask = (0..(p.rt_count as usize).min(8))
             .filter(|&i| mtl_format(p.rt_formats[i]).is_some_and(|f| crate::formats::component_kind(f) != 'f'))
@@ -835,7 +856,7 @@ impl Pipeline {
             let samples = p.sample_count.clamp(1, 32);
             let all = if samples >= 32 { u32::MAX } else { (1u32 << samples) - 1 };
             let sample_mask = if p.sample_mask & all != all { Some(p.sample_mask) } else { None };
-            let o = msc::Options { int_rt_mask, dual_source, emulation, stage_in: None, sample_mask, rt_samples: Some(samples) };
+            let o = msc::Options { int_rt_mask, dual_source, emulation, stage_in: None, sample_mask, rt_samples: Some(samples), cull_to_clip: false };
             match convert_with(device, ps_code, rootsig.as_deref(), &o) {
                 // MSC only forces dual-source blending on shaders writing SV_Target0/1. D3D12 also
                 // accepts a PS writing more targets when only RT 0 is bound (vkd3d
@@ -850,7 +871,11 @@ impl Pipeline {
             }
         };
         let other = |code: &[u8]| -> Result<Option<Stage>, String> {
-            if code.is_empty() { Ok(None) } else { convert_with(device, code, rootsig.as_deref(), &msc::Options { emulation, ..Default::default() }).map(Some) }
+            if code.is_empty() {
+                Ok(None)
+            } else {
+                convert_with(device, code, rootsig.as_deref(), &msc::Options { emulation, cull_to_clip: cull_in(code), ..Default::default() }).map(Some)
+            }
         };
         let gs = other(gs_code)?;
         let hs = other(hs_code)?;
@@ -905,6 +930,11 @@ impl Pipeline {
                 return Err(format!("blending enabled on integer render target {i}"));
             }
         }
+        // A pixel shader that exports SV_Coverage turns alpha-to-coverage off: D3D12 then takes the
+        // exported mask as it is (vkd3d test_coverage_export_atoc, alpha 0 with masks 0x2..0xf),
+        // while Metal ANDs its alpha mask into it. vkd3d-proton does the same (state.c,
+        // VKD3D_SHADER_META_FLAG_EXPORTS_SAMPLE_MASK).
+        let atoc = p.alpha_to_coverage != 0 && !crate::sig::exports_coverage(ps_code);
         // Depth-aware mapping (typeless R32 -> Depth32Float...); a non-depth DSVFormat is ignored.
         let depth_fmt = crate::formats::texture_format(p.dsv_format, true).filter(|f| crate::formats::is_depth(*f));
         // DSVFormat UNKNOWN with depth/stencil testing: keep the descriptor for depth-format
@@ -986,7 +1016,7 @@ impl Pipeline {
                     gs_instance_count: gi.instance_count.max(1),
                 })
             };
-            set_attachments!(&d, p, blend, rts, dual, renderable, depth_fmt);
+            set_attachments!(&d, p, blend, rts, dual, renderable, depth_fmt, atoc);
             let state = device
                 .mtl
                 .newRenderPipelineStateWithMeshDescriptor_options_reflection_error(&d, MTLPipelineOption::None, None)
@@ -1040,7 +1070,7 @@ impl Pipeline {
                 }
                 d.setVertexDescriptor(Some(&vd));
             }
-            set_attachments!(&d, p, blend, rts, dual, renderable, depth_fmt);
+            set_attachments!(&d, p, blend, rts, dual, renderable, depth_fmt, atoc);
             unsafe {
                 d.setInputPrimitiveTopology(match p.topology_type {
                     1 => MTLPrimitiveTopologyClass::Point,
