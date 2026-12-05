@@ -3845,6 +3845,8 @@ public:
             std::memset(f, 0, size);
             f->WaveOps = TRUE;
             f->WaveLaneCountMin = f->WaveLaneCountMax = 32;
+            if (const char *e = std::getenv("M4DX_WAVE_MAX")) /* debug A/B (native AMD: 64) */
+                f->WaveLaneCountMax = (UINT)std::strtoul(e, nullptr, 0);
             f->ExpandedComputeResourceStates = !arch_knob("M4DX_ECRS"); /* debug A/B: M4DX_ECRS=0 reports TRUE */
             f->TotalLaneCount = 32 * 40 * 32;
             return S_OK;

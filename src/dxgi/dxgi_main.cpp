@@ -57,6 +57,10 @@ public:
         d->DeviceId = 0x4d34;
         /* M4DX_VENDOR_ID=0x1002 (or 0x10de, ...): report another vendor, for A/B runs of engines that pick
          * paths by vendor (HZD's queue shape, 2026-12-05). */
+        if (const char *v = std::getenv("M4DX_DEVICE_ID")) /* debug A/B (RX 6700 XT: 0x73df) */
+            d->DeviceId = (UINT)std::strtoul(v, nullptr, 0);
+        if (const char *v = std::getenv("M4DX_ADAPTER_NAME")) /* debug A/B */
+            MultiByteToWideChar(CP_UTF8, 0, v, -1, d->Description, ARRAYSIZE(d->Description));
         if (const char *v = std::getenv("M4DX_VENDOR_ID")) {
             static std::atomic<bool> logged{false};
             d->VendorId = (UINT)std::strtoul(v, nullptr, 0);
