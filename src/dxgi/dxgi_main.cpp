@@ -55,6 +55,14 @@ public:
         MultiByteToWideChar(CP_UTF8, 0, name_, -1, d->Description, ARRAYSIZE(d->Description));
         d->VendorId = 0x106b; /* Apple */
         d->DeviceId = 0x4d34;
+        /* M4DX_VENDOR_ID=0x1002 (or 0x10de, ...): report another vendor, for A/B runs of engines that pick
+         * paths by vendor (HZD's queue shape, 2026-12-05). */
+        if (const char *v = std::getenv("M4DX_VENDOR_ID")) {
+            static std::atomic<bool> logged{false};
+            d->VendorId = (UINT)std::strtoul(v, nullptr, 0);
+            if (!logged.exchange(true))
+                M4DX_LOG("adapter: reporting VendorId %#x (M4DX_VENDOR_ID)", d->VendorId);
+        }
         d->DedicatedVideoMemory = memory_;
         d->SharedSystemMemory = memory_;
         d->AdapterLuid.LowPart = 0x4d344458;

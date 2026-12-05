@@ -2299,17 +2299,21 @@ public:
             cl[i].size = list->stream().size();
             cl[i].enc = list->enc();
         }
+        stats_.lists += count;
+        tally(stats_.execs);
         m4dx_queue_submit_params p = { queue_, (uint64_t)(uintptr_t)cl.data(), count, 0 };
         if (call(M4DX_CALL_QUEUE_SUBMIT, &p))
             M4DX_LOG("ExecuteCommandLists failed");
     }
     HRESULT STDMETHODCALLTYPE Signal(ID3D12Fence *fence, UINT64 value) override
     {
+        tally(stats_.signals);
         m4dx_queue_fence_params p = { queue_, unix_handle_of(fence), value };
         return call(M4DX_CALL_QUEUE_SIGNAL, &p) ? E_FAIL : S_OK;
     }
     HRESULT STDMETHODCALLTYPE Wait(ID3D12Fence *fence, UINT64 value) override
     {
+        tally(stats_.waits);
         m4dx_queue_fence_params p = { queue_, unix_handle_of(fence), value };
         return call(M4DX_CALL_QUEUE_WAIT, &p) ? E_FAIL : S_OK;
     }
@@ -2354,6 +2358,27 @@ private:
     DeviceRef device_;
     uint64_t queue_;
     D3D12_COMMAND_QUEUE_DESC desc_;
+    /* M4DX_QUEUE_STATS=1: per-queue ExecuteCommandLists / Signal / Wait counts, logged every ~2 s. */
+    struct Stats {
+        std::atomic<uint32_t> execs{0}, lists{0}, signals{0}, waits{0};
+        std::atomic<uint64_t> last{0};
+    } stats_;
+    void tally(std::atomic<uint32_t> &c, uint32_t n = 1)
+    {
+        static const bool on = [] { const char *e = std::getenv("M4DX_QUEUE_STATS"); return e && *e == '1'; }();
+        if (!on)
+            return;
+        c += n;
+        uint64_t now = GetTickCount64(), last = stats_.last.load();
+        if (!last) {
+            stats_.last.compare_exchange_strong(last, now);
+            return;
+        }
+        if (now - last >= 2000 && stats_.last.compare_exchange_strong(last, now))
+            M4DX_LOG("queue %#llx type %u: %llu ms: %u ECL calls, %u lists, %u signals, %u GPU waits", (unsigned long long)queue_,
+                     (unsigned)desc_.Type, (unsigned long long)(now - last), stats_.execs.exchange(0), stats_.lists.exchange(0),
+                     stats_.signals.exchange(0), stats_.waits.exchange(0));
+    }
 };
 
 /* ---------------------------------------------------------------- helpers */
@@ -2451,6 +2476,8 @@ public:
         m4dx_queue_create_params p = { device_, (uint32_t)desc->Type, 0, 0 };
         if (call(M4DX_CALL_QUEUE_CREATE, &p))
             return E_OUTOFMEMORY;
+        M4DX_LOG("CreateCommandQueue: type %u priority %d flags %#x node %#x -> queue %#llx", (unsigned)desc->Type, desc->Priority,
+                 (unsigned)desc->Flags, desc->NodeMask, (unsigned long long)p.queue);
         return return_interface(new CommandQueue(this, p.queue, *desc), riid, out);
     }
     static bool valid_list_type(D3D12_COMMAND_LIST_TYPE type)
