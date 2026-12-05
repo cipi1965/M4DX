@@ -394,6 +394,10 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
             Vec::new()
         }
     };
+    match opts.rt_samples {
+        Some(n) if flags & crate::dxilconv::rw::RT_SAMPLES != 0 => flags |= crate::dxilconv::rw::rt_samples(n),
+        _ => flags &= !crate::dxilconv::rw::RT_SAMPLES,
+    }
     let code = if flags != 0 {
         match crate::dxilconv::rewrite(code, flags, &roots) {
             Ok(Some((p, applied))) => {
@@ -771,7 +775,7 @@ impl Pipeline {
             let samples = p.sample_count.clamp(1, 32);
             let all = if samples >= 32 { u32::MAX } else { (1u32 << samples) - 1 };
             let sample_mask = if p.sample_mask & all != all { Some(p.sample_mask) } else { None };
-            let o = msc::Options { int_rt_mask, dual_source, emulation, stage_in: None, sample_mask };
+            let o = msc::Options { int_rt_mask, dual_source, emulation, stage_in: None, sample_mask, rt_samples: Some(samples) };
             match convert_with(device, ps_code, rootsig.as_deref(), &o) {
                 // MSC only forces dual-source blending on shaders writing SV_Target0/1. D3D12 also
                 // accepts a PS writing more targets when only RT 0 is bound (vkd3d

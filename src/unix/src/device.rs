@@ -273,6 +273,10 @@ impl TexShape {
         let n = self.depth_or_array.max(1);
         let samples = self.samples.max(1);
         let (ty, array, depth) = match self.dimension {
+            // 1D textures are height-1 2D textures (Metal 1D textures have no mip levels); every 1D
+            // view is a 2D view (view_mtl_type) and shaders see 2D kinds (dxilconv::rw::TEX1D_AS_2D).
+            // Without that rewrite: Metal 1D textures, level 0 only.
+            2 if crate::dxilconv::tex1d_as_2d() => (if n > 1 { MTLTextureType::Type2DArray } else { MTLTextureType::Type2D }, n, 1),
             2 => (if n > 1 { MTLTextureType::Type1DArray } else { MTLTextureType::Type1D }, n, 1),
             4 => (MTLTextureType::Type3D, 1, n),
             _ if samples > 1 => (if n > 1 { MTLTextureType::Type2DMultisampleArray } else { MTLTextureType::Type2DMultisample }, n, 1),
@@ -286,8 +290,7 @@ impl TexShape {
             desc.setHeight(if self.dimension == 2 { 1 } else { self.height.max(1) as _ });
             desc.setDepth(depth as _);
             desc.setArrayLength(array as _);
-            // Metal 1D textures have no mip chain; D3D12 1D mips are rare, keep level 0 only.
-            let mips = if self.dimension == 2 { 1 } else { self.mips.max(1) };
+            let mips = if ty == MTLTextureType::Type1D || ty == MTLTextureType::Type1DArray { 1 } else { self.mips.max(1) };
             if mips != self.mips.max(1) {
                 eprintln!("m4dx: 1D texture with {} mips: only level 0 is kept", self.mips);
             }
@@ -710,6 +713,9 @@ impl Sampler {
 
 pub fn view_mtl_type(view_type: u32) -> Option<MTLTextureType> {
     Some(match view_type {
+        // D3D12 1D textures are height-1 2D textures (TexShape::descriptor).
+        wire::M4DX_VIEW_1D if crate::dxilconv::tex1d_as_2d() => MTLTextureType::Type2D,
+        wire::M4DX_VIEW_1D_ARRAY if crate::dxilconv::tex1d_as_2d() => MTLTextureType::Type2DArray,
         wire::M4DX_VIEW_1D => MTLTextureType::Type1D,
         wire::M4DX_VIEW_1D_ARRAY => MTLTextureType::Type1DArray,
         wire::M4DX_VIEW_2D => MTLTextureType::Type2D,

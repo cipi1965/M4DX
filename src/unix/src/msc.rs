@@ -109,6 +109,9 @@ pub struct Options<'a> {
     /// Pixel shaders: the pipeline's SampleMask, when it excludes some of its samples (Metal has
     /// no pipeline sample mask; MSC ANDs it into the fragment's coverage output).
     pub sample_mask: Option<u32>,
+    /// Pixel shaders: the pipeline's sample count (SampleDesc.Count), for the DXIL rewrite of
+    /// GetRenderTargetSampleCount (dxilconv::rw::RT_SAMPLES). Not an MSC option.
+    pub rt_samples: Option<u32>,
 }
 
 /// MSC compatibility flags: D3D12 semantics MSC only provides on request (see convert_inner).

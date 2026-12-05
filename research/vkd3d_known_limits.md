@@ -26,7 +26,6 @@ looked into.
 | `test_depth_stencil_sampling` | Test 3 (D16): comparison precision; would need D16 stored as float. |
 | `test_depth_bias_formats` | D24 depth bias: Metal applies the bias at float depth scale. |
 | `test_primitive_restart` | 16-bit strips: Metal always restarts at the all-ones index of the index type. |
-| `test_shader_get_render_target_sample_count_{dxbc,dxil}` | `GetRenderTargetSampleCount`: MSC rejects the shader. |
 | `test_sample_instructions` | Test 23: hardware LOD from gradients differs. |
 | `test_query_pipeline_statistics` | No per-stage counters in Metal. |
 | `test_vs_instance_input_nonuniform_workarounds` (flaky: passes in some runs) | Instanced stream output: values are right but in another order (slots come from an atomic counter; the GS emulation can't see the instance). |
@@ -34,7 +33,6 @@ looked into.
 | `test_unknown_dsv_format` | Would need per-depth-format pipeline variants. |
 | `test_static_sampler_dynamic_index` | A native quirk (the first static sampler wins). |
 | `test_descriptor_heap_rebind_invalidation` | Undefined behaviour (heap rebind); native-specific result. |
-| `test_{rw,}tex1d_array_reinterpretation_{sm51,dxil}` | Metal 1D textures have no mip levels (M4DX keeps level 0 of a mipmapped 1D texture, so views of other levels fail). MSC maps HLSL 1D textures to Metal `texture1d`, so height-1 2D textures can't stand in without shader changes. |
 | `test_coverage_export_atoc_{dxbc,dxil}` | Test 9 only: exported coverage 0x2 with alpha-to-coverage on; Metal's alpha-to-coverage sample pattern differs from native's (0 samples left instead of 1). |
 | `test_unusual_builtin_stage_io_dxil` | MSC converts it, but Metal's AGX compiler fails the mesh (GS emulation) pipeline: "Failed to materializeAll" (code 3). |
 | `test_line_rasterization` | Test 1 only: `AntialiasedLineEnable` (smooth, alpha-antialiased lines). Metal has no smooth lines; emulation would need line-to-quad expansion and a PS alpha rewrite. vkd3d-proton marks it a bug on drivers without smooth lines. |
