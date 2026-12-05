@@ -2,7 +2,11 @@
 //! m4dx-replay: re-runs a frame capture (M4DX_CAPTURE, src/capture.rs) through this build of the unix side,
 //! natively, without Wine or the game. Writes the presented images and GPU times. See research/replay.md.
 //!
-//! Usage: m4dx-replay <capture dir> <out dir> [--no-images]
+//! Usage: m4dx-replay <capture dir> <out dir> [--no-images] [--pso-bench THREADS[:LIMIT]]
+//!
+//! --pso-bench: at the window start, creates the pipelines that existed before the window (HZD: 25,330;
+//! at most LIMIT, in a fixed order) on THREADS threads, prints the wall time and exits: a load-time test
+//! of pipeline creation. Run it twice to see warm caches.
 //!
 //! Handles, GPU virtual addresses and gpuResourceIDs differ between the live run and the replay, so the replayer
 //! keeps old -> new maps and rewrites them in call params, command streams and shader-visible descriptor heaps.
@@ -23,6 +27,40 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 
 type Timing = Vec<(u64, f64, f64, usize)>;
+static PSO_BENCH: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+
+/// --pso-bench: creates the deferred pipelines on `threads` threads; returns (created, failed, wall s).
+fn pso_bench(pend: Vec<PendingPipe>, threads: usize) -> (usize, usize, f64) {
+    let n = pend.len();
+    let queue = Mutex::new(pend);
+    let made = Mutex::new(Vec::new());
+    let failed = std::sync::atomic::AtomicUsize::new(0);
+    let t = Instant::now();
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| loop {
+                let Some(mut p) = queue.lock().unwrap().pop() else { break };
+                set_blob_ptrs(p.call, &mut p.params, &p.blobs);
+                let st = unsafe { m4dxbridge::REAL[p.call as usize](p.params.as_mut_ptr() as *mut _) };
+                let h = u64_at(&p.params, handle_fields(p.call).1[0]);
+                if st != 0 || h == 0 {
+                    failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    made.lock().unwrap().push(h);
+                }
+            });
+        }
+    });
+    let wall = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    m4dxbridge::pso_cache::wait_stores();
+    eprintln!("m4dx-replay: pso-bench archive stores drained in {:.3} s", t.elapsed().as_secs_f64());
+    m4dxbridge::stats::flush();
+    for &h in &made.into_inner().unwrap() {
+        unsafe { handles::release(h) };
+    }
+    (n - failed.load(std::sync::atomic::Ordering::Relaxed), failed.into_inner(), wall)
+}
 static TIMES: Mutex<Timing> = Mutex::new(Vec::new());
 
 struct Region {
@@ -802,6 +840,13 @@ fn main() {
     let cap = PathBuf::from(&args[1]);
     let out = PathBuf::from(&args[2]);
     let images = !args.iter().any(|a| a == "--no-images");
+    let bench = args.iter().position(|a| a == "--pso-bench").and_then(|i| args.get(i + 1)).map(|v| {
+        let mut it = v.split(':');
+        let t = it.next().and_then(|x| x.parse().ok()).unwrap_or(1usize).max(1);
+        let l = it.next().and_then(|x| x.parse().ok()).unwrap_or(usize::MAX);
+        (t, l)
+    });
+    let _ = PSO_BENCH.set(bench);
     std::fs::create_dir_all(&out).expect("out dir");
     if let Err(e) = run(&cap, &out, images) {
         eprintln!("m4dx-replay: {e}");
@@ -892,6 +937,19 @@ fn run(cap: &Path, out: &Path, images: bool) -> std::io::Result<()> {
                 }
                 r.aliases.clear();
                 t_setup = t_total.elapsed().as_secs_f64();
+                if let Some(Some((threads, limit))) = PSO_BENCH.get().copied() {
+                    let mut pend: Vec<PendingPipe> = r.pend.drain().map(|(_, p)| p).collect();
+                    // Same order every run: by the shaders and other blobs (params hold this run's handles).
+                    pend.sort_by(|a, b| (a.call, &a.blobs).cmp(&(b.call, &b.blobs)));
+                    pend.truncate(limit);
+                    m4dxbridge::stats::flush();
+                    let (ok, failed, wall) = pso_bench(pend, threads);
+                    eprintln!(
+                        "m4dx-replay: pso-bench threads={threads} pipelines={ok} failed={failed} wall_s={wall:.3} per_pipeline_ms={:.3}",
+                        wall * 1e3 / ok.max(1) as f64
+                    );
+                    return Ok(());
+                }
                 eprintln!(
                     "m4dx-replay: setup {:.2} s ({} objects, {} pipelines deferred, {} CPU regions)",
                     t_setup,
@@ -911,6 +969,7 @@ fn run(cap: &Path, out: &Path, images: bool) -> std::io::Result<()> {
         }
     }
     let window_secs = t_window.elapsed().as_secs_f64();
+    m4dxbridge::pso_cache::wait_stores();
     m4dxbridge::stats::flush();
     for &q in &r.queues {
         if let Some(q) = unsafe { handles::queue(q) } {

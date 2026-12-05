@@ -339,6 +339,11 @@ impl RootSig {
     }
 }
 
+/// The bytes of plain wire structs (pipeline cache keys).
+fn raw<T: Copy>(v: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
 fn slice<'a, T>(ptr: u64, n: u32) -> &'a [T] {
     if ptr == 0 || n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ptr as *const T, n as usize) } }
 }
@@ -387,6 +392,8 @@ pub struct DepthVariants {
     /// Depth-stencil states (indexed like Pipeline::depth_stencil) for draws with a DSV bound.
     pub depth_stencil: [Option<Mtl<ProtocolObject<dyn MTLDepthStencilState>>>; 4],
     cache: std::sync::Mutex<VariantCache>,
+    /// M4DX_PSO_CACHE key of the base pipeline (variants add the depth format).
+    key: Option<u128>,
 }
 // The descriptor is only touched under the mutex.
 unsafe impl Send for DepthVariants {}
@@ -401,18 +408,19 @@ impl DepthVariants {
             return s.as_ref().map(|s| s.0.clone());
         }
         let stencil = if has_stencil(f) { f } else { MTLPixelFormat::Invalid };
-        let r = match &g.0 {
+        let key = self.key.map(|k| crate::shader_cache::Fnv128(k).field(b"depth").field(&(f.0 as u64).to_le_bytes()).finish());
+        let r = crate::stats::timed(crate::stats::PSO_VARIANT, || match &g.0 {
             VariantDesc::Render(d) => {
                 d.setDepthAttachmentPixelFormat(f);
                 d.setStencilAttachmentPixelFormat(stencil);
-                device.mtl.newRenderPipelineStateWithDescriptor_error(d).map_err(|e| format!("{e:?}"))
+                crate::pso_cache::render(&device.mtl, crate::pso_cache::RenderDesc::Render(d), key).map_err(|e| format!("{e:?}"))
             }
             VariantDesc::Mesh(d) => {
                 d.setDepthAttachmentPixelFormat(f);
                 d.setStencilAttachmentPixelFormat(stencil);
-                device.mtl.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(d, MTLPipelineOption::None, None).map_err(|e| format!("{e:?}"))
+                crate::pso_cache::render(&device.mtl, crate::pso_cache::RenderDesc::Mesh(d), key).map_err(|e| format!("{e:?}"))
             }
-        };
+        });
         let s = match r {
             Ok(s) => Some(s),
             Err(e) => {
@@ -431,6 +439,8 @@ impl DepthVariants {
 struct Stage {
     lib: Retained<ProtocolObject<dyn MTLLibrary>>,
     entry: String,
+    /// M4DX_PSO_CACHE: identity of the converted code (metallib, entry point, stage-in), 0 when off.
+    id: u128,
     reflection: serde_json::Value,
     tg_size: [u32; 3],
     hash: u64,
@@ -467,26 +477,12 @@ fn convert(device: &Device, code: &[u8], rootsig: Option<&RootSig>, int_rt_mask:
     convert_with(device, code, rootsig, &msc::Options { int_rt_mask, dual_source, ..Default::default() })
 }
 
-fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &msc::Options) -> Result<Stage, String> {
-    // Debugging aids: M4DX_SHADER_DUMP=dir writes every shader as <hash>.bin; M4DX_SHADER_REPLACE=dir
-    // uses <hash>.bin from there instead of the application's bytecode when it exists.
-    let hash = shader_hash(code);
-    if let Some(dir) = std::env::var_os("M4DX_SHADER_DUMP") {
-        let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{hash:016x}.bin")), code);
-    }
-    let replaced;
-    let code = match std::env::var_os("M4DX_SHADER_REPLACE").and_then(|d| std::fs::read(std::path::Path::new(&d).join(format!("{hash:016x}.bin"))).ok()) {
-        Some(r) => {
-            eprintln!("m4dx: shader {hash:016x} replaced");
-            replaced = r;
-            &replaced[..]
-        }
-        None => code,
-    };
+/// DXBC -> DXIL, the DXIL rewrites and MSC (through its cache unless `opts.no_cache`).
+fn convert_rewritten(code: &[u8], rootsig: Option<&RootSig>, opts: &msc::Options, flags: u32, roots: &[[u32; 3]], hash: u64) -> Result<msc::Converted, String> {
     // SM 4/5 (FXC) bytecode goes through dxilconv first; MSC only takes DXIL.
     let converted;
     let code = if crate::dxilconv::is_dxbc_bytecode(code) {
-        converted = crate::dxilconv::convert(code)?;
+        converted = crate::stats::timed(crate::stats::SHADER_REWRITE, || crate::dxilconv::convert(code))?;
         &converted[..]
     } else {
         code
@@ -496,25 +492,8 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     // need the root signature (root descriptors have no size to check against).
     let original = code;
     let rewritten;
-    let mut flags = crate::dxilconv::rewrite_flags();
-    let roots = match rootsig {
-        Some(r) => r.root_descriptors(),
-        None => {
-            // Both need the root signature: raw bounds its root descriptors, custom borders its
-            // hidden table ranges.
-            flags &= !(crate::dxilconv::rw::RAW_BOUNDS | crate::dxilconv::rw::CUSTOM_BORDER);
-            Vec::new()
-        }
-    };
-    if !opts.cull_to_clip {
-        flags &= !crate::dxilconv::rw::CULL_TO_CLIP;
-    }
-    match opts.rt_samples {
-        Some(n) if flags & crate::dxilconv::rw::RT_SAMPLES != 0 => flags |= crate::dxilconv::rw::rt_samples(n),
-        _ => flags &= !crate::dxilconv::rw::RT_SAMPLES,
-    }
     let code = if flags != 0 {
-        match crate::dxilconv::rewrite(code, flags, &roots) {
+        match crate::stats::timed(crate::stats::SHADER_REWRITE, || crate::dxilconv::rewrite(code, flags, roots)) {
             Ok(Some((p, applied))) => {
                 if let Some(dir) = std::env::var_os("M4DX_TYPED_PAD_DUMP") {
                     let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{hash:016x}.rw{applied:x}.dxil")), &p);
@@ -542,9 +521,65 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
         }
         Err(e) => return Err(e),
     };
+    Ok(c)
+}
+
+fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &msc::Options) -> Result<Stage, String> {
+    // Debugging aids: M4DX_SHADER_DUMP=dir writes every shader as <hash>.bin; M4DX_SHADER_REPLACE=dir
+    // uses <hash>.bin from there instead of the application's bytecode when it exists.
+    let hash = shader_hash(code);
+    if let Some(dir) = std::env::var_os("M4DX_SHADER_DUMP") {
+        let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{hash:016x}.bin")), code);
+    }
+    let replaced;
+    let code = match std::env::var_os("M4DX_SHADER_REPLACE").and_then(|d| std::fs::read(std::path::Path::new(&d).join(format!("{hash:016x}.bin"))).ok()) {
+        Some(r) => {
+            eprintln!("m4dx: shader {hash:016x} replaced");
+            replaced = r;
+            &replaced[..]
+        }
+        None => code,
+    };
+    // The rewrite flags first: with M4DX_PSO_CACHE, a hit under the pre-rewrite key skips the DXBC
+    // conversion and the rewrites too.
+    let mut flags = crate::dxilconv::rewrite_flags();
+    let roots = match rootsig {
+        Some(r) => r.root_descriptors(),
+        None => {
+            // Both need the root signature: raw bounds its root descriptors, custom borders its
+            // hidden table ranges.
+            flags &= !(crate::dxilconv::rw::RAW_BOUNDS | crate::dxilconv::rw::CUSTOM_BORDER);
+            Vec::new()
+        }
+    };
+    if !opts.cull_to_clip {
+        flags &= !crate::dxilconv::rw::CULL_TO_CLIP;
+    }
+    match opts.rt_samples {
+        Some(n) if flags & crate::dxilconv::rw::RT_SAMPLES != 0 => flags |= crate::dxilconv::rw::rt_samples(n),
+        _ => flags &= !crate::dxilconv::rw::RT_SAMPLES,
+    }
+    let pre_key = if crate::pso_cache::enabled() && opts.stage_in.is_none() {
+        crate::shader_cache::key_pre(code, rootsig.map_or(0, |r| r.ir.1), flags, &roots, opts)
+    } else {
+        None
+    };
+    let c = match pre_key.and_then(|k| crate::stats::timed(crate::stats::MSC_CACHE_LOAD, || crate::shader_cache::load(k))) {
+        Some(c) => {
+            crate::stats::count(crate::stats::MSC_CACHE_HIT, 1);
+            c
+        }
+        None => {
+            let c = convert_rewritten(code, rootsig, &msc::Options { no_cache: pre_key.is_some(), ..*opts }, flags, &roots, hash)?;
+            if let Some(k) = pre_key {
+                crate::shader_cache::store(k, &c);
+            }
+            c
+        }
+    };
     let new_lib = |bytes: &[u8]| {
         let data = dispatch2::DispatchData::from_bytes(bytes);
-        device.mtl.newLibraryWithData_error(&data).map_err(|e| format!("newLibraryWithData: {e:?}"))
+        crate::stats::timed(crate::stats::MTL_LIBRARY, || device.mtl.newLibraryWithData_error(&data)).map_err(|e| format!("newLibraryWithData: {e:?}"))
     };
     let lib = new_lib(&c.metallib)?;
     let stage_in = match &c.stage_in {
@@ -555,7 +590,12 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
         eprintln!("m4dx: reflection {hash:016x} {}: {}", c.entry_point, c.reflection_json);
     }
     let reflection = serde_json::from_str(&c.reflection_json).unwrap_or(serde_json::Value::Null);
-    Ok(Stage { lib, entry: c.entry_point, reflection, tg_size: c.tg_size, hash, stage_in, vs_output_size: c.vs_output_size, gs: c.gs, hs: c.hs, ds: c.ds })
+    let id = if crate::pso_cache::enabled() {
+        crate::pso_cache::library_id(&c.metallib, &c.entry_point) ^ c.stage_in.as_deref().map_or(0, |b| crate::pso_cache::library_id(b, "stage_in").rotate_left(1))
+    } else {
+        0
+    };
+    Ok(Stage { lib, entry: c.entry_point, id, reflection, tg_size: c.tg_size, hash, stage_in, vs_output_size: c.vs_output_size, gs: c.gs, hs: c.hs, ds: c.ds })
 }
 
 /// A 32-bit-per-component vertex format read as the shader input's component type (1 uint,
@@ -908,7 +948,7 @@ impl Pipeline {
             let samples = p.sample_count.clamp(1, 32);
             let all = if samples >= 32 { u32::MAX } else { (1u32 << samples) - 1 };
             let sample_mask = if p.sample_mask & all != all { Some(p.sample_mask) } else { None };
-            let o = msc::Options { int_rt_mask, dual_source, emulation, stage_in: None, sample_mask, rt_samples: Some(samples), cull_to_clip: false };
+            let o = msc::Options { int_rt_mask, dual_source, emulation, stage_in: None, sample_mask, rt_samples: Some(samples), cull_to_clip: false, no_cache: false };
             match convert_with(device, ps_code, rootsig.as_deref(), &o) {
                 // MSC only forces dual-source blending on shaders writing SV_Target0/1. D3D12 also
                 // accepts a PS writing more targets when only RT 0 is bound (vkd3d
@@ -993,6 +1033,21 @@ impl Pipeline {
         // variants (only these pipelines pay for it).
         let want_variants = depth_fmt.is_none() && (p.depth_enable != 0 || p.stencil_enable != 0);
 
+        // M4DX_PSO_CACHE: everything the Metal descriptor below is built from (not the state Metal
+        // sets per draw: rasterizer, depth-stencil, bias, sample mask (in the PS), strip cut).
+        let key = crate::pso_cache::enabled().then(|| {
+            let mut h = crate::pso_cache::key_start(&device.mtl);
+            for s in [Some(&vs), ps.as_ref(), gs.as_ref(), hs.as_ref(), ds.as_ref()] {
+                match s {
+                    Some(s) => h.field(&s.id.to_le_bytes()).field(&s.hash.to_le_bytes()),
+                    None => h.field(&[]),
+                };
+            }
+            h.field(&[emulated as u8, tess as u8, dual as u8, atoc as u8]).field(&[rts as u32, p.sample_count, p.topology_type].map(u32::to_le_bytes).concat());
+            h.field(&p.rt_formats.map(u32::to_le_bytes).concat()).field(raw(&blend)).field(&(depth_fmt.map_or(u64::MAX, |f| f.0 as u64)).to_le_bytes());
+            h.field(raw(inputs));
+            h.finish()
+        });
         let state = &vs.reflection["state"];
         let needs_draw_params = state["needs_draw_params"].as_bool().unwrap_or(false);
         let (state, emu, vdesc) = if emulated {
@@ -1069,9 +1124,7 @@ impl Pipeline {
                 })
             };
             set_attachments!(&d, p, blend, rts, dual, renderable, depth_fmt, atoc);
-            let state = device
-                .mtl
-                .newRenderPipelineStateWithMeshDescriptor_options_reflection_error(&d, MTLPipelineOption::None, None)
+            let state = crate::pso_cache::render(&device.mtl, crate::pso_cache::RenderDesc::Mesh(&d), key)
                 .map_err(|e| format!("mesh pipeline: {e:?}"))?;
             if crate::env_flags::trace() {
                 eprintln!("m4dx: emulated pipeline {emu:?}");
@@ -1131,7 +1184,7 @@ impl Pipeline {
                     _ => MTLPrimitiveTopologyClass::Unspecified,
                 })
             };
-            let state = device.mtl.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| format!("pipeline: {e:?}"))?;
+            let state = crate::pso_cache::render(&device.mtl, crate::pso_cache::RenderDesc::Render(&d), key).map_err(|e| format!("pipeline: {e:?}"))?;
             (state, None, want_variants.then(|| VariantDesc::Render(d)))
         };
 
@@ -1166,7 +1219,7 @@ impl Pipeline {
             [dup(), pick(1), pick(2), pick(3)]
         };
         let depth_stencil = if depth_fmt.is_some() { ds_states() } else { [None, None, None, None] };
-        let depth_variants = vdesc.map(|desc| Box::new(DepthVariants { depth_stencil: ds_states(), cache: std::sync::Mutex::new((desc, Vec::new())) }));
+        let depth_variants = vdesc.map(|desc| Box::new(DepthVariants { depth_stencil: ds_states(), cache: std::sync::Mutex::new((desc, Vec::new())), key }));
 
         Ok(Pipeline {
             state: Mtl(state),
@@ -1223,7 +1276,13 @@ impl ComputePipeline {
         }
         let cs = convert(device, code, rootsig.as_deref(), 0, false)?;
         let f = cs.lib.newFunctionWithName(&NSString::from_str(&cs.entry)).ok_or("compute entry point missing")?;
-        let state = device.mtl.newComputePipelineStateWithFunction_error(&f).map_err(|e| format!("compute pipeline: {e:?}"))?;
+        let state = if crate::pso_cache::enabled() {
+            let key = crate::pso_cache::key_start(&device.mtl).field(b"compute").field(&cs.id.to_le_bytes()).field(&cs.hash.to_le_bytes()).finish();
+            crate::pso_cache::compute(&device.mtl, &f, key)
+        } else {
+            crate::stats::timed(crate::stats::MTL_PIPELINE, || device.mtl.newComputePipelineStateWithFunction_error(&f))
+        }
+        .map_err(|e| format!("compute pipeline: {e:?}"))?;
         let [x, y, z] = cs.tg_size;
         Ok(ComputePipeline {
             state: Mtl(state),
