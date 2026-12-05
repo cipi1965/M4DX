@@ -428,10 +428,10 @@ index 0000000..fd0f3f8
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
 new file mode 100644
-index 0000000..86011a1
+index 0000000..a4f281b
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
-@@ -0,0 +1,1315 @@
+@@ -0,0 +1,1460 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -482,6 +482,20 @@ index 0000000..86011a1
 +//                            MIT): when the rounded value converted back is larger in magnitude
 +//                            than the input, step the f16 bits one toward zero. Overflow then
 +//                            gives 65504 (D3D's RTZ clamp); NaN and infinities are unchanged.
++//   M4DX_REWRITE_MIN_LOD     An SRV's ResourceMinLODClamp: MSC applies the descriptor's clamp
++//                            (IRDescriptorTableEntry.metadata, low 32 bits, a float) to implicit-
++//                            LOD sampling only. D3D also clamps SampleLevel and makes a Load of a
++//                            mip below floor(clamp) return 0. The PE side writes the clamp relative
++//                            to the view's first mip (and a null descriptor when it is past the
++//                            view's last mip). The shader reads it with a raw-buffer GetDimensions
++//                            on the same descriptor (MSC returns the metadata's low 32 bits as the
++//                            byte size): for SM <= 6.5 handles through a raw-buffer SRV declared at
++//                            the texture's binding, for SM 6.6 through a raw annotation of the
++//                            same source handle (as the typed pad does). SampleLevel's LOD becomes
++//                            max(LOD, clamp); a Load's mip below floor(clamp) becomes -1 (out of
++//                            range: MSC's bounds check returns 0), as Mesa's Asahi driver does
++//                            (src/asahi/vulkan/hk_shader.c lower_min_lod, MIT). One descriptor
++//                            read per handle and a few ALU ops per op.
 +//   M4DX_REWRITE_CUSTOM_BORDER Border colours Metal samplers don't have (see borderSample). For
 +//                            every float Sample/SampleBias/SampleLevel/SampleGrad/Gather through a
 +//                            descriptor-table sampler (not static, not comparison) the shader gets
@@ -722,6 +736,135 @@ index 0000000..86011a1
 +      cast<SelectInst>(r)->setOperand(2, CI);
 +      changed = true;
 +    }
++    return changed;
++  }
++
++  // ---- view MinLODClamp -------------------------------------------------------------------------
++  std::map<unsigned, unsigned> minLodAlias; // texture SRV range ID -> raw-buffer SRV range ID
++  std::map<Value *, Value *> minLodOf;      // handle -> its view's (relative) min LOD clamp
++
++  static bool hasMips(DXIL::ResourceKind k) {
++    switch (k) {
++    case DXIL::ResourceKind::Texture1D:
++    case DXIL::ResourceKind::Texture1DArray:
++    case DXIL::ResourceKind::Texture2D:
++    case DXIL::ResourceKind::Texture2DArray:
++    case DXIL::ResourceKind::Texture3D:
++    case DXIL::ResourceKind::TextureCube:
++    case DXIL::ResourceKind::TextureCubeArray:
++      return true;
++    default:
++      return false;
++    }
++  }
++
++  // A raw-buffer SRV with the same binding as SRV `id`: its handles read the texture's descriptor.
++  unsigned aliasSRV(unsigned id) {
++    auto it = minLodAlias.find(id);
++    if (it != minLodAlias.end())
++      return it->second;
++    const DxilResource &T = DM.GetSRV(id);
++    StructType *ST = M.getTypeByName("struct.ByteAddressBuffer");
++    if (!ST)
++      ST = StructType::create({i32()}, "struct.ByteAddressBuffer");
++    auto R = std::make_unique<DxilResource>();
++    unsigned nid = (unsigned)DM.GetSRVs().size();
++    R->SetID(nid);
++    R->SetGlobalSymbol(UndefValue::get(ST->getPointerTo()));
++    R->SetGlobalName("m4dx_minlod" + std::to_string(id));
++    R->SetRW(false);
++    R->SetSampleCount(0);
++    R->SetCompType(CompType::getInvalid());
++    R->SetKind(DXIL::ResourceKind::RawBuffer);
++    R->SetSpaceID(T.GetSpaceID());
++    R->SetLowerBound(T.GetLowerBound());
++    R->SetRangeSize(T.GetRangeSize());
++    R->SetElementStride(1);
++    R->SetHLSLType(ST->getPointerTo());
++    DM.AddSRV(std::move(R));
++    minLodAlias[id] = nid;
++    return nid;
++  }
++
++  // The min LOD clamp of the view behind handle `h` (a texture SRV), or null when unknown.
++  Value *minLod(Value *h) {
++    auto it = minLodOf.find(h);
++    if (it != minLodOf.end())
++      return it->second;
++    Value *alias = nullptr;
++    CallInst *HI = dyn_cast<CallInst>(h);
++    if (HI && isOp(HI, DXIL::OpCode::CreateHandle)) {
++      DxilInst_CreateHandle ch(HI);
++      ConstantInt *cls = dyn_cast<ConstantInt>(ch.get_resourceClass());
++      ConstantInt *rid = dyn_cast<ConstantInt>(ch.get_rangeId());
++      if (cls && rid && (DXIL::ResourceClass)cls->getZExtValue() == DXIL::ResourceClass::SRV &&
++          rid->getZExtValue() < DM.GetSRVs().size() &&
++          hasMips(DM.GetSRV((unsigned)rid->getZExtValue()).GetKind())) {
++        unsigned nid = aliasSRV((unsigned)rid->getZExtValue());
++        IRBuilder<> B(HI->getNextNode());
++        alias = B.CreateCall(HI->getCalledFunction(),
++                             {HI->getArgOperand(0), HI->getArgOperand(1), k((int)nid),
++                              HI->getArgOperand(3), HI->getArgOperand(4)},
++                             "m4dx.minlod.h");
++      }
++    } else if (HI && isOp(HI, DXIL::OpCode::AnnotateHandle)) {
++      // SM 6.6: a raw-buffer annotation of the same source handle (heap or binding), as the
++      // typed-pad pass does.
++      DxilInst_AnnotateHandle ah(HI);
++      Constant *pc = dyn_cast<Constant>(ah.get_props());
++      if (pc) {
++        DxilResourceProperties P = resource_helper::loadPropsFromConstant(*pc);
++        if (P.getResourceClass() == DXIL::ResourceClass::SRV && hasMips(P.getResourceKind())) {
++          DxilResourceProperties RP;
++          RP.Basic.ResourceKind = (uint8_t)DXIL::ResourceKind::RawBuffer;
++          Value *props = resource_helper::getAsConstant(RP, pc->getType(), *DM.GetShaderModel());
++          IRBuilder<> B(HI->getNextNode());
++          alias = B.CreateCall(HI->getCalledFunction(), {HI->getArgOperand(0), ah.get_res(), props},
++                               "m4dx.minlod.h");
++        }
++      }
++    }
++    Value *c = nullptr;
++    if (alias) {
++      IRBuilder<> B(cast<Instruction>(alias)->getNextNode());
++      Value *d = dims(B, alias, UndefValue::get(i32()));
++      c = B.CreateBitCast(B.CreateExtractValue(d, 0), f32(), "m4dx.minlod");
++    }
++    minLodOf[h] = c;
++    return c;
++  }
++
++  bool viewMinLod() {
++    bool changed = false;
++    for (CallInst *CI : callsOf(M, DXIL::OpCode::TextureLoad)) {
++      DxilInst_TextureLoad L(CI);
++      Value *mip = L.get_mipLevelOrSampleCount();
++      if (isa<UndefValue>(mip))
++        continue;
++      Value *c = minLod(L.get_srv());
++      if (!c) {
++        unsupported++;
++        continue;
++      }
++      IRBuilder<> B(CI);
++      Value *below = B.CreateFCmpOLT(B.CreateSIToFP(mip, f32()), unary(B, DXIL::OpCode::Round_ni, c));
++      CI->setArgOperand(DxilInst_TextureLoad::arg_mipLevelOrSampleCount,
++                        B.CreateSelect(below, k(-1), mip, "m4dx.minlod.mip"));
++      changed = true;
++    }
++    for (CallInst *CI : callsOf(M, DXIL::OpCode::SampleLevel)) {
++      DxilInst_SampleLevel S(CI);
++      Value *c = minLod(S.get_srv());
++      if (!c) {
++        unsupported++;
++        continue;
++      }
++      IRBuilder<> B(CI);
++      CI->setArgOperand(DxilInst_SampleLevel::arg_LOD, binary(B, DXIL::OpCode::FMax, S.get_LOD(), c));
++      changed = true;
++    }
++    if (!minLodAlias.empty())
++      DM.ReEmitDxilResources();
 +    return changed;
 +  }
 +
@@ -1618,8 +1761,8 @@ index 0000000..86011a1
 +extern "C" __attribute__((visibility("default"))) uint32_t m4dx_dxil_rewrite_caps() {
 +  return M4DX_REWRITE_TYPED_PAD | M4DX_REWRITE_VIEW_ID | M4DX_REWRITE_CALC_LOD |
 +         M4DX_REWRITE_RAW_BOUNDS | M4DX_REWRITE_RT_SAMPLES | M4DX_REWRITE_TEX1D_AS_2D |
-+         M4DX_REWRITE_CULL_TO_CLIP | M4DX_REWRITE_F16_RTZ | M4DX_REWRITE_CUSTOM_BORDER |
-+         M4DX_REWRITE_HOIST_DERIVS | M4DX_REWRITE_STAGE_IO_SV;
++         M4DX_REWRITE_CULL_TO_CLIP | M4DX_REWRITE_F16_RTZ | M4DX_REWRITE_MIN_LOD |
++         M4DX_REWRITE_CUSTOM_BORDER | M4DX_REWRITE_HOIST_DERIVS | M4DX_REWRITE_STAGE_IO_SV;
 +}
 +
 +/// Runs the rewrites selected by `flags` (M4DX_REWRITE_*) on a DXIL container.
@@ -1668,7 +1811,7 @@ index 0000000..86011a1
 +
 +  uint32_t done = 0;
 +  unsigned unsup = 0;
-+  RW X{*M, DM, DM.GetOP(), C, root_descs, root_descs ? n_root_descs : 0, 0, {}};
++  RW X{*M, DM, DM.GetOP(), C, root_descs, root_descs ? n_root_descs : 0, 0, {}, {}, {}};
 +  if ((flags & M4DX_REWRITE_VIEW_ID) && X.viewID())
 +    done |= M4DX_REWRITE_VIEW_ID;
 +  if ((flags & M4DX_REWRITE_RT_SAMPLES) &&
@@ -1679,6 +1822,8 @@ index 0000000..86011a1
 +    done |= M4DX_REWRITE_TEX1D_AS_2D;
 +  if ((flags & M4DX_REWRITE_CULL_TO_CLIP) && X.cullToClip())
 +    done |= M4DX_REWRITE_CULL_TO_CLIP;
++  if ((flags & M4DX_REWRITE_MIN_LOD) && X.viewMinLod())
++    done |= M4DX_REWRITE_MIN_LOD;
 +  if ((flags & M4DX_REWRITE_CUSTOM_BORDER) && X.customBorder())
 +    done |= M4DX_REWRITE_CUSTOM_BORDER;
 +  if ((flags & M4DX_REWRITE_CALC_LOD) && X.calcLOD())
@@ -1749,10 +1894,10 @@ index 0000000..86011a1
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
 new file mode 100644
-index 0000000..9c80eb7
+index 0000000..441d6f5
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,46 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3 (see m4dx_rewrite.cpp).
 +#pragma once
@@ -1777,6 +1922,7 @@ index 0000000..9c80eb7
 +  M4DX_REWRITE_TEX1D_AS_2D = 1u << 5, // Texture1D{,Array} SRVs/UAVs -> Texture2D{,Array}, y = 0
 +  M4DX_REWRITE_CULL_TO_CLIP = 1u << 6, // SV_CullDistance outputs -> SV_ClipDistance (+1 / -tiny)
 +  M4DX_REWRITE_F16_RTZ = 1u << 7,     // f32tof16 (legacyF32ToF16) rounds toward zero
++  M4DX_REWRITE_MIN_LOD = 1u << 16,    // SRV MinLODClamp for SampleLevel and Load (bits 8-15: RT_SAMPLES count)
 +  M4DX_REWRITE_CUSTOM_BORDER = 1u << 17, // sampler border colours Metal lacks (hidden resources)
 +  M4DX_REWRITE_HOIST_DERIVS = 1u << 22, // PS: ddx/ddy after an early return -> entry block
 +  M4DX_REWRITE_STAGE_IO_SV = 1u << 24, // HS/DS/GS SV_RenderTargetArrayIndex/SV_ViewportArrayIndex inputs -> arbitrary
