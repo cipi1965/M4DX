@@ -2273,6 +2273,14 @@ CommandAllocator::~CommandAllocator()
 
 static void device_removed(Device *dev, HRESULT reason);
 
+/* Debug A/B knobs (HZD's compute-queue path, 2026-12-05): M4DX_UMA=0 reports UMA/CacheCoherentUMA FALSE,
+ * M4DX_TBR=0 reports TileBasedRenderer FALSE. Nothing else changes. */
+static bool arch_knob(const char *name)
+{
+    const char *e = std::getenv(name);
+    return !(e && *e == '0');
+}
+
 class CommandQueue final : public ComObject<Stub_ID3D12CommandQueue>, public IM4DXUnixObject {
 public:
     CommandQueue(Device *dev, uint64_t h, const D3D12_COMMAND_QUEUE_DESC &d);
@@ -3613,6 +3621,12 @@ public:
     }
     HRESULT STDMETHODCALLTYPE CheckFeatureSupport(D3D12_FEATURE feature, void *data, UINT size) override
     {
+        {
+            static std::atomic<uint64_t> seen[2];
+            unsigned fi = (unsigned)feature;
+            if (fi < 128 && !(seen[fi / 64].fetch_or(1ull << (fi % 64)) & (1ull << (fi % 64))))
+                M4DX_LOG("CheckFeatureSupport: feature %u (size %u), first query", fi, size);
+        }
 #define M4DX_FEATURE(T) if (size != sizeof(T)) return E_INVALIDARG; auto *f = static_cast<T *>(data)
         switch (feature) {
         case D3D12_FEATURE_D3D12_OPTIONS: {
@@ -3632,18 +3646,16 @@ public:
             M4DX_FEATURE(D3D12_FEATURE_DATA_ARCHITECTURE);
             if (f->NodeIndex)
                 return E_INVALIDARG;
-            f->TileBasedRenderer = TRUE;
-            f->UMA = TRUE;
-            f->CacheCoherentUMA = TRUE;
+            f->TileBasedRenderer = arch_knob("M4DX_TBR");
+            f->UMA = f->CacheCoherentUMA = arch_knob("M4DX_UMA");
             return S_OK;
         }
         case D3D12_FEATURE_ARCHITECTURE1: {
             M4DX_FEATURE(D3D12_FEATURE_DATA_ARCHITECTURE1);
             if (f->NodeIndex)
                 return E_INVALIDARG;
-            f->TileBasedRenderer = TRUE;
-            f->UMA = TRUE;
-            f->CacheCoherentUMA = TRUE;
+            f->TileBasedRenderer = arch_knob("M4DX_TBR");
+            f->UMA = f->CacheCoherentUMA = arch_knob("M4DX_UMA");
             f->IsolatedMMU = TRUE;
             return S_OK;
         }
