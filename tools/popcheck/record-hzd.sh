@@ -6,8 +6,10 @@ OUT=${POPCHECK_OUT:-$HOME/popcheck}; mkdir -p "$OUT"; n=$1; shift
 KEYSAFE=${KEYSAFE:-keysafe}   # sends a key to the game window (any focus-safe key sender works)
 # M4DX_STATS=1 first, so a caller's own M4DX_STATS still wins: the stats windows tell when gameplay starts
 # (wait-gameplay.py) and give the run's speed for the gate (NAME.stats, gate.py).
+# M4DX_ALLOW_TEARING=1 likewise: since #151 SyncInterval 0 stays display-synced, which would cap presents at the
+# refresh rate and hide a regression under it from the gate. This is how popchecks ran before #151.
 LOG="${M4DX_HZD_LOG:-$(cd "$(dirname "$0")/../.." && pwd)/out/hzd.log}"
-cd "$(dirname "$0")/../.." && tools/hzd.sh launch M4DX_STATS=1 "$@" >/dev/null
+cd "$(dirname "$0")/../.." && tools/hzd.sh launch M4DX_STATS=1 M4DX_ALLOW_TEARING=1 "$@" >/dev/null
 for i in $(seq 60); do pgrep -f '^C:.*HorizonZeroDawn.exe' >/dev/null && break; sleep 2; done
 sleep 100
 front() { osascript -e 'tell application "System Events" to set frontmost of (first process whose name contains "HorizonZeroDawn") to true' >/dev/null 2>&1; }

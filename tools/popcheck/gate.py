@@ -5,7 +5,10 @@
 # recorded), or whole M4DX_STATS logs, of which the last POPCHECK_GATE_WINDOWS (9) windows count. A run's speed is
 # its presented fps over those windows. Runs with a NAME.void next to them are skipped. The gate compares the median
 # of the new runs with the median of the base runs and fails when the new one is more than POPCHECK_GATE_PCT (3)
-# percent slower. Exit 0 pass, 1 fail, 2 not enough valid runs (2 per side).
+# percent slower. When the run-to-run spread on either side is as large as the limit, the verdict would be noise:
+# INCONCLUSIVE, run more rounds. Runs must be uncapped (record-hzd.sh sets M4DX_ALLOW_TEARING=1), or a regression
+# below the refresh rate is invisible.
+# Exit 0 pass, 1 fail, 2 not enough valid runs (2 per side), 3 inconclusive.
 import os, re, statistics, sys
 
 pct = float(os.environ.get("POPCHECK_GATE_PCT", "3"))
@@ -13,6 +16,7 @@ last_n = int(os.environ.get("POPCHECK_GATE_WINDOWS", "9"))
 
 
 def run_fps(path):
+    # NAME.stats -> NAME.void (record-hzd.sh's naming); for a whole log, LOG.log -> LOG.void.
     if os.path.exists(path.rsplit(".", 1)[0] + ".void"):
         return None
     with open(path, errors="replace") as f:
@@ -48,6 +52,8 @@ if len(base) < 2 or len(new) < 2:
 b, n = statistics.median(base), statistics.median(new)
 d = (n - b) / b * 100
 spread = max((max(x) - min(x)) / statistics.median(x) * 100 for x in (base, new))
-verdict = "FAIL" if d < -pct else "PASS"
+verdict = "INCONCLUSIVE" if spread >= pct else "FAIL" if d < -pct else "PASS"
 print(f"{verdict}: new {n:.2f} fps vs base {b:.2f} fps ({d:+.1f} %, limit -{pct:g} %; run-to-run spread up to {spread:.1f} %)")
-sys.exit(1 if verdict == "FAIL" else 0)
+if verdict == "INCONCLUSIVE":
+    print("  the spread is as large as the limit: run more rounds")
+sys.exit({"PASS": 0, "FAIL": 1, "INCONCLUSIVE": 3}[verdict])
