@@ -763,11 +763,13 @@ impl Encoder {
                         self.bind_draw_params(&it, up, done, retire, [c.vertex_count, c.instance_count, c.start_vertex, c.start_instance, 0], 0);
                         let enc = it.enc.as_ref().unwrap();
                         let t = crate::stats::enabled().then(std::time::Instant::now);
+                        let pa = it.prof_pre();
                         unsafe {
                             enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                                 it.prim(), c.start_vertex as _, c.vertex_count as _, c.instance_count as _, c.start_instance as _,
                             )
                         };
+                        it.prof_post(pa);
                         crate::stats::lap(t, crate::stats::OP_DRAW_CALL);
                     }
                 }
@@ -809,11 +811,13 @@ impl Encoder {
                         let len = (ib.size as u64).saturating_sub(start);
                         let enc = it.enc.as_ref().unwrap();
                         let t = crate::stats::enabled().then(std::time::Instant::now);
+                        let pa = it.prof_pre();
                         unsafe {
                             enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferLength_instanceCount_baseVertex_baseInstance(
                                 it.prim(), c.index_count as _, ty, ib.gpu_va + start, len as _, c.instance_count as _, c.base_vertex as _, c.start_instance as _,
                             )
                         };
+                        it.prof_post(pa);
                         crate::stats::lap(t, crate::stats::OP_DRAW_CALL);
                     }
                 }
@@ -1874,10 +1878,23 @@ impl Encoder {
         enc.setComputePipelineState(&p.state);
         self.bind_root(it, 1, up, done, retire)?;
         enc.setArgumentTable(Some(&self.table));
+        let pa = if crate::profile::on() { crate::profile::compute_mark(&enc) } else { None };
         enc.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize { width: c.x as _, height: c.y as _, depth: c.z as _ },
             p.tg_size,
         );
+        if crate::profile::on() {
+            crate::profile::record(pa, crate::profile::compute_mark(&enc), crate::profile::DISPATCH, [p.hash, 0], 1);
+            match &mut it.prof {
+                Some(e) => {
+                    if e.1[0] == 0 {
+                        e.1[0] = p.hash;
+                    }
+                    e.2 += 1;
+                }
+                None => it.prof = Some((pa, [p.hash, 0], 1)),
+            }
+        }
         Ok(())
     }
 
@@ -2340,6 +2357,9 @@ impl Encoder {
         };
         it.rt_size = (w, h);
         it.pass_mask = mask as u16 | (placeholders as u16) << 8;
+        if crate::profile::on() {
+            it.prof = Some((crate::profile::render_mark(&enc), [0; 2], 0));
+        }
         it.enc = Some(enc);
         true
     }
@@ -2574,6 +2594,8 @@ struct Interp {
     sync: Sync,
     /// Opcode being encoded (or a stats::PASS_END_* reason): what ended a render pass, for M4DX_STATS.
     op: u32,
+    /// M4DX_PROFILE_SHADERS: the open encoder's start mark, first pipeline hashes, draws.
+    prof: Option<(Option<usize>, [u64; 2], u32)>,
 }
 
 /// A root signature and the CPU copy of its top-level argument buffer.
@@ -2595,6 +2617,30 @@ impl RootState {
 }
 
 impl Interp {
+    /// M4DX_PROFILE_SHADERS: a mark before a draw in the open render encoder.
+    fn prof_pre(&self) -> Option<usize> {
+        if !crate::profile::on() {
+            return None;
+        }
+        crate::profile::render_mark(self.enc.as_ref()?)
+    }
+
+    fn prof_post(&mut self, a: Option<usize>) {
+        if !crate::profile::on() {
+            return;
+        }
+        let h = self.pipeline.as_ref().map_or([0; 2], |p| p.hashes);
+        if let Some(enc) = &self.enc {
+            crate::profile::record(a, crate::profile::render_mark(enc), crate::profile::DRAW, h, 1);
+        }
+        if let Some(e) = &mut self.prof {
+            if e.1 == [0; 2] {
+                e.1 = h;
+            }
+            e.2 += 1;
+        }
+    }
+
     fn prim(&self) -> MTLPrimitiveType {
         match self.topology {
             1 => MTLPrimitiveType::Point,
@@ -2615,6 +2661,9 @@ impl Interp {
             crate::stats::pass_end(self.op);
             let t = crate::stats::enabled().then(std::time::Instant::now);
             self.sync.end(ProtocolObject::from_ref(&*e), Sync::RENDER);
+            if let Some((a, h, n)) = self.prof.take() {
+                crate::profile::record(a, crate::profile::render_mark(&e), crate::profile::RENDER_ENC, h, n);
+            }
             e.endEncoding();
             self.pass_vis = false;
             // Occlusion work recorded inside the pass: one 1-thread kernel, right after it.
@@ -2653,6 +2702,9 @@ impl Interp {
         if let Some(e) = self.cenc.take() {
             let t = crate::stats::enabled().then(std::time::Instant::now);
             self.sync.end(ProtocolObject::from_ref(&*e), Sync::COMPUTE);
+            if let Some((a, h, n)) = self.prof.take() {
+                crate::profile::record(a, crate::profile::compute_mark(&e), crate::profile::COMPUTE_ENC, h, n);
+            }
             e.endEncoding();
             if let Some(t) = t {
                 crate::stats::op_time(crate::stats::OP_ENCODER_END, t.elapsed().as_nanos() as u64);

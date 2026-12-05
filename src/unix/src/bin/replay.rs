@@ -652,6 +652,7 @@ impl Replay {
         }
         let cpu = self.frame_t0.elapsed().as_secs_f64() - self.frame_excluded;
         self.frame_cpu.push(cpu);
+        m4dxbridge::profile::frame_end();
         if self.images {
             if let Some((w, h, px)) = read_back_buffer(&sc, index) {
                 let path = self.out.join(format!("frame_{:03}.png", self.frame));
@@ -891,6 +892,7 @@ fn run(cap: &Path, out: &Path, images: bool) -> std::io::Result<()> {
         r.frame, t_setup, window_secs, s.pipelines_lazy, s.pipeline_secs, s.unknown_handles, s.unknown_vas, s.indirect_patches, s.failed_calls
     );
     std::fs::write(out.join("summary.json"), &summary)?;
+    m4dxbridge::profile::finish();
     eprint!("m4dx-replay: {summary}");
     for (k, n) in &r.warned {
         if *n > 5 {

@@ -20,6 +20,7 @@ pub mod gsemu;
 pub mod handles;
 pub mod msc;
 pub mod pipeline;
+pub mod profile;
 pub mod queue;
 pub mod resolve;
 pub mod shader_cache;

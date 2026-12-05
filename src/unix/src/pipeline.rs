@@ -357,6 +357,8 @@ pub struct Pipeline {
     pub needs_draw_params: bool,
     /// M4DX_SKIP_SHADERS names one of its shaders.
     pub skip: bool,
+    /// VS and PS hashes (shader_hash), for M4DX_PROFILE_SHADERS.
+    pub hashes: [u64; 2],
     /// DXGI formats of the colour targets (debug checks).
     pub rt_formats: [u32; 8],
     /// Raster sample count (render passes without attachments take it from the pipeline).
@@ -1183,6 +1185,7 @@ impl Pipeline {
             rootsig,
             needs_draw_params,
             skip,
+            hashes: [vs.hash, ps.as_ref().map_or(0, |s| s.hash)],
             rt_formats: std::array::from_fn(|i| if i < p.rt_count as usize { p.rt_formats[i] } else { 0 }),
             sample_count: p.sample_count.max(1),
             emu,
