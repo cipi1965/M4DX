@@ -680,6 +680,15 @@ impl Sampler {
         let d = MTLSamplerDescriptor::new();
         // D3D12_FILTER: bit 0 mip linear, bit 2 mag linear, bit 4 min linear, 0x40 anisotropic, 0x80 comparison.
         let f = p.filter;
+        {
+            // Debug: each distinct D3D12_FILTER once (reduction type is bits 7-8).
+            static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap();
+            if !seen.contains(&f) {
+                seen.push(f);
+                eprintln!("m4dx: sampler filter {f:#x} (reduction {}), cmp {}, addr {} {} {}", (f >> 7) & 3, p.comparison_func, p.address_u, p.address_v, p.address_w);
+            }
+        }
         let aniso = f & 0x40 != 0;
         d.setMinFilter(if f & 0x10 != 0 || aniso { MTLSamplerMinMagFilter::Linear } else { MTLSamplerMinMagFilter::Nearest });
         d.setMagFilter(if f & 0x04 != 0 || aniso { MTLSamplerMinMagFilter::Linear } else { MTLSamplerMinMagFilter::Nearest });
