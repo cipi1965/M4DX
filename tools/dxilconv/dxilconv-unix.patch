@@ -193,6 +193,35 @@ index 9da22af..63da465 100644
  
  target_include_directories(DxbcConverter
  PUBLIC
+diff --git a/projects/dxilconv/lib/DxbcConverter/DxbcConverter.cpp b/projects/dxilconv/lib/DxbcConverter/DxbcConverter.cpp
+index b668feb..dcb154f 100644
+--- a/projects/dxilconv/lib/DxbcConverter/DxbcConverter.cpp
++++ b/projects/dxilconv/lib/DxbcConverter/DxbcConverter.cpp
+@@ -7666,6 +7666,24 @@ Value *DxbcConverter::LoadOperandIndexRelative(
+     break;
+   }
+ 
++  // M4DX: FXC indexes HS control-point inputs with the control point ID
++  // (v[vOutputControlPointID][n]); unhandled here, the index was null and the
++  // converter crashed.
++  case D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID:
++  case D3D10_SB_OPERAND_TYPE_INPUT_PRIMITIVEID:
++  case D3D11_SB_OPERAND_TYPE_INPUT_GS_INSTANCE_ID: {
++    OP::OpCode OpCode =
++        OpIndex.m_RelRegType == D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID
++            ? OP::OpCode::OutputControlPointID
++        : OpIndex.m_RelRegType == D3D10_SB_OPERAND_TYPE_INPUT_PRIMITIVEID
++            ? OP::OpCode::PrimitiveID
++            : OP::OpCode::GSInstanceID;
++    Value *Args[1] = {m_pOP->GetU32Const((unsigned)OpCode)};
++    Function *F = m_pOP->GetOpFunc(OpCode, Type::getInt32Ty(m_Ctx));
++    pValue = m_pBuilder->CreateCall(F, Args);
++    break;
++  }
++
+   default:
+     DXASSERT_DXBC(false);
+   }
 diff --git a/projects/dxilconv/lib/DxbcConverter/DxbcConverterImpl.h b/projects/dxilconv/lib/DxbcConverter/DxbcConverterImpl.h
 index 7f19b87..8495b98 100644
 --- a/projects/dxilconv/lib/DxbcConverter/DxbcConverterImpl.h
@@ -399,10 +428,10 @@ index 0000000..fd0f3f8
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
 new file mode 100644
-index 0000000..8970eab
+index 0000000..86011a1
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
-@@ -0,0 +1,1246 @@
+@@ -0,0 +1,1315 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -477,12 +506,24 @@ index 0000000..8970eab
 +//                            VKD3D_SHADER_QUIRK_HOIST_DERIVATIVES (include/vkd3d_shader.h), which
 +//                            vkd3d-proton turns on per app; here it is limited to derivatives that
 +//                            an early return can skip.
++//   M4DX_REWRITE_STAGE_IO_SV MSC 4.0b3 miscompiles HS/DS/GS *inputs* that are
++//                            SV_RenderTargetArrayIndex or SV_ViewportArrayIndex (GS/tessellation
++//                            emulation): the HS reads the first input element (SV_Position.x)
++//                            instead, the DS emits AIR with an invalid cast (Metal: "Failed to
++//                            materializeAll"), the GS crashes Metal's compiler. In these stages
++//                            the value is plain data passed down the pipeline (only the last
++//                            pre-rasterizer stage's *output* reaches the rasterizer), so the input
++//                            elements become arbitrary semantics (M4DX_RTAI / M4DX_VPAI, same
++//                            index, rows, columns and registers): MSC then reads them like any
++//                            other attribute. Runs last: it edits the signature metadata directly,
++//                            which an earlier DxilModule::ReEmitDxilResources would undo.
 +
 +#include "m4dx_rewrite.h"
 +
 +#include "dxc/DXIL/DxilCBuffer.h"
 +#include "dxc/DXIL/DxilConstants.h"
 +#include "dxc/DXIL/DxilInstructions.h"
++#include "dxc/DXIL/DxilMetadataHelper.h"
 +#include "dxc/DXIL/DxilModule.h"
 +#include "dxc/DXIL/DxilOperations.h"
 +#include "dxc/DXIL/DxilResource.h"
@@ -1518,13 +1559,67 @@ index 0000000..8970eab
 +  }
 +};
 +
++// ---- SV_RenderTargetArrayIndex / SV_ViewportArrayIndex inputs of HS/DS/GS --------------------
++// Renames those input signature elements to arbitrary semantics in the entry point's metadata.
++bool stageIOSV(Module &M, DxilModule &DM) {
++  const ShaderModel *SM = DM.GetShaderModel();
++  if (!SM->IsHS() && !SM->IsDS() && !SM->IsGS())
++    return false;
++  NamedMDNode *EPs = M.getNamedMetadata(DxilMDHelper::kDxilEntryPointsMDName);
++  if (!EPs || EPs->getNumOperands() != 1)
++    return false;
++  MDTuple *EP = dyn_cast<MDTuple>(EPs->getOperand(0));
++  if (!EP || EP->getNumOperands() <= DxilMDHelper::kDxilEntryPointSignatures)
++    return false;
++  MDTuple *Sigs = dyn_cast_or_null<MDTuple>(EP->getOperand(DxilMDHelper::kDxilEntryPointSignatures).get());
++  if (!Sigs || Sigs->getNumOperands() < 1)
++    return false;
++  MDTuple *In = dyn_cast_or_null<MDTuple>(Sigs->getOperand(0).get());
++  if (!In)
++    return false;
++  LLVMContext &C = M.getContext();
++  std::vector<Metadata *> elems;
++  bool changed = false;
++  for (const MDOperand &O : In->operands()) {
++    MDTuple *E = dyn_cast_or_null<MDTuple>(O.get());
++    if (!E || E->getNumOperands() != DxilMDHelper::kDxilSignatureElementNumFields) {
++      elems.push_back(O.get());
++      continue;
++    }
++    auto *SV = mdconst::dyn_extract<ConstantInt>(E->getOperand(DxilMDHelper::kDxilSignatureElementSystemValue));
++    const char *name = nullptr;
++    if (SV && SV->getZExtValue() == (uint64_t)DXIL::SemanticKind::RenderTargetArrayIndex)
++      name = "M4DX_RTAI";
++    else if (SV && SV->getZExtValue() == (uint64_t)DXIL::SemanticKind::ViewPortArrayIndex)
++      name = "M4DX_VPAI";
++    if (!name) {
++      elems.push_back(E);
++      continue;
++    }
++    std::vector<Metadata *> ops(E->op_begin(), E->op_end());
++    ops[DxilMDHelper::kDxilSignatureElementName] = MDString::get(C, name);
++    ops[DxilMDHelper::kDxilSignatureElementSystemValue] =
++        ConstantAsMetadata::get(ConstantInt::get(SV->getType(), (uint64_t)DXIL::SemanticKind::Arbitrary));
++    elems.push_back(MDTuple::get(C, ops));
++    changed = true;
++  }
++  if (!changed)
++    return false;
++  std::vector<Metadata *> sigs(Sigs->op_begin(), Sigs->op_end());
++  sigs[0] = MDTuple::get(C, elems);
++  std::vector<Metadata *> ep(EP->op_begin(), EP->op_end());
++  ep[DxilMDHelper::kDxilEntryPointSignatures] = MDTuple::get(C, sigs);
++  EPs->setOperand(0, MDTuple::get(C, ep));
++  return true;
++}
++
 +} // namespace
 +
 +extern "C" __attribute__((visibility("default"))) uint32_t m4dx_dxil_rewrite_caps() {
 +  return M4DX_REWRITE_TYPED_PAD | M4DX_REWRITE_VIEW_ID | M4DX_REWRITE_CALC_LOD |
 +         M4DX_REWRITE_RAW_BOUNDS | M4DX_REWRITE_RT_SAMPLES | M4DX_REWRITE_TEX1D_AS_2D |
 +         M4DX_REWRITE_CULL_TO_CLIP | M4DX_REWRITE_F16_RTZ | M4DX_REWRITE_CUSTOM_BORDER |
-+         M4DX_REWRITE_HOIST_DERIVS;
++         M4DX_REWRITE_HOIST_DERIVS | M4DX_REWRITE_STAGE_IO_SV;
 +}
 +
 +/// Runs the rewrites selected by `flags` (M4DX_REWRITE_*) on a DXIL container.
@@ -1597,6 +1692,9 @@ index 0000000..8970eab
 +  unsup += X.unsupported;
 +  if ((flags & M4DX_REWRITE_TYPED_PAD) && m4dx_typed_pad_module(*M, DM, &unsup))
 +    done |= M4DX_REWRITE_TYPED_PAD;
++  // Last: edits the signature metadata (see the header comment).
++  if ((flags & M4DX_REWRITE_STAGE_IO_SV) && stageIOSV(*M, DM))
++    done |= M4DX_REWRITE_STAGE_IO_SV;
 +  if (unsupported)
 +    *unsupported = unsup;
 +  if (applied)
@@ -1651,10 +1749,10 @@ index 0000000..8970eab
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
 new file mode 100644
-index 0000000..f02154c
+index 0000000..9c80eb7
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,45 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3 (see m4dx_rewrite.cpp).
 +#pragma once
@@ -1681,6 +1779,7 @@ index 0000000..f02154c
 +  M4DX_REWRITE_F16_RTZ = 1u << 7,     // f32tof16 (legacyF32ToF16) rounds toward zero
 +  M4DX_REWRITE_CUSTOM_BORDER = 1u << 17, // sampler border colours Metal lacks (hidden resources)
 +  M4DX_REWRITE_HOIST_DERIVS = 1u << 22, // PS: ddx/ddy after an early return -> entry block
++  M4DX_REWRITE_STAGE_IO_SV = 1u << 24, // HS/DS/GS SV_RenderTargetArrayIndex/SV_ViewportArrayIndex inputs -> arbitrary
 +};
 +// Register-space offset of the hidden resources of M4DX_REWRITE_CUSTOM_BORDER.
 +#define M4DX_BORDER_SPACE 0x20000000u

@@ -37,7 +37,6 @@ looked into.
 | `test_static_sampler_dynamic_index` | A native quirk (the first static sampler wins). |
 | `test_descriptor_heap_rebind_invalidation` | Undefined behaviour (heap rebind); native-specific result. |
 | `test_coverage_export_atoc_{dxbc,dxil}` | Test 9 only: exported coverage 0x2 with alpha-to-coverage on; Metal's alpha-to-coverage sample pattern differs from native's (0 samples left instead of 1). |
-| `test_unusual_builtin_stage_io_dxil` | MSC converts it, but Metal's AGX compiler fails the mesh (GS emulation) pipeline: "Failed to materializeAll" (code 3). |
 | `test_line_rasterization` | Test 1 only: `AntialiasedLineEnable` (smooth, alpha-antialiased lines). Metal has no smooth lines; emulation would need line-to-quad expansion and a PS alpha rewrite. vkd3d-proton marks it a bug on drivers without smooth lines. |
 | `test_shader_sm62_denorm` | Test 1 (`-denorm preserve`): Apple GPUs flush fp32 denormals in add/fma even with `MTLMathModeSafe` (measured in plain MSL, M5 Max: 10 + 10 as denormal bits gives 0). No way to preserve them. |
 | `test_sampler_rounding` | Linear filtering at the wrap edge: for u*256 in [255.61, 255.66] D3D's 8-bit sub-texel snap gives full weight to texel 255; Apple's sampler gives it to the wrapped texel 0 (25 of 4160 checks). Hardware sampler precision. |
