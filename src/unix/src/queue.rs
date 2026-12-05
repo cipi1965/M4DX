@@ -1046,6 +1046,8 @@ impl Encoder {
                 }
                 wire::M4DX_OP_EXECUTE_INDIRECT => {
                     let c = read::<wire::m4dx_cmd_execute_indirect>(rec)?;
+                    // Each command is GPU work of its own: count them towards the split.
+                    records = records.saturating_add(c.max_count / 16);
                     let Some(args) = (unsafe { handles::buffer(c.args) }) else { return Err("bad indirect args") };
                     let which = (c.kind == wire::M4DX_INDIRECT_DISPATCH) as usize;
                     // Words per record, and the word that makes a record a no-op (instance or group count).
@@ -1127,20 +1129,33 @@ impl Encoder {
                         src = (abuf.clone(), aoff);
                     }
                     if c.kind == wire::M4DX_INDIRECT_DISPATCH {
-                        it.end_encoder();
-                        if let Some(p) = it.compute.clone() {
+                        it.end_render();
+                        if let Some(p) = it.compute.clone().filter(|p| !p.skip && c.max_count > 0) {
+                            // All the commands in one compute encoder, like consecutive Dispatch calls
+                            // (D3D12 doesn't order them either). One encoder per command made
+                            // vkd3d's test_execute_indirect_state_predication (~800k dispatches in
+                            // a list) overrun the GPU watchdog.
+                            let enc = match &it.cenc {
+                                Some(e) => {
+                                    let e = e.clone();
+                                    it.sync.app_continue(ProtocolObject::from_ref(&*e));
+                                    e
+                                }
+                                None => {
+                                    let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                                    it.sync.app(ProtocolObject::from_ref(&*e));
+                                    it.cenc = Some(e.clone());
+                                    e
+                                }
+                            };
+                            enc.setComputePipelineState(&p.state);
+                            self.bind_root(&it, 1, up, done, retire)?;
                             for i in 0..c.max_count as u64 {
-                                let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
-                                it.sync.app(ProtocolObject::from_ref(&*enc));
-                                enc.setComputePipelineState(&p.state);
-                                self.bind_root(&it, 1, up, done, retire)?;
                                 if let Some((t, ts)) = tlabs {
                                     unsafe { self.table.setAddress_atIndex(t + i * ts, 2) };
                                 }
                                 enc.setArgumentTable(Some(&self.table));
                                 unsafe { enc.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(base + i * stride, p.tg_size) };
-                                it.sync.end(ProtocolObject::from_ref(&*enc), Sync::COMPUTE);
-                                enc.endEncoding();
                             }
                         }
                     } else if it.pipeline.as_ref().is_some_and(|p| p.emu.is_some()) {
@@ -2281,11 +2296,24 @@ impl Encoder {
         }
         let t_state = crate::stats::enabled().then(std::time::Instant::now);
         let enc = it.enc.as_ref().unwrap();
-        enc.setRenderPipelineState(&p.state);
         // m4dx_cmd_set_render_targets.has_depth bits 1-2: the DSV's read-only depth/stencil flags.
         let ro = it.rts.as_ref().map_or(0, |r| (r.has_depth >> 1) & 3) as usize;
-        if let Some(ds) = &p.depth_stencil[ro] {
-            enc.setDepthStencilState(Some(ds));
+        // A pipeline created with DSVFormat UNKNOWN takes the bound DSV's format (a variant).
+        let variant = p.depth_variants.as_ref().and_then(|v| {
+            let r = it.rts.as_ref().filter(|r| r.has_depth & 1 != 0)?;
+            let f = unsafe { handles::texture(r.depth.texture) }?.mtl.pixelFormat();
+            Some((v.state(&self.device, f)?, v.depth_stencil[ro].as_ref()))
+        });
+        if let Some((state, ds)) = &variant {
+            enc.setRenderPipelineState(state);
+            if let Some(ds) = ds {
+                enc.setDepthStencilState(Some(ds));
+            }
+        } else {
+            enc.setRenderPipelineState(&p.state);
+            if let Some(ds) = &p.depth_stencil[ro] {
+                enc.setDepthStencilState(Some(ds));
+            }
         }
         enc.setCullMode(p.cull);
         enc.setFrontFacingWinding(if p.front_ccw { MTLWinding::CounterClockwise } else { MTLWinding::Clockwise });
