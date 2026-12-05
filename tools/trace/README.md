@@ -59,6 +59,7 @@ xcrun xctrace record --template 'Metal System Trace' --no-prompt --output main.t
 tools/trace/metal_trace.py summary  <trace>  [--process NAME] [--window A:B] [--json]
 tools/trace/metal_trace.py gaps     <trace>  [--top 20] [--min-gap-us 5] [--csv gaps.csv] [--json]
 tools/trace/metal_trace.py compare  <traceA> <traceB>
+tools/trace/metal_trace.py passes   <traceA> <traceB>  [--anchor-us LO:HI] [--thr-us 60] [--all]
 tools/trace/metal_trace.py timeline <trace>  [--bucket-ms 100]      # GPU busy per bucket, to choose --window
 ```
 
@@ -70,6 +71,40 @@ tools/trace/metal_trace.py timeline <trace>  [--bucket-ms 100]      # GPU busy p
   `--process replay --window +0.8:1.8 --frames 60` for the #204 traces. Per-frame numbers are then the
   window's totals divided by N.
 - `--cache DIR` keeps the exported tables, so later runs on the same trace take under a second.
+
+## passes: where two traces differ, render pass by render pass
+
+`passes` lines up the render passes of a typical frame in two traces of the same scene, for example D3DMetal
+(A) and M4DX (B), and lists the regions whose vertex or fragment time differs. It needs no encoder labels, so
+it works on unlabelled Metal 4 traces.
+
+1. **Frames.** Frames are cut at an *anchor*: a render pass whose fragment time is in `--anchor-us LO:HI`.
+   By default, the tool tries trace A's longest passes until one marks exactly one pass in at least 80 % of
+   both traces' frames. The frame rule's boundaries fall at different points in the two traces, so without
+   an anchor the alignment is rotated. If no anchor is found, the `frames:` line says so.
+2. **Typical frame.** The most common render-pass count, and the pass-wise median V/F time over the frames
+   that have that count.
+3. **Alignment.** Needleman–Wunsch on log fragment and vertex time. A pass on one side only costs `--gap`.
+4. **Regions.** Runs of passes that differ by more than `--thr-us`, or exist on one side only, merged when
+   at most 3 passes apart, with their V/F totals. `--all` also prints the whole aligned table with a
+   cumulative dF.
+
+Pass indices count render passes (encoders with vertex or fragment time) from the anchor. To find out what a
+region is, map it to `M4DX_PASSLOG`'s `R` lines (attachments, load/store, end reason).
+
+Example, HZD on M2 Pro 19-core GPU, macOS 27.0, CrossOver 26.3 (A = D3DMetal, B = M4DX 9a34a28 with
+`M4DX_BARRIER_STAGES=narrow`):
+
+```
+frames:  anchor 1367-1850 us (auto)
+  A passes    B passes       nA    nB       V A       V B       F A       F B        dV        dF
+  79-82       88-102          4    15     1.617     2.069     4.350     6.404    +0.452    +2.054
+  ...
+  dF in these regions +1.792 ms of +1.710 ms in all (B - A)
+```
+
+That region is HZD's G-buffer: 5 color attachments plus D32S8 at 1905x1237, all Load/Store. HZD records it
+across 14–21 command lists. D3DMetal draws it in one pass; M4DX ends the pass at every list end.
 
 ## Frames
 

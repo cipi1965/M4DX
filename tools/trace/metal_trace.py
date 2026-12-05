@@ -5,6 +5,7 @@
     metal_trace.py summary <trace> [options]
     metal_trace.py gaps    <trace> [options]
     metal_trace.py compare <traceA> <traceB> [options]
+    metal_trace.py passes  <traceA> <traceB> [options]
 
 Works on traces recorded with the 'Metal System Trace' or 'Game Performance' template (see README.md).
 Only the tables listed in TABLES are exported (`xcrun xctrace export --xpath ...table[@schema=...]`). The trace's
@@ -731,6 +732,143 @@ def print_compare(TA, TB, js):
             print('  %-42s %8.3f %10.3f' % (c, a, b))
 
 
+def encoders(T):
+    """The target's encoders in GPU order: dict(s, V, F, C) with channel time in ns."""
+    E = collections.OrderedDict()
+    for r in T.R:
+        key = r['enc'] or ('i%d' % id(r))
+        e = E.get(key)
+        if e is None:
+            e = E[key] = dict(s=r['s'], V=0, F=0, C=0)
+        c = r['ch'][:1]
+        e[c if c in 'VF' else 'C'] += r['d']
+    return list(E.values())
+
+
+def pass_frames(T, anchor):
+    """Render passes per frame: lists of (V, F) ns. With anchor (lo, hi) in ns, a frame starts at each render
+    pass whose fragment time is in [lo, hi]; otherwise frames are the usual frame rule's."""
+    R = [e for e in encoders(T) if e['V'] or e['F']]
+    if anchor:
+        cut = [i for i, e in enumerate(R) if anchor[0] <= e['F'] <= anchor[1]]
+        segs = [R[a:b] for a, b in zip(cut, cut[1:])]
+    else:
+        b = T.bounds
+        F = collections.defaultdict(list)
+        for e in R:
+            k = bisect.bisect_left(b, e['s'] + 1)
+            if 1 <= k < len(b):
+                F[k].append(e)
+        segs = [F[k] for k in sorted(F)]
+    return [[(e['V'], e['F']) for e in s] for s in segs if s]
+
+
+def auto_anchor(FA, FB):
+    """A fragment-time range that marks exactly one render pass in >= 80 % of both traces' frames. Candidates are
+    trace A's passes, longest fragment time first. None if no candidate works."""
+    if not FA or not FB:
+        return None
+    A, _, _ = typical(FA)
+    for _, f in sorted(A, key=lambda p: -p[1])[:20]:
+        lo, hi = 0.85 * f, 1.15 * f
+        if all(sum(1 for s in S if sum(1 for _, x in s if lo <= x <= hi) == 1) >= 0.8 * len(S) for S in (FA, FB)):
+            return lo, hi
+    return None
+
+
+def typical(S):
+    """The most common render-pass count among the frames, and the pass-wise median (V, F) over those frames."""
+    n, k = collections.Counter(len(s) for s in S).most_common(1)[0]
+    use = [s for s in S if len(s) == n]
+    return [(st.median(s[i][0] for s in use), st.median(s[i][1] for s in use)) for i in range(n)], k, len(S)
+
+
+def align(A, B, gap):
+    """Needleman-Wunsch over two pass sequences; the cost compares log fragment and vertex time."""
+    import math
+    lg = lambda x: math.log(x / 1e3 + 3)
+    cost = lambda a, b: abs(lg(a[1]) - lg(b[1])) + 0.5 * abs(lg(a[0]) - lg(b[0]))
+    n, m = len(A), len(B)
+    D = [[0.0] * (m + 1) for _ in range(n + 1)]
+    P = [[''] * (m + 1) for _ in range(n + 1)]
+    for i in range(1, n + 1):
+        D[i][0], P[i][0] = i * gap, 'a'
+    for j in range(1, m + 1):
+        D[0][j], P[0][j] = j * gap, 'b'
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            D[i][j], P[i][j] = min((D[i - 1][j - 1] + cost(A[i - 1], B[j - 1]), 'm'), (D[i - 1][j] + gap, 'a'),
+                                   (D[i][j - 1] + gap, 'b'))
+    i, j, path = n, m, []
+    while i or j:
+        p = P[i][j]
+        path.append((i - 1 if p in 'ma' else None, j - 1 if p in 'mb' else None))
+        i, j = (i - 1 if p in 'ma' else i), (j - 1 if p in 'mb' else j)
+    return path[::-1]
+
+
+def print_passes(TA, TB, a):
+    anchor = tuple(float(x) * 1e3 for x in a.anchor_us.split(':')) if a.anchor_us else None
+    FA, FB = pass_frames(TA, anchor), pass_frames(TB, anchor)
+    how = 'anchor %.0f-%.0f us (--anchor-us)' % (anchor[0] / 1e3, anchor[1] / 1e3) if anchor else None
+    if not anchor:
+        anchor = auto_anchor(FA, FB)
+        if anchor:
+            FA, FB = pass_frames(TA, anchor), pass_frames(TB, anchor)
+            how = 'anchor %.0f-%.0f us (auto)' % (anchor[0] / 1e3, anchor[1] / 1e3)
+        else:
+            how = 'frame rule (no auto anchor found; pass --anchor-us if the alignment looks rotated)'
+    if not FA or not FB:
+        sys.exit('passes: no render passes in one of the traces')
+    A, ka, na = typical(FA)
+    B, kb, nb = typical(FB)
+    path = align(A, B, a.gap)
+    print('frames:  %s' % how)
+    for tag, T, X, k, n in (('A', TA, A, ka, na), ('B', TB, B, kb, nb)):
+        print('%s %s: %d render passes (median of %d/%d frames with that count)  V %.3f  F %.3f ms' % (
+            tag, T.path, len(X), k, n, sum(v for v, _ in X) / NS, sum(f for _, f in X) / NS))
+    rows = []
+    for i, j in path:
+        va, fa = A[i] if i is not None else (0, 0)
+        vb, fb = B[j] if j is not None else (0, 0)
+        rows.append((i, j, va, fa, vb, fb))
+    thr = a.thr_us * 1e3
+    bad = [k for k, r in enumerate(rows) if r[0] is None or r[1] is None or
+           abs(r[3] - r[5]) > thr or abs(r[2] - r[4]) > thr]
+    regions = []
+    for k in bad:
+        if regions and k - regions[-1][1] <= 3:
+            regions[-1][1] = k
+        else:
+            regions.append([k, k])
+    print('\nregions that differ (|dV| or |dF| > %.0f us, or a pass on one side only), largest |dF| first' % a.thr_us)
+    print('  %-11s %-11s %5s %5s %9s %9s %9s %9s %9s %9s' % ('A passes', 'B passes', 'nA', 'nB', 'V A', 'V B',
+                                                           'F A', 'F B', 'dV', 'dF'))
+    out = []
+    for lo, hi in regions:
+        rr = rows[lo:hi + 1]
+        ia = [r[0] for r in rr if r[0] is not None]
+        ib = [r[1] for r in rr if r[1] is not None]
+        t = [sum(r[c] for r in rr) / NS for c in (2, 4, 3, 5)]
+        out.append((ia, ib, t))
+    for ia, ib, t in sorted(out, key=lambda o: -abs(o[2][3] - o[2][2]))[:a.top]:
+        rng = lambda v: ('%d-%d' % (v[0], v[-1])) if v else '-'
+        print('  %-11s %-11s %5d %5d %9.3f %9.3f %9.3f %9.3f %+9.3f %+9.3f' % (
+            rng(ia), rng(ib), len(ia), len(ib), t[0], t[1], t[2], t[3], t[1] - t[0], t[3] - t[2]))
+    inside = sum(o[2][3] - o[2][2] for o in out)
+    tot = (sum(f for _, f in B) - sum(f for _, f in A)) / NS
+    print('  dF in these regions %+.3f ms of %+.3f ms in all (B - A)' % (inside, tot))
+    if a.all:
+        print('\n  %4s %4s  %8s %8s  %8s %8s  %8s %9s' % ('A', 'B', 'V A us', 'F A us', 'V B us', 'F B us', 'dF us',
+                                                        'cum dF us'))
+        cum = 0
+        for i, j, va, fa, vb, fb in rows:
+            cum += fb - fa
+            print('  %4s %4s  %8.0f %8.0f  %8.0f %8.0f  %+8.0f %+9.0f' % (
+                '-' if i is None else i, '-' if j is None else j, va / 1e3, fa / 1e3, vb / 1e3, fb / 1e3,
+                (fb - fa) / 1e3, cum / 1e3))
+
+
 def print_timeline(T, bucket_ms):
     """Target GPU busy and presents per time bucket over the whole trace, to choose a --window."""
     bk = bucket_ms * NS
@@ -750,7 +888,7 @@ def print_timeline(T, bucket_ms):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('cmd', choices=['summary', 'gaps', 'compare', 'timeline'])
+    ap.add_argument('cmd', choices=['summary', 'gaps', 'compare', 'passes', 'timeline'])
     ap.add_argument('traces', nargs='+')
     ap.add_argument('--process', help='target process (substring); default: the non-WindowServer process with '
                     'the most GPU time')
@@ -774,14 +912,20 @@ def main(argv=None):
     ap.add_argument('--top', type=int, default=20)
     ap.add_argument('--csv', help='gaps: write every gap to this CSV')
     ap.add_argument('--json', action='store_true')
+    ap.add_argument('--anchor-us', help='passes: LO:HI, a frame starts at a render pass whose fragment time is in '
+                    'this range (default: found automatically, else the frame rule)')
+    ap.add_argument('--gap', type=float, default=0.9, help='passes: alignment cost of a pass on one side only')
+    ap.add_argument('--thr-us', type=float, default=60.0, help='passes: smallest per-pass difference reported')
+    ap.add_argument('--all', action='store_true', help='passes: also print the whole aligned table')
     ap.add_argument('--no-driver', dest='driver', action='store_false',
                     help='skip metal-driver-intervals (faster; loses the "cpu-late: in driver" class)')
     ap.add_argument('--cache', help='keep exported tables in this directory (only the tables listed in TABLES)')
     a = ap.parse_args(argv)
-    if a.cmd == 'compare':
+    if a.cmd in ('compare', 'passes'):
         if len(a.traces) != 2:
-            ap.error('compare needs two traces')
-        print_compare(Trace(a.traces[0], a), Trace(a.traces[1], a), a.json)
+            ap.error('%s needs two traces' % a.cmd)
+        TA, TB = Trace(a.traces[0], a), Trace(a.traces[1], a)
+        print_compare(TA, TB, a.json) if a.cmd == 'compare' else print_passes(TA, TB, a)
         return
     if len(a.traces) != 1:
         ap.error('%s takes one trace' % a.cmd)
