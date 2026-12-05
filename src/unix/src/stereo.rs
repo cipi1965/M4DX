@@ -14,6 +14,42 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::wire;
 
+/// `M4DX_STEREO` (research/stereo.md): unset or 0 = off. `mono`, `reproject`, `sbs`: the output is full
+/// side by side, two eyes wide (the PE side makes the game see one eye, src/dxgi/stereo_win.cpp).
+/// Until the stereo modes exist, every mode shows the same 2D image in both eyes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Off,
+    Mono,
+    Reproject,
+    Sbs,
+}
+
+pub fn mode() -> Mode {
+    static M: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        let m = match std::env::var("M4DX_STEREO").as_deref() {
+            Err(_) | Ok("") | Ok("0") => Mode::Off,
+            Ok("reproject") => Mode::Reproject,
+            Ok("sbs") => Mode::Sbs,
+            Ok("mono") | Ok("1") => Mode::Mono,
+            Ok(v) => {
+                eprintln!("m4dx: stereo: unknown M4DX_STEREO={v} (mono, reproject, sbs): mono");
+                Mode::Mono
+            }
+        };
+        if m != Mode::Off {
+            eprintln!("m4dx: stereo: {m:?}, side-by-side output two eyes wide{}", if m == Mode::Mono { "" } else { " (not implemented yet: 2D in both eyes)" });
+        }
+        m
+    })
+}
+
+/// Eyes side by side in the drawable: 2 in any stereo mode, else 1.
+pub fn eyes() -> u32 {
+    if mode() == Mode::Off { 1 } else { 2 }
+}
+
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 struct Trace {
