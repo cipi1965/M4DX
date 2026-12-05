@@ -7,6 +7,7 @@
 #include <dxgi1_6.h>
 #include <d3d12.h>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
@@ -23,6 +24,70 @@ namespace {
 class Factory;
 
 /* ---------------------------------------------------------------- adapter */
+
+/* GPU identity spoof (opt-in). Some engines warn, refuse or pick other paths for a vendor they don't know
+ * (Returnal, UE4: "unsupported hardware" for Apple's 0x106B). M4DX_GPU=amd|nvidia|intel reports a real adapter:
+ * vendor and device ID, description, and a driver version through CheckInterfaceSupport. Fine overrides:
+ * M4DX_VENDOR_ID, M4DX_DEVICE_ID, M4DX_ADAPTER_NAME, M4DX_GPU_DRIVER=a.b.c.d. Video memory stays the real one.
+ * With none of them set, every answer is the same as without this code. */
+/* ID3D10Device's IID (d3d10.h), the other interface CheckInterfaceSupport answers for. */
+static const GUID kIID_ID3D10Device = {0x9b7e4c0f, 0x342c, 0x4106, {0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0}};
+
+struct GpuIdentity {
+    bool active = false;
+    UINT vendor = 0, device = 0;
+    char name[128] = {};
+    LARGE_INTEGER driver = {};   /* UMDVersion: a.b.c.d, 16 bits each */
+};
+
+static bool parse_driver(const char *s, LARGE_INTEGER *out)
+{
+    unsigned v[4] = {};
+    if (std::sscanf(s, "%u.%u.%u.%u", &v[0], &v[1], &v[2], &v[3]) != 4) return false;
+    out->HighPart = (LONG)((v[0] << 16) | (v[1] & 0xffff));
+    out->LowPart = (DWORD)((v[2] << 16) | (v[3] & 0xffff));
+    return true;
+}
+
+static const GpuIdentity &gpu_identity()
+{
+    static const GpuIdentity id = [] {
+        GpuIdentity g;
+        struct Preset { const char *key; UINT vendor, device; const char *name, *driver; };
+        static const Preset presets[] = {
+            {"amd", 0x1002, 0x73df, "AMD Radeon RX 6700 XT", "31.0.24033.1003"},
+            {"nvidia", 0x10de, 0x2484, "NVIDIA GeForce RTX 3070", "32.0.15.6094"},
+            {"intel", 0x8086, 0x56a0, "Intel(R) Arc(TM) A770 Graphics", "32.0.101.6078"},
+        };
+        if (const char *v = std::getenv("M4DX_GPU"); v && *v && std::strcmp(v, "0") && std::strcmp(v, "apple")) {
+            const Preset *p = nullptr;
+            for (const Preset &q : presets)
+                if (!_stricmp(v, q.key)) p = &q;
+            if (p) {
+                g.active = true;
+                g.vendor = p->vendor;
+                g.device = p->device;
+                std::snprintf(g.name, sizeof(g.name), "%s", p->name);
+                parse_driver(p->driver, &g.driver);
+            } else {
+                M4DX_LOG("adapter: unknown M4DX_GPU=%s (amd, nvidia, intel): not spoofing", v);
+            }
+        }
+        if (const char *v = std::getenv("M4DX_VENDOR_ID")) { g.active = true; g.vendor = (UINT)std::strtoul(v, nullptr, 0); }
+        if (const char *v = std::getenv("M4DX_DEVICE_ID")) { g.active = true; g.device = (UINT)std::strtoul(v, nullptr, 0); }
+        if (const char *v = std::getenv("M4DX_ADAPTER_NAME")) { g.active = true; std::snprintf(g.name, sizeof(g.name), "%s", v); }
+        if (const char *v = std::getenv("M4DX_GPU_DRIVER")) {
+            if (parse_driver(v, &g.driver)) g.active = true;
+            else M4DX_LOG("adapter: M4DX_GPU_DRIVER=%s isn't a.b.c.d: ignored", v);
+        }
+        if (g.active)
+            M4DX_LOG("adapter: reporting vendor %#x device %#x \"%s\" driver %u.%u.%u.%u (GPU identity spoof)", g.vendor,
+                     g.device, g.name[0] ? g.name : "(real name)", (unsigned)(g.driver.HighPart >> 16) & 0xffff,
+                     (unsigned)g.driver.HighPart & 0xffff, (unsigned)(g.driver.LowPart >> 16), (unsigned)g.driver.LowPart & 0xffff);
+        return g;
+    }();
+    return id;
+}
 
 class Adapter final : public ComObject<Stub_IDXGIAdapter4> {
 public:
@@ -55,6 +120,11 @@ public:
         MultiByteToWideChar(CP_UTF8, 0, name_, -1, d->Description, ARRAYSIZE(d->Description));
         d->VendorId = 0x106b; /* Apple */
         d->DeviceId = 0x4d34;
+        if (const GpuIdentity &g = gpu_identity(); g.active) {
+            if (g.vendor) d->VendorId = g.vendor;
+            if (g.device) d->DeviceId = g.device;
+            if (g.name[0]) MultiByteToWideChar(CP_UTF8, 0, g.name, -1, d->Description, ARRAYSIZE(d->Description));
+        }
         d->DedicatedVideoMemory = memory_;
         d->SharedSystemMemory = memory_;
         d->AdapterLuid.LowPart = 0x4d344458;
@@ -73,7 +143,16 @@ public:
         d->AdapterLuid = d2.AdapterLuid;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE CheckInterfaceSupport(REFGUID, LARGE_INTEGER *) override { return DXGI_ERROR_UNSUPPORTED; }
+    /* Windows answers only for IDXGIDevice / ID3D10Device, with the user-mode driver version. Without a spoof we
+     * have no driver version to give, as before. */
+    HRESULT STDMETHODCALLTYPE CheckInterfaceSupport(REFGUID riid, LARGE_INTEGER *umd) override
+    {
+        const GpuIdentity &g = gpu_identity();
+        if (!g.active || !g.driver.QuadPart || (riid != __uuidof(IDXGIDevice) && riid != kIID_ID3D10Device))
+            return DXGI_ERROR_UNSUPPORTED;
+        if (umd) *umd = g.driver;
+        return S_OK;
+    }
     /* A hint to the OS video memory manager with no Metal equivalent: accept it. UE4 treats E_NOTIMPL here as fatal
      * (Returnal: WindowsD3D12Device.cpp, SetVideoMemoryReservation ... failed). */
     HRESULT STDMETHODCALLTYPE SetVideoMemoryReservation(UINT node, DXGI_MEMORY_SEGMENT_GROUP, UINT64) override

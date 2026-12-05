@@ -35,6 +35,21 @@ static thread_local int t_back_stencil_masks = -1;
 
 using namespace m4dx;
 
+/* D3D12_FEATURE_ARCHITECTURE's UMA, as reported to the application. Apple GPUs are UMA. With the GPU identity spoof
+ * (M4DX_GPU, dxgi_main.cpp) the app is told about a discrete card, so UMA is reported FALSE too: engines treat a
+ * UMA device as integrated (Unreal: GRHIDeviceIsIntegrated) and may refuse or warn. M4DX_UMA=0/1 overrides.
+ * Only the reported value changes: heap properties and memory stay as they are. */
+static BOOL report_uma()
+{
+    static const BOOL v = [] {
+        if (const char *e = std::getenv("M4DX_UMA")) return (BOOL)(std::strcmp(e, "0") != 0);
+        const char *g = std::getenv("M4DX_GPU");
+        bool spoof = g && (!_stricmp(g, "amd") || !_stricmp(g, "nvidia") || !_stricmp(g, "intel"));
+        return (BOOL)!spoof;
+    }();
+    return v;
+}
+
 namespace {
 
 class Device;
@@ -3784,8 +3799,7 @@ public:
             if (f->NodeIndex)
                 return E_INVALIDARG;
             f->TileBasedRenderer = TRUE;
-            f->UMA = TRUE;
-            f->CacheCoherentUMA = TRUE;
+            f->UMA = f->CacheCoherentUMA = report_uma();
             return S_OK;
         }
         case D3D12_FEATURE_ARCHITECTURE1: {
@@ -3793,8 +3807,7 @@ public:
             if (f->NodeIndex)
                 return E_INVALIDARG;
             f->TileBasedRenderer = TRUE;
-            f->UMA = TRUE;
-            f->CacheCoherentUMA = TRUE;
+            f->UMA = f->CacheCoherentUMA = report_uma();
             f->IsolatedMMU = TRUE;
             return S_OK;
         }
