@@ -316,6 +316,63 @@ pub struct Pipeline {
     /// Stream output, and the application root signature's parameter count: `rootsig` is then the
     /// derived one (application parameters, then so::EXTRA_UAVS root UAVs).
     pub so: Option<(crate::so::SoState, usize)>,
+    /// Pipelines created with DSVFormat UNKNOWN but depth or stencil testing on: D3D12 tests
+    /// against whatever DSV is bound at draw time; Metal bakes the depth format into the pipeline.
+    pub depth_variants: Option<Box<DepthVariants>>,
+}
+
+/// The descriptor a pipeline was created from, kept to make variants for other depth formats.
+enum VariantDesc {
+    Render(Retained<MTLRenderPipelineDescriptor>),
+    Mesh(Retained<MTLMeshRenderPipelineDescriptor>),
+}
+
+type VariantCache = (VariantDesc, Vec<(MTLPixelFormat, Option<Mtl<ProtocolObject<dyn MTLRenderPipelineState>>>)>);
+
+/// Lazily created variants of a pipeline for the depth format of the bound DSV.
+pub struct DepthVariants {
+    /// Depth-stencil states (indexed like Pipeline::depth_stencil) for draws with a DSV bound.
+    pub depth_stencil: [Option<Mtl<ProtocolObject<dyn MTLDepthStencilState>>>; 4],
+    cache: std::sync::Mutex<VariantCache>,
+}
+// The descriptor is only touched under the mutex.
+unsafe impl Send for DepthVariants {}
+unsafe impl Sync for DepthVariants {}
+
+impl DepthVariants {
+    /// The pipeline for depth attachment format `f`, created on first use. None if Metal
+    /// rejects it (the draw then uses the pipeline without a depth format).
+    pub fn state(&self, device: &Device, f: MTLPixelFormat) -> Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+        let mut g = self.cache.lock().unwrap();
+        if let Some((_, s)) = g.1.iter().find(|(k, _)| *k == f) {
+            return s.as_ref().map(|s| s.0.clone());
+        }
+        let stencil = if has_stencil(f) { f } else { MTLPixelFormat::Invalid };
+        let r = match &g.0 {
+            VariantDesc::Render(d) => {
+                d.setDepthAttachmentPixelFormat(f);
+                d.setStencilAttachmentPixelFormat(stencil);
+                device.mtl.newRenderPipelineStateWithDescriptor_error(d).map_err(|e| format!("{e:?}"))
+            }
+            VariantDesc::Mesh(d) => {
+                d.setDepthAttachmentPixelFormat(f);
+                d.setStencilAttachmentPixelFormat(stencil);
+                device.mtl.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(d, MTLPipelineOption::None, None).map_err(|e| format!("{e:?}"))
+            }
+        };
+        let s = match r {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("m4dx: pipeline variant for depth format {f:?}: {e}");
+                None
+            }
+        };
+        if crate::env_flags::trace() {
+            eprintln!("m4dx: pipeline variant for depth format {f:?} (PSO DSVFormat UNKNOWN)");
+        }
+        g.1.push((f, s.clone().map(Mtl)));
+        s
+    }
 }
 
 struct Stage {
@@ -847,10 +904,13 @@ impl Pipeline {
         }
         // Depth-aware mapping (typeless R32 -> Depth32Float...); a non-depth DSVFormat is ignored.
         let depth_fmt = crate::formats::texture_format(p.dsv_format, true).filter(|f| crate::formats::is_depth(*f));
+        // DSVFormat UNKNOWN with depth/stencil testing: keep the descriptor for depth-format
+        // variants (only these pipelines pay for it).
+        let want_variants = depth_fmt.is_none() && (p.depth_enable != 0 || p.stencil_enable != 0);
 
         let state = &vs.reflection["state"];
         let needs_draw_params = state["needs_draw_params"].as_bool().unwrap_or(false);
-        let (state, emu) = if emulated {
+        let (state, emu, vdesc) = if emulated {
             let stage_in_lib = vs.stage_in.as_ref().ok_or("no stage-in function")?;
             let stage_in = function(stage_in_lib, "irconverter_stage_in_shader", None)
                 .or_else(|_| {
@@ -931,7 +991,7 @@ impl Pipeline {
             if crate::env_flags::trace() {
                 eprintln!("m4dx: emulated pipeline {emu:?}");
             }
-            (state, Some(emu))
+            (state, Some(emu), want_variants.then(|| VariantDesc::Mesh(d)))
         } else {
             let d = MTLRenderPipelineDescriptor::new();
             let vfn = vs.lib.newFunctionWithName(&NSString::from_str(&vs.entry)).ok_or("vertex entry point missing")?;
@@ -986,7 +1046,8 @@ impl Pipeline {
                     _ => MTLPrimitiveTopologyClass::Unspecified,
                 })
             };
-            (device.mtl.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| format!("pipeline: {e:?}"))?, None)
+            let state = device.mtl.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| format!("pipeline: {e:?}"))?;
+            (state, None, want_variants.then(|| VariantDesc::Render(d)))
         };
 
         let ds_state = |ro: usize| {
@@ -1011,16 +1072,16 @@ impl Pipeline {
             }
             device.mtl.newDepthStencilStateWithDescriptor(&dd).map(Mtl)
         };
-        let depth_stencil = if depth_fmt.is_some() {
+        let ds_states = || {
             let writes = (p.depth_enable != 0 && p.depth_write != 0, p.stencil_enable != 0 && p.stencil_write_mask & 0xffff != 0);
             let rw = ds_state(0);
             let dup = || rw.as_ref().map(|m| Mtl(m.0.clone()));
             // Variants only where a read-only flag changes something.
             let pick = |ro: usize| if (writes.0 && ro & 1 != 0) || (writes.1 && ro & 2 != 0) { ds_state(ro) } else { dup() };
             [dup(), pick(1), pick(2), pick(3)]
-        } else {
-            [None, None, None, None]
         };
+        let depth_stencil = if depth_fmt.is_some() { ds_states() } else { [None, None, None, None] };
+        let depth_variants = vdesc.map(|desc| Box::new(DepthVariants { depth_stencil: ds_states(), cache: std::sync::Mutex::new((desc, Vec::new())) }));
 
         Ok(Pipeline {
             state: Mtl(state),
@@ -1041,6 +1102,7 @@ impl Pipeline {
             sample_count: p.sample_count.max(1),
             emu,
             so: so_state,
+            depth_variants,
         })
     }
 }

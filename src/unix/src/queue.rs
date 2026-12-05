@@ -2296,11 +2296,24 @@ impl Encoder {
         }
         let t_state = crate::stats::enabled().then(std::time::Instant::now);
         let enc = it.enc.as_ref().unwrap();
-        enc.setRenderPipelineState(&p.state);
         // m4dx_cmd_set_render_targets.has_depth bits 1-2: the DSV's read-only depth/stencil flags.
         let ro = it.rts.as_ref().map_or(0, |r| (r.has_depth >> 1) & 3) as usize;
-        if let Some(ds) = &p.depth_stencil[ro] {
-            enc.setDepthStencilState(Some(ds));
+        // A pipeline created with DSVFormat UNKNOWN takes the bound DSV's format (a variant).
+        let variant = p.depth_variants.as_ref().and_then(|v| {
+            let r = it.rts.as_ref().filter(|r| r.has_depth & 1 != 0)?;
+            let f = unsafe { handles::texture(r.depth.texture) }?.mtl.pixelFormat();
+            Some((v.state(&self.device, f)?, v.depth_stencil[ro].as_ref()))
+        });
+        if let Some((state, ds)) = &variant {
+            enc.setRenderPipelineState(state);
+            if let Some(ds) = ds {
+                enc.setDepthStencilState(Some(ds));
+            }
+        } else {
+            enc.setRenderPipelineState(&p.state);
+            if let Some(ds) = &p.depth_stencil[ro] {
+                enc.setDepthStencilState(Some(ds));
+            }
         }
         enc.setCullMode(p.cull);
         enc.setFrontFacingWinding(if p.front_ccw { MTLWinding::CounterClockwise } else { MTLWinding::Clockwise });
