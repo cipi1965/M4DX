@@ -7,10 +7,12 @@
 //! that attaches it then uses a DontCare load action instead of Load (`Encoder::begin_render`).
 //!
 //! What counts as a write (the subresource is defined again, conservatively for whole textures):
-//! being attached to a render pass, a clear (RTV, DSV, UAV), a copy or resolve into the texture,
-//! and any draw, dispatch or ExecuteIndirect if the texture can be a UAV (Metal ShaderWrite usage):
-//! shaders may write it through a descriptor we don't track. Anything unknown forgets everything.
-//! Nothing carries over to another list.
+//! being attached to a render pass, a clear (RTV, DSV, UAV), a copy or resolve into the texture, a
+//! transition barrier into or out of UNORDERED_ACCESS (shaders may write it through a UAV we don't
+//! track; D3D12 needs the texture in that state for UAV writes), and for simultaneous-access
+//! textures with ShaderWrite usage (promoted to UNORDERED_ACCESS without a barrier) any draw,
+//! dispatch or ExecuteIndirect. Anything unknown forgets everything. Nothing carries over to
+//! another list.
 //!
 //! D3D12 rules this relies on: after DiscardResource the whole subresource is undefined, so a pass
 //! that covers only part of it may still skip the load. A depth-stencil discard covers both planes
@@ -47,7 +49,8 @@ struct Mark {
     /// Bit 0 colour/depth, bit 1 stencil.
     planes: u8,
     src: u8,
-    /// The texture can be written by shaders (UAV).
+    /// Shaders may write the texture (UAV) without a barrier we see: a simultaneous-access texture
+    /// with ShaderWrite usage.
     uav: bool,
 }
 
@@ -67,7 +70,7 @@ impl Undef {
     /// An M4DX_OP_DISCARD record. `attached`: textures of the open render pass (a discard of one of
     /// them is ignored: the pass has already drawn).
     pub fn record(&mut self, c: &wire::m4dx_cmd_discard, attached: &[u64]) {
-        let src = match c.kind {
+        let src = match c.kind & 0xff {
             wire::M4DX_DISCARD_RESOURCE => SRC_DISCARD,
             wire::M4DX_DISCARD_ALIAS_AFTER if mode() >= 2 => SRC_ALIAS,
             _ => return,
@@ -80,7 +83,9 @@ impl Undef {
         if t.ty == MTLTextureType::Type3D {
             return;
         }
-        let uav = t.mtl.usage().contains(MTLTextureUsage::ShaderWrite);
+        // A UAV write needs the texture in UNORDERED_ACCESS: a transition barrier we see (after_op),
+        // except for simultaneous-access textures, which are promoted implicitly.
+        let uav = c.kind & wire::M4DX_DISCARD_SIMULTANEOUS != 0 && t.mtl.usage().contains(MTLTextureUsage::ShaderWrite);
         if self.marks.iter().any(|m| m.tex == c.texture && m.mip == wire::M4DX_DISCARD_ALL) {
             return;
         }
@@ -162,8 +167,16 @@ impl Undef {
             (rec.len() >= size_of::<T>()).then(|| unsafe { std::ptr::read_unaligned(rec.as_ptr() as *const T) })
         }
         let tex = match op {
+            // A transition into or out of UNORDERED_ACCESS: the texture may be (or have been) written
+            // through a UAV in between. UAV and aliasing barriers (texture 0) change nothing.
+            wire::M4DX_OP_BARRIER => {
+                const UNORDERED_ACCESS: u32 = 0x8;
+                match rd::<wire::m4dx_cmd_barrier>(rec) {
+                    Some(b) if b.texture == 0 || (b.state_before | b.state_after) & UNORDERED_ACCESS == 0 => return,
+                    b => b.map(|b| b.texture),
+                }
+            }
             wire::M4DX_OP_NOP
-            | wire::M4DX_OP_BARRIER
             | wire::M4DX_OP_DISCARD
             | wire::M4DX_OP_SET_PIPELINE
             | wire::M4DX_OP_SET_RENDER_TARGETS
@@ -208,3 +221,4 @@ impl Undef {
         }
     }
 }
+

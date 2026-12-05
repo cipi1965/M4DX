@@ -1785,7 +1785,7 @@ public:
         UINT total = mips * layers * format_planes(d.Format);
         m4dx_cmd_discard c = {};
         c.texture = r->texture();
-        c.kind = M4DX_DISCARD_RESOURCE;
+        c.kind = M4DX_DISCARD_RESOURCE | (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS ? M4DX_DISCARD_SIMULTANEOUS : 0);
         if (!region || (!region->FirstSubresource && region->NumSubresources >= total)) {
             c.mip = M4DX_DISCARD_ALL;
             append(M4DX_OP_DISCARD, &c, sizeof(c));
@@ -1923,7 +1923,8 @@ public:
                         continue;
                     m4dx_cmd_discard c = {};
                     c.texture = r->texture();
-                    c.kind = k == 0 ? M4DX_DISCARD_ALIAS_AFTER : M4DX_DISCARD_ALIAS_BEFORE;
+                    c.kind = (k == 0 ? M4DX_DISCARD_ALIAS_AFTER : M4DX_DISCARD_ALIAS_BEFORE) |
+                             (r->desc().Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS ? M4DX_DISCARD_SIMULTANEOUS : 0);
                     c.mip = M4DX_DISCARD_ALL;
                     append(M4DX_OP_DISCARD, &c, sizeof(c));
                 }

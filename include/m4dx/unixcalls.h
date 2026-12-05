@@ -494,10 +494,12 @@ enum m4dx_cmd_op {
 #define M4DX_DISCARD_ALIAS_AFTER 1u  /* aliasing barrier: pResourceAfter becomes active */
 #define M4DX_DISCARD_ALIAS_BEFORE 2u /* aliasing barrier: pResourceBefore stops being active */
 #define M4DX_DISCARD_ALL 0xffffffffu /* mip: every subresource of the texture */
+#define M4DX_DISCARD_SIMULTANEOUS 0x100u /* kind flag: D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS (may be
+                                          * promoted to UNORDERED_ACCESS without a barrier) */
 struct m4dx_cmd_discard {
     struct m4dx_cmd_header h;
     uint64_t texture;           /* unix texture handle */
-    uint32_t kind;              /* M4DX_DISCARD_* */
+    uint32_t kind;              /* M4DX_DISCARD_* | M4DX_DISCARD_SIMULTANEOUS */
     uint32_t mip, slice;        /* mip == M4DX_DISCARD_ALL: the whole texture (slice, planes ignored) */
     uint32_t planes;            /* bit 0: colour or depth, bit 1: stencil */
 };
