@@ -45,7 +45,16 @@ pub struct Device {
     placeholders: Mutex<std::collections::HashMap<(usize, u32, u32, u32), Mtl<ProtocolObject<dyn MTLTexture>>>>,
     /// MSC's tessellator lookup tables (build.rs), uploaded on the first tessellated draw.
     tessellator_tables: std::sync::OnceLock<Option<Mtl<ProtocolObject<dyn MTLBuffer>>>>,
+    /// Every queue's GPU timeline with the last value it has submitted (Queue::create).
+    timelines: Mutex<Vec<(Mtl<ProtocolObject<dyn MTLSharedEvent>>, std::sync::Arc<std::sync::atomic::AtomicU64>)>>,
+    /// Released resources the GPU may still use, each with the (timeline, value) pairs to wait for.
+    graveyard: Mutex<Vec<(Parked, Vec<(Mtl<ProtocolObject<dyn MTLSharedEvent>>, u64)>)>>,
 }
+
+/// A released handle's object waiting for the GPU. Handles are already used from any thread.
+struct Parked(#[allow(dead_code)] crate::handles::Object);
+unsafe impl Send for Parked {}
+unsafe impl Sync for Parked {}
 
 struct DebugQueue {
     queue: Mtl<ProtocolObject<dyn MTL4CommandQueue>>,
@@ -97,12 +106,96 @@ impl Device {
             .map(|b| b.0.gpuAddress())
     }
 
+    /// Registers a queue's timeline; the queue stores each submitted value in the returned counter.
+    pub fn register_timeline(&self, timeline: &Retained<ProtocolObject<dyn MTLSharedEvent>>) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        let submitted = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut t = self.timelines.lock().unwrap();
+        // Queues that are gone (only this list holds their counter) have nothing left to wait for.
+        t.retain(|(_, s)| std::sync::Arc::strong_count(s) > 1);
+        t.push((Mtl(timeline.clone()), submitted.clone()));
+        submitted
+    }
+
+    /// Drops a released resource once the GPU is done with it. D3D12 requires apps to wait for the
+    /// GPU before releasing, but many release right after ExecuteCommandLists and native drivers
+    /// keep the memory alive (vkd3d-proton test_resource_retain_workaround). MTL4 command buffers
+    /// don't retain resources, so the object waits here until every queue's timeline passes the
+    /// value it had submitted at release time.
+    pub fn release_after_gpu(&self, obj: crate::handles::Object) {
+        let waits: Vec<_> = self
+            .timelines
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(e, s)| (e, s.load(Ordering::Acquire)))
+            .filter(|(e, v)| e.signaledValue() < *v)
+            .map(|(e, v)| (Mtl(e.0.clone()), v))
+            .collect();
+        let done = {
+            let mut g = self.graveyard.lock().unwrap();
+            let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *g).into_iter().partition(|(_, w)| w.iter().all(|(e, v)| e.signaledValue() >= *v));
+            *g = keep;
+            if !waits.is_empty() {
+                g.push((Parked(obj), waits));
+                done
+            } else {
+                drop(obj);
+                done
+            }
+        };
+        // Dropped outside the lock: a resource's Drop touches the residency set.
+        drop(done);
+    }
+
+    /// The app released its device: wait (bounded) for the GPU and free every parked resource.
+    /// Parked resources hold `Arc<Device>`, so a device whose last act was "submit, then release"
+    /// would otherwise keep itself alive (Device -> graveyard -> Parked -> Arc<Device>). If the GPU
+    /// doesn't finish within the deadline, the resources are leaked rather than freed under it.
+    pub fn drain_released(&self) {
+        let parked = std::mem::take(&mut *self.graveyard.lock().unwrap());
+        if parked.is_empty() {
+            return;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let done = parked.iter().all(|(_, waits)| {
+            waits.iter().all(|(e, v)| {
+                while e.signaledValue() < *v {
+                    if std::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                true
+            })
+        });
+        if done {
+            drop(parked);
+        } else {
+            eprintln!("m4dx: device released with GPU work still pending; leaking {} parked resources", parked.len());
+            std::mem::forget(parked);
+        }
+    }
+
+    /// Frees parked resources whose GPU work has completed (called after each submit).
+    pub fn reap_released(&self) {
+        let done: Vec<_> = {
+            let Ok(mut g) = self.graveyard.try_lock() else { return };
+            if g.is_empty() {
+                return;
+            }
+            let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *g).into_iter().partition(|(_, w)| w.iter().all(|(e, v)| e.signaledValue() >= *v));
+            *g = keep;
+            done
+        };
+        drop(done);
+    }
+
     pub fn create() -> Option<Device> {
         let mtl = MTLCreateSystemDefaultDevice()?;
         let desc = MTLResidencySetDescriptor::new();
         unsafe { desc.setInitialCapacity(1024) };
         let residency = mtl.newResidencySetWithDescriptor_error(&desc).ok()?;
-        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), residency_lock: Mutex::new(()), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new(), null_fragment: std::sync::OnceLock::new(), resolves: std::sync::OnceLock::new(), so_kernels: std::sync::OnceLock::new(), timestamps: std::sync::OnceLock::new(), placeholders: Mutex::new(std::collections::HashMap::new()), tessellator_tables: std::sync::OnceLock::new() })
+        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), residency_lock: Mutex::new(()), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new(), null_fragment: std::sync::OnceLock::new(), resolves: std::sync::OnceLock::new(), so_kernels: std::sync::OnceLock::new(), timestamps: std::sync::OnceLock::new(), placeholders: Mutex::new(std::collections::HashMap::new()), tessellator_tables: std::sync::OnceLock::new(), timelines: Mutex::new(Vec::new()), graveyard: Mutex::new(Vec::new()) })
     }
 
     // add/remove/commit hold residency_lock: with only the dirty flag, a submit on one thread
