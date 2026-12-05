@@ -399,16 +399,19 @@ index 0000000..fd0f3f8
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
 new file mode 100644
-index 0000000..d2c61ca
+index 0000000..4355d29
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
-@@ -0,0 +1,701 @@
+@@ -0,0 +1,706 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3.
 +//
 +// m4dx_dxil_rewrite parses a DXIL container once, runs the passes selected by `flags` and rebuilds
 +// the container when any of them changed the module:
 +//   M4DX_REWRITE_TYPED_PAD   typed-buffer element pad (m4dx_typed_pad.cpp).
++//   M4DX_REWRITE_TYPED_BOUNDS with TYPED_PAD: typed descriptors may name a shared view, with the
++//                            element offset and count in the size field; the shader adds the
++//                            offset and bounds the index by the count (m4dx_typed_pad.cpp).
 +//   M4DX_REWRITE_VIEW_ID     MSC rejects dx.op.viewID ("unsupported instruction"). M4DX reports
 +//                            no view instancing, so every PSO draws view 0: the op becomes 0.
 +//   M4DX_REWRITE_CALC_LOD    MSC returns 0 for CalculateLevelOfDetail{,Unclamped} in stages with
@@ -987,7 +990,8 @@ index 0000000..d2c61ca
 +
 +extern "C" __attribute__((visibility("default"))) uint32_t m4dx_dxil_rewrite_caps() {
 +  return M4DX_REWRITE_TYPED_PAD | M4DX_REWRITE_VIEW_ID | M4DX_REWRITE_CALC_LOD |
-+         M4DX_REWRITE_RAW_BOUNDS | M4DX_REWRITE_RT_SAMPLES | M4DX_REWRITE_TEX1D_AS_2D;
++         M4DX_REWRITE_RAW_BOUNDS | M4DX_REWRITE_RT_SAMPLES | M4DX_REWRITE_TEX1D_AS_2D |
++         M4DX_REWRITE_TYPED_BOUNDS;
 +}
 +
 +/// Runs the rewrites selected by `flags` (M4DX_REWRITE_*) on a DXIL container.
@@ -1050,8 +1054,9 @@ index 0000000..d2c61ca
 +  if ((flags & M4DX_REWRITE_RAW_BOUNDS) && X.rawBounds())
 +    done |= M4DX_REWRITE_RAW_BOUNDS;
 +  unsup += X.unsupported;
-+  if ((flags & M4DX_REWRITE_TYPED_PAD) && m4dx_typed_pad_module(*M, DM, &unsup))
-+    done |= M4DX_REWRITE_TYPED_PAD;
++  if ((flags & M4DX_REWRITE_TYPED_PAD) &&
++      m4dx_typed_pad_module(*M, DM, &unsup, (flags & M4DX_REWRITE_TYPED_BOUNDS) != 0))
++    done |= M4DX_REWRITE_TYPED_PAD | (flags & M4DX_REWRITE_TYPED_BOUNDS);
 +  if (unsupported)
 +    *unsupported = unsup;
 +  if (applied)
@@ -1106,10 +1111,10 @@ index 0000000..d2c61ca
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
 new file mode 100644
-index 0000000..3fd835c
+index 0000000..16d7904
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,39 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3 (see m4dx_rewrite.cpp).
 +#pragma once
@@ -1132,13 +1137,14 @@ index 0000000..3fd835c
 +  M4DX_REWRITE_RAW_BOUNDS = 1u << 3,  // per-component bounds of raw-buffer vector accesses
 +  M4DX_REWRITE_RT_SAMPLES = 1u << 4,  // GetRenderTargetSampleCount -> the PSO's sample count
 +  M4DX_REWRITE_TEX1D_AS_2D = 1u << 5, // Texture1D{,Array} SRVs/UAVs -> Texture2D{,Array}, y = 0
++  M4DX_REWRITE_TYPED_BOUNDS = 1u << 19, // with TYPED_PAD: shared typed views, offset + count in the descriptor
 +};
 +// With M4DX_REWRITE_RT_SAMPLES: the pipeline's sample count in flag bits 8-15 (not an applied bit).
 +#define M4DX_REWRITE_RT_SAMPLES_SHIFT 8u
 +#define M4DX_REWRITE_RT_SAMPLES_MASK 0xff00u
 +
 +HRESULT m4dx_dxilconv_ensure_init();
-+bool m4dx_typed_pad_module(llvm::Module &M, hlsl::DxilModule &DM, unsigned *unsupported);
++bool m4dx_typed_pad_module(llvm::Module &M, hlsl::DxilModule &DM, unsigned *unsupported, bool bounds);
 +
 +// The M4DX_REWRITE_* passes this build has (M4DX creates 1D textures as 2D only when the
 +// TEX1D_AS_2D pass is there).
@@ -1150,10 +1156,10 @@ index 0000000..3fd835c
 +                  uint32_t *unsupported, char **diag);
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp
 new file mode 100644
-index 0000000..891a236
+index 0000000..7378382
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,284 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrite applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -1170,6 +1176,15 @@ index 0000000..891a236
 +//     AtomicCompareExchange on the typed handle;
 +//   - subtracts it from GetDimensions' width (the view is pad + n elements wide).
 +// Shaders without typed buffers are left untouched (the call returns 0).
++//
++// With M4DX_REWRITE_TYPED_BOUNDS the size field has a second form, for views M4DX shares between
++// descriptors (one Metal view serves many small typed views of a buffer; vkd3d-proton
++// test_typed_buffers_many_objects creates 13.5 M of them). MSC bounds typed accesses by the Metal
++// view's width, so with a shared view the shader checks the descriptor's own element count:
++//   bit 31 = 0: bits 0-3 the pad, as above (the view is exactly pad + n elements wide);
++//   bit 31 = 1: bits 16-30 the element offset in the view, bits 0-15 the element count n.
++// An index >= n becomes 0xffffffff (past any view: loads return 0, stores and atomics are
++// dropped, as D3D12 requires), and GetDimensions returns n.
 +
 +#include "dxc/DXIL/DxilConstants.h"
 +#include "dxc/DXIL/DxilInstructions.h"
@@ -1211,6 +1226,14 @@ index 0000000..891a236
 +  std::string diag;
 +  // (class, typed range id) -> alias range id
 +  std::map<std::pair<unsigned, unsigned>, unsigned> alias;
++  bool bounds = false; // M4DX_REWRITE_TYPED_BOUNDS
++};
++
++// What a typed handle's size field says: the element offset to add, and (shared views) the count.
++struct PadInfo {
++  Value *pad;
++  Value *limit = nullptr; // element count; null without M4DX_REWRITE_TYPED_BOUNDS
++  Value *shared = nullptr;
 +};
 +
 +bool isTyped(const DxilResource &R) {
@@ -1242,18 +1265,29 @@ index 0000000..891a236
 +
 +// Reads the pad through the raw alias handle, right after `after`: M4DX stores it in the low 4
 +// bits of the descriptor's byte size, which raw GetDimensions returns (typed views ignore it).
-+Value *loadPad(Ctx &X, Instruction *after, Value *rawHandle) {
++PadInfo loadPad(Ctx &X, Instruction *after, Value *rawHandle) {
 +  IRBuilder<> B(after->getNextNode());
 +  Type *i32 = Type::getInt32Ty(X.C);
 +  Function *F = X.op->GetOpFunc(DXIL::OpCode::GetDimensions, Type::getVoidTy(X.C));
 +  Value *args[] = {X.op->GetI32Const((int)DXIL::OpCode::GetDimensions), rawHandle, UndefValue::get(i32)};
 +  Value *dims = B.CreateCall(F, args, "m4dx.dims");
 +  Value *bytes = B.CreateExtractValue(dims, 0, "m4dx.bytes");
-+  return B.CreateAnd(bytes, X.op->GetI32Const(15), "m4dx.pad");
++  Value *pad = B.CreateAnd(bytes, X.op->GetI32Const(15), "m4dx.pad");
++  if (!X.bounds)
++    return {pad};
++  Value *shared = B.CreateICmpSLT(bytes, X.op->GetI32Const(0), "m4dx.shared");
++  Value *spad = B.CreateAnd(B.CreateLShr(bytes, X.op->GetI32Const(16)), X.op->GetI32Const(0x7fff), "m4dx.spad");
++  Value *count = B.CreateAnd(bytes, X.op->GetI32Const(0xffff), "m4dx.count");
++  PadInfo P;
++  P.pad = B.CreateSelect(shared, spad, pad, "m4dx.off");
++  P.limit = B.CreateSelect(shared, count, X.op->GetI32Const(-1), "m4dx.limit");
++  P.shared = shared;
++  return P;
 +}
 +
 +// Rewrites the users of a typed handle `h` with pad `pad`.
-+void rewriteUsers(Ctx &X, Value *h, Value *pad) {
++void rewriteUsers(Ctx &X, Value *h, const PadInfo &P) {
++  Value *pad = P.pad;
 +  std::vector<User *> users(h->user_begin(), h->user_end());
 +  for (User *U : users) {
 +    CallInst *CI = dyn_cast<CallInst>(U);
@@ -1280,7 +1314,10 @@ index 0000000..891a236
 +          continue;
 +        IRBuilder<> B(EV->getNextNode());
 +        Value *sub = B.CreateSub(EV, pad, "m4dx.width");
-+        EV->replaceAllUsesWith(sub);
++        Value *w = sub;
++        if (P.shared)
++          w = B.CreateSelect(P.shared, P.limit, sub, "m4dx.width");
++        EV->replaceAllUsesWith(w);
 +        cast<Instruction>(sub)->setOperand(0, EV);
 +      }
 +      continue;
@@ -1293,7 +1330,10 @@ index 0000000..891a236
 +    }
 +    IRBuilder<> B(CI);
 +    Value *idx = CI->getArgOperand(idxArg);
-+    CI->setArgOperand(idxArg, B.CreateAdd(idx, pad, "m4dx.idx"));
++    Value *ni = B.CreateAdd(idx, pad, "m4dx.idx");
++    if (P.limit)
++      ni = B.CreateSelect(B.CreateICmpULT(idx, P.limit), ni, X.op->GetI32Const(-1), "m4dx.idx");
++    CI->setArgOperand(idxArg, ni);
 +    X.patched++;
 +  }
 +}
@@ -1323,8 +1363,7 @@ index 0000000..891a236
 +    IRBuilder<> B(CI->getNextNode());
 +    Value *args[] = {CI->getArgOperand(0), CI->getArgOperand(1), X.op->GetI32Const((int)it->second), CI->getArgOperand(3), CI->getArgOperand(4)};
 +    CallInst *raw = B.CreateCall(F, args, "m4dx.raw");
-+    Value *pad = loadPad(X, raw, raw);
-+    rewriteUsers(X, CI, pad);
++    rewriteUsers(X, CI, loadPad(X, raw, raw));
 +  }
 +}
 +
@@ -1352,8 +1391,7 @@ index 0000000..891a236
 +    IRBuilder<> B(CI->getNextNode());
 +    Value *args[] = {CI->getArgOperand(0), ah.get_res(), rawProps};
 +    CallInst *raw = B.CreateCall(F, args, "m4dx.raw");
-+    Value *pad = loadPad(X, raw, raw);
-+    rewriteUsers(X, CI, pad);
++    rewriteUsers(X, CI, loadPad(X, raw, raw));
 +  }
 +}
 +
@@ -1362,7 +1400,7 @@ index 0000000..891a236
 +/// Runs the typed-buffer pad rewrite on a parsed module (m4dx_rewrite.cpp parses the container
 +/// and rebuilds it). Returns true when the module changed; adds the typed-handle uses it couldn't
 +/// rewrite to *unsupported.
-+bool m4dx_typed_pad_module(Module &M, DxilModule &DM, unsigned *unsupported) {
++bool m4dx_typed_pad_module(Module &M, DxilModule &DM, unsigned *unsupported, bool bounds) {
 +  bool anyTyped = false;
 +  for (auto &R : DM.GetSRVs())
 +    anyTyped |= isTyped(*R);
@@ -1372,7 +1410,7 @@ index 0000000..891a236
 +  if (!anyTyped && !sm66)
 +    return false;
 +
-+  Ctx X{DM, DM.GetOP(), M.getContext(), 0, 0, {}, {}};
++  Ctx X{DM, DM.GetOP(), M.getContext(), 0, 0, {}, {}, bounds};
 +  std::vector<Function *> chs, ahs;
 +  for (Function &F : M.functions()) {
 +    if (!OP::IsDxilOpFunc(&F))

@@ -61,12 +61,17 @@ struct m4dx_probe_params {
     char device_name[128];      /* out: MTLDevice.name, NUL-terminated UTF-8 */
 };
 
+/* m4dx_device_create_params.flags */
+/* Shaders bound typed buffer accesses by the element count in the descriptor (DXIL rewrite
+ * M4DX_REWRITE_TYPED_BOUNDS), so small typed views may share one Metal texture-buffer view. */
+#define M4DX_DEVICE_TYPED_BOUNDS 0x1u
+
 /* M4DX_CALL_DEVICE_CREATE */
 struct m4dx_device_create_params {
     uint64_t device;            /* out */
     uint64_t dedicated_video_memory; /* out: recommendedMaxWorkingSetSize */
     uint32_t metal4;            /* out */
-    uint32_t pad;
+    uint32_t flags;             /* out: M4DX_DEVICE_* */
     char name[128];             /* out */
     uint64_t timestamp_frequency; /* out: GPU timestamp ticks per second (query timestamps) */
 };
