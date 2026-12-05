@@ -950,7 +950,10 @@ impl Encoder {
                             continue;
                         }
                     }
-                    it.end_encoder();
+                    // Timestamps written in the open encoder must not end it.
+                    if !(c.kind == wire::M4DX_QUERY_TIMESTAMP && ts_in_encoder()) {
+                        it.end_encoder();
+                    }
                     if c.kind == wire::M4DX_QUERY_SO_BEGIN || c.kind == wire::M4DX_QUERY_SO_END {
                         // BeginQuery snapshots the list's SO counters into the slot; EndQuery stores
                         // counters minus that snapshot.
@@ -1050,6 +1053,7 @@ impl Encoder {
                                     continue;
                                 }
                                 Err(e) => {
+                                    it.end_encoder();
                                     static ONCE: std::sync::Once = std::sync::Once::new();
                                     ONCE.call_once(|| eprintln!("m4dx: GPU timestamps unavailable ({e}); query timestamps are CPU encode time"));
                                 }
