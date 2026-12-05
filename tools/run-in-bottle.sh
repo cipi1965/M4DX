@@ -5,7 +5,7 @@
 # Usage: tools/run-in-bottle.sh [--bottle NAME] program.exe [args...]
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BOTTLE=m4dx-test
+BOTTLE="${M4DX_BOTTLE:-m4dx-test}"
 if [ "${1:-}" = "--bottle" ]; then BOTTLE="$2"; shift 2; fi
 CX_ROOT="${CX_ROOT:-/Applications/CrossOver.app/Contents/SharedSupport/CrossOver}"
 CXW="$CX_ROOT/lib/wine"
