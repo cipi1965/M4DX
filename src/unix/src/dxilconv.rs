@@ -23,6 +23,7 @@ struct DxilConv {
     rewrite: Option<RewriteFn>,
     /// The rewrites this build has (`m4dx_dxil_rewrite_caps`; older builds: the first four).
     caps: u32,
+    path: PathBuf,
 }
 unsafe impl Send for DxilConv {}
 unsafe impl Sync for DxilConv {}
@@ -60,7 +61,7 @@ fn get() -> Result<&'static DxilConv, &'static str> {
                         Ok(f) => f(),
                         Err(_) => rw::TYPED_PAD | rw::VIEW_ID | rw::CALC_LOD | rw::RAW_BOUNDS,
                     };
-                    return Ok(DxilConv { _lib: lib, convert, free, typed_pad, rewrite, caps });
+                    return Ok(DxilConv { _lib: lib, convert, free, typed_pad, rewrite, caps, path: path.clone() });
                 },
                 Err(e) => last = format!("{}: {e}", path.display()),
             }
@@ -69,6 +70,25 @@ fn get() -> Result<&'static DxilConv, &'static str> {
     })
     .as_ref()
     .map_err(|e| e.as_str())
+}
+
+/// Identity of the loaded libdxilconv (path, size, mtime) for cache keys over pre-conversion bytecode;
+/// empty when it isn't available.
+pub fn identity() -> &'static [u8] {
+    static ID: OnceLock<Vec<u8>> = OnceLock::new();
+    ID.get_or_init(|| {
+        let mut v = Vec::new();
+        if let Ok(c) = get() {
+            v.extend_from_slice(c.path.to_string_lossy().as_bytes());
+            if let Ok(md) = std::fs::metadata(&c.path) {
+                v.extend_from_slice(&md.len().to_le_bytes());
+                if let Ok(t) = md.modified().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other)) {
+                    v.extend_from_slice(&t.as_nanos().to_le_bytes());
+                }
+            }
+        }
+        v
+    })
 }
 
 /// Finds a part in a DXBC container.

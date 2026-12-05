@@ -96,7 +96,7 @@ pub struct DsInfo {
 }
 
 /// Conversion options beyond the root signature.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct Options<'a> {
     /// Pixel shaders: render targets with integer formats.
     pub int_rt_mask: u8,
@@ -115,10 +115,12 @@ pub struct Options<'a> {
     /// The last stage before the rasterizer of a pipeline using SV_CullDistance: its cull
     /// distances become clip distances (dxilconv::rw::CULL_TO_CLIP). Not an MSC option.
     pub cull_to_clip: bool,
+    /// Bypass the MSC cache (pipeline.rs caches the result under its own, pre-rewrite key).
+    pub no_cache: bool,
 }
 
 /// MSC compatibility flags: D3D12 semantics MSC only provides on request (see convert_inner).
-fn compat_flags() -> u32 {
+pub(crate) fn compat_flags() -> u32 {
     std::env::var("M4DX_MSC_FLAGS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(
         IRCompatibilityFlagBoundsCheck as u32
             | IRCompatibilityFlagTextureMinLODClamp as u32
@@ -169,12 +171,12 @@ impl Msc {
     }
 
     pub fn convert_with(&self, dxil: &[u8], root_sig: Option<&RootSignature>, o: &Options) -> Result<Converted, String> {
-        let key = if o.stage_in.is_some() {
+        let key = if o.stage_in.is_some() || o.no_cache {
             None
         } else {
             crate::shader_cache::key(dxil, root_sig.map_or(0, |r| r.1), compat_flags(), o.int_rt_mask, o.dual_source, o.emulation, o.sample_mask)
         };
-        if let Some(c) = key.and_then(crate::shader_cache::load) {
+        if let Some(c) = key.and_then(|k| crate::stats::timed(crate::stats::MSC_CACHE_LOAD, || crate::shader_cache::load(k))) {
             crate::stats::count(crate::stats::MSC_CACHE_HIT, 1);
             return Ok(c);
         }

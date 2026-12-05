@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//! M4DX_PASSLOG=<file>: the GPU frame structure, one line per event, in submission order (lists
+//! encoded at Close are written when they are committed). For tools/replay/passlog.py.
+//!
+//! Lines: `S <queue> <frame>` (an ExecuteCommandLists call), `L` (a list starts), `X` (the call's
+//! leading barrier), `R ...` (render encoder opened: attachments with load/store), `r <draws> <end
+//! reason>` (it ended), `C`/`c <n> <end reason>` (compute encoder: dispatches and copies), `K ...`
+//! (a clear pass), `B <tex> <before> <after>` (a D3D12 barrier), `Q <after> <before>` (a queue
+//! barrier taken by an encoder), `P <stages>` (a producer barrier), `W`/`G` (fence wait / signal
+//! on a queue), `F <frame>` (Present).
+use std::cell::RefCell;
+use std::io::Write;
+use std::sync::{Mutex, OnceLock};
+
+fn file() -> Option<&'static Mutex<std::fs::File>> {
+    static F: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    F.get_or_init(|| std::env::var_os("M4DX_PASSLOG").and_then(|p| std::fs::File::create(p).ok()).map(Mutex::new)).as_ref()
+}
+
+pub fn on() -> bool {
+    file().is_some()
+}
+
+thread_local! {
+    static BUF: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Adds a line to the list being encoded on this thread.
+pub fn ev(f: impl FnOnce() -> String) {
+    if on() {
+        let s = f();
+        BUF.with(|b| b.borrow_mut().push(s));
+    }
+}
+
+/// The lines of the list just encoded on this thread.
+pub fn take() -> Vec<String> {
+    if !on() {
+        return Vec::new();
+    }
+    BUF.with(|b| std::mem::take(&mut *b.borrow_mut()))
+}
+
+/// Writes lines to the log now.
+pub fn write(lines: &[String]) {
+    let Some(f) = file() else { return };
+    let mut f = f.lock().unwrap_or_else(|e| e.into_inner());
+    for l in lines {
+        let _ = writeln!(f, "{l}");
+    }
+}
+
+pub fn line(s: impl FnOnce() -> String) {
+    if on() {
+        write(&[s()]);
+    }
+}

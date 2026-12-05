@@ -19,7 +19,9 @@ pub mod formats;
 pub mod gsemu;
 pub mod handles;
 pub mod msc;
+pub mod passlog;
 pub mod pipeline;
+pub mod pso_cache;
 pub mod queue;
 pub mod resolve;
 pub mod shader_cache;
@@ -322,6 +324,7 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
             return STATUS_SUCCESS;
         }
         q.flush_for_signal(&mut st);
+        passlog::line(|| format!("G {:x} {:x} {}", p.queue, p.fence, p.value));
         q.mtl.signalEvent_value(objc2::runtime::ProtocolObject::from_ref(&*ev), p.value);
         f.note_gpu_signal(&ev, p.value);
         STATUS_SUCCESS
@@ -333,6 +336,7 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
         let Some(q) = (unsafe { handles::queue(p.queue) }) else { return STATUS_INVALID_HANDLE };
         let _st = q.lock();
+        passlog::line(|| format!("W {:x} {:x} {}", p.queue, p.fence, p.value));
         q.mtl.waitForEvent_value(objc2::runtime::ProtocolObject::from_ref(&*f.event()), p.value);
         STATUS_SUCCESS
     })
@@ -361,6 +365,23 @@ unsafe extern "C" fn fence_wait(args: *mut c_void) -> NTSTATUS {
             }
         });
         if p.reached != 0 { STATUS_SUCCESS } else { STATUS_TIMEOUT }
+    })
+}
+
+// Wire v29: the PE side's one fence-event thread (no thread per SetEventOnCompletion).
+unsafe extern "C" fn fence_notify(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_fence_notify_params| {
+        let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
+        f.notify(p.value);
+        STATUS_SUCCESS
+    })
+}
+
+unsafe extern "C" fn fence_notify_wait(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_fence_notify_wait_params| {
+        let (seq, woke) = device::wait_waiter_wake(p.seq, p.timeout_ms);
+        p.seq = seq;
+        if woke { STATUS_SUCCESS } else { STATUS_TIMEOUT }
     })
 }
 
@@ -567,7 +588,7 @@ pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] =
     entry::<0>, entry::<1>, entry::<2>, entry::<3>, entry::<4>, entry::<5>, entry::<6>, entry::<7>, entry::<8>, entry::<9>,
     entry::<10>, entry::<11>, entry::<12>, entry::<13>, entry::<14>, entry::<15>, entry::<16>, entry::<17>, entry::<18>,
     entry::<19>, entry::<20>, entry::<21>, entry::<22>, entry::<23>, entry::<24>, entry::<25>, entry::<26>, entry::<27>,
-    entry::<28>, entry::<29>,
+    entry::<28>, entry::<29>, entry::<30>, entry::<31>,
 ];
 
 unsafe extern "C" fn entry<const ID: usize>(args: *mut c_void) -> NTSTATUS {
@@ -610,6 +631,8 @@ pub static REAL: [UnixEntry; wire::M4DX_CALL_COUNT as usize] = [
     list_encode,
     list_release,
     gpu_timestamp,
+    fence_notify,
+    fence_notify_wait,
 ];
 
 // Wire v20, encode at Close (perf plan item A).

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! M4DX_STATS=1: CPU time spent in the layer's entry points, printed every 2 s to stderr
-//! (`m4dx stats: <slot> n=<calls> ms=<total> max=<longest call>` per slot with calls in the window).
+//! (`m4dx stats: <slot> n=<calls> ms=<total> max=<longest call>` per slot with calls in the window),
+//! plus `gpu busy_ms=<GPU busy time> ms_per_frame=<busy / presents>` from commit feedback, and the
+//! render passes ended by kind (`pass_end`).
+//! M4DX_STATS=2 (or M4DX_STATS=1 with M4DX_STATS_OPS=1) also times every encoded opcode (`op_ms`). That
+//! is an `Instant::now` pair around every record and draw (~2.6 ms CPU per frame on HZD), so it is
+//! opt-in: speed runs (popcheck, gate.py) use M4DX_STATS=1 and must not pay it.
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -20,9 +25,28 @@ pub const MSC_CACHE_HIT: usize = 11; // count only
 pub const LISTS: usize = 12; // count only: command lists submitted
 pub const PARALLEL: usize = 13; // count only: submissions encoded in parallel
 pub const ENCODED_AT_CLOSE: usize = 14; // count only: lists encoded at Close
-const NAMES: [&str; 15] = [
+pub const CLEARS_FOLDED: usize = 15; // count only: RTV/DSV clears that became a pass's Clear load action
+// Pipeline creation, by phase (inside pso_graphics/pso_compute): DXBC->DXIL and DXIL rewrites, MSC
+// cache file reads, MTLLibrary creation, Metal pipeline state creation (compiles on a Metal
+// compiler-cache miss); and depth-format variants created at draw time (outside PSO creation, on the
+// encoding thread).
+pub const SHADER_REWRITE: usize = 16;
+pub const MSC_CACHE_LOAD: usize = 17;
+pub const MTL_LIBRARY: usize = 18;
+pub const MTL_PIPELINE: usize = 19;
+pub const PSO_VARIANT: usize = 20;
+// M4DX_PSO_CACHE / M4DX_PSO_ARCHIVE (pso_cache.rs): Metal pipelines reused in-process (count), archive
+// lookups (timed; a miss then compiles under mtl_pipeline), archive misses (count), archives written
+// (timed, background threads).
+pub const PSO_DEDUPE: usize = 21;
+pub const PSO_ARCHIVE: usize = 22;
+pub const PSO_ARCHIVE_MISS: usize = 23;
+pub const PSO_ARCHIVE_STORE: usize = 24;
+const N_SLOTS: usize = 25;
+const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
-    "msc_cache_hit", "lists", "parallel", "encoded_at_close"];
+    "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
+    "pso_variant", "pso_dedupe", "pso_archive", "pso_archive_miss", "pso_archive_store"];
 
 struct Slot {
     n: AtomicU64,
@@ -31,7 +55,7 @@ struct Slot {
 }
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: Slot = Slot { n: AtomicU64::new(0), ns: AtomicU64::new(0), max: AtomicU64::new(0) };
-static SLOTS: [Slot; 15] = [ZERO; 15];
+static SLOTS: [Slot; N_SLOTS] = [ZERO; N_SLOTS];
 static LAST: AtomicU64 = AtomicU64::new(0);
 
 fn start() -> Option<&'static Instant> {
@@ -41,6 +65,15 @@ fn start() -> Option<&'static Instant> {
 
 pub fn enabled() -> bool {
     start().is_some()
+}
+
+/// Per-opcode CPU timers (`op_ms`): M4DX_STATS=2, or M4DX_STATS_OPS=1 next to M4DX_STATS.
+pub fn ops_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let set = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty() && v != "0");
+        enabled() && (std::env::var("M4DX_STATS").is_ok_and(|v| v.trim().parse::<u32>().is_ok_and(|n| n >= 2)) || set("M4DX_STATS_OPS"))
+    })
 }
 
 pub fn count(slot: usize, n: u64) {
@@ -56,6 +89,23 @@ pub fn barrier_kind(kind: &'static str, after: u64, before: u64) {
     if enabled() {
         *KINDS.lock().unwrap().get_or_insert_with(Default::default).entry((kind, after, before)).or_default() += 1;
     }
+}
+
+/// GPU busy time: commit feedback reports each commit's GPU start and end (seconds, host clock).
+/// Spans are merged with the previous end so overlapping commits (several queues) count once;
+/// feedback arrives roughly in completion order, so this is a close approximation of busy time.
+static GPU: std::sync::Mutex<(f64, u64)> = std::sync::Mutex::new((0.0, 0)); // (last end, busy ns in window)
+
+pub fn gpu_span(start: f64, end: f64) {
+    if !enabled() || !(end > start) || start <= 0.0 {
+        return;
+    }
+    let mut g = GPU.lock().unwrap();
+    let s = start.max(g.0);
+    if end > s {
+        g.1 += ((end - s) * 1e9) as u64;
+    }
+    g.0 = g.0.max(end);
 }
 
 /// Runs `f`, adding its wall time to `slot` when M4DX_STATS is set.
@@ -78,7 +128,22 @@ fn report(t0: &Instant) {
     if now < last + 2000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
         return;
     }
+    write_report(now, last);
+}
+
+/// Writes the report now and starts a new period (the replayer's window boundaries).
+pub fn flush() {
+    if let Some(t0) = start() {
+        let now = t0.elapsed().as_millis() as u64;
+        let last = LAST.swap(now, Relaxed);
+        write_report(now, last);
+    }
+}
+
+fn write_report(now: u64, last: u64) {
     let mut line = format!("m4dx stats: t={:.1}s window={}ms", now as f64 / 1e3, now - last);
+    let presents = SLOTS[PRESENT].n.load(Relaxed);
+    let gpu_ns = std::mem::take(&mut GPU.lock().unwrap().1);
     for (i, s) in SLOTS.iter().enumerate() {
         let n = s.n.swap(0, Relaxed);
         let ns = s.ns.swap(0, Relaxed);
@@ -97,6 +162,14 @@ fn report(t0: &Instant) {
         line += " | barrier_kinds";
         for ((kind, a, b), n) in v {
             line += &format!(" {kind}:{a:#x}>{b:#x}={n}");
+        }
+    }
+    // GPU busy time in the window, and per presented frame (what a speed gate should compare when
+    // the CPU or vsync limits presented fps).
+    if gpu_ns > 0 {
+        line += &format!(" | gpu busy_ms={:.1}", gpu_ns as f64 / 1e6);
+        if presents > 0 {
+            line += &format!(" ms_per_frame={:.2}", gpu_ns as f64 / 1e6 / presents as f64);
         }
     }
     // Render passes ended, by the command that ended them (most frequent first).
@@ -163,7 +236,7 @@ pub fn lap(t: Option<Instant>, op: u32) {
 
 /// Adds `ns` of CPU time to an opcode (an M4DX_OP_* or OP_*).
 pub fn op_time(op: u32, ns: u64) {
-    if enabled() {
+    if ops_enabled() {
         let i = op.min(63) as usize;
         OP_NS[i].fetch_add(ns, Relaxed);
         OP_N[i].fetch_add(1, Relaxed);
@@ -184,7 +257,7 @@ pub fn pass_end(op: u32) {
     }
 }
 
-fn pass_end_name(op: u32) -> String {
+pub fn pass_end_name(op: u32) -> String {
     use crate::wire::*;
     let n = match op {
         PASS_END_ATTACHMENTS => "draw_new_attachments",
