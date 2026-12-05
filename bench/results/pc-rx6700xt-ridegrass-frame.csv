@@ -1,0 +1,29 @@
+metric,count,note
+OMSetRenderTargets,168,RT/DSV bindings per frame (only 2 rebind identical RTs; see #134)
+ClearRenderTargetView,19,
+ClearDepthStencilView,7,
+ClearUnorderedAccessViewUint,2,
+DiscardResource,37,
+ResourceBarrier_calls,300,one call per barrier group
+barrier_entries_transition,772,
+barrier_entries_uav,188,
+barrier_entries_aliasing,60,
+barrier_entries_total,1020,
+BeginRenderPass,0,HZD uses OMSetRenderTargets only
+DrawIndexedInstanced,2273,
+DrawInstanced,117,
+Dispatch,86,
+ExecuteIndirect,0,
+CopyBufferRegion,138,
+CopyTextureRegion,8,
+CopyResource,5,
+EndQuery,32,
+ResolveQueryData,16,TIMESTAMP; count 1 each; all into one READBACK buffer
+SetPipelineState,2476,
+command_lists_closed,73,
+gfx_queue_ECL_calls,10,"lists per call: 2,2,2,3,2,3,24,30,1,1 (70 lists)"
+compute_queue_ECL_calls,4,1 list each (async GPU culling CS)
+gfx_queue_Signal,16,
+compute_queue_Signal,4,
+gfx_queue_Wait,1,on the compute queue's fence
+Present,1,

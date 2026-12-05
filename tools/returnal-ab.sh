@@ -13,7 +13,12 @@ for spec in "$@"; do
   run=$((run+1)); [ -n "$OUT" ] && extra+=(M4DX_STATS=1)
   M4DX_RET_TIMEOUT=400 $W/tools/returnal.sh launch MTL_HUD_ENABLED=1 MTL_HUD_LOG_ENABLED=1 "${extra[@]}" >/dev/null
   sleep 20; P=""; for i in $(seq 60); do P=$(pgrep -f 'Returnal-Win64-Shipping' | head -1); [ -n "$P" ] && break; sleep 2; done
-  until [ "$(grep -c metal-HUD $L)" -gt 60 ]; do sleep 3; done
+  # The game sometimes never starts (Steam/launch hang): give up after 180 s, mark the run void, retry is up to the caller.
+  started=0; for i in $(seq 60); do [ "$(grep -c metal-HUD $L)" -gt 60 ] && { started=1; break; }; sleep 3; done
+  if [ $started = 0 ]; then
+    echo "$(date +%T) $label VOID (game never started)"; [ -n "$OUT" ] && touch "$OUT/$label-$run.void"
+    $W/tools/returnal.sh kill >/dev/null 2>&1; sleep 5; continue
+  fi
   osascript -e "tell application \"System Events\" to set frontmost of (first process whose unix id is $P) to true" >/dev/null 2>&1; sleep 2
   KS_FRONT_ONLY=1 ~/Developer/toolchains/keysafe $P 49 5000 1 >/dev/null 2>&1
   # Wait for gameplay (GPU time per frame above M4DX_RET_GAMEPLAY_MS, default 15; title/loading are lighter),

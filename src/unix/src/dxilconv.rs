@@ -123,7 +123,8 @@ pub mod rw {
     pub const VIEW_ID: u32 = 1 << 1;
     /// CalculateLevelOfDetail in CS/MS/AS (MSC returns 0 there), computed from derivatives.
     pub const CALC_LOD: u32 = 1 << 2;
-    /// Per-component bounds of raw-buffer vector loads/stores (MSC checks the start offset only).
+    /// Per-component bounds of raw- and structured-buffer vector loads/stores (MSC checks the
+    /// start only).
     pub const RAW_BOUNDS: u32 = 1 << 3;
     /// GetRenderTargetSampleCount (MSC rejects it) becomes the PSO's sample count, passed in
     /// bits 8-15 of the flags (`rt_samples`).
@@ -137,11 +138,28 @@ pub mod rw {
     /// f32tof16 (`dx.op.legacyF32ToF16`) rounds toward zero as in D3D (MSC rounds to nearest).
     pub const F16_RTZ: u32 = 1 << 7;
     // Bits 8-15: the RT_SAMPLES count (never flags).
+    /// An SRV's ResourceMinLODClamp (in the descriptor, relative to the view's first mip) also
+    /// clamps SampleLevel, and a Load below it returns 0 (MSC applies it to implicit LODs only).
+    pub const MIN_LOD: u32 = 1 << 16;
     /// Sampler border colours Metal lacks: float samples and gathers through descriptor-table
     /// samplers blend an opaque-white twin with the transparent-black sample by the border colour.
     /// Needs the hidden root-signature ranges (`pipeline::border_ranges`) and M4DX's sampler-heap
     /// shadow entries (d3d12_main.cpp, CreateSampler).
     pub const CUSTOM_BORDER: u32 = 1 << 17;
+    /// With TYPED_PAD: a typed descriptor may name a view shared with other descriptors, its
+    /// element offset and count in the size field; the shader adds the offset and checks the
+    /// index against the count (MSC only bounds by the Metal view's width).
+    pub const TYPED_BOUNDS: u32 = 1 << 19;
+    /// With TYPED_PAD: typed loads of raw/structured descriptors (undefined in D3D12) read the
+    /// view as R32 texels, as native drivers and vkd3d-proton do, instead of 0 (no texture view).
+    pub const TYPED_UNTYPED: u32 = 1 << 21;
+    /// Pixel shaders: ddx/ddy that an early return can skip move to the entry block (lanes that
+    /// return leave the quad on Metal; D3D keeps them as helpers).
+    pub const HOIST_DERIVS: u32 = 1 << 22;
+    /// HS/DS/GS inputs that are SV_RenderTargetArrayIndex/SV_ViewportArrayIndex become arbitrary
+    /// semantics: MSC 4.0b3 miscompiles them under GS/tessellation emulation (wrong value in the
+    /// HS, AIR Metal can't load in the DS, a Metal compiler crash in the GS). Runs last.
+    pub const STAGE_IO_SV: u32 = 1 << 24;
     pub const ALL: u32 = TYPED_PAD
         | VIEW_ID
         | CALC_LOD
@@ -150,7 +168,23 @@ pub mod rw {
         | TEX1D_AS_2D
         | CULL_TO_CLIP
         | F16_RTZ
-        | CUSTOM_BORDER;
+        | MIN_LOD
+        | CUSTOM_BORDER
+        | TYPED_BOUNDS
+        | TYPED_UNTYPED
+        | HOIST_DERIVS
+        | STAGE_IO_SV;
+    /// Rewrites that cost GPU time in every shader using the feature they fix, for behaviour few
+    /// games rely on: off unless their switch (`OPT_IN_ENV`) is `1`, or an explicit
+    /// `M4DX_DXIL_REWRITE` mask names them.
+    pub const OPT_IN: u32 = MIN_LOD | CUSTOM_BORDER | TYPED_BOUNDS | TYPED_UNTYPED;
+    /// The environment switch of each OPT_IN rewrite.
+    pub const OPT_IN_ENV: &[(u32, &str)] = &[
+        (MIN_LOD, "M4DX_MIN_LOD"),
+        (CUSTOM_BORDER, "M4DX_CUSTOM_BORDER"),
+        (TYPED_BOUNDS, "M4DX_TYPED_BOUNDS"),
+        (TYPED_UNTYPED, "M4DX_TYPED_UNTYPED"),
+    ];
     /// Register-space offset of CUSTOM_BORDER's hidden resources (M4DX_BORDER_SPACE).
     pub const BORDER_SPACE: u32 = 0x2000_0000;
     /// The sample-count field of the flags for RT_SAMPLES.
@@ -159,13 +193,20 @@ pub mod rw {
     }
 }
 
-/// The rewrites that run: all of them, or the mask in `M4DX_DXIL_REWRITE` (decimal or 0x hex);
+/// The rewrites that run: all of them except the opt-in ones (`rw::OPT_IN`, each turned on by its
+/// switch in `rw::OPT_IN_ENV` set to `1`), or exactly the mask in `M4DX_DXIL_REWRITE` (decimal or
+/// 0x hex; it wins over the switches, so a mask that names an opt-in bit turns that rewrite on).
 /// `M4DX_TYPED_PAD=0` still turns the typed pad off. An older dxilconv without
-/// `m4dx_dxil_rewrite` only has the typed pad. CUSTOM_BORDER runs only with `M4DX_CUSTOM_BORDER=1`.
+/// `m4dx_dxil_rewrite` only has the typed pad.
 pub fn rewrite_flags() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
     *FLAGS.get_or_init(|| {
         let Ok(c) = get() else { return 0 };
+        let opt_in = rw::OPT_IN_ENV
+            .iter()
+            .filter(|(_, env)| std::env::var(env).map(|v| v == "1").unwrap_or(false))
+            .fold(0, |f, (bit, _)| f | bit);
+        let default = (rw::ALL & !rw::OPT_IN) | opt_in;
         let mut f = match std::env::var("M4DX_DXIL_REWRITE") {
             Ok(v) => {
                 let v = v.trim();
@@ -173,9 +214,9 @@ pub fn rewrite_flags() -> u32 {
                     Some(h) => u32::from_str_radix(h, 16),
                     None => v.parse(),
                 };
-                n.unwrap_or(rw::ALL)
+                n.unwrap_or(default)
             }
-            Err(_) => rw::ALL,
+            Err(_) => default,
         };
         if std::env::var("M4DX_TYPED_PAD").map(|v| v == "0").unwrap_or(false) {
             f &= !rw::TYPED_PAD;
@@ -183,14 +224,18 @@ pub fn rewrite_flags() -> u32 {
         if c.rewrite.is_none() {
             f &= if c.typed_pad.is_some() { rw::TYPED_PAD } else { 0 };
         }
-        // Custom border colours are opt-in (M4DX_CUSTOM_BORDER=1): off, shaders, root signatures
-        // and descriptors are as without the feature (the device reports it to the PE side,
+        // Off, an opt-in rewrite leaves shaders as without it. CUSTOM_BORDER off also leaves root
+        // signatures and descriptors alone (the device reports it to the PE side,
         // M4DX_DEVICE_CUSTOM_BORDER).
-        if std::env::var("M4DX_CUSTOM_BORDER").map(|v| v != "1").unwrap_or(true) {
-            f &= !rw::CUSTOM_BORDER;
-        }
         f & c.caps
     })
+}
+
+/// True when shaders bound typed buffer accesses by the descriptor's element count, so the PE side
+/// may share one texture-buffer view between small typed views (M4DX_DEVICE_TYPED_BOUNDS).
+pub fn typed_bounds() -> bool {
+    let need = rw::TYPED_PAD | rw::TYPED_BOUNDS;
+    rewrite_flags() & need == need
 }
 
 /// True when D3D12 1D textures are created as height-1 2D textures: only when shaders get the

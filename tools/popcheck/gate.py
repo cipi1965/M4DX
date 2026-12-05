@@ -6,8 +6,8 @@
 # its GPU time per presented frame over those windows when every run has the gpu field, else its presented fps. Runs with a NAME.void next to them are skipped. The gate compares the median
 # of the new runs with the median of the base runs and fails when the new one is more than POPCHECK_GATE_PCT (3)
 # percent slower. When the run-to-run spread on either side is as large as the limit, the verdict would be noise:
-# INCONCLUSIVE, run more rounds. Runs must be uncapped (record-hzd.sh sets M4DX_ALLOW_TEARING=1), or a regression
-# below the refresh rate is invisible.
+# INCONCLUSIVE, run more rounds. Runs must be uncapped, or a regression below the refresh rate is invisible: use
+# record-hzd.sh's speed runs (--mode speed). Its pop runs are display-synced, and their NAME.stats are skipped.
 # Exit 0 pass, 1 fail, 2 not enough valid runs (2 per side), 3 inconclusive.
 import os, re, statistics, sys
 
@@ -16,12 +16,15 @@ last_n = int(os.environ.get("POPCHECK_GATE_WINDOWS", "9"))
 
 
 def run_speed(path):
-    """(presented fps, GPU ms per presented frame or None) of one run, or None when void/too short."""
+    """(presented fps, GPU ms per presented frame or None) of one run, None when void/too short, "capped" for a pop run."""
     # NAME.stats -> NAME.void (record-hzd.sh's naming); for a whole log, LOG.log -> LOG.void.
     if os.path.exists(path.rsplit(".", 1)[0] + ".void"):
         return None
     with open(path, errors="replace") as f:
-        lines = [l for l in f if "m4dx stats:" in l]
+        text = f.read()
+    if text.startswith("# record-hzd mode=pop"):
+        return "capped"
+    lines = [l for l in text.splitlines() if "m4dx stats:" in l]
     if not path.endswith(".stats"):
         lines = lines[-last_n:]
     wins = []
@@ -43,6 +46,9 @@ def side(logs):
     out = []
     for log in logs:
         v = run_speed(log)
+        if v == "capped":
+            print(f"  {os.path.basename(log):48} skipped: a display-synced pop run, not a speed run")
+            continue
         desc = "void" if v is None else f"{v[0]:6.2f} fps" + (f"  {v[1]:6.2f} GPU ms/frame" if v[1] is not None else "")
         print(f"  {os.path.basename(log):48} {desc}")
         if v is not None:

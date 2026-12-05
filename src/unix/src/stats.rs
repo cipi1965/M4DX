@@ -21,9 +21,10 @@ pub const MSC_CACHE_HIT: usize = 11; // count only
 pub const LISTS: usize = 12; // count only: command lists submitted
 pub const PARALLEL: usize = 13; // count only: submissions encoded in parallel
 pub const ENCODED_AT_CLOSE: usize = 14; // count only: lists encoded at Close
-const NAMES: [&str; 15] = [
+pub const CLEARS_FOLDED: usize = 15; // count only: RTV/DSV clears that became a pass's Clear load action
+const NAMES: [&str; 16] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
-    "msc_cache_hit", "lists", "parallel", "encoded_at_close"];
+    "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded"];
 
 struct Slot {
     n: AtomicU64,
@@ -32,7 +33,7 @@ struct Slot {
 }
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: Slot = Slot { n: AtomicU64::new(0), ns: AtomicU64::new(0), max: AtomicU64::new(0) };
-static SLOTS: [Slot; 15] = [ZERO; 15];
+static SLOTS: [Slot; 16] = [ZERO; 16];
 static LAST: AtomicU64 = AtomicU64::new(0);
 
 fn start() -> Option<&'static Instant> {
@@ -87,6 +88,19 @@ fn report(t0: &Instant) {
     if now < last + 2000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
         return;
     }
+    write_report(now, last);
+}
+
+/// Writes the report now and starts a new period (the replayer's window boundaries).
+pub fn flush() {
+    if let Some(t0) = start() {
+        let now = t0.elapsed().as_millis() as u64;
+        let last = LAST.swap(now, Relaxed);
+        write_report(now, last);
+    }
+}
+
+fn write_report(now: u64, last: u64) {
     let mut line = format!("m4dx stats: t={:.1}s window={}ms", now as f64 / 1e3, now - last);
     let presents = SLOTS[PRESENT].n.load(Relaxed);
     let gpu_ns = std::mem::take(&mut GPU.lock().unwrap().1);
@@ -195,7 +209,7 @@ pub fn pass_end(op: u32) {
     }
 }
 
-fn pass_end_name(op: u32) -> String {
+pub fn pass_end_name(op: u32) -> String {
     use crate::wire::*;
     let n = match op {
         PASS_END_ATTACHMENTS => "draw_new_attachments",
