@@ -131,7 +131,11 @@ pub mod rw {
     /// Texture1D/Texture1DArray SRVs and UAVs become Texture2D/Texture2DArray with y = 0: D3D12
     /// 1D textures are height-1 2D Metal textures (Metal 1D textures have no mips).
     pub const TEX1D_AS_2D: u32 = 1 << 5;
-    pub const ALL: u32 = TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS | RT_SAMPLES | TEX1D_AS_2D;
+    // Bits 6-7: CULL_TO_CLIP, F16_RTZ (other branches); bits 8-15: the RT_SAMPLES count.
+    /// An SRV's ResourceMinLODClamp (in the descriptor, relative to the view's first mip) also
+    /// clamps SampleLevel, and a Load below it returns 0 (MSC applies it to implicit LODs only).
+    pub const MIN_LOD: u32 = 1 << 16;
+    pub const ALL: u32 = TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS | RT_SAMPLES | TEX1D_AS_2D | MIN_LOD;
     /// The sample-count field of the flags for RT_SAMPLES.
     pub fn rt_samples(count: u32) -> u32 {
         (count.clamp(1, 255)) << 8
