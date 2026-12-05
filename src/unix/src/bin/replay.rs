@@ -32,7 +32,6 @@ struct Region {
     shadow: Vec<u8>,
     /// 0 plain memory, 1 CBV/SRV/UAV descriptor heap, 2 sampler descriptor heap.
     desc: u8,
-    old_va: u64,
     _alias: Option<Mtl<ProtocolObject<dyn MTLBuffer>>>,
 }
 
@@ -222,7 +221,7 @@ impl Replay {
     }
 
     fn add_region(&mut self, seq: u64, ptr: *mut u8, len: usize, old_va: u64, alias: Option<Retained<ProtocolObject<dyn MTLBuffer>>>) {
-        self.regions.insert(seq, Region { ptr, len, shadow: vec![0; len], desc: 0, old_va, _alias: alias.map(Mtl) });
+        self.regions.insert(seq, Region { ptr, len, shadow: vec![0; len], desc: 0, _alias: alias.map(Mtl) });
         if old_va != 0 {
             self.region_va.insert(old_va, (len as u64, seq));
         }
@@ -587,7 +586,7 @@ impl Replay {
                         self.add_region(seq, h.host as *mut u8, h.size as usize, 0, None);
                     } else {
                         self.add_va(extra, h.size, h.va);
-                        if h.kind == M4DX_HEAP_UPLOAD {
+                        if h.kind != M4DX_HEAP_DEFAULT {
                             if let Some(a) = heap_alias(&h) {
                                 let ptr = a.contents().as_ptr() as *mut u8;
                                 self.add_region(seq, ptr, h.size as usize, extra, Some(a));
@@ -603,7 +602,7 @@ impl Replay {
                     let len = unsafe { handles::buffer(n.buffer) }.map_or(o.size, |b| b.mtl.length() as u64);
                     self.add_va(o.gpu_va, len, n.gpu_va);
                 }
-                if n.placed_heap == 0 && n.heap == M4DX_HEAP_UPLOAD {
+                if n.placed_heap == 0 && n.heap != M4DX_HEAP_DEFAULT {
                     if let Some(b) = unsafe { handles::buffer(n.buffer) } {
                         self.add_region(seq, b.cpu_ptr as *mut u8, b.mtl.length(), o.gpu_va, None);
                     }

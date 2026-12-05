@@ -6,7 +6,8 @@ Usage: compare.py BASE_DIR PR_DIR [--tol 8] [--max-changed 0.5] [--max-gpu 5] [-
 
 Per frame: max and mean absolute RGB difference, and the % of pixels where some channel differs by more than
 --tol. GPU time: median per-frame GPU busy time (frames.csv) of both runs and the delta. Exits 1 when a frame
-has more than --max-changed % of pixels changed, or the median GPU time got more than --max-gpu % slower.
+has more than --max-changed % of pixels changed, or the total GPU busy time (frames 1..n) got more than --max-gpu %
+slower. Compare GPU times of replays run with --no-images (see research/replay.md).
 Needs numpy. Reads the PNGs m4dx-replay writes (8-bit RGBA, any filter) with zlib alone.
 """
 import argparse
@@ -81,7 +82,7 @@ def main():
     ap.add_argument("pr")
     ap.add_argument("--tol", type=int, default=8, help="per-channel difference that counts as a changed pixel")
     ap.add_argument("--max-changed", type=float, default=0.5, help="max %% of changed pixels in any frame")
-    ap.add_argument("--max-gpu", type=float, default=5.0, help="max %% slower median GPU time per frame")
+    ap.add_argument("--max-gpu", type=float, default=5.0, help="max %% slower total GPU busy time")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args()
 
@@ -110,9 +111,12 @@ def main():
 
     gb, gp = gpu_times(a.base), gpu_times(a.pr)
     if gb and gp:
-        mb, mp = float(np.median(gb)), float(np.median(gp))
-        delta = 100.0 * (mp - mb) / mb if mb > 0 else 0.0
-        print(f"gpu: median busy per frame {mb:.3f} ms -> {mp:.3f} ms ({delta:+.1f}%), total {sum(gb):.1f} -> {sum(gp):.1f} ms")
+        # Frame 0 pays first-use costs; the total over the rest is stable to ~1% between runs (per-frame
+        # times vary more: GPU clocks). Time runs with --no-images: readbacks idle the GPU and lower its clocks.
+        tb, tp = sum(gb[1:]), sum(gp[1:])
+        delta = 100.0 * (tp - tb) / tb if tb > 0 else 0.0
+        print(f"gpu: busy over frames 1..{len(gp) - 1} {tb:.1f} ms -> {tp:.1f} ms ({delta:+.1f}%); "
+              f"median per frame {np.median(gb[1:]):.3f} -> {np.median(gp[1:]):.3f} ms")
         if delta > a.max_gpu:
             bad.append(f"GPU time {delta:+.1f}% (limit {a.max_gpu}%)")
     for b in bad:

@@ -697,7 +697,7 @@ fn add_region_for(st: &mut St, id: u32, seq: u64, params: &[u8]) {
         }
         wire::M4DX_CALL_BUFFER_CREATE => {
             let p: wire::m4dx_buffer_create_params = rd(params);
-            if p.placed_heap == 0 && p.heap == wire::M4DX_HEAP_UPLOAD {
+            if p.placed_heap == 0 && p.heap != wire::M4DX_HEAP_DEFAULT {
                 if let Some(b) = unsafe { handles::buffer(p.buffer) } {
                     let len = b.mtl.length();
                     st.regions.push(Region { seq, ptr: b.cpu_ptr as *mut u8, len, shadow: vec![0; len], alive: RegionOwner::Buffer(Arc::downgrade(&b)), _alias: None });
@@ -713,7 +713,7 @@ fn heap_region(h: &Arc<Heap>, seq: u64) -> Option<Region> {
     if h.host != 0 {
         return Some(Region { seq, ptr: h.host as *mut u8, len: h.size as usize, shadow: Vec::new(), alive: RegionOwner::Heap(Arc::downgrade(h)), _alias: None });
     }
-    if h.kind != wire::M4DX_HEAP_UPLOAD {
+    if h.kind == wire::M4DX_HEAP_DEFAULT {
         return None;
     }
     let alias = heap_alias(h)?;
@@ -982,7 +982,7 @@ fn begin_window(st: &mut St) {
             }
             Obj::Heap(h) => {
                 let Some(h) = h.upgrade() else { continue };
-                if h.host != 0 || h.kind == wire::M4DX_HEAP_UPLOAD {
+                if h.host != 0 || h.kind != wire::M4DX_HEAP_DEFAULT {
                     if let Some(mut reg) = heap_region(&h, r.seq) {
                         let cur = unsafe { std::slice::from_raw_parts(reg.ptr as *const u8, reg.len) };
                         reg.shadow = cur.to_vec();
@@ -1000,12 +1000,13 @@ fn begin_window(st: &mut St) {
             Obj::Buffer(b, kind) => {
                 let Some(b) = b.upgrade() else { continue };
                 let len = b.mtl.length();
-                if *kind == wire::M4DX_HEAP_UPLOAD {
+                // Readback heaps too: custom write-back heaps are READBACK, and the CPU may fill them.
+                if *kind != wire::M4DX_HEAP_DEFAULT {
                     let cur = unsafe { std::slice::from_raw_parts(b.cpu_ptr as *const u8, len) };
                     st.snapshot_bytes += len as u64;
                     st.record(K_SNAP, *kind, &[&r.seq.to_le_bytes(), &0u64.to_le_bytes(), cur]);
                     st.regions.push(Region { seq: r.seq, ptr: b.cpu_ptr as *mut u8, len, shadow: cur.to_vec(), alive: RegionOwner::Buffer(Arc::downgrade(&b)), _alias: None });
-                } else if *kind == wire::M4DX_HEAP_DEFAULT {
+                } else {
                     stage_buffer(st, &mut sg, &mut pending, *kind, r.seq, &b.mtl, len);
                 }
             }
