@@ -1872,6 +1872,10 @@ public:
                 b.texture = unix_handle_of(barriers[i].Transition.pResource);
                 b.state_before = barriers[i].Transition.StateBefore;
                 b.state_after = barriers[i].Transition.StateAfter;
+            } else if (barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
+                /* Orders UAV accesses only: texture 0 with both states UNORDERED_ACCESS (shader stages).
+                 * Aliasing barriers keep all-zero (a full barrier). */
+                b.state_before = b.state_after = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             }
             append(M4DX_OP_BARRIER, &b, sizeof(b));
         }

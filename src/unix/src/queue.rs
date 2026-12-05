@@ -2771,7 +2771,11 @@ impl Sync {
 
     /// A recorded D3D12 barrier: a transition of `resource` (0 for UAV/aliasing barriers).
     fn barrier(&mut self, resource: u64, before: u32, after: u32) {
-        if resource == 0 {
+        // A UAV barrier (texture 0, both states UNORDERED_ACCESS) orders UAV accesses, which only shaders
+        // make: shader stages on both sides. M4DX_UAV_FULL=1: a full barrier, as before.
+        if resource == 0 && before == 0x8 && after == 0x8 && !uav_full() {
+            self.need(state_stages(0x8), state_stages(0x8));
+        } else if resource == 0 {
             self.need(MTLStages::All, MTLStages::All);
         } else {
             self.need(state_stages(before), state_stages(after));
@@ -2986,6 +2990,12 @@ pub fn full_barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
 fn cont_any() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_CONT_ANY").is_ok_and(|v| v == "1"))
+}
+
+/// M4DX_UAV_FULL=1: UAV barriers are full barriers (the old behaviour).
+fn uav_full() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_UAV_FULL").is_ok_and(|v| v == "1"))
 }
 
 /// M4DX_LIST_SYNC=1: every command list waits for all earlier work (no per-call barrier).
