@@ -870,7 +870,7 @@ impl Pipeline {
         let geo_writes_uavs = p.so_entry_count != 0 || geo_stages.iter().any(|c| crate::sig::writes_uavs(c));
         let geo_uav_access = p.so_entry_count != 0 || geo_stages.iter().any(|c| crate::sig::accesses_uavs(c));
         let writes_uavs = geo_writes_uavs || crate::sig::writes_uavs(ps_code);
-        crate::passlog::line(|| format!("U {} {} {} {}", geo_uav_access as u8, geo_writes_uavs as u8, crate::sig::accesses_uavs(ps_code) as u8, writes_uavs as u8));
+        crate::passlog::line(|| format!("A {} {} {} {}", geo_uav_access as u8, geo_writes_uavs as u8, crate::sig::accesses_uavs(ps_code) as u8, writes_uavs as u8));
         let geo_reads = p.so_entry_count != 0
             || [vs_code, slice(p.hs, p.hs_size as u32), slice(p.ds, p.ds_size as u32), gs_code].iter().any(|c| crate::sig::reads_resources(c));
         // Stream output: a generated pass-through GS (so.rs) and a root signature with its UAVs.

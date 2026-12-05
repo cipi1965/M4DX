@@ -560,6 +560,11 @@ impl Queue {
         }
         crate::stats::barrier_kind("ecl", 0, 0);
         let mut held: Vec<Arc<Encoded>> = Vec::new();
+        // one_cb with M4DX_QUEUE_CHUNK / _US: (encoders, time) when the current command buffer began.
+        let (chunk_enc, chunk_us) = if one_cb { crate::encode_pool::queue_chunk() } else { (0, 0) };
+        let chunked = chunk_enc != 0 || chunk_us != 0;
+        let mut chunk_start = (encoders_here(), std::time::Instant::now());
+        let last_list = lists.iter().rposition(|l| l.data != 0 && l.size != 0);
         let flush = |q: &Queue, st: &mut QueueState, pending: &mut Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>>, held: &mut Vec<Arc<Encoded>>| {
             if pending.is_empty() {
                 return;
@@ -570,7 +575,7 @@ impl Queue {
             st.inflight.extend(held.drain(..).map(|e| (e, v)));
             pending.clear();
         };
-        for list in lists {
+        for (i, list) in lists.iter().enumerate() {
             // Encoded at Close and not committed yet: queue its buffers for one commit.
             if list.enc != 0 {
                 if let Some(e) = unsafe { crate::handles::encoded(list.enc) } {
@@ -596,6 +601,7 @@ impl Queue {
             let c = match cb.take() {
                 Some(c) => c,
                 None => {
+                    chunk_start = (encoders_here(), std::time::Instant::now());
                     let c = self.begin(&mut st).ok_or("no command buffer")?;
                     if ecl_in_cb == Some(true) {
                         ecl_in_cb = Some(false);
@@ -612,7 +618,19 @@ impl Queue {
                 crate::passlog::write(&["L s".to_string()]);
                 crate::passlog::write(&crate::passlog::take());
             }
-            cb = Some(r?);
+            let c = r?;
+            // Chunked commit: at this list boundary (not the call's last list, and no render pass carried
+            // into the next list) commit what this command buffer holds so the GPU can start on it.
+            if chunked && carry.is_none() && last_list.is_some_and(|l| l > i) {
+                let n = encoders_here().wrapping_sub(chunk_start.0);
+                if (chunk_enc != 0 && n >= chunk_enc) || (chunk_us != 0 && chunk_start.1.elapsed().as_micros() as u64 >= chunk_us) {
+                    crate::passlog::line(|| format!("U {n}"));
+                    crate::stats::count(crate::stats::QUEUE_CHUNKS, 1);
+                    self.end_and_commit(&mut st, &c);
+                    continue;
+                }
+            }
+            cb = Some(c);
         }
         flush(self, &mut st, &mut pending, &mut held);
         if let Some(k) = carry.take() {
@@ -638,6 +656,20 @@ impl Queue {
         Ok(())
     }
 
+}
+
+thread_local! {
+    /// Encoders of application work begun on this thread (Sync::app/pass, full_barrier): the queue thread's
+    /// chunk size (M4DX_QUEUE_CHUNK).
+    static ENCODERS_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn note_encoder() {
+    ENCODERS_HERE.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+fn encoders_here() -> u32 {
+    ENCODERS_HERE.with(|c| c.get())
 }
 
 /// The ExecuteCommandLists barrier encoder (see `Queue::ecl_barrier`), at the start of `cb`.
@@ -3780,6 +3812,7 @@ impl Sync {
     /// A new encoder of application work: dispatches.
     fn app(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
         crate::stats::count(crate::stats::ENCODERS, 1);
+        note_encoder();
         self.emit(enc, Sync::COMPUTE);
     }
 
@@ -3833,6 +3866,7 @@ impl Sync {
             }
         }
         crate::stats::count(crate::stats::ENCODERS, 1);
+        note_encoder();
         self.emit(enc, Sync::RENDER);
         self.geo_recent = MTLStages::empty();
         self.recent_other = false;
@@ -3919,6 +3953,7 @@ fn state_stages(state: u32) -> MTLStages {
 /// Reference-interpreter sync: wait for everything earlier on the queue (one per encoder).
 pub fn full_barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
     crate::stats::count(crate::stats::ENCODERS, 1);
+    note_encoder();
     barrier("full_barrier", enc, MTLStages::All, MTLStages::All);
 }
 

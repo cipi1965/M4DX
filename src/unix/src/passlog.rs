@@ -7,8 +7,9 @@
 //! reason>` (it ended), `C`/`c <n> <end reason>` (compute encoder: dispatches and copies), `K ...`
 //! (a clear pass), `k rts` (SetRenderTargets of the same views kept the pass open), `k` (the pass stays open for the next list, Carry), `B <tex> <before> <after>` (a D3D12 barrier), `Q <after> <before>` (a queue
 //! barrier taken by an encoder), `P <stages>` (a producer barrier), `W`/`G` (fence wait / signal
-//! on a queue), `F <frame>` (Present), `h` (a UAV barrier applied inside the open pass, Interp::hold_uav),
-//! `U <geo access> <geo writes> <ps access> <writes>` (a graphics pipeline's UAV use, at creation).
+//! on a queue), `U <encoders>` (M4DX_QUEUE_CHUNK: the call's command buffer committed here), `F <frame>`
+//! (Present), `h` (a UAV barrier applied inside the open pass, Interp::hold_uav), `A <geo access>
+//! <geo writes> <ps access> <writes>` (a graphics pipeline's UAV use, at creation).
 use std::cell::RefCell;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
