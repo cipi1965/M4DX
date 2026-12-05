@@ -1022,9 +1022,9 @@ index 0000000..d1078d7
 +        continue;
 +      }
 +      IRBuilder<> B(CI);
-+      Value *in = B.CreateFCmpOGE(v, ConstantFP::get(T, 0.0));
++      Value *in = B.CreateFCmpUGE(v, ConstantFP::get(T, 0.0)); // NaN keeps (D3D: NaN < 0 is false)
 +      Value *c = B.CreateSelect(in, ConstantFP::get(T, 1.0),
-+                                ConstantFP::get(T, T->isHalfTy() ? -6.0e-5 : -1.0e-20), "m4dx.cull");
++                                ConstantFP::get(T, T->isHalfTy() ? -1.0e-4 : -1.0e-20), "m4dx.cull");
 +      CI->setArgOperand(DxilInst_StoreOutput::arg_value, c);
 +    }
 +    DM.ReEmitDxilResources();
