@@ -45,8 +45,22 @@ pub unsafe fn get<'a>(h: u64) -> Option<&'a Object> {
 /// # Safety
 /// Same as `get`; the handle is invalid afterwards.
 pub unsafe fn release(h: u64) {
-    if h != 0 {
-        drop(unsafe { Box::from_raw(h as *mut Object) });
+    if h == 0 {
+        return;
+    }
+    let obj = *unsafe { Box::from_raw(h as *mut Object) };
+    // GPU resources may still be in use by submitted work: the device frees them later.
+    let device = match &obj {
+        Object::Buffer(b) => Some(b.device.clone()),
+        Object::Texture(t) => Some(t.device.clone()),
+        Object::Heap(hp) => Some(hp.device.clone()),
+        Object::View(v) => Some(v.texture.device.clone()),
+        Object::BufferView(v) => Some(v.buffer.device.clone()),
+        _ => None,
+    };
+    match device {
+        Some(d) => d.release_after_gpu(obj),
+        None => drop(obj),
     }
 }
 
