@@ -99,7 +99,7 @@ constexpr UINT kDescriptorSize = sizeof(Descriptor);
 struct UavInfo {
     uint64_t texture;   /* unix texture handle, 0 for buffers */
     uint32_t format, view_type, mip, first_slice, slices;
-    uint64_t buffer_va; /* buffers: the view's first byte (typed descriptors hold the pad table's address instead) */
+    uint64_t buffer_va, buffer_size; /* buffers: the view's bytes (a typed descriptor's size field also carries its pad) */
 };
 static std::unordered_map<uintptr_t, UavInfo> g_uavs;
 static SRWLOCK g_uav_lock = SRWLOCK_INIT;
@@ -2048,7 +2048,7 @@ private:
             if (!e->gpu_va || !info.buffer_va)
                 return;
             c.buffer_va = info.buffer_va;
-            c.buffer_size = e->metadata & 0xffffffffu;
+            c.buffer_size = info.buffer_size;
         }
         (void)res;
         if (!info.texture || !rects) {
@@ -2359,27 +2359,12 @@ static bool create_unix_rootsig(uint64_t device, const RootSignatureData &rs, ui
 
 class Device final : public ComObject<Stub_ID3D12Device10>, public IM4DXDevice, public IM4DXUnixObject {
 public:
-    Device(const m4dx_device_create_params &p) : device_(p.device), timestamp_frequency_(p.timestamp_frequency ? p.timestamp_frequency : 1000000000ull)
-    {
-        /* 0..15 as uint32: typed buffer descriptors point their (otherwise unused) GPU address at
-         * entry `pad`, which the DXIL typed-pad rewrite reads (m4dx_typed_pad.cpp). */
-        m4dx_buffer_create_params b = {};
-        b.device = device_;
-        b.size = 64;
-        b.heap = M4DX_HEAP_UPLOAD;
-        if (!call(M4DX_CALL_BUFFER_CREATE, &b)) {
-            pad_table_ = b.buffer;
-            pad_table_va_ = b.gpu_va;
-            for (uint32_t i = 0; i < 16; i++)
-                reinterpret_cast<uint32_t *>(b.cpu_ptr)[i] = i;
-        }
-    }
+    Device(const m4dx_device_create_params &p) : device_(p.device), timestamp_frequency_(p.timestamp_frequency ? p.timestamp_frequency : 1000000000ull) {}
     uint64_t timestamp_frequency() const { return timestamp_frequency_; }
     ~Device() override
     {
         for (auto &s : samplers_)
             release_handle(s.handle);
-        release_handle(pad_table_);
         release_handle(device_);
     }
 
@@ -2757,11 +2742,11 @@ public:
             buffer_descriptor(e, r, desc->Format, desc->Buffer.FirstElement, desc->Buffer.NumElements, desc->Buffer.StructureByteStride,
                               desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW, true, static_cast<Resource *>(counter),
                               desc->Buffer.CounterOffsetInBytes);
-            uint64_t va = e->gpu_va;
+            uint64_t size = e->metadata & 0xffffffffu;
             if (e->gpu_va && (e->metadata >> 63))
-                va = r->GetGPUVirtualAddress() + desc->Buffer.FirstElement * texel_info(desc->Format).bytes;
+                size = (uint64_t)desc->Buffer.NumElements * texel_info(desc->Format).bytes;
             AcquireSRWLockExclusive(&g_uav_lock);
-            g_uavs[handle.ptr] = { 0, (uint32_t)desc->Format, 0, 0, 0, 0, va };
+            g_uavs[handle.ptr] = { 0, (uint32_t)desc->Format, 0, 0, 0, 0, e->gpu_va, size };
             ReleaseSRWLockExclusive(&g_uav_lock);
             return;
         }
@@ -2797,7 +2782,7 @@ public:
             slices = 0;
         }
         AcquireSRWLockExclusive(&g_uav_lock);
-        g_uavs[handle.ptr] = { r->texture(), fmt, vt, mip, first_slice, slices, 0 };
+        g_uavs[handle.ptr] = { r->texture(), fmt, vt, mip, first_slice, slices, 0, 0 };
         ReleaseSRWLockExclusive(&g_uav_lock);
     }
     void STDMETHODCALLTYPE CreateSampler(const D3D12_SAMPLER_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
@@ -4067,14 +4052,23 @@ private:
         if (typed) {
             /* Metal places texture-buffer views on 16-byte boundaries, so an unaligned first element
              * gets a view from the aligned address below plus an element pad. MSC 4.0b3 ignores the
-             * pad in the descriptor; the DXIL typed-pad rewrite reads it through a raw alias of this
-             * descriptor instead, from the pad table at `va` (MSC doesn't use the VA of typed views). */
+             * pad in the descriptor; the DXIL typed-pad rewrite (m4dx_typed_pad.cpp) reads it from the
+             * low 4 bits of the byte size through a raw alias of this descriptor (raw GetDimensions).
+             * MSC bounds typed views by the texture view, so the size field is free for this; reads
+             * of a typed view as raw (undefined in D3D12) see the size rounded up to 16 bytes. */
             if (!r->buffer_view(offset, n, fmt, writable, &id, &pad))
                 return;
-            if (pad_table_va_ && pad < 16)
-                va = pad_table_va_ + 4ull * pad;
-            else if (pad)
-                M4DX_STUB("typed buffer view with a non-16-byte-aligned first element and no pad table (reads from the aligned start)");
+            /* How often apps hit this: total and unaligned typed views, logged at powers of two. */
+            static std::atomic<uint32_t> views{0}, unaligned{0};
+            uint32_t v = views.fetch_add(1) + 1, u = unaligned.load();
+            if (pad)
+                u = unaligned.fetch_add(1) + 1;
+            if ((v & (v - 1)) == 0 && v >= 64)
+                M4DX_LOG("typed buffer views: %u created, %u at an unaligned element", v, u);
+            if (pad < 16)
+                size = ((size + 15) & ~15ull) | pad;
+            else
+                M4DX_STUB("typed buffer view pad over 15 elements (reads from the aligned start)");
         } else if (counter) {
             if (!counter->buffer_view(counter_offset, 1, DXGI_FORMAT_R32_UINT, true, &id, &pad))
                 return;
@@ -4092,7 +4086,6 @@ private:
 
     uint64_t device_;
     uint64_t timestamp_frequency_;
-    uint64_t pad_table_ = 0, pad_table_va_ = 0;
     struct Sampler { D3D12_SAMPLER_DESC desc; uint64_t handle, id; };
     std::vector<Sampler> samplers_;
     SRWLOCK sampler_lock_ = SRWLOCK_INIT;

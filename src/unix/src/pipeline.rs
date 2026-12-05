@@ -367,6 +367,7 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
         code
     };
     // Typed-buffer views at unaligned elements: MSC ignores their pad, so add it in the DXIL.
+    let unpadded = code;
     let padded;
     let code = if crate::dxilconv::typed_pad_enabled() {
         match crate::dxilconv::typed_pad(code) {
@@ -387,7 +388,16 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     } else {
         code
     };
-    let c = msc::get()?.convert_with(code, rootsig.map(|r| &r.ir), opts)?;
+    let c = match msc::get()?.convert_with(code, rootsig.map(|r| &r.ir), opts) {
+        Ok(c) => c,
+        // A rewritten shader MSC won't take: convert the original instead (typed views at
+        // unaligned elements then read from the aligned start, as before the rewrite).
+        Err(e) if !std::ptr::eq(code.as_ptr(), unpadded.as_ptr()) => {
+            eprintln!("m4dx: shader {hash:016x}: MSC rejected the typed-pad rewrite ({e}); using it unpadded");
+            msc::get()?.convert_with(unpadded, rootsig.map(|r| &r.ir), opts)?
+        }
+        Err(e) => return Err(e),
+    };
     let new_lib = |bytes: &[u8]| {
         let data = dispatch2::DispatchData::from_bytes(bytes);
         device.mtl.newLibraryWithData_error(&data).map_err(|e| format!("newLibraryWithData: {e:?}"))

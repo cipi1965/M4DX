@@ -10,6 +10,7 @@ looked into.
 | test | PR |
 |---|---|
 | `test_resource_retain_workaround` | #107 (deferred resource release; waiting for an HZD popcheck) |
+| `test_bindless_heap_sm66` | #142 (DXIL typed-pad rewrite: unaligned typed buffer views) |
 
 ## Metal or MSC limits (investigated)
 | test | reason |
@@ -17,7 +18,6 @@ looked into.
 | `test_sampler_border_color`, `test_custom_border_color_limits{,_compute}`, `test_custom_border_color_srgb` | Metal has only three border colours (transparent black, opaque black, opaque white); no custom colours. |
 | `test_combined_clip_and_cull_distances_{dxbc,dxil}` | Metal has clip distances but no cull distances. |
 | `test_view_min_lod` | Test 6+: `Load` below `ResourceMinLODClamp` must return 0. `IRCompatibilityFlagTextureMinLODClamp` is on, but MSC applies the clamp to sampling only. |
-| `test_bindless_heap_sm66` | Typed buffer views whose first element isn't 16-byte aligned: MSC 4.0b3 ignores the element pad. **Addressed 2026-12-05 by the DXIL typed-pad rewrite** (NOTES.md); move this row once a vkd3d run confirms it. |
 | `test_suballocate_small_textures_size` | Asks for D3D12's 4 KiB small-resource alignment; Apple GPU heaps align textures to at least 16 KiB. |
 | `test_depth_stencil_sampling` | Test 3 (D16): comparison precision; would need D16 stored as float. |
 | `test_depth_bias_formats` | D24 depth bias: Metal applies the bias at float depth scale. |

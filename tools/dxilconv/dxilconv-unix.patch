@@ -397,10 +397,10 @@ index 00000000..595e366e
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp
 new file mode 100644
-index 00000000..e525ebf6
+index 00000000..6b0bfa1c
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,318 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrite applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -410,9 +410,9 @@ index 00000000..e525ebf6
 +// accesses read and write 1-15 elements early.
 +//
 +// What: for every typed-buffer handle, a raw-buffer alias of the same descriptor is created
-+// (same binding, or the same heap handle annotated as raw). MSC reads raw buffers from the
-+// descriptor's GPU address, which MSC doesn't use for typed views. M4DX points that address at a
-+// small table holding 0..15, entry `pad`. The pass loads the pad once per handle, then:
++// (same binding, or the same heap handle annotated as raw). M4DX stores the pad in the low 4 bits
++// of the descriptor's byte size (MSC bounds typed views by the texture view, not that field), and
++// raw GetDimensions returns that field. The pass reads the pad once per handle, then:
 +//   - adds it to the element index of BufferLoad, BufferStore, AtomicBinOp and
 +//     AtomicCompareExchange on the typed handle;
 +//   - subtracts it from GetDimensions' width (the view is pad + n elements wide).
@@ -487,14 +487,16 @@ index 00000000..e525ebf6
 +  return uav ? X.DM.AddUAV(std::move(A)) : X.DM.AddSRV(std::move(A));
 +}
 +
-+// Loads the pad through the raw alias handle, right after `after`.
++// Reads the pad through the raw alias handle, right after `after`: M4DX stores it in the low 4
++// bits of the descriptor's byte size, which raw GetDimensions returns (typed views ignore it).
 +Value *loadPad(Ctx &X, Instruction *after, Value *rawHandle) {
 +  IRBuilder<> B(after->getNextNode());
 +  Type *i32 = Type::getInt32Ty(X.C);
-+  Function *F = X.op->GetOpFunc(DXIL::OpCode::BufferLoad, i32);
-+  Value *args[] = {X.op->GetI32Const((int)DXIL::OpCode::BufferLoad), rawHandle, X.op->GetI32Const(0), UndefValue::get(i32)};
-+  Value *ret = B.CreateCall(F, args, "m4dx.padret");
-+  return B.CreateExtractValue(ret, 0, "m4dx.pad");
++  Function *F = X.op->GetOpFunc(DXIL::OpCode::GetDimensions, Type::getVoidTy(X.C));
++  Value *args[] = {X.op->GetI32Const((int)DXIL::OpCode::GetDimensions), rawHandle, UndefValue::get(i32)};
++  Value *dims = B.CreateCall(F, args, "m4dx.dims");
++  Value *bytes = B.CreateExtractValue(dims, 0, "m4dx.bytes");
++  return B.CreateAnd(bytes, X.op->GetI32Const(15), "m4dx.pad");
 +}
 +
 +// Rewrites the users of a typed handle `h` with pad `pad`.
