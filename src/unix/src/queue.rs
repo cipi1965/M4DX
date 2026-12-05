@@ -2966,12 +2966,13 @@ struct Sync {
     producer: MTLStages,
     /// Attachments (texture handles) render passes wrote since the last barrier covering fragment work.
     attachments: Vec<u64>,
-    /// M4DX_BARRIER_STAGES=narrow: the 'after' stages of deferred geometry-stage waits. A barrier to a
-    /// shader-resource or UAV state only needs the vertex-side stages to wait if a draw's vertex-side
-    /// shaders access SRVs or UAVs (Pipeline::geo_reads). Those draws take the wait (a queue barrier
-    /// before the draw, `draw`); other render passes keep only the fragment wait, so their vertex work
-    /// can overlap the fragment work of the pass before. It stays until a draw takes it (that
-    /// encoder's end then carries it on to later vertex-side work) or a full barrier covers it.
+    /// Narrow barrier stages (default; M4DX_BARRIER_STAGES=full turns them off): the 'after' stages
+    /// of deferred geometry-stage waits. A barrier to a shader-resource or UAV state only needs the
+    /// vertex-side stages to wait if a draw's vertex-side shaders access SRVs or UAVs
+    /// (Pipeline::geo_reads). Those draws take the wait (a queue barrier before the draw, `draw`);
+    /// other render passes keep only the fragment wait, so their vertex work can overlap the fragment
+    /// work of the pass before. It stays until a draw takes it (that encoder's end then carries it on
+    /// to later vertex-side work) or a full barrier covers it.
     geo_wait: MTLStages,
     /// Deferred geometry waits recorded since the open render pass began (in_pass folds them back).
     geo_recent: MTLStages,
@@ -3297,11 +3298,12 @@ fn cont_any() -> bool {
     *V.get_or_init(|| std::env::var("M4DX_CONT_ANY").is_ok_and(|v| v == "1"))
 }
 
-/// M4DX_BARRIER_STAGES=narrow: geometry-stage waits for SRV and UAV states only where a draw's
-/// vertex-side shaders access SRVs or UAVs (Sync::barrier, Sync::draw). Off: as before.
+/// Narrow barrier stages (default; `M4DX_BARRIER_STAGES=narrow` is accepted too): geometry-stage
+/// waits for SRV and UAV states only where a draw's vertex-side shaders access SRVs or UAVs
+/// (Sync::barrier, Sync::draw). `M4DX_BARRIER_STAGES=full` (or `=0`): the previous behaviour.
 fn narrow_stages() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_BARRIER_STAGES").is_ok_and(|v| v == "narrow"))
+    *V.get_or_init(|| !std::env::var("M4DX_BARRIER_STAGES").is_ok_and(|v| v == "full" || v == "0"))
 }
 
 /// M4DX_UAV_FULL=1: UAV barriers are full barriers (the old behaviour).

@@ -379,7 +379,7 @@ pub struct Pipeline {
     pub strip_cut: u32,
     /// Its vertex-side stages (VS, HS, DS, GS, or their emulation) may access SRVs or UAVs
     /// (sig::reads_resources): draws with it take the geometry-stage waits that
-    /// M4DX_BARRIER_STAGES=narrow defers (queue.rs Sync).
+    /// narrow barrier stages defer (default; queue.rs Sync).
     pub geo_reads: bool,
 }
 
