@@ -35,7 +35,6 @@ the rewrite.
 ## Metal or MSC limits (investigated)
 | test | reason |
 |---|---|
-| `test_sampler_border_color`, `test_custom_border_color_limits{,_compute}`, `test_custom_border_color_srgb` | Metal has only three border colours (transparent black, opaque black, opaque white); no custom colours. |
 | `test_combined_clip_and_cull_distances_{dxbc,dxil}` | Metal has clip distances but no cull distances. |
 | `test_suballocate_small_textures_size` | Asks for D3D12's 4 KiB small-resource alignment; Apple GPU heaps align textures to at least 16 KiB. |
 | `test_depth_bias_formats` | Test 4 only (D24, DepthBias 1); the D16 cases pass with the D16 clear fix (branch `fp16-rtz-d16-clear`). D24 is Depth32Float_Stencil8 on Apple GPUs, and Metal's constant depth bias for float formats scales with the primitive's depth: one unit is 2^(e-23) for exponent e (the D32 cases confirm 2^-29 at depth 1/64). D3D's D24 bias is a fixed 2^-24 per unit, so no constant scale matches across depths (passing the test needs ~32x at 1/64, which is 32x too much in [0.5, 1)). Asahi switches the hardware to integer (UNORM) bias for this; Metal doesn't expose that mode. Only a per-draw bias of z in the last pre-raster stage could match, and D3D clips before biasing. |
