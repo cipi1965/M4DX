@@ -39,6 +39,9 @@ check gathertest    "$RUN" "$T/gathertest.exe" "Z:$ROOT/tests/gather"
 check ldstest       "$RUN" "$T/ldstest.exe" "Z:$ROOT/tests/lds"
 check rectcleartest "$RUN" "$T/rectcleartest.exe"
 check d3d11probe    "$RUN" "$T/d3d11probe.exe"
+check adaptertest   "$RUN" "$T/adaptertest.exe"
+check adapter-amd   env M4DX_GPU=amd "$RUN" "$T/adaptertest.exe" 1002 73df 1f0000 5de103eb
+check adapter-knobs env M4DX_VENDOR_ID=0x10de M4DX_DEVICE_ID=0x2684 M4DX_GPU_DRIVER=32.0.15.6094 "$RUN" "$T/adaptertest.exe" 10de 2684 200000 f17ce
 check cargo-unix    sh -c "cd \"$ROOT/src/unix\" && cargo test --release --target x86_64-apple-darwin -q 2>&1 && echo PASS"
 check cargo-planner sh -c "cd \"$ROOT/src/unix/planner\" && cargo test -q 2>&1 && echo PASS"
 # Microsoft's D3D12 HelloWorld samples, if built (tools/build-samples.sh): capture frame 30 and
