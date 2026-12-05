@@ -942,6 +942,7 @@ impl Encoder {
                         enc.endEncoding();
                         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                         full_barrier(ProtocolObject::from_ref(&*enc));
+                        it.sync.mark_full(MTLStages::All);
                         unsafe {
                             enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
                                 &buf, off as _, pitch, image, MTLSize { width: w as _, height: h as _, depth: dd as _ }, &d.mtl, c.dst_slice as _,
@@ -990,6 +991,7 @@ impl Encoder {
                         enc.endEncoding();
                         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                         full_barrier(ProtocolObject::from_ref(&*enc));
+                        it.sync.mark_full(MTLStages::All);
                         unsafe {
                             enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                                 &buf, off as _, pitch, image, MTLSize { width: dw as _, height: dh as _, depth: dd as _ }, &d.mtl, c.dst_slice as _,
@@ -1104,6 +1106,7 @@ impl Encoder {
                                     it.end_encoder();
                                     ts.write(cb, dst.gpu_va + c.offset)?;
                                     it.sync.need(MTLStages::Blit, MTLStages::All);
+                                    it.sync.mark_full(MTLStages::Blit);
                                     bytes = &bytes[size..];
                                     continue;
                                 }
@@ -2962,6 +2965,8 @@ struct Sync {
     producer: MTLStages,
     /// Attachments (texture handles) render passes wrote since the last barrier covering fragment work.
     attachments: Vec<u64>,
+    /// M4DX_BARRIER_TRACK: the ordering tracker that skips barriers earlier ones already imply.
+    trk: Option<Box<Track>>,
 }
 
 impl Default for Sync {
@@ -2971,7 +2976,263 @@ impl Default for Sync {
         // D3D12. Render-target and depth writes stay ordered across lists, so the first render pass
         // still waits for earlier fragment work. M4DX_LIST_SYNC=1: every list waits for everything.
         let start = if list_sync_full() || barrier_mode() == 2 { (MTLStages::All, MTLStages::All) } else { (MTLStages::Fragment, MTLStages::Fragment) };
-        Sync { pending: Some(start), producer: MTLStages::empty(), attachments: Vec::new() }
+        let trk = (track_mode() != 0).then(|| {
+            let mut t = Box::new(Track::new(track_mode() == 2));
+            // The start barrier waits for work of earlier lists.
+            t.require(classes(start.0), classes(start.1), PRIOR);
+            t
+        });
+        Sync { pending: Some(start), producer: MTLStages::empty(), attachments: Vec::new(), trk }
+    }
+}
+
+/// Encoder classes the tracker orders: compute (dispatches and copies), geometry and fragment work.
+const CL_C: u8 = 1;
+const CL_V: u8 = 2;
+const CL_F: u8 = 4;
+const CL_ALL: u8 = 7;
+/// Tracker encoder indices: work of earlier lists (unknown), and nothing at all.
+const PRIOR: i32 = -1;
+const NONE: i32 = -2;
+/// D3D12 states in which a resource is only read.
+const READ_STATES: u32 = 0x1 | 0x2 | 0x20 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000;
+/// Write states whose writers the tracker sees: render targets and depth, written only by render
+/// passes (draws, clears, load/store) that have them attached.
+const TRACKED_WRITES: u32 = 0x4 | 0x10;
+
+/// The classes of Metal stages (unknown stages count as every class).
+fn classes(s: MTLStages) -> u8 {
+    let c = MTLStages::Dispatch | MTLStages::Blit;
+    let v = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
+    let f = MTLStages::Fragment | MTLStages::Tile;
+    if !(s & !(c | v | f)).is_empty() {
+        return CL_ALL;
+    }
+    (if s.intersects(c) { CL_C } else { 0 }) | (if s.intersects(v) { CL_V } else { 0 }) | (if s.intersects(f) { CL_F } else { 0 })
+}
+
+fn each(cls: u8) -> impl Iterator<Item = usize> {
+    (0..3).filter(move |i| cls & (1 << i) != 0)
+}
+
+/// M4DX_BARRIER_TRACK=1: which queue and producer barriers of a command list are already implied by
+/// barriers emitted earlier in the same list, so they can be skipped.
+///
+/// Encoders of the list are numbered in order; PRIOR stands for the work of earlier lists, which is
+/// never assumed ordered (the lists of one ExecuteCommandLists call get no barrier between them).
+/// - `g[p][c]`: every encoder <= g[p][c] has finished its class-p work before any later encoder
+///   starts class-c work. Only producer barriers raise it: a producer barrier at the end of encoder k
+///   makes all later queue work wait for k, and so for everything k itself waited for.
+/// - `w[p][c]`: the same for the open encoder: g when it opened, plus its own queue barriers.
+/// - `need[p][c]`: what the pending barrier must establish for class-c work: the latest encoder
+///   whose class-p work it has to wait for. It comes from the recorded D3D12 barriers:
+///   a transition out of RENDER_TARGET/DEPTH_WRITE waits for the last pass that had the resource
+///   attached; out of other write states (UAV, copy, ...) for all earlier work in the state's stages;
+///   a read-to-write transition for the work since the resource became read-only; read-to-read for
+///   nothing. UAV, aliasing and COMMON barriers wait for all earlier work.
+/// A queue barrier at the start of an encoder is skipped when `need <= w` for the classes it would
+/// order (the encoder is already ordered after all of it). A producer barrier is skipped when the
+/// encoder waited for nothing beyond g: all later work is then already ordered after what it would
+/// pass on, and D3D12 doesn't order later work after the encoder itself without another barrier
+/// (which then has its own requirement). Barriers inside an open encoder are kept as they are.
+/// Copies, resolves and M4DX's own passes are tracked as full barriers in both directions.
+/// `M4DX_BARRIER_TRACK=q`: skip queue barriers only, keep every producer barrier.
+struct Track {
+    q_only: bool,
+    n: i32,
+    cur: i32,
+    cur_cls: u8,
+    g: [[i32; 3]; 3],
+    w: [[i32; 3]; 3],
+    need: [[i32; 3]; 3],
+    /// The latest encoder with work of each class (PRIOR: earlier lists).
+    last: [i32; 3],
+    /// Render targets and depth buffers: the last pass that had them attached.
+    written: Vec<(u64, i32)>,
+    /// Resources that entered a read-only state from a write state: the last encoder that ran
+    /// entirely before (any later one may read them). Kept at the earliest such point, since
+    /// barriers carry no subresource.
+    entered: Vec<(u64, i32)>,
+}
+
+impl Track {
+    fn new(q_only: bool) -> Track {
+        Track {
+            q_only,
+            n: 0,
+            cur: NONE,
+            cur_cls: 0,
+            g: [[NONE; 3]; 3],
+            w: [[NONE; 3]; 3],
+            need: [[NONE; 3]; 3],
+            last: [PRIOR; 3],
+            written: Vec::new(),
+            entered: Vec::new(),
+        }
+    }
+
+    fn require(&mut self, prod: u8, cons: u8, idx: i32) {
+        for p in each(prod) {
+            for c in each(cons) {
+                self.need[p][c] = self.need[p][c].max(idx);
+            }
+        }
+    }
+
+    /// All earlier work of the producer classes.
+    fn require_all(&mut self, prod: u8, cons: u8) {
+        for p in each(prod) {
+            let l = self.last[p];
+            self.require(1 << p, cons, l);
+        }
+    }
+
+    fn lookup(v: &[(u64, i32)], r: u64, default: i32) -> i32 {
+        v.iter().find(|e| e.0 == r).map_or(default, |e| e.1)
+    }
+
+    /// The last encoder that ran entirely before this point in the list.
+    fn done_before(&self) -> i32 {
+        if self.cur >= 0 { self.cur - 1 } else { self.n - 1 }
+    }
+
+    /// A recorded D3D12 barrier, applied to the pending barrier as `Sync::need(prod, cons)`.
+    fn d3d_barrier(&mut self, resource: u64, before: u32, after: u32, prod: MTLStages, cons: MTLStages) {
+        let cons = classes(cons);
+        if resource == 0 || before == 0 || after == 0 {
+            self.require_all(classes(prod), cons);
+            if resource != 0 {
+                // COMMON: readers are unknown from here on.
+                self.set_entered(resource, NONE);
+            }
+            return;
+        }
+        let bw = before & !READ_STATES;
+        let br = before & READ_STATES;
+        let aw = after & !READ_STATES;
+        if bw != 0 {
+            if bw & !TRACKED_WRITES == 0 {
+                let w = Track::lookup(&self.written, resource, PRIOR);
+                self.require(CL_F, cons, w);
+            } else {
+                self.require_all(classes(state_stages(bw)), cons);
+            }
+        }
+        if br != 0 && aw != 0 {
+            // Write after read: the reads since the resource became read-only (all of them if it was
+            // in a mixed read/write state).
+            let e = if bw != 0 { NONE } else { Track::lookup(&self.entered, resource, NONE) };
+            for p in each(classes(state_stages(br))) {
+                if self.last[p] > e {
+                    let l = self.last[p];
+                    self.require(1 << p, cons, l);
+                }
+            }
+        }
+        if bw != 0 && aw == 0 {
+            let e = self.done_before();
+            self.set_entered(resource, e);
+        }
+    }
+
+    fn set_entered(&mut self, r: u64, e: i32) {
+        match self.entered.iter_mut().find(|x| x.0 == r) {
+            Some(x) => x.1 = x.1.min(e),
+            None => self.entered.push((r, e)),
+        }
+    }
+
+    /// A new application encoder of classes `cls` opens.
+    fn open(&mut self, cls: u8) {
+        self.cur = self.n;
+        self.n += 1;
+        self.cur_cls = cls;
+        self.w = self.g;
+    }
+
+    /// Its first work is encoded (after its queue barrier).
+    fn started(&mut self) {
+        for c in each(self.cur_cls) {
+            self.last[c] = self.cur;
+        }
+    }
+
+    /// Whether the open encoder is already ordered after everything the pending barrier requires
+    /// of its class-`cons` work.
+    fn covered(&self, cons: u8) -> bool {
+        (0..3).all(|p| each(cons).all(|c| self.need[p][c] <= self.w[p][c]))
+    }
+
+    /// The latest encoder the pending barrier waits for, for class-`cons` work (passlog).
+    fn max_need(&self, cons: u8) -> i32 {
+        (0..3).flat_map(|p| each(cons).map(move |c| (p, c))).map(|(p, c)| self.need[p][c]).max().unwrap_or(NONE)
+    }
+
+    /// A queue barrier (prod → cons) was emitted in the open encoder.
+    fn waited(&mut self, prod: u8, cons: u8) {
+        for p in each(prod) {
+            for c in each(cons) {
+                self.w[p][c] = self.w[p][c].max(self.cur - 1);
+            }
+        }
+    }
+
+    /// The pending barrier no longer applies to class-`cons` work.
+    fn consumed(&mut self, cons: u8) {
+        for p in 0..3 {
+            for c in each(cons) {
+                self.need[p][c] = NONE;
+            }
+        }
+    }
+
+    /// The open encoder ends with a producer barrier for later work of classes `cons` (from main's
+    /// rule). Returns whether to emit it; updates g if so.
+    fn producer(&mut self, cons: u8) -> bool {
+        let mut maxw = [NONE; 3];
+        for (p, m) in maxw.iter_mut().enumerate() {
+            for c in each(self.cur_cls) {
+                *m = (*m).max(self.w[p][c]);
+            }
+        }
+        let adds = (0..3).any(|p| each(cons).any(|c| maxw[p] > self.g[p][c]));
+        if !adds && !self.q_only {
+            return false;
+        }
+        for p in 0..3 {
+            for c in each(cons) {
+                let own = if self.cur_cls & (1 << p) != 0 { self.cur } else { NONE };
+                self.g[p][c] = self.g[p][c].max(maxw[p]).max(own);
+            }
+        }
+        true
+    }
+
+    fn ended(&mut self) {
+        self.cur = NONE;
+        self.cur_cls = 0;
+    }
+
+    /// An encoder with a full barrier in front (copies, M4DX's own passes) whose work every later
+    /// encoder has to wait for (the pending barrier is All → All, or `prod` → All).
+    /// It becomes the open encoder: a copy's encoder may take dispatches after it.
+    fn full(&mut self, prod: u8) {
+        let k = self.n;
+        self.n += 1;
+        self.cur = k;
+        self.cur_cls = CL_ALL;
+        self.w = [[k - 1; 3]; 3];
+        self.last = [k; 3];
+        self.require(prod, CL_ALL, k);
+    }
+
+    /// A copy inside the open compute encoder: it waits for everything (an encoder barrier plus a
+    /// full queue barrier) and everything after it waits for it.
+    fn full_continue(&mut self) {
+        let k = self.cur;
+        self.waited(CL_ALL, CL_ALL);
+        self.last = [k; 3];
+        self.require(CL_ALL, CL_ALL, k);
     }
 }
 
@@ -2987,10 +3248,10 @@ impl Sync {
 
     /// A recorded D3D12 barrier: a transition of `resource` (0 for UAV/aliasing barriers).
     fn barrier(&mut self, resource: u64, before: u32, after: u32) {
-        if resource == 0 {
-            self.need(MTLStages::All, MTLStages::All);
-        } else {
-            self.need(state_stages(before), state_stages(after));
+        let (prod, cons) = if resource == 0 { (MTLStages::All, MTLStages::All) } else { (state_stages(before), state_stages(after)) };
+        self.need(prod, cons);
+        if let Some(t) = &mut self.trk {
+            t.d3d_barrier(resource, before, after, prod, cons);
         }
     }
 
@@ -3003,22 +3264,51 @@ impl Sync {
     /// Applies the pending barrier to a new or continuing encoder running `stages`. It takes only the
     /// stages it runs; the rest stays pending for the next encoder of the other kind. It then passes
     /// the ordering on to all later work with a producer barrier when it ends (end_encoder).
-    fn emit(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, stages: MTLStages) {
+    /// `open`: the encoder is new (its queue barrier comes before any of its work); only such a
+    /// barrier may be skipped by the tracker.
+    fn emit(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, stages: MTLStages, open: bool) {
         if Sync::full() {
             barrier(enc, MTLStages::All, MTLStages::All);
             self.pending = None;
             return;
         }
+        if open {
+            if let Some(t) = &mut self.trk {
+                t.open(classes(stages));
+            }
+        }
         if let Some((after, before)) = self.pending.take() {
             let now = before & stages;
             if !now.is_empty() {
-                crate::passlog::ev(|| format!("Q {:x} {:x}", after.0, now.0));
-                barrier(enc, after, now);
+                let skip = open && self.trk.as_ref().is_some_and(|t| t.covered(classes(now)));
+                if skip {
+                    crate::passlog::ev(|| format!("Q- {:x} {:x}", after.0, now.0));
+                } else {
+                    match &self.trk {
+                        // The tracker adds the open encoder and the latest encoder the barrier has to wait for.
+                        Some(t) => crate::passlog::ev(|| format!("Q {:x} {:x} k={} need={}", after.0, now.0, t.cur, t.max_need(classes(now)))),
+                        None => crate::passlog::ev(|| format!("Q {:x} {:x}", after.0, now.0)),
+                    }
+                    barrier(enc, after, now);
+                }
+                if let Some(t) = &mut self.trk {
+                    if !skip {
+                        t.waited(classes(after), classes(now));
+                    }
+                    t.consumed(classes(now));
+                }
             }
             self.producer |= before & (Sync::COMPUTE | Sync::RENDER);
             let rest = before & (Sync::COMPUTE | Sync::RENDER) & !stages;
             if !rest.is_empty() {
                 self.pending = Some((after, rest));
+            } else if let Some(t) = &mut self.trk {
+                t.consumed(CL_ALL);
+            }
+        }
+        if open {
+            if let Some(t) = &mut self.trk {
+                t.started();
             }
         }
     }
@@ -3026,7 +3316,15 @@ impl Sync {
     /// The open app encoder (running `stages`) ends: the producer barrier, if it waited for one.
     fn end(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, stages: MTLStages) {
         let before = std::mem::replace(&mut self.producer, MTLStages::empty());
+        let keep = before.is_empty() || self.trk.as_mut().is_none_or(|t| t.producer(classes(before)));
+        if let Some(t) = &mut self.trk {
+            t.ended();
+        }
         if before.is_empty() || Sync::full() || barrier_mode() == 2 {
+            return;
+        }
+        if !keep {
+            crate::passlog::ev(|| format!("P- {:x}", before.0));
             return;
         }
         let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
@@ -3058,6 +3356,13 @@ impl Sync {
             crate::passlog::ev(|| format!("q {:x} {:x}", after.0, (before & render).0));
             barrier(enc, after, before & render);
         }
+        if let Some(t) = &mut self.trk {
+            t.waited(classes(after), classes(before & render));
+            t.consumed(CL_V | CL_F);
+            if rest.is_empty() {
+                t.consumed(CL_ALL);
+            }
+        }
         if after.intersects(MTLStages::Fragment) && before.intersects(MTLStages::Fragment) && barrier_mode() != 2 {
             let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
             enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Fragment, MTLStages::Fragment, vis);
@@ -3068,7 +3373,7 @@ impl Sync {
     /// A new encoder of application work: dispatches.
     fn app(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
         crate::stats::count(crate::stats::ENCODERS, 1);
-        self.emit(enc, Sync::COMPUTE);
+        self.emit(enc, Sync::COMPUTE, true);
     }
 
     /// More application work in an open encoder (the next dispatch of a compute encoder). A queue
@@ -3085,7 +3390,7 @@ impl Sync {
                 enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Dispatch | MTLStages::Blit, MTLStages::Dispatch, vis);
             }
         }
-        self.emit(enc, Sync::COMPUTE);
+        self.emit(enc, Sync::COMPUTE, false);
     }
 
     /// Copies, UAV clears and resolves: synchronised on both sides, like M4DX's own passes.
@@ -3105,19 +3410,46 @@ impl Sync {
         barrier(enc, MTLStages::All, MTLStages::All);
         self.attachments.clear();
         self.pending = Some((MTLStages::All, MTLStages::All));
+        if let Some(t) = &mut self.trk {
+            t.full_continue();
+        }
     }
 
     /// A render pass writing `attachments` (texture handles).
     fn pass(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, attachments: &[u64]) {
         if attachments.iter().any(|a| *a != 0 && self.attachments.contains(a)) {
             self.need(MTLStages::All, MTLStages::All);
+            if let Some(t) = &mut self.trk {
+                // D3D12 orders render-target and depth writes: wait for the last pass writing them.
+                for a in attachments.iter().filter(|a| **a != 0) {
+                    let w = Track::lookup(&t.written, *a, PRIOR);
+                    t.require(CL_F, CL_ALL, w);
+                }
+            }
         }
         crate::stats::count(crate::stats::ENCODERS, 1);
-        self.emit(enc, Sync::RENDER);
+        self.emit(enc, Sync::RENDER, true);
         for a in attachments {
             if *a != 0 && !self.attachments.contains(a) {
                 self.attachments.push(*a);
             }
+        }
+        if let Some(t) = &mut self.trk {
+            let k = t.cur;
+            for a in attachments.iter().filter(|a| **a != 0) {
+                match t.written.iter_mut().find(|x| x.0 == *a) {
+                    Some(x) => x.1 = k,
+                    None => t.written.push((*a, k)),
+                }
+            }
+        }
+    }
+
+    /// An encoder that M4DX opens with a full barrier outside `internal` (a copy's second half, a
+    /// timestamp): later encoders wait for its class-`prod` work through the pending barrier.
+    fn mark_full(&mut self, prod: MTLStages) {
+        if let Some(t) = &mut self.trk {
+            t.full(classes(prod));
         }
     }
 
@@ -3127,6 +3459,7 @@ impl Sync {
         full_barrier(enc);
         self.attachments.clear();
         self.pending = Some((MTLStages::All, MTLStages::All));
+        self.mark_full(MTLStages::All);
     }
 }
 
@@ -3205,6 +3538,22 @@ fn cont_any() -> bool {
     *V.get_or_init(|| std::env::var("M4DX_CONT_ANY").is_ok_and(|v| v == "1"))
 }
 
+/// M4DX_BARRIER_TRACK: 0 off (default), 1 the tracker (Track) skips queue and producer barriers that
+/// earlier ones in the list already imply, 2 (`q`) queue barriers only. Only with M4DX_BARRIERS unset.
+fn track_mode() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        if barrier_mode() != 0 {
+            return 0;
+        }
+        match std::env::var("M4DX_BARRIER_TRACK").as_deref() {
+            Ok("1") => 1,
+            Ok("q") => 2,
+            _ => 0,
+        }
+    })
+}
+
 /// M4DX_LIST_SYNC=1: every command list waits for all earlier work (no per-call barrier).
 /// `M4DX_ECL_IDLE=0`: the ExecuteCommandLists barrier even when the queue is idle (the old path).
 fn ecl_idle_skip() -> bool {
@@ -3280,4 +3629,102 @@ fn strip_cut_rewrite(it: &Interp, ib: &wire::m4dx_cmd_set_index_buffer) -> Optio
 /// R16_UINT on native drivers (vkd3d-proton's index_buffer_edge_case tests).
 fn index_is_32(format: u32) -> bool {
     format == 42 // DXGI_FORMAT_R32_UINT
+}
+
+#[cfg(test)]
+mod track_tests {
+    use super::*;
+
+    const UAV: u32 = 0x8;
+    const RT: u32 = 0x4;
+    const SRV: u32 = 0xc0;
+    const VCB: u32 = 0x1;
+
+    /// Opens an encoder, applies the pending requirement the way Sync::emit does, and returns whether
+    /// its queue barrier was needed.
+    fn open(t: &mut Track, cls: u8, prod: u8) -> bool {
+        t.open(cls);
+        let needed = !t.covered(cls);
+        if needed {
+            t.waited(prod, cls);
+        }
+        t.consumed(cls);
+        t.started();
+        needed
+    }
+
+    #[test]
+    fn producer_covers_later_reader() {
+        let mut t = Track::new(false);
+        // Pass 0 writes RT a after a barrier (needed: earlier lists), ends with a producer barrier.
+        t.require(CL_ALL, CL_ALL, PRIOR);
+        assert!(open(&mut t, CL_V | CL_F, CL_ALL));
+        t.written.push((0xa, 0));
+        assert!(t.producer(CL_ALL));
+        t.ended();
+        // a: RT -> SRV, read by a dispatch: pass 0 already finished before anything later.
+        t.d3d_barrier(0xa, RT, SRV, state_stages(RT), state_stages(SRV));
+        assert!(!open(&mut t, CL_C, CL_F));
+        // It waited for nothing new: no producer barrier.
+        assert!(!t.producer(CL_ALL));
+    }
+
+    #[test]
+    fn uav_to_vertex_buffer_reaches_the_draw() {
+        // HZD: a dispatch writes a VB, UAV -> VCB, another dispatch, then a draw reading the VB.
+        let mut t = Track::new(false);
+        assert!(!open(&mut t, CL_C, 0));
+        assert!(!t.producer(CL_ALL));
+        t.ended();
+        t.d3d_barrier(0xb, UAV, VCB, state_stages(UAV), state_stages(VCB));
+        assert!(open(&mut t, CL_C, CL_ALL), "the second dispatch waits for the first");
+        assert!(t.producer(CL_ALL), "and passes it on");
+        t.ended();
+        assert!(!open(&mut t, CL_V | CL_F, CL_ALL), "the draw is ordered through the producer barrier");
+    }
+
+    #[test]
+    fn without_producer_the_draw_waits() {
+        let mut t = Track::new(false);
+        assert!(!open(&mut t, CL_C, 0));
+        t.ended();
+        t.d3d_barrier(0xb, UAV, VCB, state_stages(UAV), state_stages(VCB));
+        // An unrelated render pass takes the barrier first, then the dispatch-written VB is drawn
+        // from in a later pass with nothing between: still ordered, by pass 1's producer barrier.
+        assert!(open(&mut t, CL_V | CL_F, CL_ALL));
+        assert!(t.producer(CL_ALL));
+        t.ended();
+        assert!(!open(&mut t, CL_V | CL_F, CL_ALL));
+        // A UAV barrier after a dispatch that ran after the last producer barrier is needed.
+        t.ended();
+        assert!(!open(&mut t, CL_C, 0));
+        t.ended();
+        t.d3d_barrier(0, 0, 0, MTLStages::All, MTLStages::All);
+        assert!(open(&mut t, CL_V | CL_F, CL_ALL));
+    }
+
+    #[test]
+    fn write_after_read() {
+        let mut t = Track::new(false);
+        // a becomes readable before encoder 0, which may read it; SRV -> RT needs encoder 0.
+        t.written.push((0xa, PRIOR));
+        t.d3d_barrier(0xa, RT, SRV, state_stages(RT), state_stages(SRV));
+        assert!(open(&mut t, CL_C, CL_ALL));
+        t.ended();
+        t.d3d_barrier(0xa, SRV, RT, state_stages(SRV), state_stages(RT));
+        assert!(open(&mut t, CL_V | CL_F, CL_ALL));
+        // Read -> read transitions need nothing.
+        t.ended();
+        let mut u = Track::new(false);
+        u.d3d_barrier(0xc, SRV, 0x800, state_stages(SRV), state_stages(0x800));
+        assert!(!open(&mut u, CL_C, CL_ALL));
+    }
+
+    #[test]
+    fn copies_are_full_barriers() {
+        let mut t = Track::new(false);
+        t.full(CL_ALL);
+        t.ended();
+        assert!(open(&mut t, CL_V | CL_F, CL_ALL));
+    }
 }
