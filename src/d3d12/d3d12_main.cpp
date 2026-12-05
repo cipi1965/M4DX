@@ -4188,8 +4188,14 @@ private:
              * low 4 bits of the byte size through a raw alias of this descriptor (raw GetDimensions).
              * MSC bounds typed views by the texture view, so the size field is free for this; reads
              * of a typed view as raw (undefined in D3D12) see the size rounded up to 16 bytes. */
-            if (!r->buffer_view(offset, n, fmt, writable, &id, &pad))
+            if (!r->buffer_view(offset, n, fmt, writable, &id, &pad)) {
+                /* No Metal texture-buffer format (R32G32B32_*): typed loads can't work, but keep the
+                 * address and exact byte size, so the descriptor read as raw or structured (undefined
+                 * in D3D12, but native and D3DMetal give the view's bytes:
+                 * vkd3d-proton test_undefined_typed_read_structured_raw) still sees the view. */
+                *e = { va, 0, size & 0xffffffffu };
                 return;
+            }
             /* How often apps hit this: total and unaligned typed views, logged at powers of two. */
             static std::atomic<uint32_t> views{0}, unaligned{0};
             uint32_t v = views.fetch_add(1) + 1, u = unaligned.load();
