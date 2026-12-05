@@ -36,7 +36,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--channel", required=True)
     ap.add_argument("--marker", required=True)
-    ap.add_argument("--ignore", action="append", default=[], help="skip messages containing this text (own posts)")
+    ap.add_argument("--ignore", action="append", default=[], help="skip messages that START with this text (own posts), ignoring leading _ * and spaces")
     ap.add_argument("--thread", action="append", default=[], help="also watch this thread (parent ts), even if old")
     ap.add_argument("--every", type=float, default=20)
     ap.add_argument("--chars", type=int, default=400)
@@ -74,7 +74,7 @@ def main():
         new.sort(key=lambda x: float(x[0]["ts"]))
         for m, thread in new:
             text = " ".join(m.get("text", "").split())
-            if any(s in text for s in a.ignore):
+            if any(text.lstrip("_* ").startswith(s) for s in a.ignore):
                 continue
             where = f"thread {thread}" if thread else "channel"
             print(f"SLACK {m['ts']} [{where}] {name(m.get('user'))}: {text[:a.chars]}", flush=True)
