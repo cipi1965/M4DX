@@ -131,7 +131,10 @@ pub mod rw {
     /// Texture1D/Texture1DArray SRVs and UAVs become Texture2D/Texture2DArray with y = 0: D3D12
     /// 1D textures are height-1 2D Metal textures (Metal 1D textures have no mips).
     pub const TEX1D_AS_2D: u32 = 1 << 5;
-    pub const ALL: u32 = TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS | RT_SAMPLES | TEX1D_AS_2D;
+    /// SV_CullDistance outputs become SV_ClipDistance outputs (d >= 0 ? 1 : -tiny): Metal has no
+    /// cull distances. Only for the last stage before the rasterizer (msc::Options::cull_to_clip).
+    pub const CULL_TO_CLIP: u32 = 1 << 6;
+    pub const ALL: u32 = TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS | RT_SAMPLES | TEX1D_AS_2D | CULL_TO_CLIP;
     /// The sample-count field of the flags for RT_SAMPLES.
     pub fn rt_samples(count: u32) -> u32 {
         (count.clamp(1, 255)) << 8
