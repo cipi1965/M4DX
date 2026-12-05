@@ -42,7 +42,7 @@ rewrites 19.8 s, `mtl_pipeline` 5.9 s, `mtl_library` 1.9 s, cache reads 1.7 s, o
 
 The live warm run made PSOs ~10x slower than this (0.5-1 ms per PSO of wall time during the load with 17
 threads, 12.7 ms per call at 2 threads in the menu), so in the game either Metal's compiler cache misses
-(it is shared by everything under the CrossOver Wine loader: 2.0 GB, rotated) or the game's own load work
+(one cache for everything under the CrossOver Wine loader: 2.0 GB in 50+ files on this machine) or the game's own load work
 starves the PSO threads. The new stats in the live run (`mtl_pipeline` ms per call) tell which.
 
 ## What the D3D12 PSOs reduce to
@@ -63,4 +63,13 @@ shader lookups (two per graphics PSO) go to 16-17k distinct shaders.
   (773 MB for HZD's set), and a hit is slower than a Metal compiler-cache hit (4.2 s vs 2.2 s for the 25k
   set). Only worth turning on if live runs show Metal compiling in warm runs.
 
-Results: see the PR.
+## A/B (m4dx-replay --pso-bench 16, all 25,330 HZD PSOs, 4 ABBA rounds, idle GPU)
+
+| | off (main behaviour) | M4DX_PSO_CACHE=1 |
+|---|---|---|
+| warm caches, wall | median 2.075 s (2.06-2.59) | median 0.965 s (0.953-0.991), -53 % |
+| warm, call-ms split | rewrites 20.3 s, mtl_pipeline 6.2 s (25,330 calls), library 2.0, reads 1.8 of 34 s | rewrites 0, mtl_pipeline 4.6 s (10,480 calls), 14,850 dedupe hits, of 15.6 s |
+| empty MSC cache, wall (2 runs) | 11.3 / 11.9 s | 11.1 / 11.6 s (bound by MSC: 137-141 s call-ms) |
+
+hzd3 replay images with the cache on (cold and warm): worst frame 0.003 % of pixels changed vs main, same as
+main vs main (0.004 %).
