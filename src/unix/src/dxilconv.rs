@@ -10,11 +10,13 @@ use std::sync::OnceLock;
 
 type ConvertFn = unsafe extern "C" fn(*const c_void, u32, *mut *mut c_void, *mut u32, *mut *mut c_char) -> i32;
 type FreeFn = unsafe extern "C" fn(*mut c_void);
+type TypedPadFn = unsafe extern "C" fn(*const c_void, u32, *mut *mut c_void, *mut u32, *mut u32, *mut *mut c_char) -> i32;
 
 struct DxilConv {
     _lib: libloading::Library,
     convert: ConvertFn,
     free: FreeFn,
+    typed_pad: Option<TypedPadFn>,
 }
 unsafe impl Send for DxilConv {}
 unsafe impl Sync for DxilConv {}
@@ -46,7 +48,8 @@ fn get() -> Result<&'static DxilConv, &'static str> {
                 Ok(lib) => unsafe {
                     let convert = *lib.get::<ConvertFn>(b"m4dx_dxbc_to_dxil\0").map_err(|e| e.to_string())?;
                     let free = *lib.get::<FreeFn>(b"m4dx_dxilconv_free\0").map_err(|e| e.to_string())?;
-                    return Ok(DxilConv { _lib: lib, convert, free });
+                    let typed_pad = lib.get::<TypedPadFn>(b"m4dx_dxil_typed_pad\0").ok().map(|f| *f);
+                    return Ok(DxilConv { _lib: lib, convert, free, typed_pad });
                 },
                 Err(e) => last = format!("{}: {e}", path.display()),
             }
@@ -98,4 +101,44 @@ pub fn convert(dxbc: &[u8]) -> Result<Vec<u8>, String> {
     let v = unsafe { std::slice::from_raw_parts(out as *const u8, out_size as usize) }.to_vec();
     unsafe { (c.free)(out) };
     Ok(v)
+}
+
+/// Version of the typed-buffer pad rewrite; part of the shader cache key.
+pub const TYPED_PAD_VERSION: u32 = 1;
+
+/// True when the typed-buffer pad rewrite will run (dxilconv has it, and `M4DX_TYPED_PAD` isn't 0).
+pub fn typed_pad_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M4DX_TYPED_PAD").map(|v| v != "0").unwrap_or(true) && get().map(|c| c.typed_pad.is_some()).unwrap_or(false))
+}
+
+/// Typed-buffer views that start at an element Metal can't place (16-byte texture-buffer
+/// alignment) carry an element pad that MSC 4.0b3 ignores. This rewrites the DXIL so typed
+/// accesses add the pad, read through a raw alias of the same descriptor (see
+/// `m4dx_typed_pad.cpp` in tools/dxilconv). Returns None when the shader has no typed buffers.
+pub fn typed_pad(dxil: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let c = get()?;
+    let Some(f) = c.typed_pad else { return Ok(None) };
+    let (mut out, mut out_size, mut unsupported, mut diag) = (std::ptr::null_mut(), 0u32, 0u32, std::ptr::null_mut());
+    let r = unsafe { f(dxil.as_ptr() as *const c_void, dxil.len() as u32, &mut out, &mut out_size, &mut unsupported, &mut diag) };
+    let msg = if diag.is_null() {
+        String::new()
+    } else {
+        let m = unsafe { CStr::from_ptr(diag) }.to_string_lossy().into_owned();
+        unsafe { (c.free)(diag as *mut c_void) };
+        m
+    };
+    if unsupported > 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| eprintln!("m4dx: typed pad: {unsupported} typed-buffer uses left unpadded in a shader (first case only logged)"));
+    }
+    if r < 0 {
+        return Err(format!("typed pad failed: {msg}"));
+    }
+    if r == 0 || out.is_null() {
+        return Ok(None);
+    }
+    let v = unsafe { std::slice::from_raw_parts(out as *const u8, out_size as usize) }.to_vec();
+    unsafe { (c.free)(out) };
+    Ok(Some(v))
 }
