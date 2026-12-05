@@ -21,13 +21,19 @@ use crate::wire;
 
 /// Register space of the generated shader's SO UAVs (outside what applications use).
 pub const SPACE: u32 = 0x7fff_0000;
-/// Extra root UAVs: SO buffers u0..u3, filled sizes u4..u7, info u8, index buffer u9.
-pub const EXTRA_UAVS: u32 = 10;
+/// Extra root UAVs: SO buffers u0..u3, filled sizes u4..u7, info u8, index buffer u9, and the
+/// staging buffer of an instrumented application GS u10 (sogs.rs).
+pub const EXTRA_UAVS: u32 = 11;
 
 /// The per-draw info buffer (u8), in u32 words: 0..3 SO buffer sizes; 4 zero (also the stand-in
 /// for unbound filled sizes); 5 flags (INFO_*); 6 primitive-slot counter; 7 zero; 8 first index
-/// of the draw in the u9 index buffer.
+/// of the draw in the u9 index buffer; 9 instance offset (INFO_INSTANCE_WORD).
 pub const INFO_SIZE: u64 = 48;
+/// Register (in SPACE) of the info buffer.
+pub const INFO_REG: u32 = 8;
+/// Info word added to SV_InstanceID by the VS of an SO-after-application-GS pipeline: such draws
+/// are split per instance (queue.rs emu_draw, sogs.rs offset_instance_id).
+pub const INFO_INSTANCE_WORD: u32 = 9;
 /// Primitives take their slot from the counter (word 6) instead of SV_PrimitiveID, and the
 /// filled-size update uses that count.
 pub const INFO_ATOMIC_SLOTS: u32 = 1;
@@ -97,6 +103,19 @@ pub fn output_signature(container: &[u8]) -> Option<Vec<SigElement>> {
 pub struct SoState {
     pub strides: [u32; 4],
     /// Vertices per primitive of the generated GS's input (1 point, 2 line, 3 triangle).
+    pub verts: u32,
+    /// SO after an application GS: the instrumented GS's record layout (sogs.rs).
+    pub app_gs: Option<AppGs>,
+    /// Instanced draws go one instance at a time (queue.rs emu_draw), for instance order.
+    pub split_instances: bool,
+}
+
+/// What so_gather needs to know about an instrumented application GS.
+#[derive(Clone, Debug)]
+pub struct AppGs {
+    pub entries: Vec<crate::sogs::EntryLayout>,
+    pub record_bytes: u32,
+    /// Vertices per output primitive (1 point, 2 line strip, 3 triangle strip).
     pub verts: u32,
 }
 
@@ -233,6 +252,81 @@ kernel void so_update(constant SoUpdate &a [[buffer(0)]]) {
         a.stats[1] += prims;
     }
 }
+// SO after an application GS (sogs.rs): sort the staged vertex records into D3D12 order,
+// assemble strips into lists and write whole primitives.
+struct SoGather {
+    device uint *staging; device uint *filled[4]; device uint *so[4];
+    uint size[4]; uint stride[4]; uint mask; uint rec_words; uint verts; uint n_entries;
+    device ulong *stats; uint4 entries[64];
+};
+static bool rec_less(device const uint *rec, uint words, uint a, uint b) {
+    device const uint *x = rec + a * words, *y = rec + b * words;
+    for (uint i = 0; i < 3; i++) if (x[i] != y[i]) return x[i] < y[i];
+    return (x[3] & 0x7fffffffu) < (y[3] & 0x7fffffffu);
+}
+kernel void so_gather(constant SoGather &a [[buffer(0)]]) {
+    device uint *st = a.staging;
+    uint cap = st[2];
+    uint n = min(st[0], cap);
+    uint rw = a.rec_words;
+    device uint *rec = st + 4;
+    device uint *idx = rec + (cap + 1) * rw;
+    device uint *tmp = idx + cap;
+    for (uint i = 0; i < n; i++) idx[i] = i;
+    for (uint w = 1; w < n; w *= 2) {
+        for (uint lo = 0; lo < n; lo += 2 * w) {
+            uint mid = min(lo + w, n), hi = min(lo + 2 * w, n);
+            uint i = lo, j = mid, k = lo;
+            while (i < mid && j < hi) tmp[k++] = rec_less(rec, rw, idx[j], idx[i]) ? idx[j++] : idx[i++];
+            while (i < mid) tmp[k++] = idx[i++];
+            while (j < hi) tmp[k++] = idx[j++];
+        }
+        device uint *t = idx; idx = tmp; tmp = t;
+    }
+    uint base[4];
+    for (uint k = 0; k < 4; k++) base[k] = (a.mask & (1u << k)) ? a.filled[k][0] : 0;
+    uint win[3] = {0, 0, 0}, strip = 0, p0 = ~0u, p1 = ~0u, p2 = ~0u;
+    uint written = 0, needed = 0;
+    bool stop = false;
+    for (uint r = 0; r < n; r++) {
+        uint v = idx[r];
+        device const uint *R = rec + v * rw;
+        if (R[0] != p0 || R[1] != p1 || R[2] != p2) { strip = 0; p0 = R[0]; p1 = R[1]; p2 = R[2]; }
+        if (R[3] >> 31) strip = 0;
+        win[0] = win[1]; win[1] = win[2]; win[2] = v; strip++;
+        if (strip < a.verts) continue;
+        uint pv[3];
+        if (a.verts == 1) { pv[0] = win[2]; }
+        else if (a.verts == 2) { pv[0] = win[1]; pv[1] = win[2]; }
+        else if ((strip - 3) & 1) { pv[0] = win[1]; pv[1] = win[0]; pv[2] = win[2]; }
+        else { pv[0] = win[0]; pv[1] = win[1]; pv[2] = win[2]; }
+        needed++;
+        if (stop) continue;
+        for (uint k = 0; k < 4; k++)
+            if ((a.mask & (1u << k)) && base[k] + a.verts * a.stride[k] > a.size[k]) stop = true;
+        if (stop) continue;
+        for (uint vi = 0; vi < a.verts; vi++) {
+            device const uint *D = rec + pv[vi] * rw + 4;
+            for (uint e = 0; e < a.n_entries; e++) {
+                uint4 E = a.entries[e];
+                if (!(a.mask & (1u << E.x))) continue;
+                device uint *dst = a.so[E.x] + (base[E.x] + vi * a.stride[E.x] + E.y) / 4;
+                for (uint c = 0; c < E.w; c++) dst[c] = D[E.z + c];
+            }
+        }
+        for (uint k = 0; k < 4; k++) if (a.mask & (1u << k)) base[k] += a.verts * a.stride[k];
+        written++;
+    }
+    for (uint k = 0; k < 4; k++) {
+        if (!(a.mask & (1u << k))) continue;
+        a.filled[k][0] = base[k];
+        a.filled[k][1] = 0;
+    }
+    if (a.stats) {
+        a.stats[0] += written;
+        a.stats[1] += needed;
+    }
+}
 // EndQuery(SO_STATISTICS): the counters since BeginQuery's snapshot (in `dst`).
 struct SoQueryEnd { device ulong *stats; device ulong *dst; };
 kernel void so_query_end(constant SoQueryEnd &a [[buffer(0)]]) {
@@ -243,6 +337,7 @@ kernel void so_query_end(constant SoQueryEnd &a [[buffer(0)]]) {
 
 pub struct Kernels {
     update: Mtl<ProtocolObject<dyn MTLComputePipelineState>>,
+    gather: Mtl<ProtocolObject<dyn MTLComputePipelineState>>,
     query_end: Mtl<ProtocolObject<dyn MTLComputePipelineState>>,
 }
 unsafe impl Send for Kernels {}
@@ -255,10 +350,15 @@ impl Kernels {
         let p = device.mtl.newComputePipelineStateWithFunction_error(&f).map_err(|e| format!("SO kernel pipeline: {e:?}"))?;
         let f = lib.newFunctionWithName(&NSString::from_str("so_query_end")).ok_or("so_query_end missing")?;
         let q = device.mtl.newComputePipelineStateWithFunction_error(&f).map_err(|e| format!("SO kernel pipeline: {e:?}"))?;
-        Ok(Kernels { update: Mtl(p), query_end: Mtl(q) })
+        let f = lib.newFunctionWithName(&NSString::from_str("so_gather")).ok_or("so_gather missing")?;
+        let g = device.mtl.newComputePipelineStateWithFunction_error(&f).map_err(|e| format!("SO kernel pipeline: {e:?}"))?;
+        Ok(Kernels { update: Mtl(p), gather: Mtl(g), query_end: Mtl(q) })
     }
     pub fn update(&self) -> &ProtocolObject<dyn MTLComputePipelineState> {
         &self.update
+    }
+    pub fn gather(&self) -> &ProtocolObject<dyn MTLComputePipelineState> {
+        &self.gather
     }
     pub fn query_end(&self) -> &ProtocolObject<dyn MTLComputePipelineState> {
         &self.query_end
@@ -280,6 +380,30 @@ pub fn update_args(filled: [u64; 4], size: [u32; 4], stride: [u32; 4], prims: u3
     a.extend_from_slice(&info.to_le_bytes());
     a.extend_from_slice(&stats.to_le_bytes());
     a.resize(96, 0);
+    a
+}
+
+/// Bytes of SoGather (so_gather's arguments).
+#[allow(clippy::too_many_arguments)]
+pub fn gather_args(staging: u64, filled: [u64; 4], so: [u64; 4], size: [u32; 4], stride: [u32; 4], mask: u32, g: &AppGs, stats: u64) -> Vec<u8> {
+    let mut a = Vec::with_capacity(128 + 64 * 16);
+    a.extend_from_slice(&staging.to_le_bytes());
+    for v in filled.iter().chain(so.iter()) {
+        a.extend_from_slice(&v.to_le_bytes());
+    }
+    let n = g.entries.len().min(64) as u32;
+    for v in size.iter().chain(stride.iter()).chain([mask, g.record_bytes / 4, g.verts, n].iter()) {
+        a.extend_from_slice(&v.to_le_bytes());
+    }
+    a.extend_from_slice(&stats.to_le_bytes());
+    debug_assert_eq!(a.len(), 120);
+    a.resize(128, 0);
+    for e in g.entries.iter().take(64) {
+        for v in [e.slot, e.offset, e.data, e.count] {
+            a.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    a.resize(128 + 64 * 16, 0);
     a
 }
 

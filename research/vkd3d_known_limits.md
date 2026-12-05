@@ -22,6 +22,8 @@ looked into.
 | `test_fp16_rounding_behavior_legacy` | branch `fp16-rtz-d16-clear`: legacy `f32tof16` (`dx.op.legacyF32ToF16`) rounded to nearest on Metal (2.98e-8 -> 5.96e-8; D3D rounds toward zero). DXIL rewrite `F16_RTZ` (Asahi's formula): convert back; when larger in magnitude than the input, step the f16 bits one toward zero. |
 | `test_depth_stencil_sampling` | branch `fp16-rtz-d16-clear`: Metal's clear load action truncates a Depth16Unorm clear value (D3D rounds to nearest); clears now pass the nearest UNORM step plus a quarter step. |
 | `test_sampler_rounding` | branch `sampler-rounding`: not a hardware limit. Only Test 0 (point sampling) failed, 25 of 4160 checks: for u*512 in [255.61, 256) on the 2-texel CLAMP texture D3D's default rule rounds the address to 8-bit sub-texel fixed point first (to texel 1); Apple's sampler truncates (texel 0). The test accepts truncation when the driver reports `D3D12_OPTIONS19.PointSamplingAddressesNeverRoundUp`, which describes exactly that behaviour, and D3DMetal 4.0b3 reports it (its run prints "Driver exposes PointSamplingAddressesNeverRoundUp" and passes all 4160). M4DX now reports it too; linear filtering and Gather already passed. |
+| `test_primitive_id_read_tess_geom` | branch `so-after-app-gs`: SO after an application GS (the GS is instrumented, sogs.rs) |
+| `test_vs_instance_input_nonuniform_workarounds` | branch `so-after-app-gs`: instanced SO draws go one instance at a time, so primitives are in instance order |
 
 ## Fixed only with an opt-in rewrite
 These rewrites cost GPU time in every shader that uses the feature they fix (HZD replay A/B, Matteo,
@@ -43,7 +45,6 @@ the rewrite.
 | `test_depth_bias_formats` | Test 4 only (D24, DepthBias 1); the D16 cases pass with the D16 clear fix (branch `fp16-rtz-d16-clear`). D24 is Depth32Float_Stencil8 on Apple GPUs, and Metal's constant depth bias for float formats scales with the primitive's depth: one unit is 2^(e-23) for exponent e (the D32 cases confirm 2^-29 at depth 1/64). D3D's D24 bias is a fixed 2^-24 per unit, so no constant scale matches across depths (passing the test needs ~32x at 1/64, which is 32x too much in [0.5, 1)). Asahi switches the hardware to integer (UNORM) bias for this; Metal doesn't expose that mode. Only a per-draw bias of z in the last pre-raster stage could match, and D3D clips before biasing. |
 | `test_sample_instructions` | Test 23: hardware LOD from gradients differs. |
 | `test_query_pipeline_statistics` | No per-stage counters in Metal. |
-| `test_vs_instance_input_nonuniform_workarounds` (flaky: passes in some runs) | Instanced stream output: values are right but in another order (slots come from an atomic counter; the GS emulation can't see the instance). |
 | `test_static_sampler_dynamic_index` | A native quirk (the first static sampler wins). |
 | `test_descriptor_heap_rebind_invalidation` | Undefined behaviour (heap rebind); native-specific result. |
 | `test_coverage_export_atoc_{dxbc,dxil}` | Test 9 only: exported coverage 0x2 with alpha-to-coverage on; Metal's alpha-to-coverage sample pattern differs from native's (0 samples left instead of 1). |
@@ -54,7 +55,6 @@ the rewrite.
 ## Not supported yet (investigated)
 | test | what's missing |
 |---|---|
-| `test_primitive_id_read_tess_geom` | Stream output after an *application* GS (only the generated pass-through GS has SO). |
 
 ## Undefined behaviour (investigated)
 `test_undefined_structured_raw_read_typed_{dxbc,dxil}`: typed loads (`Buffer<T>`) of structured descriptors. M4DX reports the Apple vendor ID, so the test expects the NVIDIA rule: the structured view becomes a texel buffer whose format follows the stride (4: R32, 8: RG32, 12: RGB32, 16: RGBA32, 20/28: R32, 24: RGB32, 32: RGBA32). The shader can't see the stride (MSC's descriptor has no field for it), and Metal has no RGB32 texel format, so strides 8-32 (except 20 and 28) stay wrong: 112 of 1195 checks (M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3). Raw descriptors read as typed, and structured stride 4/20/28, pass with the opt-in TYPED_UNTYPED rewrite (`M4DX_TYPED_UNTYPED=1`, dxilconv `m4dx_typed_pad.cpp`). Native AMD passes through its own `is_amd_win` branch of the test.

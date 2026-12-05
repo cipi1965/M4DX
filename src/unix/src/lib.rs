@@ -48,6 +48,7 @@ pub mod rtc;
 pub mod shader_cache;
 pub mod sig;
 pub mod so;
+pub mod sogs;
 pub mod stereo;
 pub mod upscale;
 pub mod stereo_compare;
