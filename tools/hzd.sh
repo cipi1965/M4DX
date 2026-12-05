@@ -23,9 +23,9 @@ launch)
     # The PE DLLs come from the tree that ran `install`, the unix side from this tree's out/ (run-in-bottle.sh sets
     # WINEDLLPATH). Launching from another checkout mixes two builds, and M4DX may still come up, so the numbers
     # look valid (#m4dx 2026-12-05: two A/Bs measured one unix side against itself). Refuse unless they match;
-    # M4DX_HZD_ANY_TREE=1 skips the check. Runs with the DLLs overridden to builtin (D3DMetal) aren't checked.
+    # M4DX_ALLOW_MIXED_TREES=1 skips the check. Runs with the DLLs overridden to builtin (D3DMetal) aren't checked.
     case "$WINEDLLOVERRIDES" in *d3d12*=n*)
-        if [ "${M4DX_HZD_ANY_TREE:-0}" != 1 ]; then
+        if [ "${M4DX_ALLOW_MIXED_TREES:-0}" != 1 ]; then
             for f in "$GAME/d3d12.dll" "$GAME/dxgi.dll" "$PFX/drive_c/windows/system32/m4dxbridge.dll"; do
                 cmp -s "$f" "$ROOT/out/x86_64-windows/$(basename "$f")" || {
                     echo "hzd.sh launch: $(basename "$f") in $BOTTLE isn't this tree's build ($ROOT/out). Run '$0 install' from this tree, or launch from the tree you installed." >&2
