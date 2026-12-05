@@ -41,7 +41,8 @@ CPU ms is the frame's wall time: it includes the replayer's own work (reading th
 unix calls, pipeline creation and fence waits excluded) and **encode ms** (LIST_ENCODE, encoding at Close, alone).
 HZD hzd3 on main (M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3): bridge ~5.0 ms/frame, encode ~4.3, cpu ~13.
 With `M4DX_STATS=1` the report is flushed at window start, after frame 5 and at the end: the last one covers frames
-5 to the end (per-op CPU times in `op_ms`).
+5 to the end (per-op CPU times in `op_ms` with `M4DX_STATS=2`; `M4DX_STATS=1` leaves the per-op timers off
+because they add to bridge ms).
 
 compare.py: per frame max/mean absolute RGB difference and % of pixels where a channel differs by more than
 `--tol` (8); fails above `--max-changed` (0.5 %) in any frame, or when the median per-frame GPU busy time is more

@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! M4DX_STATS=1: CPU time spent in the layer's entry points, printed every 2 s to stderr
 //! (`m4dx stats: <slot> n=<calls> ms=<total> max=<longest call>` per slot with calls in the window),
-//! plus `gpu busy_ms=<GPU busy time> ms_per_frame=<busy / presents>` from commit feedback.
+//! plus `gpu busy_ms=<GPU busy time> ms_per_frame=<busy / presents>` from commit feedback, and the
+//! render passes ended by kind (`pass_end`).
+//! M4DX_STATS=2 (or M4DX_STATS=1 with M4DX_STATS_OPS=1) also times every encoded opcode (`op_ms`). That
+//! is an `Instant::now` pair around every record and draw (~2.6 ms CPU per frame on HZD), so it is
+//! opt-in: speed runs (popcheck, gate.py) use M4DX_STATS=1 and must not pay it.
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -61,6 +65,15 @@ fn start() -> Option<&'static Instant> {
 
 pub fn enabled() -> bool {
     start().is_some()
+}
+
+/// Per-opcode CPU timers (`op_ms`): M4DX_STATS=2, or M4DX_STATS_OPS=1 next to M4DX_STATS.
+pub fn ops_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let set = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty() && v != "0");
+        enabled() && (std::env::var("M4DX_STATS").is_ok_and(|v| v.trim().parse::<u32>().is_ok_and(|n| n >= 2)) || set("M4DX_STATS_OPS"))
+    })
 }
 
 pub fn count(slot: usize, n: u64) {
@@ -206,7 +219,7 @@ pub fn lap(t: Option<Instant>, op: u32) {
 
 /// Adds `ns` of CPU time to an opcode (an M4DX_OP_* or OP_*).
 pub fn op_time(op: u32, ns: u64) {
-    if enabled() {
+    if ops_enabled() {
         let i = op.min(63) as usize;
         OP_NS[i].fetch_add(ns, Relaxed);
         OP_N[i].fetch_add(1, Relaxed);
