@@ -134,7 +134,10 @@ pub mod rw {
     /// SV_CullDistance outputs become SV_ClipDistance outputs (d >= 0 ? 1 : -tiny): Metal has no
     /// cull distances. Only for the last stage before the rasterizer (msc::Options::cull_to_clip).
     pub const CULL_TO_CLIP: u32 = 1 << 6;
-    pub const ALL: u32 = TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS | RT_SAMPLES | TEX1D_AS_2D | CULL_TO_CLIP;
+    /// f32tof16 (`dx.op.legacyF32ToF16`) rounds toward zero as in D3D (MSC rounds to nearest).
+    pub const F16_RTZ: u32 = 1 << 7;
+    // Bits 8-15: the RT_SAMPLES count (never flags).
+    pub const ALL: u32 = TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS | RT_SAMPLES | TEX1D_AS_2D | CULL_TO_CLIP | F16_RTZ;
     /// The sample-count field of the flags for RT_SAMPLES.
     pub fn rt_samples(count: u32) -> u32 {
         (count.clamp(1, 255)) << 8
