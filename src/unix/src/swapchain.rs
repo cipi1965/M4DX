@@ -116,7 +116,8 @@ fragment float4 m4dx_present_fs(V in [[stage_in]], texture2d<float> t [[texture(
 pub struct Swapchain {
     pub queue: Arc<Queue>,
     pub back_buffers: Mutex<Vec<Arc<Texture>>>,
-    layer: Mtl<CAMetalLayer>,
+    /// None: offscreen (frame replay), Present only advances the frame count.
+    layer: Option<Mtl<CAMetalLayer>>,
     metal_view: usize,
     present: Mutex<PresentState>,
 }
@@ -127,6 +128,12 @@ struct PresentState {
     display_sync: bool,
     frame: u64,
     drawable_format: MTLPixelFormat,
+}
+
+/// `M4DX_ALLOW_TEARING=1`: SyncInterval 0 presents without display sync (tears in fullscreen).
+fn allow_tearing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M4DX_ALLOW_TEARING").is_ok_and(|v| v == "1"))
 }
 
 impl Swapchain {
@@ -175,19 +182,42 @@ impl Swapchain {
         Ok(Swapchain {
             queue: queue.clone(),
             back_buffers: Mutex::new(back_buffers),
-            layer: Mtl(layer),
+            layer: Some(Mtl(layer)),
             metal_view: view as usize,
             present: Mutex::new(PresentState { pipeline: Mtl(pipeline), table: Mtl(table), display_sync: true, frame: 0, drawable_format: dfmt }),
         })
     }
 
+    /// A swapchain without a window (frame replay): back buffers only; the replayer reads them at Present.
+    pub fn create_offscreen(queue: &Arc<Queue>, w: u32, h: u32, dxgi_format: u32, count: u32) -> Result<Swapchain, &'static str> {
+        let device = &queue.device;
+        let dfmt = drawable_format(dxgi_format);
+        let back_buffers = make_back_buffers(device, w, h, dxgi_format, count)?;
+        let pipeline = present_pipeline(device, dfmt)?;
+        let td = MTL4ArgumentTableDescriptor::new();
+        td.setMaxTextureBindCount(1);
+        let table = device.mtl.newArgumentTableWithDescriptor_error(&td).map_err(|_| "argument table failed")?;
+        Ok(Swapchain {
+            queue: queue.clone(),
+            back_buffers: Mutex::new(back_buffers),
+            layer: None,
+            metal_view: 0,
+            present: Mutex::new(PresentState { pipeline: Mtl(pipeline), table: Mtl(table), display_sync: true, frame: 0, drawable_format: dfmt }),
+        })
+    }
+
     pub fn present(&self, index: u32, sync_interval: u32) -> Result<(), &'static str> {
+        let Some(layer) = &self.layer else { return Ok(()) };
         let back = self.back_buffers.lock().unwrap().get(index as usize).cloned().ok_or("bad back buffer index")?;
         let back = &back;
         let mut ps = self.present.lock().unwrap();
-        let want_sync = sync_interval > 0;
+        // In D3D12's flip model, SyncInterval 0 doesn't tear: the newest frame is shown at the next vblank.
+        // Tearing needs DXGI_PRESENT_ALLOW_TEARING, and dxgi reports that feature as unsupported. So the
+        // layer stays display-synced; M4DX_ALLOW_TEARING=1 turns sync off for SyncInterval 0 (uncapped
+        // benchmarks).
+        let want_sync = sync_interval > 0 || !allow_tearing();
         if ps.display_sync != want_sync {
-            self.layer.setDisplaySyncEnabled(want_sync);
+            layer.setDisplaySyncEnabled(want_sync);
             ps.display_sync = want_sync;
         }
         ps.frame += 1;
@@ -222,7 +252,7 @@ impl Swapchain {
                 }
             }
         }
-        let drawable = self.layer.nextDrawable().ok_or("no drawable")?;
+        let drawable = layer.nextDrawable().ok_or("no drawable")?;
         let as_drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
 
         let q = &self.queue;
@@ -258,9 +288,13 @@ impl Swapchain {
         if ps.drawable_format != dfmt {
             ps.pipeline = Mtl(present_pipeline(device, dfmt)?);
             ps.drawable_format = dfmt;
-            self.layer.setPixelFormat(dfmt);
+            if let Some(layer) = &self.layer {
+                layer.setPixelFormat(dfmt);
+            }
         }
-        self.layer.setDrawableSize(CGSize { width: w as f64, height: h as f64 });
+        if let Some(layer) = &self.layer {
+            layer.setDrawableSize(CGSize { width: w as f64, height: h as f64 });
+        }
         *self.back_buffers.lock().unwrap() = bufs.clone();
         Ok(bufs)
     }
@@ -290,6 +324,9 @@ fn present_pipeline(device: &crate::device::Device, dfmt: MTLPixelFormat) -> Res
 
 impl Drop for Swapchain {
     fn drop(&mut self) {
+        if self.layer.is_none() {
+            return;
+        }
         if let Some(rel) = macdrv().and_then(|f| f.view_release_metal_view) {
             unsafe { rel(self.metal_view as *mut c_void) };
         }

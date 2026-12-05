@@ -5,6 +5,7 @@
 //    of the user's MSC install (Apple's headers are not redistributed with M4DX). Set MSC_ROOT to
 //    the install prefix (default ~/Developer/toolchains/msc-4.0b3, then /usr/local).
 // 3. MSC's tessellator lookup tables, from the same install (see the end of main).
+// 4. The build id (M4DX_BUILD_ID), see tools/build-id.sh.
 use std::{env, path::PathBuf};
 
 fn main() {
@@ -28,6 +29,20 @@ fn main() {
         .expect("bindgen failed on unixcalls.h")
         .write_to_file(out.join("unixcalls.rs"))
         .expect("cannot write bindings");
+
+    // 4. The build id (tools/build-id.sh), checked against the PE side's in the probe. tools/build.sh
+    //    exports M4DX_BUILD_ID so both halves of one build agree; a bare `cargo build` runs the script.
+    println!("cargo:rerun-if-env-changed=M4DX_BUILD_ID");
+    let build_id = env::var("M4DX_BUILD_ID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| {
+        std::process::Command::new(manifest.join("../../tools/build-id.sh"))
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".into())
+    });
+    println!("cargo:rustc-env=M4DX_BUILD_ID={build_id}");
 
     println!("cargo:rerun-if-env-changed=MSC_ROOT");
     let home = env::var("HOME").unwrap_or_default();

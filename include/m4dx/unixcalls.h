@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 27u
+#define M4DX_WIRE_VERSION 28u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -52,21 +52,40 @@ enum m4dx_unix_call {
     M4DX_CALL_COUNT
 };
 
-/* M4DX_CALL_PROBE: ask the unix side what it is running on. */
+/* M4DX_CALL_PROBE: ask the unix side what it is running on, and check that both halves come from the
+ * same build (d3d12.dll and dxgi.dll probe once before their first device/factory). The fields up to
+ * device_name keep their wire v27 layout, so a unix side of another wire version can still report its
+ * own version (it then returns STATUS_NOT_SUPPORTED and touches nothing after device_name).
+ * Build ids are tools/build-id.sh's string (`git describe --always --dirty`, plus a diff hash when
+ * dirty), compared as whole strings. A mismatch returns M4DX_STATUS_MIXED_BUILDS unless the process
+ * has M4DX_ALLOW_MIXED_BUILDS=1. */
+#define M4DX_BUILD_ID_LEN 64
+#define M4DX_STATUS_MIXED_BUILDS 0xC0000059u /* STATUS_REVISION_MISMATCH */
 struct m4dx_probe_params {
     uint32_t wire_version;      /* in:  M4DX_WIRE_VERSION of the PE side */
     uint32_t unix_wire_version; /* out: M4DX_WIRE_VERSION of the unix side */
     uint32_t metal4;            /* out: 1 if MTLGPUFamilyMetal4 is supported */
     uint32_t unix_arch;         /* out: 1 = x86_64, 2 = aarch64 */
     char device_name[128];      /* out: MTLDevice.name, NUL-terminated UTF-8 */
+    /* wire v28 */
+    char pe_build_id[M4DX_BUILD_ID_LEN];   /* in:  M4DX_BUILD_ID of the calling PE DLL */
+    char pe_path[260];          /* in:  that DLL's path (GetModuleFileName), for the mismatch message */
+    uint32_t mixed;             /* out: 1 if the ids differ (refused, or allowed by M4DX_ALLOW_MIXED_BUILDS=1) */
+    char unix_build_id[M4DX_BUILD_ID_LEN]; /* out: M4DX_BUILD_ID of the unix side */
+    char unix_path[512];        /* out: path of the loaded unix library */
 };
 
 /* M4DX_CALL_DEVICE_CREATE */
+/* m4dx_device_create_params.flags: features the unix side turned on for this device. */
+/* Shaders bound typed buffer accesses by the element count in the descriptor (DXIL rewrite
+ * M4DX_REWRITE_TYPED_BOUNDS), so small typed views may share one Metal texture-buffer view. */
+#define M4DX_DEVICE_TYPED_BOUNDS (1u << 0)
+#define M4DX_DEVICE_CUSTOM_BORDER (1u << 1) /* custom sampler border colours (M4DX_CUSTOM_BORDER=1) */
 struct m4dx_device_create_params {
     uint64_t device;            /* out */
     uint64_t dedicated_video_memory; /* out: recommendedMaxWorkingSetSize */
     uint32_t metal4;            /* out */
-    uint32_t pad;
+    uint32_t flags;             /* out: M4DX_DEVICE_* */
     char name[128];             /* out */
     uint64_t timestamp_frequency; /* out: GPU timestamp ticks per second (query timestamps) */
 };
@@ -704,7 +723,7 @@ struct m4dx_cmd_clear_rtv {
 #else
 #define M4DX_STATIC_ASSERT(c, m) _Static_assert(c, m)
 #endif
-M4DX_STATIC_ASSERT(sizeof(struct m4dx_probe_params) == 144, "m4dx_probe_params layout");
+M4DX_STATIC_ASSERT(sizeof(struct m4dx_probe_params) == 1048, "m4dx_probe_params layout");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_swapchain_create_params) == 176, "m4dx_swapchain_create_params layout");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_header) == 8, "m4dx_cmd_header layout");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_clear_rtv) == 64, "m4dx_cmd_clear_rtv layout");

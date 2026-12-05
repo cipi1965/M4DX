@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
+<!-- M4DX nightly runner, launchd user agent TEMPLATE. Not installed by anything in the repo: see
+     tools/nightly/README.md ("Scheduling") for the sed line that fills the @...@ fields and how to load it.
+     It fires every hour; nightly.py (when-idle option) decides whether to run (Mac idle + main has commits this Mac
+     hasn't tested), so Macs that were off or busy catch up on their own, with no fixed hour between Macs.
+     Aqua session only: the game runs need the logged-in GUI session (window, screen recording, key sender). -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.m4dx.nightly</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>@PYTHON@</string>
+        <string>@REPO@/tools/nightly/nightly.py</string>
+        <string>--config</string>
+        <string>@CONFIG@</string>
+        <string>--when-idle</string>
+        <!-- PUBLISH field: empty, or a string element with the publish option (opt-in, see README) -->
+        @PUBLISH@
+    </array>
+    <key>StartInterval</key>
+    <integer>3600</integer>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <!-- Standard, not Background: Background throttles CPU and I/O, which would skew the fps numbers. -->
+    <key>ProcessType</key>
+    <string>Standard</string>
+    <key>WorkingDirectory</key>
+    <string>@REPO@</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <!-- launchd starts with a bare PATH: cargo, meson, ninja, cmake, ffmpeg, gh, git must be found. -->
+        <key>PATH</key>
+        <string>@HOME@/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HOME</key>
+        <string>@HOME@</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>@LOGDIR@/launchd.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>@LOGDIR@/launchd.err.log</string>
+</dict>
+</plist>

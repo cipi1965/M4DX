@@ -11,6 +11,11 @@ ARCH="${1:-x86_64}"
 WINE_BUILD="${WINE_BUILD:-$HOME/Developer/toolchains/wine-11.0-build}"
 OUT="$ROOT/out"
 BUILD="$ROOT/build/$ARCH-windows"
+# One build id for both halves (tools/build-id.sh): the PE side embeds it through meson's vcs_tag, the
+# unix side through src/unix/build.rs; the probe refuses mixed builds at startup.
+M4DX_BUILD_ID="$("$ROOT/tools/build-id.sh")"
+export M4DX_BUILD_ID
+echo "build id $M4DX_BUILD_ID"
 
 if [ ! -d "$BUILD" ]; then
   meson setup "$BUILD" "$ROOT" --cross-file "$ROOT/build-cross/$ARCH-windows.txt" \

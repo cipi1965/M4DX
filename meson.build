@@ -42,6 +42,7 @@ lib_ntdll = cc.find_library('ntdll', dirs : [wine_build / 'dlls/ntdll' / windows
 winebuild = find_program(wine_build / 'tools/winebuild/winebuild')
 
 m4dx_inc = include_directories('include', 'src/bridge', 'src/common')
+subdir('include/m4dx')   # m4dx/build_id.h (M4DX_BUILD_ID), regenerated on every build
 
 subdir('src/bridge')
 subdir('src/d3d12')

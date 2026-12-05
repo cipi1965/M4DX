@@ -573,6 +573,11 @@ HRESULT STDMETHODCALLTYPE SwapChain::GetParent(REFIID riid, void **out) { return
 
 extern "C" HRESULT WINAPI CreateDXGIFactory2(UINT flags, REFIID riid, void **out)
 {
+    if (!build_handshake()) {
+        if (out)
+            *out = nullptr;
+        return E_FAIL;
+    }
     return return_interface(new Factory(flags), riid, out);
 }
 extern "C" HRESULT WINAPI CreateDXGIFactory1(REFIID riid, void **out) { return CreateDXGIFactory2(0, riid, out); }

@@ -45,7 +45,16 @@ pub struct Device {
     placeholders: Mutex<std::collections::HashMap<(usize, u32, u32, u32), Mtl<ProtocolObject<dyn MTLTexture>>>>,
     /// MSC's tessellator lookup tables (build.rs), uploaded on the first tessellated draw.
     tessellator_tables: std::sync::OnceLock<Option<Mtl<ProtocolObject<dyn MTLBuffer>>>>,
+    /// Every queue's GPU timeline with the last value it has submitted (Queue::create).
+    timelines: Mutex<Vec<(Mtl<ProtocolObject<dyn MTLSharedEvent>>, std::sync::Arc<std::sync::atomic::AtomicU64>)>>,
+    /// Released resources the GPU may still use, each with the (timeline, value) pairs to wait for.
+    graveyard: Mutex<Vec<(Parked, Vec<(Mtl<ProtocolObject<dyn MTLSharedEvent>>, u64)>)>>,
 }
+
+/// A released handle's object waiting for the GPU. Handles are already used from any thread.
+struct Parked(#[allow(dead_code)] crate::handles::Object);
+unsafe impl Send for Parked {}
+unsafe impl Sync for Parked {}
 
 struct DebugQueue {
     queue: Mtl<ProtocolObject<dyn MTL4CommandQueue>>,
@@ -97,12 +106,96 @@ impl Device {
             .map(|b| b.0.gpuAddress())
     }
 
+    /// Registers a queue's timeline; the queue stores each submitted value in the returned counter.
+    pub fn register_timeline(&self, timeline: &Retained<ProtocolObject<dyn MTLSharedEvent>>) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        let submitted = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut t = self.timelines.lock().unwrap();
+        // Queues that are gone (only this list holds their counter) have nothing left to wait for.
+        t.retain(|(_, s)| std::sync::Arc::strong_count(s) > 1);
+        t.push((Mtl(timeline.clone()), submitted.clone()));
+        submitted
+    }
+
+    /// Drops a released resource once the GPU is done with it. D3D12 requires apps to wait for the
+    /// GPU before releasing, but many release right after ExecuteCommandLists and native drivers
+    /// keep the memory alive (vkd3d-proton test_resource_retain_workaround). MTL4 command buffers
+    /// don't retain resources, so the object waits here until every queue's timeline passes the
+    /// value it had submitted at release time.
+    pub fn release_after_gpu(&self, obj: crate::handles::Object) {
+        let waits: Vec<_> = self
+            .timelines
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(e, s)| (e, s.load(Ordering::Acquire)))
+            .filter(|(e, v)| e.signaledValue() < *v)
+            .map(|(e, v)| (Mtl(e.0.clone()), v))
+            .collect();
+        let done = {
+            let mut g = self.graveyard.lock().unwrap();
+            let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *g).into_iter().partition(|(_, w)| w.iter().all(|(e, v)| e.signaledValue() >= *v));
+            *g = keep;
+            if !waits.is_empty() {
+                g.push((Parked(obj), waits));
+                done
+            } else {
+                drop(obj);
+                done
+            }
+        };
+        // Dropped outside the lock: a resource's Drop touches the residency set.
+        drop(done);
+    }
+
+    /// The app released its device: wait (bounded) for the GPU and free every parked resource.
+    /// Parked resources hold `Arc<Device>`, so a device whose last act was "submit, then release"
+    /// would otherwise keep itself alive (Device -> graveyard -> Parked -> Arc<Device>). If the GPU
+    /// doesn't finish within the deadline, the resources are leaked rather than freed under it.
+    pub fn drain_released(&self) {
+        let parked = std::mem::take(&mut *self.graveyard.lock().unwrap());
+        if parked.is_empty() {
+            return;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let done = parked.iter().all(|(_, waits)| {
+            waits.iter().all(|(e, v)| {
+                while e.signaledValue() < *v {
+                    if std::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                true
+            })
+        });
+        if done {
+            drop(parked);
+        } else {
+            eprintln!("m4dx: device released with GPU work still pending; leaking {} parked resources", parked.len());
+            std::mem::forget(parked);
+        }
+    }
+
+    /// Frees parked resources whose GPU work has completed (called after each submit).
+    pub fn reap_released(&self) {
+        let done: Vec<_> = {
+            let Ok(mut g) = self.graveyard.try_lock() else { return };
+            if g.is_empty() {
+                return;
+            }
+            let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *g).into_iter().partition(|(_, w)| w.iter().all(|(e, v)| e.signaledValue() >= *v));
+            *g = keep;
+            done
+        };
+        drop(done);
+    }
+
     pub fn create() -> Option<Device> {
         let mtl = MTLCreateSystemDefaultDevice()?;
         let desc = MTLResidencySetDescriptor::new();
         unsafe { desc.setInitialCapacity(1024) };
         let residency = mtl.newResidencySetWithDescriptor_error(&desc).ok()?;
-        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), residency_lock: Mutex::new(()), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new(), null_fragment: std::sync::OnceLock::new(), resolves: std::sync::OnceLock::new(), so_kernels: std::sync::OnceLock::new(), timestamps: std::sync::OnceLock::new(), placeholders: Mutex::new(std::collections::HashMap::new()), tessellator_tables: std::sync::OnceLock::new() })
+        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), residency_lock: Mutex::new(()), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new(), null_fragment: std::sync::OnceLock::new(), resolves: std::sync::OnceLock::new(), so_kernels: std::sync::OnceLock::new(), timestamps: std::sync::OnceLock::new(), placeholders: Mutex::new(std::collections::HashMap::new()), tessellator_tables: std::sync::OnceLock::new(), timelines: Mutex::new(Vec::new()), graveyard: Mutex::new(Vec::new()) })
     }
 
     // add/remove/commit hold residency_lock: with only the dirty flag, a submit on one thread
@@ -408,10 +501,14 @@ pub struct Heap {
     pub pad: u64,
     /// Size the application asked for.
     pub size: u64,
+    /// GPU address of heap offset 0 (base + pad); 0 for host heaps. Frame capture/replay maps VAs with it.
+    pub va: u64,
 }
 
 pub fn storage_options(kind: u32) -> MTLResourceOptions {
     match kind {
+        // Frame capture reads upload memory back on the CPU (diffs), which is very slow when write-combined.
+        wire::M4DX_HEAP_UPLOAD if crate::capture::on() => MTLResourceOptions::StorageModeShared,
         wire::M4DX_HEAP_UPLOAD => MTLResourceOptions::StorageModeShared | MTLResourceOptions::CPUCacheModeWriteCombined,
         wire::M4DX_HEAP_READBACK => MTLResourceOptions::StorageModeShared,
         _ => MTLResourceOptions::StorageModePrivate,
@@ -431,7 +528,7 @@ impl Heap {
         let base = unsafe { h.newBufferWithLength_options_offset(256, opts, 0) }.map_or(0, |b| b.gpuAddress());
         let pad = base.next_multiple_of(VA_ALIGN) - base;
         device.add_resident(ProtocolObject::from_ref(&*h));
-        Some(Heap { device: device.clone(), mtl: Some(Mtl(h)), host: 0, kind, pad, size: size.max(1) })
+        Some(Heap { device: device.clone(), mtl: Some(Mtl(h)), host: 0, kind, pad, size: size.max(1), va: base + pad })
     }
 
     /// A heap over existing application memory (Wine shares the address space): nothing is
@@ -440,7 +537,7 @@ impl Heap {
         if ptr == 0 || ptr % HOST_PAGE != 0 || size == 0 {
             return None;
         }
-        Some(Heap { device: device.clone(), mtl: None, host: ptr, kind, pad: 0, size })
+        Some(Heap { device: device.clone(), mtl: None, host: ptr, kind, pad: 0, size, va: 0 })
     }
 }
 
@@ -678,8 +775,10 @@ pub struct Sampler {
 impl Sampler {
     pub fn create(device: &Device, p: &wire::m4dx_sampler_create_params) -> Option<Sampler> {
         let d = MTLSamplerDescriptor::new();
-        // D3D12_FILTER: bit 0 mip linear, bit 2 mag linear, bit 4 min linear, 0x40 anisotropic, 0x80 comparison.
+        // D3D12_FILTER: bit 0 mip linear, bit 2 mag linear, bit 4 min linear, 0x40 anisotropic, and the
+        // reduction type in bits 7-8: 0 standard, 1 comparison, 2 minimum, 3 maximum.
         let f = p.filter;
+        let reduction = (f >> 7) & 3;
         let aniso = f & 0x40 != 0;
         d.setMinFilter(if f & 0x10 != 0 || aniso { MTLSamplerMinMagFilter::Linear } else { MTLSamplerMinMagFilter::Nearest });
         d.setMagFilter(if f & 0x04 != 0 || aniso { MTLSamplerMinMagFilter::Linear } else { MTLSamplerMinMagFilter::Nearest });
@@ -702,13 +801,26 @@ impl Sampler {
         d.setBorderColor(if b[3] == 0.0 { MTLSamplerBorderColor::TransparentBlack } else if b[0] >= 0.5 { MTLSamplerBorderColor::OpaqueWhite } else { MTLSamplerBorderColor::OpaqueBlack });
         d.setLodMinClamp(p.min_lod.max(0.0));
         d.setLodMaxClamp(if p.max_lod.is_finite() { p.max_lod } else { f32::MAX });
-        if f & 0x80 != 0 {
-            d.setCompareFunction(crate::pipeline::compare(p.comparison_func));
+        match reduction {
+            1 => d.setCompareFunction(crate::pipeline::compare(p.comparison_func)),
+            // Min/max filtering (depth pyramids, for example). Metal applies it only with linear min, mag and
+            // mip filters. M4DX_SAMPLER_REDUCTION=0 filters them as standard samplers (A/B).
+            2 | 3 if reduction_enabled() => {
+                d.setReductionMode(if reduction == 2 { MTLSamplerReductionMode::Minimum } else { MTLSamplerReductionMode::Maximum });
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| eprintln!("m4dx: min/max reduction sampler (filter 0x{f:x})"));
+            }
+            _ => {}
         }
         d.setSupportArgumentBuffers(true);
         let s = device.mtl.newSamplerStateWithDescriptor(&d)?;
         Some(Sampler { mtl: Mtl(s) })
     }
+}
+
+fn reduction_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M4DX_SAMPLER_REDUCTION").map(|v| v != "0").unwrap_or(true))
 }
 
 pub fn view_mtl_type(view_type: u32) -> Option<MTLTextureType> {
