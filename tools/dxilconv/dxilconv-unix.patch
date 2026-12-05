@@ -1,5 +1,5 @@
 diff --git a/projects/CMakeLists.txt b/projects/CMakeLists.txt
-index 9f361a95..dbb3728e 100644
+index 9f361a9..dbb3728 100644
 --- a/projects/CMakeLists.txt
 +++ b/projects/CMakeLists.txt
 @@ -8,4 +8,6 @@ if(HLSL_BUILD_DXILCONV)
@@ -10,7 +10,7 @@ index 9f361a95..dbb3728e 100644
 +  add_subdirectory(dxilconv) # M4DX: non-Windows dxilconv
  endif (WIN32)
 diff --git a/projects/dxilconv/CMakeLists.txt b/projects/dxilconv/CMakeLists.txt
-index db7804dc..3c3a45a9 100644
+index db7804d..3c3a45a 100644
 --- a/projects/dxilconv/CMakeLists.txt
 +++ b/projects/dxilconv/CMakeLists.txt
 @@ -22,6 +22,11 @@ endmacro(add_dxilconv_project_test_library)
@@ -26,7 +26,7 @@ index db7804dc..3c3a45a9 100644
      add_subdirectory(unittests)
      add_subdirectory(test)
 diff --git a/projects/dxilconv/include/DxbcConverter.h b/projects/dxilconv/include/DxbcConverter.h
-index 968beaeb..b1f8bf87 100644
+index 968beae..b1f8bf8 100644
 --- a/projects/dxilconv/include/DxbcConverter.h
 +++ b/projects/dxilconv/include/DxbcConverter.h
 @@ -13,6 +13,9 @@
@@ -50,7 +50,7 @@ index 968beaeb..b1f8bf87 100644
    /// Create DXIL container out of DXBC shader blob.
    virtual HRESULT STDMETHODCALLTYPE Convert(
 diff --git a/projects/dxilconv/include/Support/DXIncludes.h b/projects/dxilconv/include/Support/DXIncludes.h
-index 4ff1ea73..2d14bc68 100644
+index 4ff1ea7..2d14bc6 100644
 --- a/projects/dxilconv/include/Support/DXIncludes.h
 +++ b/projects/dxilconv/include/Support/DXIncludes.h
 @@ -17,6 +17,7 @@
@@ -77,7 +77,7 @@ index 4ff1ea73..2d14bc68 100644
  #include "dxc\Support\d3d12TokenizedProgramFormat.hpp"
 diff --git a/projects/dxilconv/include/Support/UnixCompat.h b/projects/dxilconv/include/Support/UnixCompat.h
 new file mode 100644
-index 00000000..553e05ac
+index 0000000..553e05a
 --- /dev/null
 +++ b/projects/dxilconv/include/Support/UnixCompat.h
 @@ -0,0 +1,85 @@
@@ -167,7 +167,7 @@ index 00000000..553e05ac
 +#endif
 +#endif // _WIN32
 diff --git a/projects/dxilconv/lib/DxbcConverter/CMakeLists.txt b/projects/dxilconv/lib/DxbcConverter/CMakeLists.txt
-index 9da22af3..63da465c 100644
+index 9da22af..63da465 100644
 --- a/projects/dxilconv/lib/DxbcConverter/CMakeLists.txt
 +++ b/projects/dxilconv/lib/DxbcConverter/CMakeLists.txt
 @@ -1,6 +1,8 @@
@@ -194,7 +194,7 @@ index 9da22af3..63da465c 100644
  target_include_directories(DxbcConverter
  PUBLIC
 diff --git a/projects/dxilconv/lib/DxbcConverter/DxbcConverterImpl.h b/projects/dxilconv/lib/DxbcConverter/DxbcConverterImpl.h
-index 7f19b875..8495b983 100644
+index 7f19b87..8495b98 100644
 --- a/projects/dxilconv/lib/DxbcConverter/DxbcConverterImpl.h
 +++ b/projects/dxilconv/lib/DxbcConverter/DxbcConverterImpl.h
 @@ -45,7 +45,9 @@
@@ -218,7 +218,7 @@ index 7f19b875..8495b983 100644
  #include <algorithm>
  #include <map>
 diff --git a/projects/dxilconv/lib/ShaderBinary/CMakeLists.txt b/projects/dxilconv/lib/ShaderBinary/CMakeLists.txt
-index 386c3819..6d207503 100644
+index 386c381..6d20750 100644
 --- a/projects/dxilconv/lib/ShaderBinary/CMakeLists.txt
 +++ b/projects/dxilconv/lib/ShaderBinary/CMakeLists.txt
 @@ -1,6 +1,8 @@
@@ -232,7 +232,7 @@ index 386c3819..6d207503 100644
  add_dxilconv_project_library(ShaderBinary
    ShaderBinary.cpp
 diff --git a/projects/dxilconv/lib/ShaderBinary/ShaderBinaryIncludes.h b/projects/dxilconv/lib/ShaderBinary/ShaderBinaryIncludes.h
-index 360230b8..169c4df1 100644
+index 360230b..169c4df 100644
 --- a/projects/dxilconv/lib/ShaderBinary/ShaderBinaryIncludes.h
 +++ b/projects/dxilconv/lib/ShaderBinary/ShaderBinaryIncludes.h
 @@ -10,6 +10,7 @@
@@ -262,7 +262,7 @@ index 360230b8..169c4df1 100644
  // clang-format on
 diff --git a/projects/dxilconv/tools/libdxilconv/CMakeLists.txt b/projects/dxilconv/tools/libdxilconv/CMakeLists.txt
 new file mode 100644
-index 00000000..124a78fa
+index 0000000..124a78f
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/CMakeLists.txt
 @@ -0,0 +1,19 @@
@@ -287,7 +287,7 @@ index 00000000..124a78fa
 +set_target_properties(dxilconv PROPERTIES OUTPUT_NAME "dxilconv")
 diff --git a/projects/dxilconv/tools/libdxilconv/libdxilconv.cpp b/projects/dxilconv/tools/libdxilconv/libdxilconv.cpp
 new file mode 100644
-index 00000000..fd0f3f89
+index 0000000..fd0f3f8
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/libdxilconv.cpp
 @@ -0,0 +1,106 @@
@@ -399,10 +399,10 @@ index 00000000..fd0f3f89
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
 new file mode 100644
-index 00000000..c9f4156e
+index 0000000..7fec9b4
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
-@@ -0,0 +1,1027 @@
+@@ -0,0 +1,1086 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -437,6 +437,16 @@ index 00000000..c9f4156e
 +//                            and 0.5 (the row's centre) for normalized ones, the array slice moving
 +//                            from coord1 to coord2; offset1 and the y gradients become 0.
 +//                            GetDimensions keeps D3D's 1D layout (width, [elements,] 0, levels).
++//   M4DX_REWRITE_CULL_TO_CLIP Metal has clip distances but no cull distances. Run on the last stage
++//                            before the rasterizer (VS, DS or GS), it turns each SV_CullDistance
++//                            output into an SV_ClipDistance output holding d >= 0 ? 1 : -1e-20.
++//                            A primitive whose vertices are all negative for one cull distance is
++//                            then clipped away whole, as D3D culls it; when one vertex is >= 0 the
++//                            clipped part is a sliver 1e-20 of the way from the negative vertices
++//                            (nothing visible). Same per-vertex test as Mesa's Asahi emulation
++//                            (src/asahi/compiler/agx_nir_lower_cull_distance.c, MIT), which feeds
++//                            it to the fragment shader instead. D3D allows 8 clip + cull distances
++//                            in all, Metal 8 clip distances, so they fit.
 +//   M4DX_REWRITE_CUSTOM_BORDER Border colours Metal samplers don't have (see borderSample). For
 +//                            every float Sample/SampleBias/SampleLevel/SampleGrad/Gather through a
 +//                            descriptor-table sampler (not static, not comparison) the shader gets
@@ -797,6 +807,53 @@ index 00000000..c9f4156e
 +        R->SetKind(to2D(R->GetKind()));
 +    if (resources)
 +      DM.ReEmitDxilResources();
++    return true;
++  }
++
++  // ---- SV_CullDistance -> SV_ClipDistance ----------------------------------------------------
++  bool cullToClip() {
++    const ShaderModel *SM = DM.GetShaderModel();
++    if (!SM->IsVS() && !SM->IsDS() && !SM->IsGS())
++      return false;
++    DxilSignature &Out = DM.GetOutputSignature();
++    // Semantic indices the clip distances already use (per GS stream): the new ones follow them.
++    unsigned next[4] = {0, 0, 0, 0};
++    for (auto &E : Out.GetElements())
++      if (E->GetKind() == Semantic::Kind::ClipDistance)
++        for (unsigned i : E->GetSemanticIndexVec())
++          next[E->GetOutputStream() & 3] = std::max(next[E->GetOutputStream() & 3], i + 1);
++    std::set<unsigned> ids;
++    for (auto &E : Out.GetElements()) {
++      if (E->GetKind() != Semantic::Kind::CullDistance)
++        continue;
++      ids.insert(E->GetID());
++      unsigned &n = next[E->GetOutputStream() & 3];
++      std::vector<unsigned> idx;
++      for (size_t r = 0; r < E->GetSemanticIndexVec().size(); r++)
++        idx.push_back(n++);
++      E->SetKind(Semantic::Kind::ClipDistance);
++      E->SetSemanticIndexVec(idx);
++    }
++    if (ids.empty())
++      return false;
++    for (CallInst *CI : callsOf(M, DXIL::OpCode::StoreOutput)) {
++      DxilInst_StoreOutput so(CI);
++      ConstantInt *id = dyn_cast<ConstantInt>(so.get_outputSigId());
++      if (!id || !ids.count((unsigned)id->getZExtValue()))
++        continue;
++      Value *v = so.get_value();
++      Type *T = v->getType();
++      if (!T->isFloatingPointTy()) {
++        unsupported++;
++        continue;
++      }
++      IRBuilder<> B(CI);
++      Value *in = B.CreateFCmpUGE(v, ConstantFP::get(T, 0.0)); // NaN keeps (D3D: NaN < 0 is false)
++      Value *c = B.CreateSelect(in, ConstantFP::get(T, 1.0),
++                                ConstantFP::get(T, T->isHalfTy() ? -1.0e-4 : -1.0e-20), "m4dx.cull");
++      CI->setArgOperand(DxilInst_StoreOutput::arg_value, c);
++    }
++    DM.ReEmitDxilResources();
 +    return true;
 +  }
 +
@@ -1311,7 +1368,7 @@ index 00000000..c9f4156e
 +extern "C" __attribute__((visibility("default"))) uint32_t m4dx_dxil_rewrite_caps() {
 +  return M4DX_REWRITE_TYPED_PAD | M4DX_REWRITE_VIEW_ID | M4DX_REWRITE_CALC_LOD |
 +         M4DX_REWRITE_RAW_BOUNDS | M4DX_REWRITE_RT_SAMPLES | M4DX_REWRITE_TEX1D_AS_2D |
-+         M4DX_REWRITE_CUSTOM_BORDER;
++         M4DX_REWRITE_CULL_TO_CLIP | M4DX_REWRITE_CUSTOM_BORDER;
 +}
 +
 +/// Runs the rewrites selected by `flags` (M4DX_REWRITE_*) on a DXIL container.
@@ -1369,6 +1426,8 @@ index 00000000..c9f4156e
 +  // Before CalculateLOD: that pass reads the (new) 2D kinds.
 +  if ((flags & M4DX_REWRITE_TEX1D_AS_2D) && X.tex1DAs2D())
 +    done |= M4DX_REWRITE_TEX1D_AS_2D;
++  if ((flags & M4DX_REWRITE_CULL_TO_CLIP) && X.cullToClip())
++    done |= M4DX_REWRITE_CULL_TO_CLIP;
 +  if ((flags & M4DX_REWRITE_CUSTOM_BORDER) && X.customBorder())
 +    done |= M4DX_REWRITE_CUSTOM_BORDER;
 +  if ((flags & M4DX_REWRITE_CALC_LOD) && X.calcLOD())
@@ -1432,10 +1491,10 @@ index 00000000..c9f4156e
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
 new file mode 100644
-index 00000000..3b351080
+index 0000000..4ed4b3a
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,42 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3 (see m4dx_rewrite.cpp).
 +#pragma once
@@ -1458,6 +1517,7 @@ index 00000000..3b351080
 +  M4DX_REWRITE_RAW_BOUNDS = 1u << 3,  // per-component bounds of raw-buffer vector accesses
 +  M4DX_REWRITE_RT_SAMPLES = 1u << 4,  // GetRenderTargetSampleCount -> the PSO's sample count
 +  M4DX_REWRITE_TEX1D_AS_2D = 1u << 5, // Texture1D{,Array} SRVs/UAVs -> Texture2D{,Array}, y = 0
++  M4DX_REWRITE_CULL_TO_CLIP = 1u << 6, // SV_CullDistance outputs -> SV_ClipDistance (+1 / -tiny)
 +  M4DX_REWRITE_CUSTOM_BORDER = 1u << 17, // sampler border colours Metal lacks (hidden resources)
 +};
 +// Register-space offset of the hidden resources of M4DX_REWRITE_CUSTOM_BORDER.
@@ -1479,7 +1539,7 @@ index 00000000..3b351080
 +                  uint32_t *unsupported, char **diag);
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp
 new file mode 100644
-index 00000000..891a2369
+index 0000000..891a236
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp
 @@ -0,0 +1,252 @@
