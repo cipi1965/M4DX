@@ -131,7 +131,11 @@ pub mod rw {
     /// Texture1D/Texture1DArray SRVs and UAVs become Texture2D/Texture2DArray with y = 0: D3D12
     /// 1D textures are height-1 2D Metal textures (Metal 1D textures have no mips).
     pub const TEX1D_AS_2D: u32 = 1 << 5;
-    pub const ALL: u32 = TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS | RT_SAMPLES | TEX1D_AS_2D;
+    /// Pixel shaders: ddx/ddy that an early return can skip move to the entry block (lanes that
+    /// return leave the quad on Metal; D3D keeps them as helpers). Bit 22: bits 8-15 hold the
+    /// sample count and 6, 7, 16-21 are spoken for by other rewrites in flight.
+    pub const HOIST_DERIVS: u32 = 1 << 22;
+    pub const ALL: u32 = TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS | RT_SAMPLES | TEX1D_AS_2D | HOIST_DERIVS;
     /// The sample-count field of the flags for RT_SAMPLES.
     pub fn rt_samples(count: u32) -> u32 {
         (count.clamp(1, 255)) << 8
