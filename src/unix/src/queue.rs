@@ -2810,7 +2810,11 @@ impl Sync {
     /// More application work in an open encoder (the next dispatch of a compute encoder). A queue
     /// barrier doesn't order work earlier in the same encoder, so an encoder barrier goes with it.
     fn app_continue(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
-        if Sync::full() || self.pending.is_some() {
+        // Only when the pending barrier concerns compute work: render stages left pending for the
+        // next render encoder don't order the dispatches of this one (emit leaves them pending).
+        // M4DX_CONT_ANY=1: the old rule, an encoder barrier whenever any barrier is pending.
+        let compute_pending = self.pending.is_some_and(|(_, b)| b.intersects(Sync::COMPUTE));
+        if Sync::full() || compute_pending || (cont_any() && self.pending.is_some()) {
             let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
             if barrier_mode() != 2 {
                 // Blit too: copies share the encoder (transfer_encoder).
@@ -2928,6 +2932,12 @@ fn state_stages(state: u32) -> MTLStages {
 pub fn full_barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
     crate::stats::count(crate::stats::ENCODERS, 1);
     barrier(enc, MTLStages::All, MTLStages::All);
+}
+
+/// M4DX_CONT_ANY=1: an encoder barrier before the next dispatch whenever any barrier is pending.
+fn cont_any() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_CONT_ANY").is_ok_and(|v| v == "1"))
 }
 
 /// M4DX_BARRIERS: 0 full (default: barriers where Sync needs them), 1 novis, 2 none, 3 always (a full
