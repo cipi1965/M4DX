@@ -33,8 +33,8 @@ user32 (monitor info, display modes, window rects). sfstereo solves this with us
 clamps the game window to one eye; cursor and mouse-message x are folded with `x % eye_w` so both halves map to the same game
 coordinates). Options for M4DX:
 
-- **A. M4DX-side eye geometry (recommended).** The game window stays one eye wide (as with sfstereo); M4DX grows its own
-  Metal view to cover both halves of the display, and the drawable is 2W x H. Needs: the half-width monitor illusion (user32
+- **A. M4DX-side eye geometry (chosen by Gioele, 2026-12-05; implemented in src/dxgi/stereo_win.cpp).** The game's window is really two eyes wide, but the game is told it is
+  one eye wide (window rects, sizes and messages are halved); the drawable is 2W x H. Needs: the half-width monitor illusion (user32
   hooks in the PE side, ported from sfstereo, which is Gioele's own code) and mouse coordinates from the right half folded
   into the left. Works at any resolution because everything derives from the monitor size.
 - B. Game renders the full width, M4DX squeezes: wrong aspect in `reproject`. In `sbs` the per-eye projection could be
