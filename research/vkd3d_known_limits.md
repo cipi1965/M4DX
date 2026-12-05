@@ -26,7 +26,6 @@ looked into.
 | `test_depth_stencil_sampling` | Test 3 (D16): comparison precision; would need D16 stored as float. |
 | `test_depth_bias_formats` | D24 depth bias: Metal applies the bias at float depth scale. |
 | `test_primitive_restart` | 16-bit strips: Metal always restarts at the all-ones index of the index type. |
-| `test_shader_get_render_target_sample_count_{dxbc,dxil}` | `GetRenderTargetSampleCount`: MSC rejects the shader. |
 | `test_sample_instructions` | Test 23: hardware LOD from gradients differs. |
 | `test_query_pipeline_statistics` | No per-stage counters in Metal. |
 | `test_vs_instance_input_nonuniform_workarounds` (flaky: passes in some runs) | Instanced stream output: values are right but in another order (slots come from an atomic counter; the GS emulation can't see the instance). |

@@ -1,5 +1,5 @@
 diff --git a/projects/CMakeLists.txt b/projects/CMakeLists.txt
-index 9f361a95..dbb3728e 100644
+index 9f361a9..dbb3728 100644
 --- a/projects/CMakeLists.txt
 +++ b/projects/CMakeLists.txt
 @@ -8,4 +8,6 @@ if(HLSL_BUILD_DXILCONV)
@@ -10,7 +10,7 @@ index 9f361a95..dbb3728e 100644
 +  add_subdirectory(dxilconv) # M4DX: non-Windows dxilconv
  endif (WIN32)
 diff --git a/projects/dxilconv/CMakeLists.txt b/projects/dxilconv/CMakeLists.txt
-index db7804dc..3c3a45a9 100644
+index db7804d..3c3a45a 100644
 --- a/projects/dxilconv/CMakeLists.txt
 +++ b/projects/dxilconv/CMakeLists.txt
 @@ -22,6 +22,11 @@ endmacro(add_dxilconv_project_test_library)
@@ -26,7 +26,7 @@ index db7804dc..3c3a45a9 100644
      add_subdirectory(unittests)
      add_subdirectory(test)
 diff --git a/projects/dxilconv/include/DxbcConverter.h b/projects/dxilconv/include/DxbcConverter.h
-index 968beaeb..b1f8bf87 100644
+index 968beae..b1f8bf8 100644
 --- a/projects/dxilconv/include/DxbcConverter.h
 +++ b/projects/dxilconv/include/DxbcConverter.h
 @@ -13,6 +13,9 @@
@@ -50,7 +50,7 @@ index 968beaeb..b1f8bf87 100644
    /// Create DXIL container out of DXBC shader blob.
    virtual HRESULT STDMETHODCALLTYPE Convert(
 diff --git a/projects/dxilconv/include/Support/DXIncludes.h b/projects/dxilconv/include/Support/DXIncludes.h
-index 4ff1ea73..2d14bc68 100644
+index 4ff1ea7..2d14bc6 100644
 --- a/projects/dxilconv/include/Support/DXIncludes.h
 +++ b/projects/dxilconv/include/Support/DXIncludes.h
 @@ -17,6 +17,7 @@
@@ -77,7 +77,7 @@ index 4ff1ea73..2d14bc68 100644
  #include "dxc\Support\d3d12TokenizedProgramFormat.hpp"
 diff --git a/projects/dxilconv/include/Support/UnixCompat.h b/projects/dxilconv/include/Support/UnixCompat.h
 new file mode 100644
-index 00000000..553e05ac
+index 0000000..553e05a
 --- /dev/null
 +++ b/projects/dxilconv/include/Support/UnixCompat.h
 @@ -0,0 +1,85 @@
@@ -167,7 +167,7 @@ index 00000000..553e05ac
 +#endif
 +#endif // _WIN32
 diff --git a/projects/dxilconv/lib/DxbcConverter/CMakeLists.txt b/projects/dxilconv/lib/DxbcConverter/CMakeLists.txt
-index 9da22af3..63da465c 100644
+index 9da22af..63da465 100644
 --- a/projects/dxilconv/lib/DxbcConverter/CMakeLists.txt
 +++ b/projects/dxilconv/lib/DxbcConverter/CMakeLists.txt
 @@ -1,6 +1,8 @@
@@ -194,7 +194,7 @@ index 9da22af3..63da465c 100644
  target_include_directories(DxbcConverter
  PUBLIC
 diff --git a/projects/dxilconv/lib/DxbcConverter/DxbcConverterImpl.h b/projects/dxilconv/lib/DxbcConverter/DxbcConverterImpl.h
-index 7f19b875..8495b983 100644
+index 7f19b87..8495b98 100644
 --- a/projects/dxilconv/lib/DxbcConverter/DxbcConverterImpl.h
 +++ b/projects/dxilconv/lib/DxbcConverter/DxbcConverterImpl.h
 @@ -45,7 +45,9 @@
@@ -218,7 +218,7 @@ index 7f19b875..8495b983 100644
  #include <algorithm>
  #include <map>
 diff --git a/projects/dxilconv/lib/ShaderBinary/CMakeLists.txt b/projects/dxilconv/lib/ShaderBinary/CMakeLists.txt
-index 386c3819..6d207503 100644
+index 386c381..6d20750 100644
 --- a/projects/dxilconv/lib/ShaderBinary/CMakeLists.txt
 +++ b/projects/dxilconv/lib/ShaderBinary/CMakeLists.txt
 @@ -1,6 +1,8 @@
@@ -232,7 +232,7 @@ index 386c3819..6d207503 100644
  add_dxilconv_project_library(ShaderBinary
    ShaderBinary.cpp
 diff --git a/projects/dxilconv/lib/ShaderBinary/ShaderBinaryIncludes.h b/projects/dxilconv/lib/ShaderBinary/ShaderBinaryIncludes.h
-index 360230b8..169c4df1 100644
+index 360230b..169c4df 100644
 --- a/projects/dxilconv/lib/ShaderBinary/ShaderBinaryIncludes.h
 +++ b/projects/dxilconv/lib/ShaderBinary/ShaderBinaryIncludes.h
 @@ -10,6 +10,7 @@
@@ -262,7 +262,7 @@ index 360230b8..169c4df1 100644
  // clang-format on
 diff --git a/projects/dxilconv/tools/libdxilconv/CMakeLists.txt b/projects/dxilconv/tools/libdxilconv/CMakeLists.txt
 new file mode 100644
-index 00000000..124a78fa
+index 0000000..124a78f
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/CMakeLists.txt
 @@ -0,0 +1,19 @@
@@ -287,7 +287,7 @@ index 00000000..124a78fa
 +set_target_properties(dxilconv PROPERTIES OUTPUT_NAME "dxilconv")
 diff --git a/projects/dxilconv/tools/libdxilconv/libdxilconv.cpp b/projects/dxilconv/tools/libdxilconv/libdxilconv.cpp
 new file mode 100644
-index 00000000..fd0f3f89
+index 0000000..fd0f3f8
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/libdxilconv.cpp
 @@ -0,0 +1,106 @@
@@ -399,10 +399,10 @@ index 00000000..fd0f3f89
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
 new file mode 100644
-index 00000000..762ab814
+index 0000000..22fd93a
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
-@@ -0,0 +1,505 @@
+@@ -0,0 +1,524 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -424,6 +424,10 @@ index 00000000..762ab814
 +//                            a store that doesn't fit becomes one scalar store per component
 +//                            (each one checked by MSC). The size comes from raw GetDimensions.
 +//                            Handles that may be root descriptors (no size) are left alone.
++//   M4DX_REWRITE_RT_SAMPLES  MSC rejects dx.op.renderTargetGetSampleCount. The sample count is
++//                            the graphics PSO's SampleDesc.Count, known when the pixel shader is
++//                            converted: it comes in flag bits 8-15 and the op becomes that constant
++//                            (so it is part of the DXIL the shader cache hashes).
 +
 +#include "m4dx_rewrite.h"
 +
@@ -448,6 +452,7 @@ index 00000000..762ab814
 +#include "llvm/Support/raw_ostream.h"
 +#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 +
++#include <algorithm>
 +#include <cstdlib>
 +#include <cstring>
 +#include <map>
@@ -596,6 +601,17 @@ index 00000000..762ab814
 +    bool changed = false;
 +    for (CallInst *CI : callsOf(M, DXIL::OpCode::ViewID)) {
 +      CI->replaceAllUsesWith(Constant::getNullValue(CI->getType()));
++      CI->eraseFromParent();
++      changed = true;
++    }
++    return changed;
++  }
++
++  // ---- GetRenderTargetSampleCount ----------------------------------------------------------
++  bool rtSampleCount(unsigned count) {
++    bool changed = false;
++    for (CallInst *CI : callsOf(M, DXIL::OpCode::RenderTargetGetSampleCount)) {
++      CI->replaceAllUsesWith(ConstantInt::get(CI->getType(), count));
 +      CI->eraseFromParent();
 +      changed = true;
 +    }
@@ -849,6 +865,9 @@ index 00000000..762ab814
 +  RW X{*M, DM, DM.GetOP(), C, root_descs, root_descs ? n_root_descs : 0, 0, {}};
 +  if ((flags & M4DX_REWRITE_VIEW_ID) && X.viewID())
 +    done |= M4DX_REWRITE_VIEW_ID;
++  if ((flags & M4DX_REWRITE_RT_SAMPLES) &&
++      X.rtSampleCount(std::max(1u, (flags & M4DX_REWRITE_RT_SAMPLES_MASK) >> M4DX_REWRITE_RT_SAMPLES_SHIFT)))
++    done |= M4DX_REWRITE_RT_SAMPLES;
 +  if ((flags & M4DX_REWRITE_CALC_LOD) && X.calcLOD())
 +    done |= M4DX_REWRITE_CALC_LOD;
 +  if ((flags & M4DX_REWRITE_RAW_BOUNDS) && X.rawBounds())
@@ -910,10 +929,10 @@ index 00000000..762ab814
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
 new file mode 100644
-index 00000000..d3116bbc
+index 0000000..86cd684
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,33 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3 (see m4dx_rewrite.cpp).
 +#pragma once
@@ -934,7 +953,11 @@ index 00000000..d3116bbc
 +  M4DX_REWRITE_VIEW_ID = 1u << 1,     // dx.op.viewID -> 0 (no view instancing)
 +  M4DX_REWRITE_CALC_LOD = 1u << 2,    // CalculateLOD from derivatives in CS/MS/AS
 +  M4DX_REWRITE_RAW_BOUNDS = 1u << 3,  // per-component bounds of raw-buffer vector accesses
++  M4DX_REWRITE_RT_SAMPLES = 1u << 4,  // GetRenderTargetSampleCount -> the PSO's sample count
 +};
++// With M4DX_REWRITE_RT_SAMPLES: the pipeline's sample count in flag bits 8-15 (not an applied bit).
++#define M4DX_REWRITE_RT_SAMPLES_SHIFT 8u
++#define M4DX_REWRITE_RT_SAMPLES_MASK 0xff00u
 +
 +HRESULT m4dx_dxilconv_ensure_init();
 +bool m4dx_typed_pad_module(llvm::Module &M, hlsl::DxilModule &DM, unsigned *unsupported);
@@ -945,7 +968,7 @@ index 00000000..d3116bbc
 +                  uint32_t *unsupported, char **diag);
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp
 new file mode 100644
-index 00000000..891a2369
+index 0000000..891a236
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp
 @@ -0,0 +1,252 @@

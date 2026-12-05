@@ -118,7 +118,14 @@ pub mod rw {
     pub const CALC_LOD: u32 = 1 << 2;
     /// Per-component bounds of raw-buffer vector loads/stores (MSC checks the start offset only).
     pub const RAW_BOUNDS: u32 = 1 << 3;
-    pub const ALL: u32 = TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS;
+    /// GetRenderTargetSampleCount (MSC rejects it) becomes the PSO's sample count, passed in
+    /// bits 8-15 of the flags (`rt_samples`).
+    pub const RT_SAMPLES: u32 = 1 << 4;
+    pub const ALL: u32 = TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS | RT_SAMPLES;
+    /// The sample-count field of the flags for RT_SAMPLES.
+    pub fn rt_samples(count: u32) -> u32 {
+        (count.clamp(1, 255)) << 8
+    }
 }
 
 /// The rewrites that run: all of them, or the mask in `M4DX_DXIL_REWRITE` (decimal or 0x hex);
