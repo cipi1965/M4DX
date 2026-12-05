@@ -746,6 +746,14 @@ impl Encoder {
                             c.start_index = 0;
                         }
                     }
+                    if ib.gpu_va != 0 && c.index_count != 0 {
+                        if let Some(mode) = strip_cut_rewrite(&it, &ib) {
+                            if let Some(nib) = self.rewrite_strip_indices(cb, &mut it, up, done, retire, &ib, c.start_index, c.index_count, mode)? {
+                                ib = nib;
+                                c.start_index = 0;
+                            }
+                        }
+                    }
                     if ib.gpu_va != 0 && self.prepare_draw(cb, &mut it, up, done, retire) {
                         if let Some(emu) = it.pipeline.as_ref().and_then(|p| p.emu) {
                             let indexed = Some((index_is_32(ib.format), ib.gpu_va, c.start_index, c.base_vertex as i32));
@@ -1884,6 +1892,40 @@ impl Encoder {
         );
     }
 
+    /// A strip draw whose PSO cut value isn't Metal's (see strip_cut_rewrite): copies the draw's
+    /// indices into a 32-bit index buffer where only the D3D12 cut value is all-ones, with a kernel
+    /// between render passes. Returns the replacement index buffer (indices from 0).
+    #[allow(clippy::too_many_arguments)]
+    fn rewrite_strip_indices(
+        &self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64,
+        ib: &wire::m4dx_cmd_set_index_buffer, start_index: u32, count: u32, mode: u32,
+    ) -> Result<Option<wire::m4dx_cmd_set_index_buffer>, &'static str> {
+        let Ok(k) = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device)) else { return Ok(None) };
+        let p = k.pipeline(&self.device, "index_cut").ok_or("index_cut kernel")?;
+        let isz = if mode & 1 != 0 { 4u64 } else { 2u64 };
+        let start = start_index as u64 * isz;
+        let avail = ((ib.size as u64).saturating_sub(start) / isz).min(count as u64) as u32;
+        let n = count as u64 * 4;
+        let (_, dst) = up.alloc(&self.device, n, done, retire).ok_or("upload ring")?;
+        let mut args = Vec::with_capacity(40);
+        args.extend_from_slice(&(ib.gpu_va + start).to_le_bytes());
+        args.extend_from_slice(&(ib.gpu_va + start).to_le_bytes());
+        args.extend_from_slice(&dst.to_le_bytes());
+        for v in [count, avail, mode, 0] {
+            args.extend_from_slice(&v.to_le_bytes());
+        }
+        let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
+        unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
+        it.op = crate::stats::PASS_END_ATTACHMENTS;
+        it.end_render();
+        let enc = self.transfer_encoder(cb, it)?;
+        enc.setComputePipelineState(&p);
+        unsafe { self.table.setAddress_atIndex(gpu, 0) };
+        enc.setArgumentTable(Some(&self.table));
+        enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: count as _, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
+        Ok(Some(wire::m4dx_cmd_set_index_buffer { gpu_va: dst, size: n as _, format: 42, ..*ib }))
+    }
+
     /// Ends the current occlusion segment: adds its sample count to every active query.
     fn close_occlusion_segment(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64) -> Result<(), &'static str> {
         let Some((_, _, seg)) = it.visibility.take() else { return Ok(()) };
@@ -2913,6 +2955,23 @@ fn barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>, after: MTLStages, befor
             crate::stats::count(crate::stats::BARRIERS, 1);
             enc.barrierAfterQueueStages_beforeStages_visibilityOptions(after, before, MTL4VisibilityOptions::Device)
         }
+    }
+}
+
+/// Metal restarts strips at the all-ones value of the index type; D3D12 at the PSO's IBStripCutValue
+/// (0xFFFF also cuts 32-bit indices on native drivers, 0xFFFFFFFF and DISABLED never cut 16-bit
+/// ones: vkd3d-proton test_primitive_restart). When they differ for a strip draw, the index_cut
+/// kernel mode (bit 0: 32-bit source, bit 1: 0xFFFF cuts) that makes them agree. A 32-bit
+/// 0xFFFFFFFF index with the cut DISABLED still cuts (it can't name a real vertex anyway).
+fn strip_cut_rewrite(it: &Interp, ib: &wire::m4dx_cmd_set_index_buffer) -> Option<u32> {
+    if !matches!(it.topology, 3 | 5) {
+        return None;
+    }
+    let p = it.pipeline.as_ref().filter(|p| p.emu.is_none())?;
+    match (index_is_32(ib.format), p.strip_cut) {
+        (false, 1) | (true, 0) | (true, 2) => None,
+        (false, _) => Some(0),
+        (true, _) => Some(3),
     }
 }
 

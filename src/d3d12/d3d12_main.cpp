@@ -1656,8 +1656,8 @@ public:
         c.slope = slope;
         append(M4DX_OP_SET_DEPTH_BIAS, &c, sizeof(c));
     }
-    /* Metal always restarts strips at the all-ones index of the index type, which is what the
-     * 0xFFFF / 0xFFFFFFFF values select; DISABLED can't be honoured (OPTIONS15 reports no support). */
+    /* Dynamic strip cut values aren't supported (OPTIONS15 reports none); the PSO's IBStripCutValue
+     * is honoured for direct indexed draws (queue.rs strip_cut_rewrite). */
     void STDMETHODCALLTYPE IASetIndexBufferStripCutValue(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE) override {}
     void STDMETHODCALLTYPE ResolveSubresource(ID3D12Resource *dst, UINT dst_sub, ID3D12Resource *src, UINT src_sub, DXGI_FORMAT format) override
     {
@@ -3210,6 +3210,7 @@ public:
         }
         p->flags = d->Flags;
         p->sample_mask = d->SampleMask;
+        p->strip_cut = d->IBStripCutValue;
         /* The description hash: shaders and root signature (key), then every normalised state. */
         uint64_t desc_hash = key ^ 0x6772617068696373ull; /* "graphics" */
         {
