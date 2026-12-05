@@ -33,7 +33,10 @@ timeout = 60
 watchdog = true                             # tools/bottle-watchdog.sh during the run
 rerun_all_new_failures = true               # false: only known_flaky tests get the solo rerun
 max_reruns = 40
-known_flaky = ["^test_sdk_configuration", "^test_device_factory", "^test_unused_attachments_mix_and_match$"]
+solo_reruns = 3                             # a new failure must fail every solo round (-j 1) to count
+known_flaky_can_regress = false             # known_flaky still failing after the reruns: warning, no bisect
+known_flaky = ["^test_sdk_configuration", "^test_device_factory", "^test_unused_attachments_mix_and_match$",
+               "^test_vs_instance_input_nonuniform_workarounds$"]   # last one: passes ~1 in 4 on M5 Max main
 
 [thresholds]
 fps_drop_pct = 3.0                          # tools/popcheck/gate.py limit (and its INCONCLUSIVE spread)

@@ -20,9 +20,10 @@ revert. It never pushes, never posts to Slack, and never touches your own checko
   `DXCOMPILER_OUT` overrides. Every test runs with `M4DX_DXILCONV_PATH`/`M4DX_DXC_PATH` pointing there, so
   `~/Developer/toolchains/dxilconv-*` is never used or overwritten.
 - **vkd3d.** `tools/install-bottle.sh <bottle>` then `tools/run-vkd3d.py` (with `tools/bottle-watchdog.sh`
-  running). Diff against the baseline's CSV: a test that passed there and doesn't now gets a solo rerun (`-j 1`);
-  if it passes solo it's listed as flaky (`known_flaky`) or unstable and doesn't count. Only reproducible
-  failures are regressions. `rerun_all_new_failures = false` limits the reruns to `known_flaky`.
+  running). Diff against the baseline's CSV: a test that passed there and doesn't now gets up to `solo_reruns`
+  (3) solo reruns (`-j 1`); if it passes in any of them it's listed as flaky (`known_flaky`) or unstable and doesn't count. Only reproducible
+  failures are regressions. A `known_flaky` test that still fails after the reruns is a warning, not a
+  regression (`known_flaky_can_regress`): its pass rate is too low for a few reruns to decide. `rerun_all_new_failures = false` limits the reruns to `known_flaky`.
 - **Games.** For each enabled `[[games]]` entry: install, then N runs of the record command. The record contract:
   `{run}.stats` (M4DX_STATS windows of the measured stretch), `{run}.void` when gameplay wasn't reached, and
   for `pops = true` the still clip. Speed: `tools/popcheck/gate.py baseline-stats -- today-stats` (median presented

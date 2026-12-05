@@ -47,7 +47,9 @@ DEFAULTS = {
               # Test harness kept at the tested main during a bisect, so only the layer changes between steps.
               "harness": ["tools/popcheck", "tools/hzd.sh", "tools/returnal.sh", "tools/returnal-ab.sh",
                           "tools/run-vkd3d.py", "tools/run-in-bottle.sh", "tools/install-bottle.sh",
-                          "tools/bottle-watchdog.sh"]},
+                          "tools/bottle-watchdog.sh",
+                          # build.sh before #157 ignores DXC/DXILCONV_OUT and would build in the shared trees
+                          "tools/dxilconv/build.sh"]},
     "idle": {"max_load_per_cpu": 0.15,
              "busy_processes": ["HorizonZeroDawn", "Returnal", "wineloader", "wineserver", "run-vkd3d.py",
                                 "cargo", "ninja", "rustc", "ffmpeg", "xcodebuild"]},
@@ -57,8 +59,11 @@ DEFAULTS = {
               "jobs": 6, "timeout": 60, "watchdog": True,
               "rerun_all_new_failures": True,         # solo rerun of every new failure, not only the known-flaky
               "max_reruns": 40,
+              "solo_reruns": 3,                       # a new failure must fail every solo round to count
+              "known_flaky_can_regress": False,       # known_flaky still failing after the reruns: warning only
               "known_flaky": ["^test_sdk_configuration", "^test_device_factory",
-                              "^test_unused_attachments_mix_and_match$"]},
+                              "^test_unused_attachments_mix_and_match$",
+                              "^test_vs_instance_input_nonuniform_workarounds$"]},  # M5 Max: passes ~1 in 4 on main
     "thresholds": {"fps_drop_pct": 3.0,             # gate.py POPCHECK_GATE_PCT (also its INCONCLUSIVE spread)
                    "pop_slack": 0,                    # today's median pop tiles may exceed the baseline's max by this
                    "max_extra_runs": 3},              # extra rounds when gate.py says INCONCLUSIVE
@@ -276,6 +281,10 @@ class Builder:
             sh(["git", "-C", src, "reset", "-q", "--hard"])
             sh(["git", "-C", src, "checkout", "-q", "-f", commit])
             sh(["git", "-C", src, "clean", "-q", "-fd"])
+        bsh = os.path.join(self.wt, "tools/dxilconv/build.sh")
+        if not all(v in open(bsh).read() for v in ("${DXC:-", "${DXC_BUILD:-", "${DXILCONV_OUT:-", "${DXCOMPILER_OUT:-")):
+            # Never let a build.sh without the overrides touch ~/Developer/_ref or ~/Developer/toolchains.
+            raise RuntimeError(f"{bsh} lacks the DXC/DXC_BUILD/DXILCONV_OUT/DXCOMPILER_OUT overrides: refusing to run it")
         tmp = out + ".tmp"
         shutil.rmtree(tmp, ignore_errors=True)
         env = {"DXC": src, "DXC_BUILD": os.path.join(self.state, "dxc-build"), "DXILCONV_OUT": tmp, "DXCOMPILER_OUT": tmp}
@@ -345,12 +354,17 @@ class Vkd3d:
         return res
 
     def solo_rerun(self, names, tag):
-        """Reruns names one at a time (-j 1). Returns {test: result}."""
-        if not names:
-            return {}
-        names = names[: self.c["max_reruns"]]
-        pat = "^(" + "|".join(re.escape(n) for n in names) + ")$"
-        return self.run(os.path.join(self.rundir, f"vkd3d{tag}-solo.csv"), pat, jobs=1, tag=tag + "-solo")
+        """Reruns names one at a time (-j 1), up to solo_reruns rounds; a test that passes in any round is "pass"
+        (intermittent, not a regression). Returns {test: result of the last round}."""
+        out, left = {}, names[: self.c["max_reruns"]]
+        for k in range(1, (1 if self.args.mock_vkd3d else self.c["solo_reruns"]) + 1):
+            if not left:
+                break
+            pat = "^(" + "|".join(re.escape(n) for n in left) + ")$"
+            res = self.run(os.path.join(self.rundir, f"vkd3d{tag}-solo{k}.csv"), pat, jobs=1, tag=f"{tag}-solo{k}")
+            out.update({t: res.get(t, "missing") for t in left})
+            left = [t for t in left if out[t] != "pass"]
+        return out
 
     def flaky(self, t):
         return any(re.search(p, t) for p in self.c["known_flaky"])
@@ -380,9 +394,12 @@ class Vkd3d:
         r["new_tests"] = sorted(t for t in res if t not in old)
         rerun = [t for t in new_fail if self.c["rerun_all_new_failures"] or self.flaky(t)]
         solo = self.solo_rerun(rerun, "")
+        r["flaky_failing"] = []
         for t in new_fail:
             if solo.get(t) == "pass":
                 (r["flaky"] if self.flaky(t) else r["unstable"]).append(t)
+            elif self.flaky(t) and not self.c["known_flaky_can_regress"]:
+                r["flaky_failing"].append(t)   # its pass rate is too low for a few reruns to tell: warn only
             else:
                 r["regressions"].append({"test": t, "was": old[t], "now": res[t], "solo": solo.get(t)})
         r["verdict"] = "fail" if r["regressions"] else "pass"
@@ -698,6 +715,8 @@ def summarize(res):
                 s += f"; {len(v['improvements'])} newly passing"
             if v["flaky"] or v["unstable"]:
                 s += f"; {len(v['flaky']) + len(v['unstable'])} passed on solo rerun"
+            if v.get("flaky_failing"):
+                s += "; known flaky still failing: " + ", ".join(v["flaky_failing"])
         parts.append(s + ".")
     for name, g in res.get("games", {}).items():
         if "fps_median" in g:
@@ -756,6 +775,8 @@ def markdown(res):
             L.append(f"- REGRESSION `{x['test']}`: {x['was']} -> {x['now']} (solo rerun: {x['solo']})")
         for t in v["flaky"]:
             L.append(f"- known flaky, passed solo: `{t}`")
+        for t in v.get("flaky_failing", []):
+            L.append(f"- known flaky, still failing after the solo reruns (warning, not counted): `{t}`")
         for t in v["unstable"]:
             L.append(f"- failed in the full run, passed solo (not counted): `{t}`")
         if v["improvements"]:
