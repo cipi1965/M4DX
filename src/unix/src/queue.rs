@@ -314,6 +314,7 @@ impl Queue {
         });
         let mut pending: Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>> = Vec::new();
         pending.extend(self.ecl_barrier(&mut st));
+        crate::stats::barrier_kind("ecl", 0, 0);
         let mut err = Ok(());
         for (r, bytes) in results.into_iter().zip(streams) {
             match r {
@@ -363,6 +364,7 @@ impl Queue {
         // Command buffers of consecutive lists encoded at Close, committed together with one commit.
         let mut pending: Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>> = Vec::new();
         pending.extend(self.ecl_barrier(&mut st));
+        crate::stats::barrier_kind("ecl", 0, 0);
         let mut held: Vec<Arc<Encoded>> = Vec::new();
         let flush = |q: &Queue, st: &mut QueueState, pending: &mut Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>>, held: &mut Vec<Arc<Encoded>>| {
             if pending.is_empty() {
@@ -2787,14 +2789,14 @@ impl Sync {
     /// the ordering on to all later work with a producer barrier when it ends (end_encoder).
     fn emit(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, stages: MTLStages) {
         if Sync::full() {
-            barrier(enc, MTLStages::All, MTLStages::All);
+            barrier("emit_full", enc, MTLStages::All, MTLStages::All);
             self.pending = None;
             return;
         }
         if let Some((after, before)) = self.pending.take() {
             let now = before & stages;
             if !now.is_empty() {
-                barrier(enc, after, now);
+                barrier("emit", enc, after, now);
             }
             self.producer |= before & (Sync::COMPUTE | Sync::RENDER);
             let rest = before & (Sync::COMPUTE | Sync::RENDER) & !stages;
@@ -2812,6 +2814,7 @@ impl Sync {
         }
         let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
         crate::stats::count(crate::stats::BARRIERS, 1);
+        crate::stats::barrier_kind("end", stages.bits() as u64, before.bits() as u64);
         enc.barrierAfterStages_beforeQueueStages_visibilityOptions(stages, before, vis);
     }
 
@@ -2835,10 +2838,11 @@ impl Sync {
         self.pending = if rest.is_empty() { None } else { Some((after, rest)) };
         self.producer |= before & (Sync::COMPUTE | Sync::RENDER);
         if before.intersects(render) {
-            barrier(enc, after, before & render);
+            barrier("in_pass", enc, after, before & render);
         }
         if after.intersects(MTLStages::Fragment) && before.intersects(MTLStages::Fragment) && barrier_mode() != 2 {
             let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
+            crate::stats::barrier_kind("enc_in_pass", MTLStages::Fragment.bits() as u64, MTLStages::Fragment.bits() as u64);
             enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Fragment, MTLStages::Fragment, vis);
         }
         true
@@ -2861,6 +2865,7 @@ impl Sync {
             let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
             if barrier_mode() != 2 {
                 // Blit too: copies share the encoder (transfer_encoder).
+                crate::stats::barrier_kind("enc_continue", 0, 0);
                 enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Dispatch | MTLStages::Blit, MTLStages::Dispatch, vis);
             }
         }
@@ -2881,7 +2886,7 @@ impl Sync {
             let stages = MTLStages::Dispatch | MTLStages::Blit;
             enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(stages, stages, vis);
         }
-        barrier(enc, MTLStages::All, MTLStages::All);
+        barrier("transfer_cont", enc, MTLStages::All, MTLStages::All);
         self.attachments.clear();
         self.pending = Some((MTLStages::All, MTLStages::All));
     }
@@ -2974,7 +2979,7 @@ fn state_stages(state: u32) -> MTLStages {
 /// Reference-interpreter sync: wait for everything earlier on the queue (one per encoder).
 pub fn full_barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
     crate::stats::count(crate::stats::ENCODERS, 1);
-    barrier(enc, MTLStages::All, MTLStages::All);
+    barrier("full_barrier", enc, MTLStages::All, MTLStages::All);
 }
 
 /// M4DX_CONT_ANY=1: an encoder barrier before the next dispatch whenever any barrier is pending.
@@ -3003,7 +3008,10 @@ fn barrier_mode() -> u8 {
 
 /// A queue barrier. Measurement switch M4DX_BARRIERS: `full` (default), `novis` (same ordering, no
 /// cache flush/invalidate), `none` (no barriers: wrong results, upper bound of what sync costs).
-fn barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>, after: MTLStages, before: MTLStages) {
+fn barrier(kind: &'static str, enc: &ProtocolObject<dyn MTL4CommandEncoder>, after: MTLStages, before: MTLStages) {
+    if barrier_mode() != 2 {
+        crate::stats::barrier_kind(kind, after.bits() as u64, before.bits() as u64);
+    }
     match barrier_mode() {
         2 => {}
         1 => {
