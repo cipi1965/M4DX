@@ -129,6 +129,12 @@ struct PresentState {
     drawable_format: MTLPixelFormat,
 }
 
+/// `M4DX_ALLOW_TEARING=1`: SyncInterval 0 presents without display sync (tears in fullscreen).
+fn allow_tearing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M4DX_ALLOW_TEARING").is_ok_and(|v| v == "1"))
+}
+
 impl Swapchain {
     pub fn create(queue: &Arc<Queue>, hwnd: u64, w: u32, h: u32, dxgi_format: u32, count: u32) -> Result<Swapchain, &'static str> {
         let device = &queue.device;
@@ -185,7 +191,11 @@ impl Swapchain {
         let back = self.back_buffers.lock().unwrap().get(index as usize).cloned().ok_or("bad back buffer index")?;
         let back = &back;
         let mut ps = self.present.lock().unwrap();
-        let want_sync = sync_interval > 0;
+        // In D3D12's flip model, SyncInterval 0 doesn't tear: the newest frame is shown at the next vblank.
+        // Tearing needs DXGI_PRESENT_ALLOW_TEARING, and dxgi reports that feature as unsupported. So the
+        // layer stays display-synced; M4DX_ALLOW_TEARING=1 turns sync off for SyncInterval 0 (uncapped
+        // benchmarks).
+        let want_sync = sync_interval > 0 || !allow_tearing();
         if ps.display_sync != want_sync {
             self.layer.setDisplaySyncEnabled(want_sync);
             ps.display_sync = want_sync;
