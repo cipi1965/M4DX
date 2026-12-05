@@ -21,13 +21,13 @@ looked into.
 | `test_format_support` | branch `planar-nv12`: NV12/P010/P016 resources are one Metal texture per plane, so NV12 is reported (and `test_planar_video_formats` now runs all 1774 checks instead of skipping) |
 | `test_fp16_rounding_behavior_legacy` | branch `fp16-rtz-d16-clear`: legacy `f32tof16` (`dx.op.legacyF32ToF16`) rounded to nearest on Metal (2.98e-8 -> 5.96e-8; D3D rounds toward zero). DXIL rewrite `F16_RTZ` (Asahi's formula): convert back; when larger in magnitude than the input, step the f16 bits one toward zero. |
 | `test_depth_stencil_sampling` | branch `fp16-rtz-d16-clear`: Metal's clear load action truncates a Depth16Unorm clear value (D3D rounds to nearest); clears now pass the nearest UNORM step plus a quarter step. |
+| `test_view_min_lod` | branch `min-lod-clamp`: MSC applied `ResourceMinLODClamp` to implicit-LOD sampling only, and M4DX wrote it relative to the resource rather than the view. The PE side now stores it rounded to 8 fractional bits, relative to the view's first mip, and writes a null descriptor when it is past the view's last mip. DXIL rewrite `MIN_LOD`: the shader reads the clamp through a raw-buffer GetDimensions of the same descriptor; SampleLevel's LOD becomes max(LOD, clamp) and a Load below floor(clamp) gets an out-of-range mip (returns 0), as Asahi does. |
 
 ## Metal or MSC limits (investigated)
 | test | reason |
 |---|---|
 | `test_sampler_border_color`, `test_custom_border_color_limits{,_compute}`, `test_custom_border_color_srgb` | Metal has only three border colours (transparent black, opaque black, opaque white); no custom colours. |
 | `test_combined_clip_and_cull_distances_{dxbc,dxil}` | Metal has clip distances but no cull distances. |
-| `test_view_min_lod` | Test 6+: `Load` below `ResourceMinLODClamp` must return 0. `IRCompatibilityFlagTextureMinLODClamp` is on, but MSC applies the clamp to sampling only. |
 | `test_suballocate_small_textures_size` | Asks for D3D12's 4 KiB small-resource alignment; Apple GPU heaps align textures to at least 16 KiB. |
 | `test_depth_bias_formats` | Test 4 only (D24, DepthBias 1); the D16 cases pass with the D16 clear fix (branch `fp16-rtz-d16-clear`). D24 is Depth32Float_Stencil8 on Apple GPUs, and Metal's constant depth bias for float formats scales with the primitive's depth: one unit is 2^(e-23) for exponent e (the D32 cases confirm 2^-29 at depth 1/64). D3D's D24 bias is a fixed 2^-24 per unit, so no constant scale matches across depths (passing the test needs ~32x at 1/64, which is 32x too much in [0.5, 1)). Asahi switches the hardware to integer (UNORM) bias for this; Metal doesn't expose that mode. Only a per-draw bias of z in the last pre-raster stage could match, and D3D clips before biasing. |
 | `test_sample_instructions` | Test 23: hardware LOD from gradients differs. |

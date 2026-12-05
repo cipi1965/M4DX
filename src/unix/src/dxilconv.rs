@@ -137,7 +137,11 @@ pub mod rw {
     /// f32tof16 (`dx.op.legacyF32ToF16`) rounds toward zero as in D3D (MSC rounds to nearest).
     pub const F16_RTZ: u32 = 1 << 7;
     // Bits 8-15: the RT_SAMPLES count (never flags).
-    pub const ALL: u32 = TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS | RT_SAMPLES | TEX1D_AS_2D | CULL_TO_CLIP | F16_RTZ;
+    /// An SRV's ResourceMinLODClamp (in the descriptor, relative to the view's first mip) also
+    /// clamps SampleLevel, and a Load below it returns 0 (MSC applies it to implicit LODs only).
+    pub const MIN_LOD: u32 = 1 << 16;
+    pub const ALL: u32 =
+        TYPED_PAD | VIEW_ID | CALC_LOD | RAW_BOUNDS | RT_SAMPLES | TEX1D_AS_2D | CULL_TO_CLIP | F16_RTZ | MIN_LOD;
     /// The sample-count field of the flags for RT_SAMPLES.
     pub fn rt_samples(count: u32) -> u32 {
         (count.clamp(1, 255)) << 8
