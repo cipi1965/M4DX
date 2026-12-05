@@ -78,6 +78,11 @@ pub fn exports_coverage(ps: &[u8]) -> bool {
     parse(ps, Kind::Output).is_some_and(|o| o.iter().any(|e| e.name.eq_ignore_ascii_case("SV_Coverage")))
 }
 
+/// Whether a VS/DS/GS output signature has SV_CullDistance (D3D_NAME_CULL_DISTANCE = 3).
+pub fn writes_cull_distance(code: &[u8]) -> bool {
+    parse(code, Kind::Output).is_some_and(|o| o.iter().any(|e| e.sysval == 3 || e.name.eq_ignore_ascii_case("SV_CullDistance")))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Stage {
     Vertex,

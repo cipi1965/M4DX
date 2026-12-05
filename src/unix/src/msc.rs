@@ -112,6 +112,9 @@ pub struct Options<'a> {
     /// Pixel shaders: the pipeline's sample count (SampleDesc.Count), for the DXIL rewrite of
     /// GetRenderTargetSampleCount (dxilconv::rw::RT_SAMPLES). Not an MSC option.
     pub rt_samples: Option<u32>,
+    /// The last stage before the rasterizer of a pipeline using SV_CullDistance: its cull
+    /// distances become clip distances (dxilconv::rw::CULL_TO_CLIP). Not an MSC option.
+    pub cull_to_clip: bool,
 }
 
 /// MSC compatibility flags: D3D12 semantics MSC only provides on request (see convert_inner).
