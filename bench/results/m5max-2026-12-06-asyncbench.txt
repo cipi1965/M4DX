@@ -1,0 +1,57 @@
+# asyncbench (bench/asyncbench.m), M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3 (not involved), 2026-12-06
+# ./asyncbench 8 4000 32 300 1024; ./asyncbench 8 2000 256 150 1024; ./asyncbench 8 30000 32 300 768; ./asyncbench 8 4000 1024 300 768; ./asyncbench 1 30000 32 300 768 (first lines)
+K=8, compute: 32 groups x 64 threads, 4000 iters; render: 1024x1024 R32F, fs 300 iters
+compute only                     median   0.215 ms  min   0.215  max   0.219
+render only                      median   1.755 ms  min   1.754  max   1.794
+1q none                          median   1.839 ms  min   1.802  max   1.881   overlap  61.1 % of min(C,R)
+1q producer (Dispatch->D|V|F)    median   1.840 ms  min   1.839  max   1.883   overlap  60.2 % of min(C,R)
+1q prodC (Dispatch->Dispatch)    median   1.817 ms  min   1.791  max   1.859   overlap  71.2 % of min(C,R)
+1q consumer (Dispatch->V|F)      median   1.839 ms  min   1.834  max   1.900   overlap  61.0 % of min(C,R)
+1q r->c (Frag->Dispatch)         median   1.881 ms  min   1.861  max   2.031   overlap  41.2 % of min(C,R)
+2q                               median   1.795 ms  min   1.794  max   1.852   overlap  81.2 % of min(C,R)
+2q wait0                         median   1.795 ms  min   1.794  max   1.841   overlap  81.5 % of min(C,R)
+2q waitHalf                      median   1.829 ms  min   1.818  max   1.832   overlap  65.8 % of min(C,R)
+2q waitEnd                       median   2.044 ms  min   2.038  max   2.083   overlap -34.4 % of min(C,R)
+2q r-first +0.3ms                median   1.794 ms  min   1.794  max   1.863   overlap  81.6 % of min(C,R)
+K=8, compute: 256 groups x 64 threads, 2000 iters; render: 1024x1024 R32F, fs 150 iters
+compute only                     median   0.217 ms  min   0.216  max   0.219
+render only                      median   0.890 ms  min   0.889  max   0.936
+1q none                          median   1.090 ms  min   1.069  max   1.233   overlap   7.8 % of min(C,R)
+1q producer (Dispatch->D|V|F)    median   1.085 ms  min   1.070  max   1.109   overlap  10.0 % of min(C,R)
+1q prodC (Dispatch->Dispatch)    median   1.070 ms  min   1.064  max   1.225   overlap  17.1 % of min(C,R)
+1q consumer (Dispatch->V|F)      median   1.082 ms  min   1.063  max   1.145   overlap  11.6 % of min(C,R)
+1q r->c (Frag->Dispatch)         median   1.121 ms  min   1.101  max   1.152   overlap  -6.6 % of min(C,R)
+2q                               median   1.066 ms  min   1.062  max   1.073   overlap  18.9 % of min(C,R)
+2q wait0                         median   1.065 ms  min   1.064  max   1.133   overlap  19.2 % of min(C,R)
+2q waitHalf                      median   1.088 ms  min   1.078  max   1.243   overlap   8.9 % of min(C,R)
+2q waitEnd                       median   1.160 ms  min   1.156  max   1.211   overlap -24.4 % of min(C,R)
+2q r-first +0.3ms                median   1.066 ms  min   1.064  max   1.088   overlap  19.0 % of min(C,R)
+K=8, compute: 32 groups x 64 threads, 30000 iters; render: 768x768 R32F, fs 300 iters
+compute only                     median   1.566 ms  min   1.566  max   1.599
+render only                      median   0.992 ms  min   0.991  max   0.994
+1q none                          median   1.760 ms  min   1.720  max   1.794   overlap  80.5 % of min(C,R)
+1q producer (Dispatch->D|V|F)    median   3.305 ms  min   3.304  max   3.350   overlap -75.4 % of min(C,R)
+1q prodC (Dispatch->Dispatch)    median   3.254 ms  min   3.217  max   3.289   overlap -70.2 % of min(C,R)
+1q consumer (Dispatch->V|F)      median   1.931 ms  min   1.869  max   1.977   overlap  63.2 % of min(C,R)
+1q r->c (Frag->Dispatch)         median   1.870 ms  min   1.865  max   1.922   overlap  69.3 % of min(C,R)
+2q                               median   1.767 ms  min   1.701  max   1.978   overlap  79.8 % of min(C,R)
+2q wait0                         median   1.711 ms  min   1.699  max   1.786   overlap  85.4 % of min(C,R)
+2q waitHalf                      median   1.778 ms  min   1.717  max   1.807   overlap  78.7 % of min(C,R)
+2q waitEnd                       median   2.703 ms  min   2.700  max   2.792   overlap -14.7 % of min(C,R)
+2q r-first +0.3ms                median   2.029 ms  min   2.007  max   2.480   overlap  53.4 % of min(C,R)
+K=8, compute: 1024 groups x 64 threads, 4000 iters; render: 768x768 R32F, fs 300 iters
+compute only                     median   1.498 ms  min   1.492  max   1.592
+render only                      median   0.992 ms  min   0.991  max   0.994
+1q none                          median   2.422 ms  min   2.414  max   2.594   overlap   6.8 % of min(C,R)
+1q producer (Dispatch->D|V|F)    median   2.458 ms  min   2.454  max   2.497   overlap   3.1 % of min(C,R)
+1q prodC (Dispatch->Dispatch)    median   2.418 ms  min   2.413  max   2.461   overlap   7.2 % of min(C,R)
+1q consumer (Dispatch->V|F)      median   2.418 ms  min   2.416  max   2.486   overlap   7.1 % of min(C,R)
+1q r->c (Frag->Dispatch)         median   2.459 ms  min   2.452  max   2.552   overlap   3.0 % of min(C,R)
+2q                               median   2.421 ms  min   2.418  max   2.425   overlap   6.8 % of min(C,R)
+2q wait0                         median   2.423 ms  min   2.420  max   2.583   overlap   6.7 % of min(C,R)
+2q waitHalf                      median   2.487 ms  min   2.469  max   2.650   overlap   0.2 % of min(C,R)
+2q waitEnd                       median   2.636 ms  min   2.627  max   2.657   overlap -14.9 % of min(C,R)
+2q r-first +0.3ms                median   2.422 ms  min   2.417  max   2.502   overlap   6.8 % of min(C,R)
+K=1, compute: 32 groups x 64 threads, 30000 iters; render: 768x768 R32F, fs 300 iters
+compute only                     median   0.398 ms  min   0.391  max   0.402
+render only                      median   0.147 ms  min   0.145  max   0.149

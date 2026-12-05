@@ -61,7 +61,13 @@ tools/trace/metal_trace.py gaps     <trace>  [--top 20] [--min-gap-us 5] [--csv 
 tools/trace/metal_trace.py compare  <traceA> <traceB>
 tools/trace/metal_trace.py passes   <traceA> <traceB>  [--anchor-us LO:HI] [--thr-us 60] [--all]
 tools/trace/metal_trace.py timeline <trace>  [--bucket-ms 100]      # GPU busy per bucket, to choose --window
+tools/trace/metal_trace.py concurrency <trace>                       # where "compute alongside V/F" comes from
 ```
+
+`concurrency` splits "compute alongside V/F" by the compute work's command buffer: the same one as the render work
+it ran with (overlap inside one queue), one with no render work (a compute or copy queue, or compute-only command
+buffers), or another one with render work; and how much of it ran with render work submitted before the latest
+present (the previous frame's: async compute next to the previous frame's rendering). See research/async_compute.md.
 
 - `--process`: the target process, matched by substring. By default it's the non-WindowServer process with the
   most GPU time.

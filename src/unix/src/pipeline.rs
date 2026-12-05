@@ -387,6 +387,11 @@ pub struct Pipeline {
     pub writes_uavs: bool,
     /// Its vertex-side stages may write UAVs.
     pub geo_writes_uavs: bool,
+    /// Its vertex-side stages (`geo_uav_access`) or any stage (`uav_access`) bind UAVs or index the
+    /// resource heap, so they may read or write UAVs (sig::declares_uavs; stream output too). The
+    /// stages a UAV barrier waits for with M4DX_UAV_TRACK=1 (queue.rs Sync::uav_access).
+    pub geo_uav_access: bool,
+    pub uav_access: bool,
 }
 
 /// The descriptor a pipeline was created from, kept to make variants for other depth formats.
@@ -866,6 +871,9 @@ impl Pipeline {
         let geo_writes_uavs = p.so_entry_count != 0
             || [vs_code, slice(p.hs, p.hs_size as u32), slice(p.ds, p.ds_size as u32), gs_code].iter().any(|c| crate::sig::writes_uavs(c));
         let writes_uavs = geo_writes_uavs || crate::sig::writes_uavs(ps_code);
+        let geo_uav_access = p.so_entry_count != 0
+            || [vs_code, slice(p.hs, p.hs_size as u32), slice(p.ds, p.ds_size as u32), gs_code].iter().any(|c| crate::sig::declares_uavs(c));
+        let uav_access = geo_uav_access || crate::sig::declares_uavs(ps_code);
         let geo_reads = p.so_entry_count != 0
             || [vs_code, slice(p.hs, p.hs_size as u32), slice(p.ds, p.ds_size as u32), gs_code].iter().any(|c| crate::sig::reads_resources(c));
         // Stream output: a generated pass-through GS (so.rs) and a root signature with its UAVs.
@@ -1261,6 +1269,8 @@ impl Pipeline {
             geo_reads,
             writes_uavs,
             geo_writes_uavs,
+            geo_uav_access,
+            uav_access,
         })
     }
 }

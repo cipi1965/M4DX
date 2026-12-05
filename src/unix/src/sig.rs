@@ -262,6 +262,13 @@ pub fn reads_resources(container: &[u8]) -> bool {
 /// The shader may write UAVs: it declares a UAV binding or indexes the resource descriptor heap
 /// directly. Unknown (DXBC, no PSV0) counts as yes.
 pub fn writes_uavs(container: &[u8]) -> bool {
+    declares_uavs(container)
+}
+
+/// The shader may read or write UAVs: it declares a UAV binding or indexes the resource descriptor
+/// heap directly. Unknown (DXBC, no PSV0) counts as yes. Unlike `writes_uavs`, this must stay the
+/// declared rule: a UAV barrier also orders reads before it against writes after it.
+pub fn declares_uavs(container: &[u8]) -> bool {
     if container.is_empty() {
         return false;
     }
