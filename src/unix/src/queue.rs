@@ -232,6 +232,25 @@ impl Queue {
         self.end_and_commit(st, &cb);
     }
 
+    /// The start of an ExecuteCommandLists call: a command buffer whose only encoder waits for all
+    /// earlier work on this queue and makes all later work wait for it, ended and ready to commit in
+    /// front of the call's lists (same commit, so no extra timeline step). D3D12 orders separate calls;
+    /// the lists of one call get no implicit barrier between them, so each list's own start only
+    /// orders render-target and depth writes (Sync::default). None with M4DX_LIST_SYNC=1 (every list
+    /// waits for all earlier work, the old behaviour) or M4DX_BARRIERS=none.
+    fn ecl_barrier(&self, st: &mut QueueState) -> Option<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>> {
+        if list_sync_full() || barrier_mode() == 2 {
+            return None;
+        }
+        let cb = self.begin(st)?;
+        let enc = cb.computeCommandEncoder()?;
+        enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Dispatch | MTLStages::Blit, MTL4VisibilityOptions::Device);
+        enc.barrierAfterStages_beforeQueueStages_visibilityOptions(MTLStages::Dispatch | MTLStages::Blit, MTLStages::All, MTL4VisibilityOptions::Device);
+        enc.endEncoding();
+        cb.endCommandBuffer();
+        Some(Mtl(cb))
+    }
+
     /// Ends and commits a command buffer started with `begin`, then advances the timeline.
     pub fn end_and_commit(&self, st: &mut QueueState, cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
         cb.endCommandBuffer();
@@ -294,6 +313,7 @@ impl Queue {
             handles.into_iter().map(|h| h.join().unwrap_or(Err("encode thread panicked"))).collect()
         });
         let mut pending: Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>> = Vec::new();
+        pending.extend(self.ecl_barrier(&mut st));
         let mut err = Ok(());
         for (r, bytes) in results.into_iter().zip(streams) {
             match r {
@@ -342,6 +362,7 @@ impl Queue {
         let mut cb: Option<Retained<ProtocolObject<dyn MTL4CommandBuffer>>> = None;
         // Command buffers of consecutive lists encoded at Close, committed together with one commit.
         let mut pending: Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>> = Vec::new();
+        pending.extend(self.ecl_barrier(&mut st));
         let mut held: Vec<Arc<Encoded>> = Vec::new();
         let flush = |q: &Queue, st: &mut QueueState, pending: &mut Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>>, held: &mut Vec<Arc<Encoded>>| {
             if pending.is_empty() {
@@ -2727,7 +2748,12 @@ struct Sync {
 
 impl Default for Sync {
     fn default() -> Sync {
-        Sync { pending: Some((MTLStages::All, MTLStages::All)), producer: MTLStages::empty(), attachments: Vec::new() }
+        // A list doesn't wait for all earlier work: Queue::submit puts a barrier in front of each
+        // ExecuteCommandLists call (ecl_barrier), and the lists of one call get no implicit barrier in
+        // D3D12. Render-target and depth writes stay ordered across lists, so the first render pass
+        // still waits for earlier fragment work. M4DX_LIST_SYNC=1: every list waits for everything.
+        let start = if list_sync_full() || barrier_mode() == 2 { (MTLStages::All, MTLStages::All) } else { (MTLStages::Fragment, MTLStages::Fragment) };
+        Sync { pending: Some(start), producer: MTLStages::empty(), attachments: Vec::new() }
     }
 }
 
@@ -2955,6 +2981,12 @@ pub fn full_barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
 fn cont_any() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_CONT_ANY").is_ok_and(|v| v == "1"))
+}
+
+/// M4DX_LIST_SYNC=1: every command list waits for all earlier work (no per-call barrier).
+fn list_sync_full() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_LIST_SYNC").is_ok_and(|v| v == "1"))
 }
 
 /// M4DX_BARRIERS: 0 full (default: barriers where Sync needs them), 1 novis, 2 none, 3 always (a full
