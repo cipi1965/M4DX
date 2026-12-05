@@ -555,6 +555,29 @@ private:
     std::atomic<ULONG> public_{1}, total_{1};
 };
 
+/* Debug (M4DX_QUEUE_STATS=1): copies into CPU-readable buffers, and their contents sampled every ~2 s. */
+static bool dbg_queue_stats()
+{
+    static const bool on = [] { const char *e = std::getenv("M4DX_QUEUE_STATS"); return e && *e == '1'; }();
+    return on;
+}
+struct DbgReadback { uint64_t cpu; uint64_t size; void *dst; };
+static SRWLOCK g_dbg_rb_lock = SRWLOCK_INIT;
+static std::vector<DbgReadback> g_dbg_rb;
+static void dbg_readback_dump()
+{
+    AcquireSRWLockShared(&g_dbg_rb_lock);
+    for (auto &r : g_dbg_rb) {
+        const uint32_t *v = reinterpret_cast<const uint32_t *>(r.cpu);
+        unsigned n = (unsigned)std::min<uint64_t>(r.size / 4, 8);
+        char line[160]; int k = 0;
+        for (unsigned i = 0; i < n; i++)
+            k += snprintf(line + k, sizeof(line) - k, " %08x", v[i]);
+        M4DX_LOG("readback %p+%llu (%llu B):%s", r.dst, (unsigned long long)0, (unsigned long long)r.size, k ? line : "");
+    }
+    ReleaseSRWLockShared(&g_dbg_rb_lock);
+}
+
 class Resource final : public ComObject<Stub_ID3D12Resource>, public IM4DXUnixObject {
 public:
     /* Texture (handle is a unix texture). */
@@ -686,6 +709,7 @@ public:
         return texture_rw(sub, box, dst, row_pitch, depth_pitch, 0);
     }
     void set_cpu_texture() { cpu_texture_ = true; }
+    uint64_t dbg_cpu() const { return cpu_; }
     bool is_cpu_texture() const { return cpu_texture_; }
     /* Hands the texture handle over to another resource (planar video creation). */
     uint64_t take_texture()
@@ -1894,6 +1918,23 @@ public:
         c.src_offset = src_offset;
         c.size = bytes;
         append(M4DX_OP_COPY_BUFFER, &c, sizeof(c));
+        if (dbg_queue_stats() && dst && static_cast<Resource *>(dst)->dbg_cpu()) {
+            static std::atomic<uint32_t> n{0};
+            uint32_t k = n++;
+            if (k < 60 || k % 200 == 0)
+                M4DX_LOG("copy to readback #%u: list type %u, src %p+%llu -> dst %p+%llu, %llu B", k, (unsigned)type_, (void *)src,
+                         (unsigned long long)src_offset, (void *)dst, (unsigned long long)dst_offset, (unsigned long long)bytes);
+            AcquireSRWLockExclusive(&g_dbg_rb_lock);
+            uint64_t cpu = static_cast<Resource *>(dst)->dbg_cpu() + dst_offset;
+            bool have = false;
+            for (auto &r : g_dbg_rb)
+                have |= r.cpu == cpu;
+            if (!have && g_dbg_rb.size() < 24 && type_ == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+                dst->AddRef(); /* debug only: kept alive so the sampler never reads freed memory */
+                g_dbg_rb.push_back({ cpu, bytes, dst });
+            }
+            ReleaseSRWLockExclusive(&g_dbg_rb_lock);
+        }
     }
     void STDMETHODCALLTYPE CopyResource(ID3D12Resource *dst, ID3D12Resource *src) override
     {
@@ -2415,7 +2456,9 @@ private:
             stats_.last.compare_exchange_strong(last, now);
             return;
         }
-        if (now - last >= 2000 && stats_.last.compare_exchange_strong(last, now))
+        if (now - last >= 2000 && stats_.last.compare_exchange_strong(last, now) && desc_.Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+            dbg_readback_dump();
+        if (now - last >= 2000)
             M4DX_LOG("queue %#llx type %u: %llu ms: %u ECL calls, %u lists, %u signals, %u GPU waits", (unsigned long long)queue_,
                      (unsigned)desc_.Type, (unsigned long long)(now - last), stats_.execs.exchange(0), stats_.lists.exchange(0),
                      stats_.signals.exchange(0), stats_.waits.exchange(0));
