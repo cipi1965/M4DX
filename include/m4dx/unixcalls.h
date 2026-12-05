@@ -405,7 +405,7 @@ struct m4dx_pipeline_create_graphics_params {
     uint32_t stencil_front[4], stencil_back[4];    /* fail, depth_fail, pass, func */
     uint32_t flags;             /* D3D12_PIPELINE_STATE_FLAGS (DYNAMIC_DEPTH_BIAS = 0x4: bias from RSSetDepthBias) */
     uint32_t sample_mask;       /* D3D12 SampleMask (UINT_MAX: all samples) */
-    uint32_t pad;
+    uint32_t strip_cut;         /* D3D12_INDEX_BUFFER_STRIP_CUT_VALUE: 0 disabled, 1 0xFFFF, 2 0xFFFFFFFF */
     uint64_t pipeline;          /* out */
     char error[256];            /* out: on failure */
 };

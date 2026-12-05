@@ -65,6 +65,16 @@ fn source() -> String {
                  else { *o.a = *o.a != 0 ? 1 : 0; }\n\
              }\n\
          }\n\
+         /* Strip draws whose IBStripCutValue isn't Metal's cut (the all-ones value of the index type):\n\
+            the indices widened to 32 bits. mode bit 0: 32-bit source; bit 1: 0xffff is the cut.\n\
+            Indices past the buffer's end (avail) read as 0, like D3D12's out-of-bounds fetches. */\n\
+         struct IndexArgs { device const ushort *s16; device const uint *s32; device uint *dst; uint n; uint avail; uint mode; };\n\
+         kernel void index_cut(constant IndexArgs &a [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n\
+             if (i >= a.n) return;\n\
+             uint v = i >= a.avail ? 0u : (a.mode & 1) ? a.s32[i] : uint(a.s16[i]);\n\
+             if ((a.mode & 2) && v == 0xffffu) v = 0xffffffffu;\n\
+             a.dst[i] = v;\n\
+         }\n\
          struct WriteArgs { device uint *p; uint v; };\n\
          kernel void write_u32(constant WriteArgs &a [[buffer(0)]]) { *a.p = a.v; }\n\
          struct D24Args { device uint *p; uint pitch; uint image; };\n\

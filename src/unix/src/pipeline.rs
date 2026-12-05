@@ -319,6 +319,9 @@ pub struct Pipeline {
     /// Pipelines created with DSVFormat UNKNOWN but depth or stencil testing on: D3D12 tests
     /// against whatever DSV is bound at draw time; Metal bakes the depth format into the pipeline.
     pub depth_variants: Option<Box<DepthVariants>>,
+    /// D3D12_INDEX_BUFFER_STRIP_CUT_VALUE (0 disabled, 1 0xFFFF, 2 0xFFFFFFFF). Metal always cuts
+    /// strips at the all-ones value of the index type; queue.rs rewrites the indices when they differ.
+    pub strip_cut: u32,
 }
 
 /// The descriptor a pipeline was created from, kept to make variants for other depth formats.
@@ -1103,6 +1106,7 @@ impl Pipeline {
             emu,
             so: so_state,
             depth_variants,
+            strip_cut: p.strip_cut,
         })
     }
 }
