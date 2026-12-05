@@ -548,6 +548,8 @@ impl Queue {
         crate::passlog::line(|| format!("S {:x} {}", self as *const _ as usize, COMMIT_TAG.load(std::sync::atomic::Ordering::Relaxed)));
         // one_cb: Some(true) = the barrier still has to go into the first command buffer begun below.
         let mut ecl_in_cb = None;
+        // one_cb: a render pass left open at the end of a list, for the next list to continue (Carry).
+        let mut carry: Option<Carry> = None;
         if one_cb {
             ecl_in_cb = Some(self.ecl_barrier_wanted(&st));
         } else {
@@ -601,7 +603,7 @@ impl Queue {
                 }
             };
             let mut up = std::mem::take(&mut st.upload);
-            let r = self.enc.encode_stream(&mut up, &mut QueueSink { q: self, st: &mut st }, c, bytes);
+            let r = self.enc.encode_stream_carry(&mut up, &mut QueueSink { q: self, st: &mut st }, c, bytes, one_cb.then_some(&mut carry));
             st.upload = up;
             if crate::passlog::on() {
                 crate::passlog::write(&["L s".to_string()]);
@@ -610,6 +612,12 @@ impl Queue {
             cb = Some(r?);
         }
         flush(self, &mut st, &mut pending, &mut held);
+        if let Some(k) = carry.take() {
+            k.end();
+            if crate::passlog::on() {
+                crate::passlog::write(&crate::passlog::take());
+            }
+        }
         if let Some(c) = cb {
             self.end_and_commit(&mut st, &c);
         }
@@ -963,10 +971,25 @@ impl Encoder {
         &self,
         up: &mut UploadRing,
         sink: &mut dyn Sink,
+        cur: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+        bytes: &[u8],
+    ) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
+        self.encode_stream_carry(up, sink, cur, bytes, None)
+    }
+
+    /// `encode_stream`; with `carry` (M4DX_ENCODE_ASYNC=queue, consecutive lists of one call in one command
+    /// buffer) the list may continue the render pass the previous list left open there, and may leave its
+    /// own last pass open for the next list (`Carry`).
+    pub(crate) fn encode_stream_carry(
+        &self,
+        up: &mut UploadRing,
+        sink: &mut dyn Sink,
         mut cur: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
         mut bytes: &[u8],
+        mut carry: Option<&mut Option<Carry>>,
     ) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
         let mut it = Interp::default();
+        it.carry = carry.as_mut().and_then(|c| c.take());
         up.cur = None;
         let (mut done, mut retire) = sink.window();
         // Very long command lists (vkd3d's 65536-resolve torture test) can outlast the GPU
@@ -991,6 +1014,13 @@ impl Encoder {
                 op_start = Some((op, now));
             }
             records += 1;
+            if it.carry.is_some() {
+                let op = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const wire::m4dx_cmd_header) }.op as u32;
+                // Only state, barriers and draws keep the previous list's pass open (draws: prepare_draw).
+                if records >= RECORDS_PER_CB || !(clear_neutral(op) || op == wire::M4DX_OP_BARRIER) {
+                    it.end_carry();
+                }
+            }
             if records >= RECORDS_PER_CB && it.enc.is_none() {
                 it.end_compute();
                 self.flush_clears(&cur, &mut it);
@@ -1941,6 +1971,16 @@ impl Encoder {
                 wire::M4DX_OP_BARRIER => {
                     let c = read::<wire::m4dx_cmd_barrier>(rec)?;
                     crate::passlog::ev(|| format!("B {:x} {:x} {:x}", c.texture, c.state_before, c.state_after));
+                    // A transition of the open previous pass's attachments ends it. Barriers without a
+                    // resource (UAV, aliasing; both are texture 0 in v27 captures) don't: nothing ran
+                    // since the pass's draws, which wrote only its attachments unless they may have
+                    // written UAVs (adopt_carry then follows Sync::in_pass), and the barrier goes into
+                    // the continued pass as a queue barrier against earlier encoders.
+                    if let Some(k) = &it.carry {
+                        if c.texture != 0 && attachments(Some(&k.rts)).contains(&c.texture) {
+                            it.end_carry();
+                        }
+                    }
                     it.sync.barrier(c.texture, c.state_before, c.state_after);
                     if it.enc.is_some() && !it.sync.in_pass(ProtocolObject::from_ref(&**it.enc.as_ref().unwrap())) {
                         it.end_render();
@@ -1985,6 +2025,24 @@ impl Encoder {
             crate::stats::op_time(op, t.elapsed().as_nanos() as u64);
         }
         it.op = crate::stats::PASS_END_LIST;
+        it.end_carry();
+        if let Some(slot) = carry {
+            if it.can_carry() {
+                it.end_compute();
+                let none: wire::m4dx_cmd_set_render_targets = unsafe { std::mem::zeroed() };
+                *slot = Some(Carry {
+                    enc: it.enc.take().unwrap(),
+                    rts: it.rts.unwrap_or(none),
+                    rt_size: it.rt_size,
+                    pass_mask: it.pass_mask,
+                    sync: std::mem::take(&mut it.sync),
+                    uav: it.pass_uav,
+                    geo_uav: it.pass_geo_uav,
+                    draws: it.pl_draws,
+                });
+                crate::passlog::ev(|| "k".to_string());
+            }
+        }
         let t = timing.then(std::time::Instant::now);
         it.end_encoder();
         self.flush_clears(&cur, &mut it);
@@ -2322,6 +2380,8 @@ impl Encoder {
         &self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64,
         ib: &wire::m4dx_cmd_set_index_buffer, start_index: u32, count: u32, mode: u32,
     ) -> Result<Option<wire::m4dx_cmd_set_index_buffer>, &'static str> {
+        // A compute pass: the previous list's open render pass ends first.
+        it.end_carry();
         let Ok(k) = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device)) else { return Ok(None) };
         let p = k.pipeline(&self.device, "index_cut").ok_or("index_cut kernel")?;
         let isz = if mode & 1 != 0 { 4u64 } else { 2u64 };
@@ -2806,7 +2866,65 @@ impl Encoder {
         };
         it.rt_size = (w, h);
         it.pass_mask = mask as u16 | (placeholders as u16) << 8;
+        it.pass_uav = false;
+        it.pass_geo_uav = false;
+        it.carried_frag_uav = false;
         it.enc = Some(enc);
+        true
+    }
+
+    /// The first draw of a list continues the render pass the previous list of the call left open
+    /// (`Carry`) instead of starting an identical one. Only for identical attachments, nothing between
+    /// the two but state, draws-to-be and barriers that leave the attachments alone, and no visibility
+    /// buffer. The list's pending barrier (its list-start rule and the barriers recorded before this
+    /// draw) goes into the open encoder: as queue barriers when no draw of the pass could have written
+    /// UAVs (the earlier draws then wrote only the attachments, which the barriers don't touch and the
+    /// pass orders in API order), otherwise with Sync::in_pass's rules (a Fragment->Fragment encoder
+    /// barrier, or no continuation where vertex work would have to wait for fragment work).
+    fn adopt_carry(&self, it: &mut Interp, p: &Pipeline) -> bool {
+        let Some(k) = it.carry.as_ref() else { return false };
+        let rts_bytes = |r: &wire::m4dx_cmd_set_render_targets| unsafe { std::slice::from_raw_parts(r as *const _ as *const u8, size_of::<wire::m4dx_cmd_set_render_targets>()) }.to_vec();
+        let same = it.rts.as_ref().is_some_and(|r| rts_bytes(r) == rts_bytes(&k.rts));
+        if !same || pass_key(it.rts.as_ref(), Some(p)) != k.pass_mask || !it.pending_clears.is_empty() || it.occlusion_seen || it.visibility.is_some() {
+            crate::passlog::ev(|| format!("Kx same={same} key={} clears={} occ={}", pass_key(it.rts.as_ref(), Some(p)) == k.pass_mask, it.pending_clears.len(), it.occlusion_seen));
+            return false;
+        }
+        let enc = k.enc.clone();
+        let e: &ProtocolObject<dyn MTL4CommandEncoder> = ProtocolObject::from_ref(&*enc);
+        if k.uav {
+            // Only fragment work of the pass may have written UAVs: a Fragment->Fragment encoder barrier
+            // orders them for this list's fragment work (Sync::in_pass). Vertex-side waits stay deferred
+            // (geo_wait); a draw that takes one ends the pass first (prepare_draw, carried_frag_uav).
+            it.sync.geo_recent = MTLStages::empty();
+            if k.geo_uav || !it.sync.in_pass(e) {
+                crate::passlog::ev(|| format!("Kx uav geo={}", k.geo_uav));
+                return false;
+            }
+            it.carried_frag_uav = true;
+        } else {
+            it.sync.carry_in(e);
+        }
+        let k = it.carry.take().unwrap();
+        it.sync.producer |= k.sync.producer;
+        it.sync.geo_pass |= k.sync.geo_pass;
+        for a in attachments(it.rts.as_ref()) {
+            if a != 0 && !it.sync.attachments.contains(&a) {
+                it.sync.attachments.push(a);
+            }
+        }
+        if it.viewports.is_none() {
+            // A new encoder's default viewport: the whole render target.
+            enc.setViewport(MTLViewport { originX: 0.0, originY: 0.0, width: k.rt_size.0 as f64, height: k.rt_size.1 as f64, znear: 0.0, zfar: 1.0 });
+        }
+        it.enc = Some(k.enc);
+        it.rt_size = k.rt_size;
+        it.pass_mask = k.pass_mask;
+        it.pass_vis = false;
+        it.pass_uav = k.uav;
+        it.pass_geo_uav = k.geo_uav;
+        it.pl_draws = k.draws;
+        crate::stats::count(crate::stats::PASS_CARRIED, 1);
+        crate::passlog::ev(|| "K".to_string());
         true
     }
 
@@ -2831,6 +2949,16 @@ impl Encoder {
             it.op = crate::stats::PASS_END_ATTACHMENTS;
             it.end_render();
         }
+        if it.enc.is_none() && it.carry.is_some() && !self.adopt_carry(it, &p) {
+            it.end_carry();
+        }
+        // A pass continued from the previous list whose fragment work may have written UAVs: vertex-side
+        // work waiting for a barrier recorded since can't wait inside it (Fragment->Vertex isn't honoured
+        // within a render encoder).
+        if it.enc.is_some() && it.carried_frag_uav && p.geo_reads && !it.sync.geo_wait.is_empty() {
+            it.op = wire::M4DX_OP_BARRIER;
+            it.end_render();
+        }
         if it.enc.is_none() {
             it.end_compute();
             if self.prepare_pass_visibility(cb, it, up, done, retire).is_err() {
@@ -2841,6 +2969,8 @@ impl Encoder {
             return false;
         }
         it.pl_draws += 1;
+        it.pass_uav |= p.writes_uavs;
+        it.pass_geo_uav |= p.geo_writes_uavs;
         let t_state = crate::stats::ops_enabled().then(std::time::Instant::now);
         let enc = it.enc.as_ref().unwrap();
         it.sync.draw(ProtocolObject::from_ref(&**enc), p.geo_reads);
@@ -3097,6 +3227,40 @@ struct Interp {
     /// M4DX_PASSLOG: draws in the open render pass, commands in the open compute encoder.
     pl_draws: u32,
     pl_cops: u32,
+    /// Some draw in the open render pass may have written UAVs (Pipeline::writes_uavs).
+    pass_uav: bool,
+    /// Some draw in the open render pass may have written UAVs from vertex-side stages.
+    pass_geo_uav: bool,
+    /// The open render pass was continued from the previous list (adopt_carry) with UAV writes in it.
+    carried_frag_uav: bool,
+    /// The previous list's render pass, still open (M4DX_ENCODE_ASYNC=queue): continued by this list's
+    /// first draw (adopt_carry) or ended before anything else that needs an encoder.
+    carry: Option<Carry>,
+}
+
+/// A render pass left open at the end of a list for the next list of the same ExecuteCommandLists call
+/// (same command buffer) to continue: HZD records its G-buffer across 14-21 lists of one call, with only
+/// a UAV barrier between them.
+pub(crate) struct Carry {
+    enc: Retained<ProtocolObject<dyn MTL4RenderCommandEncoder>>,
+    rts: wire::m4dx_cmd_set_render_targets,
+    rt_size: (u32, u32),
+    pass_mask: u16,
+    /// The list's Sync: its producer barrier is issued when the pass finally ends.
+    sync: Sync,
+    uav: bool,
+    geo_uav: bool,
+    draws: u32,
+}
+
+impl Carry {
+    /// Ends the pass as the list that opened it would have.
+    fn end(mut self) {
+        crate::stats::pass_end(crate::stats::PASS_END_LIST);
+        crate::passlog::ev(|| format!("r {} {}", self.draws, crate::stats::pass_end_name(crate::stats::PASS_END_LIST)));
+        self.sync.end(ProtocolObject::from_ref(&*self.enc), Sync::RENDER);
+        self.enc.endEncoding();
+    }
 }
 
 /// A root signature and the CPU copy of its top-level argument buffer.
@@ -3131,6 +3295,32 @@ impl Interp {
     fn end_encoder(&mut self) {
         self.end_render();
         self.end_compute();
+    }
+
+    fn end_carry(&mut self) {
+        if let Some(k) = self.carry.take() {
+            k.end();
+        }
+    }
+
+    /// The open render pass may stay open for the next list (Carry): no pending clears, occlusion or
+    /// visibility state, attachments from render targets, and the default barrier modes.
+    fn can_carry(&self) -> bool {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var("M4DX_PASS_CARRY").is_ok_and(|v| v == "0")) {
+            return false;
+        }
+        let has_att = self.pass_mask & 0xff != 0 || self.rts.as_ref().is_some_and(|r| r.has_depth & 1 != 0);
+        self.enc.is_some()
+            && self.cenc.is_none()
+            && has_att
+            && self.pending_clears.is_empty()
+            && self.qops.is_none()
+            && !self.pass_vis
+            && self.visibility.is_none()
+            && !self.occlusion_seen
+            && !list_sync_full()
+            && barrier_mode() <= 1
     }
 
     fn end_render(&mut self) {
@@ -3449,6 +3639,24 @@ impl Sync {
             enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Fragment, MTLStages::Fragment, vis);
         }
         true
+    }
+
+    /// The list's pending barrier, applied to the render pass it continues (Interp::adopt_carry, when
+    /// no draw of the pass wrote UAVs): queue barriers for its draws; compute stages stay pending.
+    fn carry_in(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
+        self.geo_recent = MTLStages::empty();
+        if let Some((after, before)) = self.pending.take() {
+            let render = before & Sync::RENDER;
+            if !render.is_empty() {
+                crate::passlog::ev(|| format!("q {:x} {:x}", after.0, render.0));
+                barrier("carry", enc, after, render);
+            }
+            self.producer |= before & (Sync::COMPUTE | Sync::RENDER);
+            let rest = before & Sync::COMPUTE;
+            if !rest.is_empty() {
+                self.pending = Some((after, rest));
+            }
+        }
     }
 
     /// A new encoder of application work: dispatches.

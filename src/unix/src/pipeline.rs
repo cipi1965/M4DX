@@ -381,6 +381,12 @@ pub struct Pipeline {
     /// (sig::reads_resources): draws with it take the geometry-stage waits that
     /// narrow barrier stages defer (default; queue.rs Sync).
     pub geo_reads: bool,
+    /// Some stage may write UAVs (sig::writes_uavs; stream output too). M4DX_ENCODE_ASYNC=queue keeps a
+    /// render pass open across a list boundary only while no draw in it could have written memory other
+    /// than its attachments (queue.rs `Carry`).
+    pub writes_uavs: bool,
+    /// Its vertex-side stages may write UAVs.
+    pub geo_writes_uavs: bool,
 }
 
 /// The descriptor a pipeline was created from, kept to make variants for other depth formats.
@@ -857,6 +863,9 @@ impl Pipeline {
             }
         }
         // Stream output writes through UAVs in the vertex-side stages.
+        let geo_writes_uavs = p.so_entry_count != 0
+            || [vs_code, slice(p.hs, p.hs_size as u32), slice(p.ds, p.ds_size as u32), gs_code].iter().any(|c| crate::sig::writes_uavs(c));
+        let writes_uavs = geo_writes_uavs || crate::sig::writes_uavs(ps_code);
         let geo_reads = p.so_entry_count != 0
             || [vs_code, slice(p.hs, p.hs_size as u32), slice(p.ds, p.ds_size as u32), gs_code].iter().any(|c| crate::sig::reads_resources(c));
         // Stream output: a generated pass-through GS (so.rs) and a root signature with its UAVs.
@@ -1250,6 +1259,8 @@ impl Pipeline {
             depth_variants,
             strip_cut: p.strip_cut,
             geo_reads,
+            writes_uavs,
+            geo_writes_uavs,
         })
     }
 }
