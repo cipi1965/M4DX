@@ -5,6 +5,7 @@
  * Command lists record into a byte stream (include/m4dx/unixcalls.h) that crosses to the
  * unix side once per ExecuteCommandLists.
  */
+#include <atomic>
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -98,6 +99,7 @@ constexpr UINT kDescriptorSize = sizeof(Descriptor);
 struct UavInfo {
     uint64_t texture;   /* unix texture handle, 0 for buffers */
     uint32_t format, view_type, mip, first_slice, slices;
+    uint64_t buffer_va; /* buffers: the view's first byte (typed descriptors hold the pad table's address instead) */
 };
 static std::unordered_map<uintptr_t, UavInfo> g_uavs;
 static SRWLOCK g_uav_lock = SRWLOCK_INIT;
@@ -316,6 +318,24 @@ static uint32_t buffer_clear_element(DXGI_FORMAT f, bool is_float, const uint32_
     }
     std::memcpy(out, bytes, 16);
     return pos / 8;
+}
+
+/* A view written to a null CPU handle. Windows drivers would fault here too, so this only happens when an
+ * earlier call of ours gave the app something it didn't expect: skip the write, and log the first few. */
+static bool null_view_handle(const char *what, SIZE_T ptr, ID3D12Resource *resource)
+{
+    if (ptr)
+        return false;
+    static std::atomic<int> n{0};
+    int k = n.fetch_add(1);
+    if (k < 8 || (k & (k - 1)) == 0) {
+        D3D12_RESOURCE_DESC rd = {};
+        if (resource)
+            resource->GetDesc(&rd);
+        M4DX_LOG("%s with a null descriptor handle (#%d): resource %p dim %u %llux%u fmt %u", what, k + 1, (void *)resource,
+                 (unsigned)rd.Dimension, (unsigned long long)rd.Width, rd.Height, (unsigned)rd.Format);
+    }
+    return true;
 }
 
 class DescriptorHeap final : public ComObject<Stub_ID3D12DescriptorHeap> {
@@ -2025,9 +2045,9 @@ private:
             c.first_slice = info.first_slice;
             c.slices = info.slices;
         } else {
-            if (!e->gpu_va)
+            if (!e->gpu_va || !info.buffer_va)
                 return;
-            c.buffer_va = e->gpu_va;
+            c.buffer_va = info.buffer_va;
             c.buffer_size = e->metadata & 0xffffffffu;
         }
         (void)res;
@@ -2339,12 +2359,27 @@ static bool create_unix_rootsig(uint64_t device, const RootSignatureData &rs, ui
 
 class Device final : public ComObject<Stub_ID3D12Device10>, public IM4DXDevice, public IM4DXUnixObject {
 public:
-    Device(const m4dx_device_create_params &p) : device_(p.device), timestamp_frequency_(p.timestamp_frequency ? p.timestamp_frequency : 1000000000ull) {}
+    Device(const m4dx_device_create_params &p) : device_(p.device), timestamp_frequency_(p.timestamp_frequency ? p.timestamp_frequency : 1000000000ull)
+    {
+        /* 0..15 as uint32: typed buffer descriptors point their (otherwise unused) GPU address at
+         * entry `pad`, which the DXIL typed-pad rewrite reads (m4dx_typed_pad.cpp). */
+        m4dx_buffer_create_params b = {};
+        b.device = device_;
+        b.size = 64;
+        b.heap = M4DX_HEAP_UPLOAD;
+        if (!call(M4DX_CALL_BUFFER_CREATE, &b)) {
+            pad_table_ = b.buffer;
+            pad_table_va_ = b.gpu_va;
+            for (uint32_t i = 0; i < 16; i++)
+                reinterpret_cast<uint32_t *>(b.cpu_ptr)[i] = i;
+        }
+    }
     uint64_t timestamp_frequency() const { return timestamp_frequency_; }
     ~Device() override
     {
         for (auto &s : samplers_)
             release_handle(s.handle);
+        release_handle(pad_table_);
         release_handle(device_);
     }
 
@@ -2644,6 +2679,8 @@ public:
             return E_INVALIDARG;
         auto *h = new DescriptorHeap(this, *desc);
         if (!h->init(device_)) {
+            M4DX_LOG("CreateDescriptorHeap: type %u, %u descriptors, flags %#x: out of memory", (unsigned)desc->Type, desc->NumDescriptors,
+                     (unsigned)desc->Flags);
             h->Release();
             return E_OUTOFMEMORY;
         }
@@ -2652,6 +2689,8 @@ public:
     UINT STDMETHODCALLTYPE GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE) override { return kDescriptorSize; }
     void STDMETHODCALLTYPE CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
     {
+        if (null_view_handle("CreateConstantBufferView", handle.ptr, nullptr))
+            return;
         auto *e = reinterpret_cast<GpuDescriptor *>(handle.ptr);
         *e = {};
         if (desc)
@@ -2659,6 +2698,8 @@ public:
     }
     void STDMETHODCALLTYPE CreateShaderResourceView(ID3D12Resource *resource, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
     {
+        if (null_view_handle("CreateShaderResourceView", handle.ptr, resource))
+            return;
         auto *e = reinterpret_cast<GpuDescriptor *>(handle.ptr);
         *e = {};
         if (!resource)
@@ -2703,6 +2744,8 @@ public:
     }
     void STDMETHODCALLTYPE CreateUnorderedAccessView(ID3D12Resource *resource, ID3D12Resource *counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
     {
+        if (null_view_handle("CreateUnorderedAccessView", handle.ptr, resource))
+            return;
         auto *e = reinterpret_cast<GpuDescriptor *>(handle.ptr);
         *e = {};
         if (!resource)
@@ -2714,8 +2757,11 @@ public:
             buffer_descriptor(e, r, desc->Format, desc->Buffer.FirstElement, desc->Buffer.NumElements, desc->Buffer.StructureByteStride,
                               desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW, true, static_cast<Resource *>(counter),
                               desc->Buffer.CounterOffsetInBytes);
+            uint64_t va = e->gpu_va;
+            if (e->gpu_va && (e->metadata >> 63))
+                va = r->GetGPUVirtualAddress() + desc->Buffer.FirstElement * texel_info(desc->Format).bytes;
             AcquireSRWLockExclusive(&g_uav_lock);
-            g_uavs[handle.ptr] = { 0, (uint32_t)desc->Format, 0, 0, 0, 0 };
+            g_uavs[handle.ptr] = { 0, (uint32_t)desc->Format, 0, 0, 0, 0, va };
             ReleaseSRWLockExclusive(&g_uav_lock);
             return;
         }
@@ -2751,11 +2797,13 @@ public:
             slices = 0;
         }
         AcquireSRWLockExclusive(&g_uav_lock);
-        g_uavs[handle.ptr] = { r->texture(), fmt, vt, mip, first_slice, slices };
+        g_uavs[handle.ptr] = { r->texture(), fmt, vt, mip, first_slice, slices, 0 };
         ReleaseSRWLockExclusive(&g_uav_lock);
     }
     void STDMETHODCALLTYPE CreateSampler(const D3D12_SAMPLER_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
     {
+        if (null_view_handle("CreateSampler", handle.ptr, nullptr))
+            return;
         auto *e = reinterpret_cast<GpuDescriptor *>(handle.ptr);
         *e = {};
         if (!desc)
@@ -2876,6 +2924,8 @@ public:
     }
     void STDMETHODCALLTYPE CreateDepthStencilView(ID3D12Resource *resource, const D3D12_DEPTH_STENCIL_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
     {
+        if (null_view_handle("CreateDepthStencilView", handle.ptr, resource))
+            return;
         auto *d = reinterpret_cast<Descriptor *>(handle.ptr);
         if (!d)
             return;
@@ -3156,6 +3206,8 @@ public:
     }
     void STDMETHODCALLTYPE CreateRenderTargetView(ID3D12Resource *resource, const D3D12_RENDER_TARGET_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
     {
+        if (null_view_handle("CreateRenderTargetView", handle.ptr, resource))
+            return;
         auto *d = reinterpret_cast<Descriptor *>(handle.ptr);
         if (!d)
             return;
@@ -4003,26 +4055,31 @@ private:
     }
     /* Buffer SRV/UAV in MSC's format: GPU address + length; typed views and UAV counters add a
      * texture-buffer view (textureViewID) whose element padding goes in metadata bits 32+. */
-    static void buffer_descriptor(GpuDescriptor *e, Resource *r, DXGI_FORMAT fmt, UINT64 first, UINT n, UINT stride, bool raw, bool writable = false,
-                                  Resource *counter = nullptr, UINT64 counter_offset = 0)
+    void buffer_descriptor(GpuDescriptor *e, Resource *r, DXGI_FORMAT fmt, UINT64 first, UINT n, UINT stride, bool raw, bool writable = false,
+                           Resource *counter = nullptr, UINT64 counter_offset = 0)
     {
         bool typed = fmt != DXGI_FORMAT_UNKNOWN && !raw;
         UINT elem = raw ? 4 : typed ? texel_info(fmt).bytes : stride;
         uint64_t offset = first * elem, size = (uint64_t)n * elem;
         uint64_t id = 0;
         uint32_t pad = 0;
+        uint64_t va = r->GetGPUVirtualAddress() + offset;
         if (typed) {
-            /* Metal places texture-buffer views on 16-byte boundaries and MSC 4.0b3 doesn't apply the
-             * padding to typed loads/stores, so an unaligned first element reads from the aligned start. */
-            if (offset % 16)
-                M4DX_STUB("typed buffer view with a non-16-byte-aligned first element (reads from the aligned start)");
+            /* Metal places texture-buffer views on 16-byte boundaries, so an unaligned first element
+             * gets a view from the aligned address below plus an element pad. MSC 4.0b3 ignores the
+             * pad in the descriptor; the DXIL typed-pad rewrite reads it through a raw alias of this
+             * descriptor instead, from the pad table at `va` (MSC doesn't use the VA of typed views). */
             if (!r->buffer_view(offset, n, fmt, writable, &id, &pad))
                 return;
+            if (pad_table_va_ && pad < 16)
+                va = pad_table_va_ + 4ull * pad;
+            else if (pad)
+                M4DX_STUB("typed buffer view with a non-16-byte-aligned first element and no pad table (reads from the aligned start)");
         } else if (counter) {
             if (!counter->buffer_view(counter_offset, 1, DXGI_FORMAT_R32_UINT, true, &id, &pad))
                 return;
         }
-        *e = { r->GetGPUVirtualAddress() + offset, id, (size & 0xffffffffu) | ((uint64_t)(pad & 0xff) << 32) | ((uint64_t)typed << 63) };
+        *e = { va, id, (size & 0xffffffffu) | ((uint64_t)(pad & 0xff) << 32) | ((uint64_t)typed << 63) };
     }
     static void texture_descriptor(GpuDescriptor *e, Resource *r, uint32_t fmt, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, uint32_t view_type, float min_lod,
                                    uint32_t swizzle = 0)
@@ -4035,6 +4092,7 @@ private:
 
     uint64_t device_;
     uint64_t timestamp_frequency_;
+    uint64_t pad_table_ = 0, pad_table_va_ = 0;
     struct Sampler { D3D12_SAMPLER_DESC desc; uint64_t handle, id; };
     std::vector<Sampler> samplers_;
     SRWLOCK sampler_lock_ = SRWLOCK_INIT;

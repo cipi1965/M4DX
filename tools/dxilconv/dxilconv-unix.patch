@@ -262,14 +262,15 @@ index 360230b8..169c4df1 100644
  // clang-format on
 diff --git a/projects/dxilconv/tools/libdxilconv/CMakeLists.txt b/projects/dxilconv/tools/libdxilconv/CMakeLists.txt
 new file mode 100644
-index 00000000..fbc13aa0
+index 00000000..238bef65
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/CMakeLists.txt
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,17 @@
 +# libdxilconv: non-Windows shared library with a plain C entry point (M4DX).
 +set(SHARED_LIBRARY TRUE)
 +add_dxilconv_project_library(dxilconv SHARED
 +  libdxilconv.cpp
++  m4dx_typed_pad.cpp
 +)
 +target_link_libraries(dxilconv PRIVATE
 +  DxbcConverter
@@ -284,10 +285,10 @@ index 00000000..fbc13aa0
 +set_target_properties(dxilconv PROPERTIES OUTPUT_NAME "dxilconv")
 diff --git a/projects/dxilconv/tools/libdxilconv/libdxilconv.cpp b/projects/dxilconv/tools/libdxilconv/libdxilconv.cpp
 new file mode 100644
-index 00000000..9567cda1
+index 00000000..595e366e
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/libdxilconv.cpp
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,106 @@
 +///////////////////////////////////////////////////////////////////////////////
 +//                                                                           //
 +// libdxilconv.cpp                                                           //
@@ -327,6 +328,12 @@ index 00000000..9567cda1
 +    DxcClearThreadMalloc();
 +  }
 +  g_init_hr = hr;
++}
++
++/// Shared by m4dx_typed_pad.cpp: DXC's per-thread allocator and file system setup.
++HRESULT m4dx_dxilconv_ensure_init() {
++  std::call_once(g_init, init);
++  return g_init_hr;
 +}
 +
 +extern "C" __attribute__((visibility("default"))) HRESULT
@@ -387,4 +394,326 @@ index 00000000..9567cda1
 +extern "C" __attribute__((visibility("default"))) void
 +m4dx_dxilconv_free(void *p) {
 +  free(p);
++}
+diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp
+new file mode 100644
+index 00000000..e525ebf6
+--- /dev/null
++++ b/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp
+@@ -0,0 +1,316 @@
++// SPDX-License-Identifier: LGPL-3.0-or-later
++// M4DX: DXIL rewrite applied before Metal Shader Converter (MSC) 4.0b3.
++//
++// Why: D3D12 typed buffer views (Buffer<T>/RWBuffer<T>) may start at any element. Metal places
++// texture-buffer views on 16-byte boundaries, so M4DX creates the view at the aligned address
++// below and stores the element pad in the descriptor. MSC 4.0b3 never applies that pad, so typed
++// accesses read and write 1-15 elements early.
++//
++// What: for every typed-buffer handle, a raw-buffer alias of the same descriptor is created
++// (same binding, or the same heap handle annotated as raw). MSC reads raw buffers from the
++// descriptor's GPU address, which MSC doesn't use for typed views. M4DX points that address at a
++// small table holding 0..15, entry `pad`. The pass loads the pad once per handle, then:
++//   - adds it to the element index of BufferLoad, BufferStore, AtomicBinOp and
++//     AtomicCompareExchange on the typed handle;
++//   - subtracts it from GetDimensions' width (the view is pad + n elements wide).
++// Shaders without typed buffers are left untouched (the call returns 0).
++
++#include "dxc/DXIL/DxilConstants.h"
++#include "dxc/DXIL/DxilInstructions.h"
++#include "dxc/DXIL/DxilModule.h"
++#include "dxc/DXIL/DxilOperations.h"
++#include "dxc/DXIL/DxilResource.h"
++#include "dxc/DXIL/DxilResourceProperties.h"
++#include "dxc/DXIL/DxilUtil.h"
++#include "dxc/DxilContainer/DxilContainer.h"
++#include "dxc/Support/Global.h"
++
++#include "llvm/Bitcode/ReaderWriter.h"
++#include "llvm/IR/Constants.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/LLVMContext.h"
++#include "llvm/IR/Module.h"
++#include "llvm/Support/MemoryBuffer.h"
++#include "llvm/Support/raw_ostream.h"
++
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <string>
++#include <vector>
++
++using namespace llvm;
++using namespace hlsl;
++
++HRESULT m4dx_dxilconv_ensure_init();
++
++namespace {
++
++struct Ctx {
++  DxilModule &DM;
++  OP *op;
++  LLVMContext &C;
++  unsigned patched = 0, unsupported = 0;
++  std::string diag;
++  // (class, typed range id) -> alias range id
++  std::map<std::pair<unsigned, unsigned>, unsigned> alias;
++};
++
++bool isTyped(const DxilResource &R) {
++  return R.GetKind() == DXIL::ResourceKind::TypedBuffer;
++}
++
++// Adds a raw-buffer resource at the same binding as `R` and returns its range id.
++unsigned addAlias(Ctx &X, const DxilResource &R, bool uav) {
++  Module &M = *X.DM.GetModule();
++  const char *tyName = uav ? "struct.RWByteAddressBuffer" : "struct.ByteAddressBuffer";
++  StructType *ST = M.getTypeByName(tyName);
++  if (!ST)
++    ST = StructType::create(X.C, {Type::getInt32Ty(X.C)}, tyName);
++  std::string name = "m4dx_pad_" + std::string(uav ? "u" : "t") + std::to_string(R.GetID());
++  GlobalVariable *GV = new GlobalVariable(M, ST, true, GlobalValue::ExternalLinkage, nullptr, name);
++  auto A = std::make_unique<DxilResource>();
++  A->SetKind(DXIL::ResourceKind::RawBuffer);
++  A->SetRW(uav);
++  A->SetSpaceID(R.GetSpaceID());
++  A->SetLowerBound(R.GetLowerBound());
++  A->SetRangeSize(R.GetRangeSize());
++  A->SetGlobalSymbol(GV);
++  A->SetGlobalName(name);
++  A->SetHLSLType(GV->getType());
++  A->SetCompType(CompType::getInvalid());
++  A->SetID(uav ? (unsigned)X.DM.GetUAVs().size() : (unsigned)X.DM.GetSRVs().size());
++  return uav ? X.DM.AddUAV(std::move(A)) : X.DM.AddSRV(std::move(A));
++}
++
++// Loads the pad through the raw alias handle, right after `after`.
++Value *loadPad(Ctx &X, Instruction *after, Value *rawHandle) {
++  IRBuilder<> B(after->getNextNode());
++  Type *i32 = Type::getInt32Ty(X.C);
++  Function *F = X.op->GetOpFunc(DXIL::OpCode::BufferLoad, i32);
++  Value *args[] = {X.op->GetI32Const((int)DXIL::OpCode::BufferLoad), rawHandle, X.op->GetI32Const(0), UndefValue::get(i32)};
++  Value *ret = B.CreateCall(F, args, "m4dx.padret");
++  return B.CreateExtractValue(ret, 0, "m4dx.pad");
++}
++
++// Rewrites the users of a typed handle `h` with pad `pad`.
++void rewriteUsers(Ctx &X, Value *h, Value *pad) {
++  std::vector<User *> users(h->user_begin(), h->user_end());
++  for (User *U : users) {
++    CallInst *CI = dyn_cast<CallInst>(U);
++    if (!CI || !OP::IsDxilOpFunc(CI->getCalledFunction())) {
++      X.unsupported++;
++      continue;
++    }
++    DXIL::OpCode opc = OP::GetDxilOpFuncCallInst(CI);
++    unsigned idxArg;
++    switch (opc) {
++    case DXIL::OpCode::BufferLoad:            // (op, handle, index, wot)
++    case DXIL::OpCode::BufferStore:           // (op, handle, coord0, coord1, v0..v3, mask)
++    case DXIL::OpCode::AtomicCompareExchange: // (op, handle, offset0..2, cmp, new)
++      idxArg = 2;
++      break;
++    case DXIL::OpCode::AtomicBinOp: // (op, handle, atomicOp, offset0..2, new)
++      idxArg = 3;
++      break;
++    case DXIL::OpCode::GetDimensions: { // width = view width - pad
++      std::vector<User *> evs(CI->user_begin(), CI->user_end());
++      for (User *EU : evs) {
++        ExtractValueInst *EV = dyn_cast<ExtractValueInst>(EU);
++        if (!EV || EV->getNumIndices() != 1 || EV->getIndices()[0] != 0)
++          continue;
++        IRBuilder<> B(EV->getNextNode());
++        Value *sub = B.CreateSub(EV, pad, "m4dx.width");
++        EV->replaceAllUsesWith(sub);
++        cast<Instruction>(sub)->setOperand(0, EV);
++      }
++      continue;
++    }
++    case DXIL::OpCode::CheckAccessFullyMapped:
++      continue;
++    default:
++      X.unsupported++;
++      continue;
++    }
++    IRBuilder<> B(CI);
++    Value *idx = CI->getArgOperand(idxArg);
++    CI->setArgOperand(idxArg, B.CreateAdd(idx, pad, "m4dx.idx"));
++    X.patched++;
++  }
++}
++
++void runCreateHandle(Ctx &X, Function *F) {
++  std::vector<CallInst *> calls;
++  for (User *U : F->users())
++    if (CallInst *CI = dyn_cast<CallInst>(U))
++      calls.push_back(CI);
++  for (CallInst *CI : calls) {
++    DxilInst_CreateHandle ch(CI);
++    ConstantInt *cls = dyn_cast<ConstantInt>(ch.get_resourceClass());
++    ConstantInt *rid = dyn_cast<ConstantInt>(ch.get_rangeId());
++    if (!cls || !rid)
++      continue;
++    unsigned c = (unsigned)cls->getZExtValue(), r = (unsigned)rid->getZExtValue();
++    bool uav = c == (unsigned)DXIL::ResourceClass::UAV;
++    if (!uav && c != (unsigned)DXIL::ResourceClass::SRV)
++      continue;
++    const DxilResource &R = uav ? X.DM.GetUAV(r) : X.DM.GetSRV(r);
++    if (!isTyped(R))
++      continue;
++    auto key = std::make_pair(c, r);
++    auto it = X.alias.find(key);
++    if (it == X.alias.end())
++      it = X.alias.emplace(key, addAlias(X, R, uav)).first;
++    IRBuilder<> B(CI->getNextNode());
++    Value *args[] = {CI->getArgOperand(0), CI->getArgOperand(1), X.op->GetI32Const((int)it->second), CI->getArgOperand(3), CI->getArgOperand(4)};
++    CallInst *raw = B.CreateCall(F, args, "m4dx.raw");
++    Value *pad = loadPad(X, raw, raw);
++    rewriteUsers(X, CI, pad);
++  }
++}
++
++// SM 6.6+: annotateHandle(handle, props). A typed annotation gets a raw sibling annotation of the
++// same source handle.
++void runAnnotateHandle(Ctx &X, Function *F) {
++  std::vector<CallInst *> calls;
++  for (User *U : F->users())
++    if (CallInst *CI = dyn_cast<CallInst>(U))
++      calls.push_back(CI);
++  const ShaderModel &SM = *X.DM.GetShaderModel();
++  for (CallInst *CI : calls) {
++    DxilInst_AnnotateHandle ah(CI);
++    Constant *pc = dyn_cast<Constant>(ah.get_props());
++    if (!pc)
++      continue;
++    DxilResourceProperties P = resource_helper::loadPropsFromConstant(*pc);
++    if (P.getResourceKind() != DXIL::ResourceKind::TypedBuffer)
++      continue;
++    DxilResourceProperties RP;
++    RP.Basic.ResourceKind = (uint8_t)DXIL::ResourceKind::RawBuffer;
++    RP.Basic.IsUAV = P.Basic.IsUAV;
++    RP.Basic.IsGloballyCoherent = P.Basic.IsGloballyCoherent;
++    Constant *rawProps = resource_helper::getAsConstant(RP, pc->getType(), SM);
++    IRBuilder<> B(CI->getNextNode());
++    Value *args[] = {CI->getArgOperand(0), ah.get_res(), rawProps};
++    CallInst *raw = B.CreateCall(F, args, "m4dx.raw");
++    Value *pad = loadPad(X, raw, raw);
++    rewriteUsers(X, CI, pad);
++  }
++}
++
++} // namespace
++
++/// Rewrites typed-buffer accesses in a DXIL container (see the top of this file).
++/// Returns 1 and a malloc()ed container in *out when the shader was changed, 0 when it has no
++/// typed buffers (*out stays null), and a negative value on error (*diag may hold a malloc()ed
++/// message). *unsupported counts typed-handle uses the pass couldn't rewrite.
++extern "C" __attribute__((visibility("default"))) int32_t
++m4dx_dxil_typed_pad(const void *in, uint32_t size, void **out, uint32_t *out_size,
++                    uint32_t *unsupported, char **diag) {
++  *out = nullptr;
++  *out_size = 0;
++  if (unsupported)
++    *unsupported = 0;
++  if (diag)
++    *diag = nullptr;
++  auto fail = [&](const std::string &m) {
++    if (diag)
++      *diag = strdup(m.c_str());
++    return -1;
++  };
++  if (FAILED(m4dx_dxilconv_ensure_init()))
++    return fail("dxilconv init failed");
++  DxcThreadMalloc TM(nullptr);
++  const DxilContainerHeader *H = IsDxilContainerLike(in, size);
++  if (!H || !IsValidDxilContainer(H, size))
++    return fail("not a DXIL container");
++  const DxilProgramHeader *PH = GetDxilProgramHeader(H, DFCC_DXIL);
++  if (!PH)
++    return fail("no DXIL part");
++  const char *bc = GetDxilBitcodeData(PH);
++  uint32_t bcSize = PH->BitcodeHeader.BitcodeSize;
++
++  // Cheap check before parsing: no typed buffers -> no work. Parse anyway (resources are in
++  // metadata), but bail out before touching anything.
++  LLVMContext C;
++  auto MOrErr = parseBitcodeFile(MemoryBufferRef(StringRef(bc, bcSize), "dxil"), C);
++  if (!MOrErr)
++    return fail("bitcode parse failed");
++  std::unique_ptr<Module> M = std::move(MOrErr.get());
++  DxilModule &DM = M->GetOrCreateDxilModule();
++  bool anyTyped = false;
++  for (auto &R : DM.GetSRVs())
++    anyTyped |= isTyped(*R);
++  for (auto &R : DM.GetUAVs())
++    anyTyped |= isTyped(*R);
++  bool sm66 = DM.GetShaderModel()->IsSM66Plus();
++  if (!anyTyped && !sm66)
++    return 0;
++
++  Ctx X{DM, DM.GetOP(), C, 0, 0, {}, {}};
++  std::vector<Function *> chs, ahs;
++  for (Function &F : M->functions()) {
++    if (!OP::IsDxilOpFunc(&F))
++      continue;
++    StringRef n = F.getName();
++    if (n.startswith("dx.op.createHandle") && !n.startswith("dx.op.createHandleFrom") && !n.startswith("dx.op.createHandleForLib"))
++      chs.push_back(&F);
++    else if (n.startswith("dx.op.annotateHandle"))
++      ahs.push_back(&F);
++  }
++  for (Function *F : chs)
++    runCreateHandle(X, F);
++  for (Function *F : ahs)
++    runAnnotateHandle(X, F);
++  if (unsupported)
++    *unsupported = X.unsupported;
++  if (!X.patched && X.alias.empty())
++    return 0;
++
++  DM.ReEmitDxilResources();
++  std::string newBc;
++  {
++    raw_string_ostream os(newBc);
++    WriteBitcodeToFile(M.get(), os);
++    os.flush();
++  }
++  while (newBc.size() % 4)
++    newBc.push_back(0);
++
++  // Rebuild the container: same parts, the DXIL part with the new bitcode.
++  std::vector<std::pair<uint32_t, std::string>> parts;
++  for (uint32_t i = 0; i < H->PartCount; i++) {
++    const DxilPartHeader *P = GetDxilContainerPart(H, i);
++    std::string data((const char *)GetDxilPartData(P), P->PartSize);
++    if (P->PartFourCC == DFCC_DXIL) {
++      DxilProgramHeader nh = *PH;
++      nh.BitcodeHeader.BitcodeOffset = sizeof(DxilBitcodeHeader);
++      nh.BitcodeHeader.BitcodeSize = (uint32_t)newBc.size();
++      nh.SizeInUint32 = (uint32_t)((sizeof(DxilProgramHeader) + newBc.size()) / 4);
++      data.assign((const char *)&nh, sizeof(nh));
++      data += newBc;
++    }
++    parts.emplace_back(P->PartFourCC, std::move(data));
++  }
++  uint32_t total = sizeof(DxilContainerHeader) + 4 * (uint32_t)parts.size();
++  for (auto &p : parts)
++    total += sizeof(DxilPartHeader) + (uint32_t)p.second.size();
++  char *buf = (char *)malloc(total);
++  DxilContainerHeader NH = *H;
++  memset(&NH.Hash, 0, sizeof(NH.Hash));
++  NH.ContainerSizeInBytes = total;
++  NH.PartCount = (uint32_t)parts.size();
++  memcpy(buf, &NH, sizeof(NH));
++  uint32_t off = sizeof(DxilContainerHeader) + 4 * (uint32_t)parts.size();
++  for (size_t i = 0; i < parts.size(); i++) {
++    memcpy(buf + sizeof(DxilContainerHeader) + 4 * i, &off, 4);
++    DxilPartHeader ph = {parts[i].first, (uint32_t)parts[i].second.size()};
++    memcpy(buf + off, &ph, sizeof(ph));
++    memcpy(buf + off + sizeof(ph), parts[i].second.data(), parts[i].second.size());
++    off += sizeof(ph) + (uint32_t)parts[i].second.size();
++  }
++  *out = buf;
++  *out_size = total;
++  return 1;
 +}

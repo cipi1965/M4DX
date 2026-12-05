@@ -11,6 +11,7 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -64,12 +65,14 @@ int main(int argc, char **argv)
     ID3D12PipelineState *pso; CHECK(dev->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), (void **)&pso));
 
     const UINT N = 256;
+    /* TYPED_FIRST overrides the SRV's first element (default 4, 16-byte aligned). */
+    const UINT first = std::getenv("TYPED_FIRST") ? (UINT)std::atoi(std::getenv("TYPED_FIRST")) : 4;
     ID3D12Resource *up = buffer(dev, D3D12_HEAP_TYPE_UPLOAD, 4 * 1024);
     uint32_t *m; CHECK(up->Map(0, nullptr, (void **)&m));
-    for (UINT i = 0; i < N + 4; i++) m[i] = 1000 + i;
+    for (UINT i = 0; i < N + 16; i++) m[i] = 1000 + i;
     std::memset(m + 512, 0, 16); /* counter initial value */
     up->Unmap(0, nullptr);
-    ID3D12Resource *in = buffer(dev, D3D12_HEAP_TYPE_DEFAULT, (N + 4) * 4);
+    ID3D12Resource *in = buffer(dev, D3D12_HEAP_TYPE_DEFAULT, (N + 16) * 4);
     ID3D12Resource *out = buffer(dev, D3D12_HEAP_TYPE_DEFAULT, N * 4, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     ID3D12Resource *counted = buffer(dev, D3D12_HEAP_TYPE_DEFAULT, N * 4, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     ID3D12Resource *counter = buffer(dev, D3D12_HEAP_TYPE_DEFAULT, 4096, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -83,7 +86,7 @@ int main(int argc, char **argv)
     D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
     sv.Format = DXGI_FORMAT_R32_UINT; sv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    sv.Buffer.FirstElement = 4; sv.Buffer.NumElements = N;
+    sv.Buffer.FirstElement = first; sv.Buffer.NumElements = N;
     dev->CreateShaderResourceView(in, &sv, h);
     D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {};
     uv.Format = DXGI_FORMAT_R32_UINT; uv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER; uv.Buffer.NumElements = N;
@@ -95,7 +98,7 @@ int main(int argc, char **argv)
 
     ID3D12CommandAllocator *alloc; CHECK(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void **)&alloc));
     ID3D12GraphicsCommandList *list; CHECK(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, pso, __uuidof(ID3D12GraphicsCommandList), (void **)&list));
-    list->CopyBufferRegion(in, 0, up, 0, (N + 4) * 4);
+    list->CopyBufferRegion(in, 0, up, 0, (N + 16) * 4);
     list->CopyBufferRegion(counter, 0, up, 2048, 4);
     list->SetComputeRootSignature(rs);
     list->SetDescriptorHeaps(1, &heap);
@@ -115,8 +118,8 @@ int main(int argc, char **argv)
 
     CHECK(rb->Map(0, nullptr, (void **)&m));
     UINT bad = 0;
-    for (UINT i = 0; i < N; i++) bad += m[i] != (1004 + i) * 2;
-    std::printf("typed: out[0] = %u (expect %u), %u of %u wrong\n", m[0], 1004 * 2, bad, N);
+    for (UINT i = 0; i < N; i++) bad += m[i] != (1000 + first + i) * 2;
+    std::printf("typed: out[0] = %u (expect %u), %u of %u wrong\n", m[0], (1000 + first) * 2, bad, N);
     std::vector<int> seen(N, 0);
     for (UINT i = 0; i < N; i++) if (m[256 + i] < N) seen[m[256 + i]]++;
     UINT missing = 0;
