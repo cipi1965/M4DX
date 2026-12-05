@@ -4661,6 +4661,8 @@ extern "C" HRESULT WINAPI D3D12CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL
     (void)adapter;
     if (min_level > D3D_FEATURE_LEVEL_12_0 || min_level < D3D_FEATURE_LEVEL_11_0)
         return E_INVALIDARG;
+    if (!build_handshake())
+        return E_FAIL;
     m4dx_device_create_params p = {};
     if (call(M4DX_CALL_DEVICE_CREATE, &p) || !p.metal4) {
         M4DX_LOG("D3D12CreateDevice: no Metal 4 device");

@@ -84,7 +84,8 @@ extra = heap VA, params, blobs), MEM (region seq, offset, bytes), SNAP (aux = he
 bytes), TEX (`TexHeader` + bytes), FENCE (seq, value), BBID (swapchain seq, index, old resource ID), MARK
 (window start / end). Objects are referred to by the seq of the call that created them. `meta.json` has sizes,
 timings and the `M4DX_*` environment of the live run. The format follows the wire format: a capture is only
-valid for builds with the same `M4DX_WIRE_VERSION` (the replayer warns and tries anyway).
+valid for builds with the same `M4DX_WIRE_VERSION` (the replayer warns and tries anyway; v27 and v28 captures
+are the same format, v28 only changed the probe). `meta.json` also has the capturing build's `build_id` (from v28).
 
 ## Results (M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3; HZD 1728x1117 window, default settings)
 

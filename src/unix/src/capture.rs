@@ -1052,8 +1052,9 @@ fn end_window(st: &mut St) {
     let secs = st.t_start.map_or(0.0, |t| t.elapsed().as_secs_f64());
     let env: Vec<String> = std::env::vars().filter(|(k, _)| k.starts_with("M4DX_")).map(|(k, v)| format!("{:?}: {:?}", k, v)).collect();
     let meta = format!(
-        "{{\n  \"format\": \"M4DXCAP1\",\n  \"wire_version\": {},\n  \"start_present\": {},\n  \"frames\": {},\n  \"calls\": {},\n  \"bytes\": {},\n  \"snapshot_bytes\": {},\n  \"snapshot_secs\": {:.2},\n  \"window_mem_bytes\": {},\n  \"window_secs\": {:.2},\n  \"diff_secs\": {:.2},\n  \"cpu_regions\": {},\n  \"env\": {{ {} }}\n}}\n",
+        "{{\n  \"format\": \"M4DXCAP1\",\n  \"wire_version\": {},\n  \"build_id\": {:?},\n  \"start_present\": {},\n  \"frames\": {},\n  \"calls\": {},\n  \"bytes\": {},\n  \"snapshot_bytes\": {},\n  \"snapshot_secs\": {:.2},\n  \"window_mem_bytes\": {},\n  \"window_secs\": {:.2},\n  \"diff_secs\": {:.2},\n  \"cpu_regions\": {},\n  \"env\": {{ {} }}\n}}\n",
         wire::M4DX_WIRE_VERSION,
+        crate::BUILD_ID,
         st.presents,
         st.window_frames,
         st.calls,
