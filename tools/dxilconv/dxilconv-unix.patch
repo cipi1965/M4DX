@@ -262,14 +262,15 @@ index 360230b8..169c4df1 100644
  // clang-format on
 diff --git a/projects/dxilconv/tools/libdxilconv/CMakeLists.txt b/projects/dxilconv/tools/libdxilconv/CMakeLists.txt
 new file mode 100644
-index 00000000..238bef65
+index 00000000..124a78fa
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/CMakeLists.txt
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,19 @@
 +# libdxilconv: non-Windows shared library with a plain C entry point (M4DX).
 +set(SHARED_LIBRARY TRUE)
 +add_dxilconv_project_library(dxilconv SHARED
 +  libdxilconv.cpp
++  m4dx_rewrite.cpp
 +  m4dx_typed_pad.cpp
 +)
 +target_link_libraries(dxilconv PRIVATE
@@ -281,11 +282,12 @@ index 00000000..238bef65
 +  LLVMDxilValidation
 +  LLVMMSSupport
 +  LLVMScalarOpts
++  LLVMTransformUtils
 +)
 +set_target_properties(dxilconv PROPERTIES OUTPUT_NAME "dxilconv")
 diff --git a/projects/dxilconv/tools/libdxilconv/libdxilconv.cpp b/projects/dxilconv/tools/libdxilconv/libdxilconv.cpp
 new file mode 100644
-index 00000000..595e366e
+index 00000000..fd0f3f89
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/libdxilconv.cpp
 @@ -0,0 +1,106 @@
@@ -330,7 +332,7 @@ index 00000000..595e366e
 +  g_init_hr = hr;
 +}
 +
-+/// Shared by m4dx_typed_pad.cpp: DXC's per-thread allocator and file system setup.
++/// Shared by the M4DX DXIL rewrites (m4dx_rewrite.cpp, m4dx_typed_pad.cpp): DXC's per-thread allocator and file system setup.
 +HRESULT m4dx_dxilconv_ensure_init() {
 +  std::call_once(g_init, init);
 +  return g_init_hr;
@@ -395,12 +397,558 @@ index 00000000..595e366e
 +m4dx_dxilconv_free(void *p) {
 +  free(p);
 +}
+diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
+new file mode 100644
+index 00000000..762ab814
+--- /dev/null
++++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
+@@ -0,0 +1,505 @@
++// SPDX-License-Identifier: LGPL-3.0-or-later
++// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3.
++//
++// m4dx_dxil_rewrite parses a DXIL container once, runs the passes selected by `flags` and rebuilds
++// the container when any of them changed the module:
++//   M4DX_REWRITE_TYPED_PAD   typed-buffer element pad (m4dx_typed_pad.cpp).
++//   M4DX_REWRITE_VIEW_ID     MSC rejects dx.op.viewID ("unsupported instruction"). M4DX reports
++//                            no view instancing, so every PSO draws view 0: the op becomes 0.
++//   M4DX_REWRITE_CALC_LOD    MSC returns 0 for CalculateLevelOfDetail{,Unclamped} in stages with
++//                            compute derivatives (CS/MS/AS). The LOD is computed from coarse
++//                            derivatives of the coordinate scaled by the texture size:
++//                            0.5 * log2(max(|ddx|^2, |ddy|^2)); the clamped form clamps to the
++//                            view's mips [0, levels - 1] (the sampler's MinLOD/MaxLOD and bias are
++//                            not visible to the shader and are ignored).
++//   M4DX_REWRITE_RAW_BOUNDS  MSC checks a raw-buffer access against the descriptor's byte size by
++//                            its start offset only, so the tail of a 2-4 component load or store
++//                            that crosses the end of the view reads or writes past it. D3D checks
++//                            each component. Loads: each component past the end reads 0. Stores:
++//                            a store that doesn't fit becomes one scalar store per component
++//                            (each one checked by MSC). The size comes from raw GetDimensions.
++//                            Handles that may be root descriptors (no size) are left alone.
++
++#include "m4dx_rewrite.h"
++
++#include "dxc/DXIL/DxilConstants.h"
++#include "dxc/DXIL/DxilInstructions.h"
++#include "dxc/DXIL/DxilModule.h"
++#include "dxc/DXIL/DxilOperations.h"
++#include "dxc/DXIL/DxilResource.h"
++#include "dxc/DXIL/DxilResourceBinding.h"
++#include "dxc/DXIL/DxilResourceProperties.h"
++#include "dxc/DXIL/DxilShaderModel.h"
++#include "dxc/DxilContainer/DxilContainer.h"
++#include "dxc/Support/Global.h"
++
++#include "llvm/Bitcode/ReaderWriter.h"
++#include "llvm/IR/Constants.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/LLVMContext.h"
++#include "llvm/IR/Module.h"
++#include "llvm/Support/MemoryBuffer.h"
++#include "llvm/Support/raw_ostream.h"
++#include "llvm/Transforms/Utils/BasicBlockUtils.h"
++
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <string>
++#include <vector>
++
++using namespace llvm;
++using namespace hlsl;
++
++namespace {
++
++std::vector<CallInst *> callsOf(Module &M, DXIL::OpCode opc) {
++  std::vector<CallInst *> v;
++  for (Function &F : M.functions()) {
++    if (!OP::IsDxilOpFunc(&F))
++      continue;
++    for (User *U : F.users()) {
++      CallInst *CI = dyn_cast<CallInst>(U);
++      if (CI && CI->getCalledFunction() == &F && OP::GetDxilOpFuncCallInst(CI) == opc)
++        v.push_back(CI);
++    }
++  }
++  return v;
++}
++
++bool isOp(Value *V, DXIL::OpCode opc) {
++  CallInst *CI = dyn_cast<CallInst>(V);
++  return CI && CI->getCalledFunction() && OP::IsDxilOpFunc(CI->getCalledFunction()) &&
++         OP::GetDxilOpFuncCallInst(CI) == opc;
++}
++
++// What a handle refers to, when that's known from the instruction that made it.
++struct HandleInfo {
++  bool known = false;
++  DXIL::ResourceKind kind = DXIL::ResourceKind::Invalid;
++  DXIL::ResourceClass cls = DXIL::ResourceClass::Invalid;
++  bool heap = false; // SM 6.6 ResourceDescriptorHeap: never a root descriptor
++  unsigned space = 0, lower = 0, upper = 0;
++};
++
++HandleInfo resolveHandle(DxilModule &DM, Value *h) {
++  HandleInfo I;
++  if (isOp(h, DXIL::OpCode::CreateHandle)) {
++    DxilInst_CreateHandle ch(cast<CallInst>(h));
++    ConstantInt *cls = dyn_cast<ConstantInt>(ch.get_resourceClass());
++    ConstantInt *rid = dyn_cast<ConstantInt>(ch.get_rangeId());
++    if (!cls || !rid)
++      return I;
++    const DxilResourceBase *R = nullptr;
++    unsigned id = (unsigned)rid->getZExtValue();
++    switch ((DXIL::ResourceClass)cls->getZExtValue()) {
++    case DXIL::ResourceClass::SRV:
++      if (id < DM.GetSRVs().size())
++        R = &DM.GetSRV(id);
++      break;
++    case DXIL::ResourceClass::UAV:
++      if (id < DM.GetUAVs().size())
++        R = &DM.GetUAV(id);
++      break;
++    default:
++      return I;
++    }
++    if (!R)
++      return I;
++    I.known = true;
++    I.kind = R->GetKind();
++    I.cls = R->GetClass();
++    I.space = R->GetSpaceID();
++    I.lower = R->GetLowerBound();
++    unsigned n = R->GetRangeSize();
++    I.upper = n == UINT_MAX || n == 0 ? UINT_MAX : I.lower + n - 1;
++    return I;
++  }
++  if (isOp(h, DXIL::OpCode::AnnotateHandle)) {
++    DxilInst_AnnotateHandle ah(cast<CallInst>(h));
++    Constant *pc = dyn_cast<Constant>(ah.get_props());
++    if (!pc)
++      return I;
++    DxilResourceProperties P = resource_helper::loadPropsFromConstant(*pc);
++    I.kind = P.getResourceKind();
++    I.cls = P.getResourceClass();
++    Value *src = ah.get_res();
++    if (isOp(src, DXIL::OpCode::CreateHandleFromHeap)) {
++      I.known = true;
++      I.heap = true;
++      return I;
++    }
++    if (isOp(src, DXIL::OpCode::CreateHandleFromBinding)) {
++      DxilInst_CreateHandleFromBinding cb(cast<CallInst>(src));
++      Constant *bc = dyn_cast<Constant>(cb.get_bind());
++      if (!bc)
++        return I;
++      DxilResourceBinding B = resource_helper::loadBindingFromConstant(*bc);
++      I.known = true;
++      I.space = B.spaceID;
++      I.lower = B.rangeLowerBound;
++      I.upper = B.rangeUpperBound;
++      return I;
++    }
++    return I;
++  }
++  return I;
++}
++
++struct RW {
++  Module &M;
++  DxilModule &DM;
++  OP *op;
++  LLVMContext &C;
++  const uint32_t *roots;
++  uint32_t nroots;
++  unsigned unsupported = 0;
++
++  Type *i32() { return Type::getInt32Ty(C); }
++  Type *f32() { return Type::getFloatTy(C); }
++  Value *k(int v) { return op->GetI32Const(v); }
++
++  Value *unary(IRBuilder<> &B, DXIL::OpCode o, Value *x) {
++    Function *F = op->GetOpFunc(o, x->getType());
++    return B.CreateCall(F, {k((int)o), x});
++  }
++  Value *binary(IRBuilder<> &B, DXIL::OpCode o, Value *a, Value *b) {
++    Function *F = op->GetOpFunc(o, a->getType());
++    return B.CreateCall(F, {k((int)o), a, b});
++  }
++  // dx.op.getDimensions(handle, mip) -> %dx.types.Dimensions
++  Value *dims(IRBuilder<> &B, Value *h, Value *mip) {
++    Function *F = op->GetOpFunc(DXIL::OpCode::GetDimensions, Type::getVoidTy(C));
++    return B.CreateCall(F, {k((int)DXIL::OpCode::GetDimensions), h, mip}, "m4dx.dims");
++  }
++
++  // True when a root descriptor (root CBV/SRV/UAV: no size in MSC's layout) may sit at `I`.
++  bool mayBeRootDescriptor(const HandleInfo &I) {
++    if (I.heap)
++      return false;
++    for (uint32_t i = 0; i < nroots; i++) {
++      const uint32_t *r = roots + 3 * i;
++      if (r[0] == (uint32_t)I.cls && r[1] == I.space && I.lower <= r[2] && r[2] <= I.upper)
++        return true;
++    }
++    return false;
++  }
++
++  // ---- viewID -------------------------------------------------------------------------------
++  bool viewID() {
++    bool changed = false;
++    for (CallInst *CI : callsOf(M, DXIL::OpCode::ViewID)) {
++      CI->replaceAllUsesWith(Constant::getNullValue(CI->getType()));
++      CI->eraseFromParent();
++      changed = true;
++    }
++    return changed;
++  }
++
++  // ---- CalculateLOD ---------------------------------------------------------------------------
++  bool calcLOD() {
++    const ShaderModel *SM = DM.GetShaderModel();
++    if (!SM->IsCS() && !SM->IsMS() && !SM->IsAS())
++      return false;
++    bool changed = false;
++    for (CallInst *CI : callsOf(M, DXIL::OpCode::CalculateLOD)) {
++      DxilInst_CalculateLOD L(CI);
++      HandleInfo I = resolveHandle(DM, L.get_handle());
++      unsigned n;
++      switch (I.kind) {
++      case DXIL::ResourceKind::Texture1D:
++      case DXIL::ResourceKind::Texture1DArray:
++        n = 1;
++        break;
++      case DXIL::ResourceKind::Texture2D:
++      case DXIL::ResourceKind::Texture2DArray:
++        n = 2;
++        break;
++      case DXIL::ResourceKind::Texture3D:
++        n = 3;
++        break;
++      default: // cubes (and unknown handles): left to MSC
++        unsupported++;
++        continue;
++      }
++      ConstantInt *clampedC = dyn_cast<ConstantInt>(L.get_clamped());
++      bool clamped = !clampedC || !clampedC->isZero();
++      IRBuilder<> B(CI);
++      Value *d = dims(B, L.get_handle(), k(0));
++      Value *coords[3] = {L.get_coord0(), L.get_coord1(), L.get_coord2()};
++      Value *lx = nullptr, *ly = nullptr;
++      for (unsigned c = 0; c < n; c++) {
++        Value *size = B.CreateUIToFP(B.CreateExtractValue(d, c), f32());
++        Value *dx = B.CreateFMul(unary(B, DXIL::OpCode::DerivCoarseX, coords[c]), size);
++        Value *dy = B.CreateFMul(unary(B, DXIL::OpCode::DerivCoarseY, coords[c]), size);
++        dx = B.CreateFMul(dx, dx);
++        dy = B.CreateFMul(dy, dy);
++        lx = lx ? B.CreateFAdd(lx, dx) : dx;
++        ly = ly ? B.CreateFAdd(ly, dy) : dy;
++      }
++      Value *m = binary(B, DXIL::OpCode::FMax, lx, ly);
++      Value *lod = B.CreateFMul(unary(B, DXIL::OpCode::Log, m), ConstantFP::get(f32(), 0.5));
++      if (clamped) {
++        Value *levels = B.CreateExtractValue(d, 3);
++        Value *maxLod = B.CreateUIToFP(B.CreateSub(levels, k(1)), f32());
++        lod = binary(B, DXIL::OpCode::FMax, lod, ConstantFP::get(f32(), 0.0));
++        lod = binary(B, DXIL::OpCode::FMin, lod, maxLod);
++      }
++      CI->replaceAllUsesWith(lod);
++      CI->eraseFromParent();
++      changed = true;
++    }
++    return changed;
++  }
++
++  // ---- raw-buffer bounds ----------------------------------------------------------------------
++  std::map<Value *, Value *> sizeOf;
++
++  // The view's byte size (raw GetDimensions), computed once per handle right after it is made.
++  Value *byteSize(Value *h) {
++    auto it = sizeOf.find(h);
++    if (it != sizeOf.end())
++      return it->second;
++    Instruction *HI = cast<Instruction>(h);
++    IRBuilder<> B(HI->getNextNode());
++    Value *d = dims(B, h, UndefValue::get(i32()));
++    Value *s = B.CreateExtractValue(d, 0, "m4dx.rawsize");
++    sizeOf[h] = s;
++    return s;
++  }
++
++  bool rawHandle(Value *h) {
++    if (!isa<Instruction>(h))
++      return false;
++    HandleInfo I = resolveHandle(DM, h);
++    if (!I.known || I.kind != DXIL::ResourceKind::RawBuffer)
++      return false;
++    if (I.cls != DXIL::ResourceClass::SRV && I.cls != DXIL::ResourceClass::UAV)
++      return false;
++    return !mayBeRootDescriptor(I);
++  }
++
++  static unsigned elemBytes(Type *T) {
++    unsigned b = T->getPrimitiveSizeInBits() / 8;
++    return b ? b : 4;
++  }
++
++  // In bounds when off + end <= size (no overflow).
++  Value *fits(IRBuilder<> &B, Value *off, Value *size, unsigned end) {
++    Value *ok1 = B.CreateICmpUGE(size, k((int)end));
++    Value *ok2 = B.CreateICmpULE(off, B.CreateSub(size, k((int)end)));
++    return B.CreateAnd(ok1, ok2);
++  }
++
++  bool rawLoad(CallInst *CI, bool rawOp) {
++    Value *h = CI->getArgOperand(1);
++    if (!rawHandle(h))
++      return false;
++    // Component users: extractvalue 0..3 (4 is the status for CheckAccessFullyMapped).
++    std::vector<ExtractValueInst *> evs;
++    unsigned maxc = 0;
++    for (User *U : CI->users()) {
++      ExtractValueInst *EV = dyn_cast<ExtractValueInst>(U);
++      if (!EV || EV->getNumIndices() != 1)
++        return false;
++      unsigned c = EV->getIndices()[0];
++      if (c < 4) {
++        evs.push_back(EV);
++        maxc = std::max(maxc, c);
++      }
++    }
++    if (maxc == 0)
++      return false;
++    Type *ET = CI->getType()->getStructElementType(0);
++    unsigned es = elemBytes(ET);
++    Value *off = CI->getArgOperand(2);
++    (void)rawOp;
++    Value *size = byteSize(h);
++    bool changed = false;
++    for (ExtractValueInst *EV : evs) {
++      unsigned c = EV->getIndices()[0];
++      if (c == 0)
++        continue; // the start offset: MSC checks it
++      IRBuilder<> B(EV->getNextNode());
++      Value *in = fits(B, off, size, (c + 1) * es);
++      Value *sel = B.CreateSelect(in, EV, Constant::getNullValue(EV->getType()), "m4dx.rawld");
++      EV->replaceAllUsesWith(sel);
++      cast<SelectInst>(sel)->setOperand(1, EV);
++      changed = true;
++    }
++    return changed;
++  }
++
++  bool rawStore(CallInst *CI, bool rawOp) {
++    Value *h = CI->getArgOperand(1);
++    ConstantInt *maskC = dyn_cast<ConstantInt>(CI->getArgOperand(8));
++    if (!maskC)
++      return false;
++    unsigned mask = (unsigned)maskC->getZExtValue() & 15;
++    if (mask <= 1)
++      return false;
++    if (!rawHandle(h))
++      return false;
++    unsigned n = 32 - __builtin_clz(mask);
++    Type *ET = CI->getArgOperand(4)->getType();
++    unsigned es = elemBytes(ET);
++    Value *off = CI->getArgOperand(2);
++    Value *size = byteSize(h);
++    IRBuilder<> B(CI);
++    Value *in = fits(B, off, size, n * es);
++    TerminatorInst *thenT = nullptr, *elseT = nullptr;
++    SplitBlockAndInsertIfThenElse(in, CI, &thenT, &elseT);
++    // Then: the original store (CI now heads the tail block; move it into the then block).
++    CI->moveBefore(thenT);
++    // Else: one scalar store per written component; MSC drops those past the end.
++    IRBuilder<> E(elseT);
++    unsigned align = 0;
++    if (rawOp) {
++      if (ConstantInt *a = dyn_cast<ConstantInt>(CI->getArgOperand(9)))
++        align = (unsigned)a->getZExtValue();
++      align = align ? std::min(align, es) : es;
++    }
++    for (unsigned c = 0; c < 4; c++) {
++      if (!(mask & (1u << c)))
++        continue;
++      SmallVector<Value *, 10> args;
++      args.push_back(CI->getArgOperand(0));
++      args.push_back(h);
++      args.push_back(c ? E.CreateAdd(off, k((int)(c * es))) : off);
++      args.push_back(CI->getArgOperand(3));
++      args.push_back(CI->getArgOperand(4 + c));
++      for (unsigned j = 1; j < 4; j++)
++        args.push_back(UndefValue::get(ET));
++      args.push_back(ConstantInt::get(maskC->getType(), 1));
++      if (rawOp)
++        args.push_back(ConstantInt::get(CI->getArgOperand(9)->getType(), align));
++      E.CreateCall(CI->getCalledFunction(), args);
++    }
++    return true;
++  }
++
++  bool rawBounds() {
++    bool changed = false;
++    for (CallInst *CI : callsOf(M, DXIL::OpCode::BufferLoad))
++      changed |= rawLoad(CI, false);
++    for (CallInst *CI : callsOf(M, DXIL::OpCode::RawBufferLoad))
++      changed |= rawLoad(CI, true);
++    for (CallInst *CI : callsOf(M, DXIL::OpCode::BufferStore))
++      changed |= rawStore(CI, false);
++    for (CallInst *CI : callsOf(M, DXIL::OpCode::RawBufferStore))
++      changed |= rawStore(CI, true);
++    return changed;
++  }
++};
++
++} // namespace
++
++/// Runs the rewrites selected by `flags` (M4DX_REWRITE_*) on a DXIL container.
++/// `root_descs` holds `n_root_descs` (DXIL resource class, space, register) triples: the root
++/// signature's root descriptors (the raw-bounds rewrite skips handles that may be one).
++/// Returns 1 and a malloc()ed container in *out when the shader changed (*applied: the passes
++/// that changed it), 0 when nothing changed (*out stays null), and a negative value on error
++/// (*diag may hold a malloc()ed message). *unsupported counts uses the passes left alone.
++extern "C" __attribute__((visibility("default"))) int32_t
++m4dx_dxil_rewrite(const void *in, uint32_t size, uint32_t flags, const uint32_t *root_descs,
++                  uint32_t n_root_descs, void **out, uint32_t *out_size, uint32_t *applied,
++                  uint32_t *unsupported, char **diag) {
++  *out = nullptr;
++  *out_size = 0;
++  if (applied)
++    *applied = 0;
++  if (unsupported)
++    *unsupported = 0;
++  if (diag)
++    *diag = nullptr;
++  auto fail = [&](const std::string &m) {
++    if (diag)
++      *diag = strdup(m.c_str());
++    return -1;
++  };
++  if (FAILED(m4dx_dxilconv_ensure_init()))
++    return fail("dxilconv init failed");
++  DxcThreadMalloc TM(nullptr);
++  const DxilContainerHeader *H = IsDxilContainerLike(in, size);
++  if (!H || !IsValidDxilContainer(H, size))
++    return fail("not a DXIL container");
++  const DxilProgramHeader *PH = GetDxilProgramHeader(H, DFCC_DXIL);
++  if (!PH)
++    return fail("no DXIL part");
++  const char *bc = GetDxilBitcodeData(PH);
++  uint32_t bcSize = PH->BitcodeHeader.BitcodeSize;
++
++  LLVMContext C;
++  auto MOrErr = parseBitcodeFile(MemoryBufferRef(StringRef(bc, bcSize), "dxil"), C);
++  if (!MOrErr)
++    return fail("bitcode parse failed");
++  std::unique_ptr<Module> M = std::move(MOrErr.get());
++  DxilModule &DM = M->GetOrCreateDxilModule();
++  if (DM.GetShaderModel()->IsLib())
++    return 0;
++
++  uint32_t done = 0;
++  unsigned unsup = 0;
++  RW X{*M, DM, DM.GetOP(), C, root_descs, root_descs ? n_root_descs : 0, 0, {}};
++  if ((flags & M4DX_REWRITE_VIEW_ID) && X.viewID())
++    done |= M4DX_REWRITE_VIEW_ID;
++  if ((flags & M4DX_REWRITE_CALC_LOD) && X.calcLOD())
++    done |= M4DX_REWRITE_CALC_LOD;
++  if ((flags & M4DX_REWRITE_RAW_BOUNDS) && X.rawBounds())
++    done |= M4DX_REWRITE_RAW_BOUNDS;
++  unsup += X.unsupported;
++  if ((flags & M4DX_REWRITE_TYPED_PAD) && m4dx_typed_pad_module(*M, DM, &unsup))
++    done |= M4DX_REWRITE_TYPED_PAD;
++  if (unsupported)
++    *unsupported = unsup;
++  if (applied)
++    *applied = done;
++  if (!done)
++    return 0;
++
++  std::string newBc;
++  {
++    raw_string_ostream os(newBc);
++    WriteBitcodeToFile(M.get(), os);
++    os.flush();
++  }
++  while (newBc.size() % 4)
++    newBc.push_back(0);
++
++  // Rebuild the container: same parts, the DXIL part with the new bitcode.
++  std::vector<std::pair<uint32_t, std::string>> parts;
++  for (uint32_t i = 0; i < H->PartCount; i++) {
++    const DxilPartHeader *P = GetDxilContainerPart(H, i);
++    std::string data((const char *)GetDxilPartData(P), P->PartSize);
++    if (P->PartFourCC == DFCC_DXIL) {
++      DxilProgramHeader nh = *PH;
++      nh.BitcodeHeader.BitcodeOffset = sizeof(DxilBitcodeHeader);
++      nh.BitcodeHeader.BitcodeSize = (uint32_t)newBc.size();
++      nh.SizeInUint32 = (uint32_t)((sizeof(DxilProgramHeader) + newBc.size()) / 4);
++      data.assign((const char *)&nh, sizeof(nh));
++      data += newBc;
++    }
++    parts.emplace_back(P->PartFourCC, std::move(data));
++  }
++  uint32_t total = sizeof(DxilContainerHeader) + 4 * (uint32_t)parts.size();
++  for (auto &p : parts)
++    total += sizeof(DxilPartHeader) + (uint32_t)p.second.size();
++  char *buf = (char *)malloc(total);
++  DxilContainerHeader NH = *H;
++  memset(&NH.Hash, 0, sizeof(NH.Hash));
++  NH.ContainerSizeInBytes = total;
++  NH.PartCount = (uint32_t)parts.size();
++  memcpy(buf, &NH, sizeof(NH));
++  uint32_t off = sizeof(DxilContainerHeader) + 4 * (uint32_t)parts.size();
++  for (size_t i = 0; i < parts.size(); i++) {
++    memcpy(buf + sizeof(DxilContainerHeader) + 4 * i, &off, 4);
++    DxilPartHeader ph = {parts[i].first, (uint32_t)parts[i].second.size()};
++    memcpy(buf + off, &ph, sizeof(ph));
++    memcpy(buf + off + sizeof(ph), parts[i].second.data(), parts[i].second.size());
++    off += sizeof(ph) + (uint32_t)parts[i].second.size();
++  }
++  *out = buf;
++  *out_size = total;
++  return 1;
++}
+diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
+new file mode 100644
+index 00000000..d3116bbc
+--- /dev/null
++++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: LGPL-3.0-or-later
++// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3 (see m4dx_rewrite.cpp).
++#pragma once
++
++#include "dxc/Support/WinIncludes.h"
++#include <cstdint>
++
++namespace llvm {
++class Module;
++}
++namespace hlsl {
++class DxilModule;
++}
++
++// m4dx_dxil_rewrite flags (also the bits of *applied).
++enum : uint32_t {
++  M4DX_REWRITE_TYPED_PAD = 1u << 0,   // typed-buffer element pad (m4dx_typed_pad.cpp)
++  M4DX_REWRITE_VIEW_ID = 1u << 1,     // dx.op.viewID -> 0 (no view instancing)
++  M4DX_REWRITE_CALC_LOD = 1u << 2,    // CalculateLOD from derivatives in CS/MS/AS
++  M4DX_REWRITE_RAW_BOUNDS = 1u << 3,  // per-component bounds of raw-buffer vector accesses
++};
++
++HRESULT m4dx_dxilconv_ensure_init();
++bool m4dx_typed_pad_module(llvm::Module &M, hlsl::DxilModule &DM, unsigned *unsupported);
++
++extern "C" __attribute__((visibility("default"))) int32_t
++m4dx_dxil_rewrite(const void *in, uint32_t size, uint32_t flags, const uint32_t *root_descs,
++                  uint32_t n_root_descs, void **out, uint32_t *out_size, uint32_t *applied,
++                  uint32_t *unsupported, char **diag);
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp
 new file mode 100644
-index 00000000..6b0bfa1c
+index 00000000..891a2369
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,252 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrite applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -446,7 +994,7 @@ index 00000000..6b0bfa1c
 +using namespace llvm;
 +using namespace hlsl;
 +
-+HRESULT m4dx_dxilconv_ensure_init();
++#include "m4dx_rewrite.h"
 +
 +namespace {
 +
@@ -606,44 +1154,10 @@ index 00000000..6b0bfa1c
 +
 +} // namespace
 +
-+/// Rewrites typed-buffer accesses in a DXIL container (see the top of this file).
-+/// Returns 1 and a malloc()ed container in *out when the shader was changed, 0 when it has no
-+/// typed buffers (*out stays null), and a negative value on error (*diag may hold a malloc()ed
-+/// message). *unsupported counts typed-handle uses the pass couldn't rewrite.
-+extern "C" __attribute__((visibility("default"))) int32_t
-+m4dx_dxil_typed_pad(const void *in, uint32_t size, void **out, uint32_t *out_size,
-+                    uint32_t *unsupported, char **diag) {
-+  *out = nullptr;
-+  *out_size = 0;
-+  if (unsupported)
-+    *unsupported = 0;
-+  if (diag)
-+    *diag = nullptr;
-+  auto fail = [&](const std::string &m) {
-+    if (diag)
-+      *diag = strdup(m.c_str());
-+    return -1;
-+  };
-+  if (FAILED(m4dx_dxilconv_ensure_init()))
-+    return fail("dxilconv init failed");
-+  DxcThreadMalloc TM(nullptr);
-+  const DxilContainerHeader *H = IsDxilContainerLike(in, size);
-+  if (!H || !IsValidDxilContainer(H, size))
-+    return fail("not a DXIL container");
-+  const DxilProgramHeader *PH = GetDxilProgramHeader(H, DFCC_DXIL);
-+  if (!PH)
-+    return fail("no DXIL part");
-+  const char *bc = GetDxilBitcodeData(PH);
-+  uint32_t bcSize = PH->BitcodeHeader.BitcodeSize;
-+
-+  // Cheap check before parsing: no typed buffers -> no work. Parse anyway (resources are in
-+  // metadata), but bail out before touching anything.
-+  LLVMContext C;
-+  auto MOrErr = parseBitcodeFile(MemoryBufferRef(StringRef(bc, bcSize), "dxil"), C);
-+  if (!MOrErr)
-+    return fail("bitcode parse failed");
-+  std::unique_ptr<Module> M = std::move(MOrErr.get());
-+  DxilModule &DM = M->GetOrCreateDxilModule();
++/// Runs the typed-buffer pad rewrite on a parsed module (m4dx_rewrite.cpp parses the container
++/// and rebuilds it). Returns true when the module changed; adds the typed-handle uses it couldn't
++/// rewrite to *unsupported.
++bool m4dx_typed_pad_module(Module &M, DxilModule &DM, unsigned *unsupported) {
 +  bool anyTyped = false;
 +  for (auto &R : DM.GetSRVs())
 +    anyTyped |= isTyped(*R);
@@ -651,11 +1165,11 @@ index 00000000..6b0bfa1c
 +    anyTyped |= isTyped(*R);
 +  bool sm66 = DM.GetShaderModel()->IsSM66Plus();
 +  if (!anyTyped && !sm66)
-+    return 0;
++    return false;
 +
-+  Ctx X{DM, DM.GetOP(), C, 0, 0, {}, {}};
++  Ctx X{DM, DM.GetOP(), M.getContext(), 0, 0, {}, {}};
 +  std::vector<Function *> chs, ahs;
-+  for (Function &F : M->functions()) {
++  for (Function &F : M.functions()) {
 +    if (!OP::IsDxilOpFunc(&F))
 +      continue;
 +    StringRef n = F.getName();
@@ -669,53 +1183,21 @@ index 00000000..6b0bfa1c
 +  for (Function *F : ahs)
 +    runAnnotateHandle(X, F);
 +  if (unsupported)
-+    *unsupported = X.unsupported;
++    *unsupported += X.unsupported;
 +  if (!X.patched && X.alias.empty())
-+    return 0;
-+
++    return false;
 +  DM.ReEmitDxilResources();
-+  std::string newBc;
-+  {
-+    raw_string_ostream os(newBc);
-+    WriteBitcodeToFile(M.get(), os);
-+    os.flush();
-+  }
-+  while (newBc.size() % 4)
-+    newBc.push_back(0);
++  return true;
++}
 +
-+  // Rebuild the container: same parts, the DXIL part with the new bitcode.
-+  std::vector<std::pair<uint32_t, std::string>> parts;
-+  for (uint32_t i = 0; i < H->PartCount; i++) {
-+    const DxilPartHeader *P = GetDxilContainerPart(H, i);
-+    std::string data((const char *)GetDxilPartData(P), P->PartSize);
-+    if (P->PartFourCC == DFCC_DXIL) {
-+      DxilProgramHeader nh = *PH;
-+      nh.BitcodeHeader.BitcodeOffset = sizeof(DxilBitcodeHeader);
-+      nh.BitcodeHeader.BitcodeSize = (uint32_t)newBc.size();
-+      nh.SizeInUint32 = (uint32_t)((sizeof(DxilProgramHeader) + newBc.size()) / 4);
-+      data.assign((const char *)&nh, sizeof(nh));
-+      data += newBc;
-+    }
-+    parts.emplace_back(P->PartFourCC, std::move(data));
-+  }
-+  uint32_t total = sizeof(DxilContainerHeader) + 4 * (uint32_t)parts.size();
-+  for (auto &p : parts)
-+    total += sizeof(DxilPartHeader) + (uint32_t)p.second.size();
-+  char *buf = (char *)malloc(total);
-+  DxilContainerHeader NH = *H;
-+  memset(&NH.Hash, 0, sizeof(NH.Hash));
-+  NH.ContainerSizeInBytes = total;
-+  NH.PartCount = (uint32_t)parts.size();
-+  memcpy(buf, &NH, sizeof(NH));
-+  uint32_t off = sizeof(DxilContainerHeader) + 4 * (uint32_t)parts.size();
-+  for (size_t i = 0; i < parts.size(); i++) {
-+    memcpy(buf + sizeof(DxilContainerHeader) + 4 * i, &off, 4);
-+    DxilPartHeader ph = {parts[i].first, (uint32_t)parts[i].second.size()};
-+    memcpy(buf + off, &ph, sizeof(ph));
-+    memcpy(buf + off + sizeof(ph), parts[i].second.data(), parts[i].second.size());
-+    off += sizeof(ph) + (uint32_t)parts[i].second.size();
-+  }
-+  *out = buf;
-+  *out_size = total;
-+  return 1;
++/// Rewrites typed-buffer accesses in a DXIL container (see the top of this file).
++/// Returns 1 and a malloc()ed container in *out when the shader was changed, 0 when it has no
++/// typed buffers (*out stays null), and a negative value on error (*diag may hold a malloc()ed
++/// message). *unsupported counts typed-handle uses the pass couldn't rewrite.
++/// The same as m4dx_dxil_rewrite with only M4DX_REWRITE_TYPED_PAD (kept for older callers).
++extern "C" __attribute__((visibility("default"))) int32_t
++m4dx_dxil_typed_pad(const void *in, uint32_t size, void **out, uint32_t *out_size,
++                    uint32_t *unsupported, char **diag) {
++  return m4dx_dxil_rewrite(in, size, M4DX_REWRITE_TYPED_PAD, nullptr, 0, out, out_size, nullptr,
++                           unsupported, diag);
 +}

@@ -36,6 +36,21 @@ pub struct RootSig {
 }
 
 impl RootSig {
+    /// Root descriptors as [DXIL resource class (0 SRV, 1 UAV, 2 CBV), space, register], for the
+    /// DXIL rewrites (`dxilconv::rewrite`).
+    pub fn root_descriptors(&self) -> Vec<[u32; 3]> {
+        self.src
+            .params
+            .iter()
+            .filter_map(|p| match p.type_ {
+                2 => Some([2, p.space, p.shader_register]),
+                3 => Some([0, p.space, p.shader_register]),
+                4 => Some([1, p.space, p.shader_register]),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Parameter `i` as (D3D12_ROOT_PARAMETER_TYPE, value count for constants), to tell whether a
     /// root argument can carry over to another root signature.
     pub fn param_kind(&self, i: usize) -> Option<(u32, u32)> {
@@ -366,22 +381,32 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     } else {
         code
     };
-    // Typed-buffer views at unaligned elements: MSC ignores their pad, so add it in the DXIL.
-    let unpadded = code;
-    let padded;
-    let code = if crate::dxilconv::typed_pad_enabled() {
-        match crate::dxilconv::typed_pad(code) {
-            Ok(Some(p)) => {
+    // DXIL rewrites for what MSC 4.0b3 gets wrong or rejects (dxilconv::rw): the typed-buffer
+    // pad, viewID, CalculateLOD in compute stages, raw-buffer per-component bounds. Raw bounds
+    // need the root signature (root descriptors have no size to check against).
+    let original = code;
+    let rewritten;
+    let mut flags = crate::dxilconv::rewrite_flags();
+    let roots = match rootsig {
+        Some(r) => r.root_descriptors(),
+        None => {
+            flags &= !crate::dxilconv::rw::RAW_BOUNDS;
+            Vec::new()
+        }
+    };
+    let code = if flags != 0 {
+        match crate::dxilconv::rewrite(code, flags, &roots) {
+            Ok(Some((p, applied))) => {
                 if let Some(dir) = std::env::var_os("M4DX_TYPED_PAD_DUMP") {
-                    let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{hash:016x}.padded.dxil")), &p);
+                    let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{hash:016x}.rw{applied:x}.dxil")), &p);
                     let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{hash:016x}.orig.dxil")), code);
                 }
-                padded = p;
-                &padded[..]
+                rewritten = p;
+                &rewritten[..]
             }
             Ok(None) => code,
             Err(e) => {
-                eprintln!("m4dx: shader {hash:016x}: {e}; using it unpadded");
+                eprintln!("m4dx: shader {hash:016x}: {e}; using it as it is");
                 code
             }
         }
@@ -390,11 +415,11 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     };
     let c = match msc::get()?.convert_with(code, rootsig.map(|r| &r.ir), opts) {
         Ok(c) => c,
-        // A rewritten shader MSC won't take: convert the original instead (typed views at
-        // unaligned elements then read from the aligned start, as before the rewrite).
-        Err(e) if !std::ptr::eq(code.as_ptr(), unpadded.as_ptr()) => {
-            eprintln!("m4dx: shader {hash:016x}: MSC rejected the typed-pad rewrite ({e}); using it unpadded");
-            msc::get()?.convert_with(unpadded, rootsig.map(|r| &r.ir), opts)?
+        // A rewritten shader MSC won't take: convert the original instead (it then behaves as
+        // before the rewrites).
+        Err(e) if !std::ptr::eq(code.as_ptr(), original.as_ptr()) => {
+            eprintln!("m4dx: shader {hash:016x}: MSC rejected the DXIL rewrite ({e}); using the original");
+            msc::get()?.convert_with(original, rootsig.map(|r| &r.ir), opts)?
         }
         Err(e) => return Err(e),
     };

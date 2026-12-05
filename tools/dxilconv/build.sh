@@ -3,7 +3,7 @@
 # Builds Microsoft's dxilconv (DXBC -> DXIL, DirectXShaderCompiler/projects/dxilconv, NCSA) as a
 # macOS dylib for M4DX's unix side, from source with dxilconv-unix.patch applied.
 # Never uses the copy bundled in D3DMetal/GPTK (CLAUDE.md).
-# The patch also adds m4dx_dxil_typed_pad (m4dx_typed_pad.cpp: typed-buffer pad rewrite before MSC).
+# The patch also adds m4dx_dxil_rewrite (m4dx_rewrite.cpp, m4dx_typed_pad.cpp: DXIL rewrites before MSC).
 # Output: ~/Developer/toolchains/dxilconv-<arch>/libdxilconv.dylib and dxcompiler-<arch>/libdxcompiler.dylib
 # (nothing goes into git).
 # Usage: tools/dxilconv/build.sh [x86_64|arm64]
