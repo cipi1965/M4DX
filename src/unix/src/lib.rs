@@ -23,6 +23,7 @@ pub mod gpufreq;
 pub mod gsemu;
 pub mod handles;
 pub mod idle;
+pub mod macview;
 pub mod msc;
 pub mod passlog;
 pub mod pipeline;

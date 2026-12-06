@@ -4,9 +4,12 @@
 #   out/<arch>-unix/*.so       (unix side, cargo)
 #   out/tests/*.exe
 # Usage: tools/build.sh [x86_64]        the shipping build (CrossOver 26, x86_64 under Rosetta)
-#        tools/build.sh arm64           opt-in feasibility build (research/arm64.md): the unix side and
-#                                       m4dx-replay for aarch64-apple-darwin only, staged in out/aarch64-unix.
-#                                       No PE side: ARM64EC needs an ARM64EC Wine build tree (not set up yet).
+#        tools/build.sh arm64           opt-in build for an arm64 Wine (CrossOver Preview, Wine 11.23+;
+#                                       research/arm64.md): the unix side and m4dx-replay for
+#                                       aarch64-apple-darwin, staged in out/aarch64-unix, plus the usual x86_64
+#                                       PE side (x86_64 games run emulated there and load x86_64 PE DLLs; an
+#                                       ARM64EC PE side needs an ARM64EC Wine build tree, not set up yet).
+#                                       M4DX_ARM64_PE=0: unix side and replay only (no Wine build tree needed).
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/env.sh"
@@ -14,20 +17,28 @@ ARCH="${1:-x86_64}"
 case "$ARCH" in --arm64|aarch64) ARCH=arm64 ;; esac
 WINE_BUILD="${WINE_BUILD:-$HOME/Developer/toolchains/wine-11.0-build}"
 OUT="$ROOT/out"
-BUILD="$ROOT/build/$ARCH-windows"
+# The PE side is x86_64 in both builds (same build directory, so both arches share one PE build).
+BUILD="$ROOT/build/x86_64-windows"
+PE=1
+[ "$ARCH" = arm64 ] && [ "${M4DX_ARM64_PE:-1}" = 0 ] && PE=0
 # One build id for both halves (tools/build-id.sh): the PE side embeds it through meson's vcs_tag, the
 # unix side through src/unix/build.rs; the probe refuses mixed builds at startup.
 M4DX_BUILD_ID="$("$ROOT/tools/build-id.sh")"
 export M4DX_BUILD_ID
 echo "build id $M4DX_BUILD_ID"
 
-if [ "$ARCH" = arm64 ]; then
-  echo "arm64: unix side only (no ARM64EC PE side yet, see research/arm64.md)"
-elif [ ! -d "$BUILD" ]; then
-  meson setup "$BUILD" "$ROOT" --cross-file "$ROOT/build-cross/$ARCH-windows.txt" \
-    -Dwine_build_path="$WINE_BUILD" --prefix "$OUT"
-fi
-if [ "$ARCH" != arm64 ]; then
+case "$ARCH" in
+  x86_64|arm64) ;;
+  *) echo "unsupported arch $ARCH" >&2; exit 1 ;;
+esac
+if [ "$PE" = 0 ]; then
+  echo "arm64: unix side only (M4DX_ARM64_PE=0)"
+else
+  [ "$ARCH" = arm64 ] && echo "arm64: x86_64 PE side + aarch64 unix side (see research/arm64.md)"
+  if [ ! -d "$BUILD" ]; then
+    meson setup "$BUILD" "$ROOT" --cross-file "$ROOT/build-cross/x86_64-windows.txt" \
+      -Dwine_build_path="$WINE_BUILD" --prefix "$OUT"
+  fi
   meson compile -C "$BUILD"
   meson install -C "$BUILD" --quiet
 fi
