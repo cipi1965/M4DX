@@ -2838,13 +2838,15 @@ impl Encoder {
             if !it.undef.is_empty() {
                 let src = it.undef.undefined(v.texture, v.mip, v.slice, v.slices, 1);
                 if src != 0 {
-                    att.setLoadAction(MTLLoadAction::DontCare);
+                    if !crate::discard::force_load() {
+                        att.setLoadAction(MTLLoadAction::DontCare);
+                    }
                     crate::passlog::ev(|| format!("N c{i} {:x} {} {} {}x{} {}/{}", v.texture, src, tex.mtl.pixelFormat().0, (tex.width >> v.mip).max(1), (tex.height >> v.mip).max(1), v.mip, v.slice));
                 }
                 it.undef.written(v.texture, v.mip, v.slice, v.slices, 1);
             }
             // Discarded later in this unit: the store action is decided when the pass ends.
-            if !it.scan.is_empty() && it.scan.later(v.texture, it.pos) {
+            if !it.scan.is_empty() && !crate::discard::no_defer() && it.scan.later(v.texture, it.pos) {
                 att.setStoreAction(MTLStoreAction::Unknown);
                 dstore.push(crate::discard::PendingStore { slot: i as u8, tex: v.texture, mip: v.mip, slice: v.slice, slices: v.slices, plane: 1, discarded: false, kind: 0 });
             }
@@ -2892,7 +2894,8 @@ impl Encoder {
                         }
                         let src = it.undef.undefined(d.texture, 0, d.slice, d.slices, bit);
                         if src != 0 {
-                            if bit == 1 { da.setLoadAction(MTLLoadAction::DontCare) } else { rp.stencilAttachment().setLoadAction(MTLLoadAction::DontCare) }
+                            if crate::discard::force_load() {
+                            } else if bit == 1 { da.setLoadAction(MTLLoadAction::DontCare) } else { rp.stencilAttachment().setLoadAction(MTLLoadAction::DontCare) }
                             crate::passlog::ev(|| format!("N {plane} {:x} {} {} {}x{} 0/{}", d.texture, src, tex.mtl.pixelFormat().0, tex.width, tex.height, d.slice));
                         }
                     }
@@ -2901,7 +2904,7 @@ impl Encoder {
                         it.undef.written(d.texture, d.mip, d.slice, d.slices, planes);
                     }
                 }
-                if d.mip == 0 && !it.scan.is_empty() && it.scan.later(d.texture, it.pos) {
+                if d.mip == 0 && !it.scan.is_empty() && !crate::discard::no_defer() && it.scan.later(d.texture, it.pos) {
                     da.setStoreAction(MTLStoreAction::Unknown);
                     dstore.push(crate::discard::PendingStore { slot: crate::discard::SLOT_DEPTH, tex: d.texture, mip: 0, slice: d.slice, slices: d.slices, plane: 1, discarded: false, kind: 0 });
                     if has_stencil {

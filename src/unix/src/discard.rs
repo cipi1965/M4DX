@@ -38,6 +38,20 @@ pub fn mode() -> u8 {
     })
 }
 
+/// `M4DX_DISCARD_FORCE_LOAD=1` (debug, for bisecting): all tracking as usual (passlog `N` lines, store
+/// decisions), but render passes keep the Load action instead of DontCare.
+pub fn force_load() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_DISCARD_FORCE_LOAD").is_ok_and(|v| v == "1"))
+}
+
+/// `M4DX_DISCARD_NO_DEFER=1` (debug): passes never defer their store action (no MTLStoreActionUnknown,
+/// always Store; so no DontCare stores either).
+pub fn no_defer() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_DISCARD_NO_DEFER").is_ok_and(|v| v == "1"))
+}
+
 /// Why a subresource is undefined.
 pub const SRC_DISCARD: u8 = 1;
 pub const SRC_ALIAS: u8 = 2;
