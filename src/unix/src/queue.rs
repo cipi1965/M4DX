@@ -395,7 +395,7 @@ impl Queue {
         let cb = self.begin(st)?;
         crate::passlog::line(|| "X".to_string());
         encode_ecl_barrier(&cb)?;
-        cb.endCommandBuffer();
+        crate::timestamps::end(&cb);
         Some(Mtl(cb))
     }
 
@@ -408,7 +408,7 @@ impl Queue {
 
     /// Ends and commits a command buffer started with `begin`, then advances the timeline.
     pub fn end_and_commit(&self, st: &mut QueueState, cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
-        cb.endCommandBuffer();
+        crate::timestamps::end(&cb);
         self.commit_ended(st, &[cb]);
     }
 
@@ -1108,7 +1108,7 @@ impl Allocator {
         let mut sink = CollectSink { begin: &begin, window, out: Vec::new() };
         match enc.encode_stream(up, &mut sink, begin()?, bytes) {
             Ok(last) => {
-                last.endCommandBuffer();
+                crate::timestamps::end(&last);
                 sink.out.push(Mtl(last));
                 crate::stats::count(crate::stats::ENCODED_AT_CLOSE, 1);
                 Ok(Some((sink.out, crate::passlog::take())))
@@ -1223,7 +1223,7 @@ impl EncodeContext {
         };
         let mut sink = CollectSink { begin: &begin, window, out: Vec::new() };
         let last = enc.encode_stream(up, &mut sink, begin()?, bytes)?;
-        last.endCommandBuffer();
+        crate::timestamps::end(&last);
         sink.out.push(Mtl(last));
         Ok(sink.out)
     }
@@ -1264,7 +1264,7 @@ impl EncodeContext {
             }
             // As on the queue thread (M4DX_QUEUE_CHUNK): a commit of its own at a list boundary.
             if carry.is_none() && i + 1 < lists.len() && chunk_due(group_start) {
-                cur.endCommandBuffer();
+                crate::timestamps::end(&cur);
                 sink.out.push(Mtl(cur));
                 groups.push(std::mem::take(&mut sink.out));
                 cur = begin()?;
@@ -1278,7 +1278,7 @@ impl EncodeContext {
         if crate::passlog::on() {
             log.push("U p".to_string());
         }
-        cur.endCommandBuffer();
+        crate::timestamps::end(&cur);
         sink.out.push(Mtl(cur));
         groups.push(sink.out);
         Ok((groups, log))
@@ -1300,7 +1300,7 @@ impl Sink for CollectSink<'_> {
         if wait {
             return Err(DEFERRED);
         }
-        cur.endCommandBuffer();
+        crate::timestamps::end(&cur);
         let r = unsafe { Retained::retain(cur as *const _ as *mut ProtocolObject<dyn MTL4CommandBuffer>) }.ok_or("retain")?;
         self.out.push(Mtl(r));
         (self.begin)()
@@ -1857,8 +1857,9 @@ impl Encoder {
                             match ts {
                                 Ok(ts) => {
                                     it.end_encoder();
-                                    ts.write(cb, dst.gpu_va + c.offset)?;
-                                    it.sync.need_int(MTLStages::Blit, MTLStages::All);
+                                    if ts.write(cb, dst.gpu_va + c.offset)? {
+                                        it.sync.need_int(MTLStages::Blit, MTLStages::All);
+                                    }
                                     bytes = &bytes[size..];
                                     continue;
                                 }
@@ -2316,7 +2317,13 @@ impl Encoder {
                     it.end_render();
                     let (Some(d), Some(s)) = (unsafe { handles::buffer(c.dst) }, unsafe { handles::buffer(c.src) }) else { return Err("bad copy buffer") };
                     // ResolveQueryData (unpredicated): the query heap's buffer is written by M4DX's own
-                    // passes, which no D3D12 barrier orders: the full rule.
+                    // passes, which no D3D12 barrier orders: the full rule. Timestamps written
+                    // earlier in this command buffer are resolved into it first.
+                    if h.flags as u32 & wire::M4DX_CMD_UNPREDICATED != 0 && crate::timestamps::pending(cb) {
+                        it.end_encoder();
+                        crate::timestamps::flush(cb)?;
+                        it.sync.need_int(MTLStages::Blit, MTLStages::All);
+                    }
                     let enc = if h.flags as u32 & wire::M4DX_CMD_UNPREDICATED != 0 { self.transfer_encoder(cb, &mut it)? } else { self.copy_encoder(cb, &mut it, c.src, c.dst)? };
                     unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&s.mtl, c.src_offset as _, &d.mtl, c.dst_offset as _, c.size as _) };
                 }
