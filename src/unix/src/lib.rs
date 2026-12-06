@@ -754,6 +754,10 @@ unsafe extern "C" fn list_encode(args: *mut c_void) -> NTSTATUS {
             return STATUS_SUCCESS;
         }
         let bytes = unsafe { std::slice::from_raw_parts(p.data as *const u8, p.size as usize) };
+        // M4DX_ENCODE_EARLY: lists with timestamp work are encoded in queue order instead (TS_MODE=cpu).
+        if encode_pool::early() && queue::early_needs_order(bytes) {
+            return STATUS_SUCCESS;
+        }
         // M4DX_ENCODE_ASYNC: queue it for the pool (not while capturing: the capture serialises calls).
         if encode_pool::threads() > 0 && !capture::on() {
             p.enc = handles::into_handle(Object::Encoded(a.encode_async(bytes)));
