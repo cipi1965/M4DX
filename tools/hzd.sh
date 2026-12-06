@@ -43,6 +43,7 @@ launch)
         real_pfx=$(cd "$PFX" && pwd -P); n=0
         for f in $(find -L "$PFX/drive_c/users" -name graphicsconfig.ini \( -path '*/HZD-Mac/*' -o -path '*/Documents/*' \) 2>/dev/null | tr ' ' '\001'); do
             f=$(printf '%s' "$f" | tr '\001' ' '); real=$(cd "$(dirname "$f")" && pwd -P)
+            [ -L "$f" ] && real=symlink   # the file itself may point outside the bottle: never follow it
             case "$real" in
                 "$real_pfx"/*) cp "$ROOT/tools/hzd-settings/graphicsconfig.ini" "$f" && n=$((n+1)) ;;
                 *) echo "hzd.sh: $real is outside $BOTTLE (shared with other bottles): shared settings not written there" >&2 ;;
