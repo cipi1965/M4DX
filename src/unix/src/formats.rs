@@ -117,16 +117,26 @@ pub fn view_format(base: F, dxgi: u32) -> Option<F> {
 /// CreateCommittedResource3 castable formats). Depth formats keep it (stencil views; depth compression
 /// doesn't depend on the flag), and so do textures only written by copies (almost all BC, which
 /// Metal never compresses). Off: every texture (as before).
-pub fn tex_usage_narrow() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_TEX_USAGE_NARROW").is_ok_and(|v| v == "1"))
+///
+/// Render targets that also allow UNORDERED_ACCESS keep the flag at level 1: HZD samples one of them
+/// (a 320x200 RGBA16F history target) in the very draw that renders to it (its descriptor table holds
+/// the target as SRV t2 of the pixel shader), which works on uncompressed memory and races when the
+/// target is compressed (research/tex_compression.md). `M4DX_TEX_USAGE_NARROW=2` narrows those too.
+pub fn tex_usage_narrow() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("M4DX_TEX_USAGE_NARROW").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
 }
 
 /// Whether a texture created in `base` from DXGI format `dxgi` with M4DX_TEXTURE_* `flags` needs
 /// MTLTextureUsagePixelFormatView.
 pub fn needs_format_view(dxgi: u32, base: F, flags: u32) -> bool {
-    let gpu_written = flags & (crate::wire::M4DX_TEXTURE_RENDER_TARGET | crate::wire::M4DX_TEXTURE_UNORDERED) != 0;
-    if !tex_usage_narrow() || is_depth(base) || !gpu_written {
+    let (rt, uav) = (flags & crate::wire::M4DX_TEXTURE_RENDER_TARGET != 0, flags & crate::wire::M4DX_TEXTURE_UNORDERED != 0);
+    let level = tex_usage_narrow();
+    if level == 0 || is_depth(base) || !(rt || uav) || (rt && uav && level < 2) {
         return true;
     }
     match dxgi {
