@@ -47,6 +47,8 @@ check inpasstest    "$RUN" "$T/inpasstest.exe" "Z:$ROOT/tests/sync" 64 ABCDFG
 check inpasstest-split env M4DX_INPASS_SPLIT=1 "$RUN" "$T/inpasstest.exe" "Z:$ROOT/tests/sync"
 check dispatchordertest "$RUN" "$T/dispatchordertest.exe" "Z:$ROOT/tests/sync"
 check dispatchordertest-overlap env M4DX_DISPATCH_OVERLAP=1 "$RUN" "$T/dispatchordertest.exe" "Z:$ROOT/tests/sync"
+check encfencetest  "$RUN" "$T/encfencetest.exe" "Z:$ROOT/tests/sync"
+check encfencetest-on env M4DX_ENC_FENCE=1 "$RUN" "$T/encfencetest.exe" "Z:$ROOT/tests/sync"
 check timestamptest "$RUN" "$T/timestamptest.exe" "Z:$ROOT/tests/sync"
 check tsordertest  "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
 check readbacktest  "$RUN" "$T/readbacktest.exe" "Z:$ROOT/tests/sync"
