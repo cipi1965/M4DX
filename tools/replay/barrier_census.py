@@ -15,9 +15,16 @@
   f_barrier_fenced           barriers whose compute part waits for producer encoders' fences (M4DX_ENC_FENCE)
   F_fence_waits / F_encoders fences waited for by encoders / encoders that waited for any
   g_fence_updates            fences updated by render encoders
+  Q_rdeps_wait               M4DX_RENDER_DEPS queue barriers on Dispatch before a draw/pass that touches a resource a
+                             dispatch accessed (also in Q / Q_render_waits_compute)
+  o_*                        M4DX_RENDER_DEPS barriers: o_due (left obligations), o_none (no dispatch touched the
+                             resource), o_fallback_* (render work waits for Dispatch as before), o_retire
+  D_*                        M4DX_RENDER_DEPS render encoders the base rules would have made wait for Dispatch:
+                             D_encoders, D_waited (still waited, for a resource), D_draws_freed (draws before any wait)
 and, per frame, compute encoders whose first wait includes render stages (first_wait_compute_on_render),
 compute encoders whose first wait is fences only (first_wait_compute_fence_only) and render encoders whose
-first wait includes Dispatch (first_wait_render_on_compute).
+first wait includes Dispatch (first_wait_render_on_compute), and render encoders with any wait (queue barrier
+or deferred geometry wait) that includes Dispatch (render_any_wait_on_compute).
 usage: barrier_census.py LOG [A-B]"""
 import sys, collections, statistics
 V, F, OBJ, MESH, DISP = 1, 2, 8, 0x10, 0x8000000
@@ -30,6 +37,7 @@ f = None
 enc = None
 first_in_list = False
 first_wait = False
+any_wait = False
 for line in open(log):
     t = line.split()
     if not t:
@@ -43,7 +51,7 @@ for line in open(log):
     if k == 'L':
         first_in_list = True
     elif k == 'R':
-        enc = 'R'; c['render'] += 1; first_wait = True
+        enc = 'R'; c['render'] += 1; first_wait = True; any_wait = False
     elif k == 'C':
         enc = 'C' if t[1] == 'd' else 'T'; c['compute' if t[1] == 'd' else 'transfer_enc'] += 1; first_wait = True
     elif k == 'Q' or k == 'q':
@@ -52,6 +60,9 @@ for line in open(log):
         if aft == ALL: c['Q_all'] += 1
         if enc == 'C' and aft & REND: c['Q_compute_waits_render'] += 1
         if enc == 'R' and aft & DISP: c['Q_render_waits_compute'] += 1
+        if t[-1] == 'd': c['Q_rdeps_wait'] += 1
+        if enc == 'R' and aft & DISP and not any_wait:
+            c['render_any_wait_on_compute'] += 1; any_wait = True
         if first_wait:
             if enc == 'C' and aft & REND: c['first_wait_compute_on_render'] += 1
             if enc == 'R' and aft & DISP: c['first_wait_render_on_compute'] += 1
@@ -77,6 +88,17 @@ for line in open(log):
     elif k == 'v':
         c['v_geo'] += 1
         if int(t[1], 16) == ALL: c['v_geo_all'] += 1
+        if enc == 'R' and int(t[1], 16) & DISP and not any_wait:
+            c['render_any_wait_on_compute'] += 1; any_wait = True
+    elif k == 'o':
+        if t[1] == 'retire': c['o_retire'] += 1
+        elif t[1] == 'fold': c['o_fold'] += 1
+        elif len(t) > 2: c['o_due'] += 1
+        else: c['o_none'] += 1
+    elif k == 'o*':
+        c['o_fallback_' + t[1]] += 1
+    elif k == 'D':
+        c['D_encoders'] += 1; c['D_draws_freed'] += int(t[1]); c['D_waited'] += int(t[2])
     elif k == 'X':
         c['X_ecl'] += 1
     elif k == 'f':
