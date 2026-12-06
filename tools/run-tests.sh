@@ -3,8 +3,18 @@
 # Runs every layer test in the test bottle and the unix-side cargo tests; prints one line per
 # test and exits non-zero if any failed. Build and install first:
 #   tools/build.sh && tools/install-bottle.sh && tools/run-tests.sh
+# Another bottle: M4DX_BOTTLE=<name>. Another CrossOver: CX_APP=/Applications/<name>.app or CX_ROOT (and
+# CX_BOTTLE_PATH), see tools/cx-env.sh; on an arm64 Wine build with tools/build.sh arm64, and the unix-side
+# cargo tests and the dxilconv check follow that architecture.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tools/cx-env.sh"
+case "$M4DX_WINE_HOST" in
+  aarch64) RUST_TARGET=aarch64-apple-darwin; DXILCONV_ARCH=arm64 ;;
+  *) RUST_TARGET=x86_64-apple-darwin; DXILCONV_ARCH=x86_64 ;;
+esac
+DXILCONV_LIB="${M4DX_DXILCONV_PATH:-$HOME/Developer/toolchains/dxilconv-$DXILCONV_ARCH}"  # file or directory, as dxilconv.rs
+[ -d "$DXILCONV_LIB" ] && DXILCONV_LIB="$DXILCONV_LIB/libdxilconv.dylib"
 RUN="$ROOT/tools/run-in-bottle.sh"
 T="$ROOT/out/tests"
 fail=0
@@ -21,7 +31,7 @@ check bridgeprobe   sh -c "\"$RUN\" \"$T/bridgeprobe.exe\" && echo PASS"
 check cleartest     "$RUN" "$T/cleartest.exe"
 check rootsigtest   "$RUN" "$T/rootsigtest.exe" "Z:$ROOT/tests/rootsig/rs_1_1.rts0"
 check triangletest  "$RUN" "$T/triangletest.exe" "Z:$ROOT/tests/triangle"
-[ -f "$HOME/Developer/toolchains/dxilconv-x86_64/libdxilconv.dylib" ] && check triangle-dxbc  "$RUN" "$T/triangletest.exe" "Z:$ROOT/tests/triangle" d3dcompile
+[ -f "$DXILCONV_LIB" ] && check triangle-dxbc  "$RUN" "$T/triangletest.exe" "Z:$ROOT/tests/triangle" d3dcompile
 check quadtest      "$RUN" "$T/quadtest.exe" "Z:$ROOT/tests/quad"
 check computetest   "$RUN" "$T/computetest.exe" "Z:$ROOT/tests/compute"
 check synctest      "$RUN" "$T/synctest.exe" "Z:$ROOT/tests/sync"
@@ -61,7 +71,7 @@ check d3d11probe    "$RUN" "$T/d3d11probe.exe"
 # M4DX_IDLE_PROBE (diagnostic): a run that idles the GPU 2 ms per submission on the app's CPU must be
 # attributed to cpu_late with nothing in flight and the app thread outside M4DX after its Signal.
 check idlegaptest   sh -c "M4DX_IDLE_PROBE=1 \"$RUN\" \"$T/idlegaptest.exe\" \"Z:$ROOT/tests/sync\" cpu 2>&1 | tee /dev/stderr | grep 'm4dx idle:' | grep -q 'top \\[out_after_signal|idle|inflight=0|cpu_late\\]' && echo PASS"
-check cargo-unix    sh -c "cd \"$ROOT/src/unix\" && cargo test --release --target x86_64-apple-darwin -q 2>&1 && echo PASS"
+check cargo-unix    sh -c "cd \"$ROOT/src/unix\" && cargo test --release --target $RUST_TARGET -q 2>&1 && echo PASS"
 check cargo-planner sh -c "cd \"$ROOT/src/unix/planner\" && cargo test -q 2>&1 && echo PASS"
 # Microsoft's D3D12 HelloWorld samples, if built (tools/build-samples.sh): capture frame 30 and
 # check the clear colour and that something was drawn in the middle.

@@ -4,10 +4,12 @@
 # clone of the play bottle: `cp -c -R "Horizon Zero Dawn" m4dx-hzd`). Our d3d12/dxgi go in the game folder
 # only, so Steam's own processes keep CrossOver's; m4dxbridge.dll goes in system32 (builtin placeholder).
 # Usage: tools/hzd.sh install | launch [VAR=val ...] | kill | log
+# Another bottle: M4DX_HZD_BOTTLE=<name>; another CrossOver: CX_APP=/Applications/<name>.app or CX_ROOT (tools/cx-env.sh).
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BOTTLE="${M4DX_HZD_BOTTLE:-m4dx-hzd}"
-PFX="$HOME/Library/Application Support/CrossOver/Bottles/$BOTTLE"
+. "$ROOT/tools/cx-env.sh"   # CX_APP / CX_ROOT / CX_BOTTLE_PATH: another CrossOver (default CrossOver 26)
+PFX="$CX_BOTTLE_PATH/$BOTTLE"
 STEAM="$PFX/drive_c/Program Files (x86)/Steam"
 GAME="$STEAM/steamapps/common/Horizon Zero Dawn"
 LOG="${M4DX_HZD_LOG:-$ROOT/out/hzd.log}"
@@ -57,7 +59,7 @@ launch)
     echo "launched, log $LOG" ;;
 kill)
     pkill -9 -f '^C:.*HorizonZeroDawn.exe' || true
-    WINEPREFIX="$PFX" /Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wineserver -k || true
+    WINEPREFIX="$PFX" "$CX_ROOT/bin/wineserver" -k || true
     # wineserver -k doesn't always take Steam down under CrossOver: kill every process with files open in this
     # bottle (steam.exe, steamwebhelper, winedevice, winewrapper), then check none is left.
     bottle_pids() { for p in $(pgrep -f '(\.exe|wine)' || true); do lsof -p "$p" 2>/dev/null | grep -qF "$PFX/" && echo "$p"; done; }

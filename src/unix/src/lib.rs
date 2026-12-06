@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use objc2_metal::*;
 
+pub mod calls;
 pub mod capture;
 pub mod clear;
 pub mod device;
@@ -23,6 +24,7 @@ pub mod gpufreq;
 pub mod gsemu;
 pub mod handles;
 pub mod idle;
+pub mod macview;
 pub mod msc;
 pub mod passlog;
 pub mod pipeline;

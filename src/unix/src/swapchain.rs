@@ -5,9 +5,8 @@
 //! drawables are not). Present draws the back buffer into the next drawable with a tiny
 //! full-screen pass, which also converts formats CAMetalLayer can't display (RGBA8).
 //!
-//! The CAMetalLayer comes from the Wine mac driver of CrossOver/Wine 11, which exports
-//! `macdrv_functions` (layout as used by DXMT, src/winemetal/unix/winemetal_unix.c,
-//! LGPL-2.1-or-later, Copyright (c) 2023-2026 Feifan He for CodeWeavers).
+//! The CAMetalLayer and the view that shows it come from `macview` (CrossOver's `macdrv_functions`, or
+//! AppKit on a winemac without them).
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
@@ -21,83 +20,6 @@ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use crate::device::{Mtl, Texture};
 use crate::formats::drawable_format;
 use crate::queue::{Queue, full_barrier};
-
-#[repr(C)]
-struct MacdrvWinData {
-    hwnd: *mut c_void,
-    cocoa_window: *mut c_void,
-    cocoa_view: *mut c_void,
-    client_cocoa_view: *mut c_void,
-}
-
-#[repr(C)]
-struct MacdrvFunctions {
-    init_display_devices: Option<unsafe extern "C" fn(i32)>,
-    get_win_data: Option<unsafe extern "C" fn(*mut c_void) -> *mut MacdrvWinData>,
-    release_win_data: Option<unsafe extern "C" fn(*mut MacdrvWinData)>,
-    get_cocoa_window: Option<unsafe extern "C" fn(*mut c_void, i32) -> *mut c_void>,
-    create_metal_device: Option<unsafe extern "C" fn() -> *mut c_void>,
-    release_metal_device: Option<unsafe extern "C" fn(*mut c_void)>,
-    view_create_metal_view: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void>,
-    view_get_metal_layer: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
-    view_release_metal_view: Option<unsafe extern "C" fn(*mut c_void)>,
-    on_main_thread: Option<unsafe extern "C" fn(*mut c_void)>,
-}
-
-unsafe extern "C" {
-    fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
-}
-const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
-
-unsafe extern "C" {
-    static _dispatch_main_q: u8;
-    fn dispatch_async_f(queue: *mut c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
-}
-
-/// Main thread: size the Metal view to its superview (Wine's client view) and let it follow resizes.
-/// If the window fills its screen, cover the whole window instead: games that go "borderless" by making
-/// a captioned window larger than the screen (frame off-screen, HZD) get clamped to the screen by macOS,
-/// and the frame would show as a white margin around the client area.
-extern "C" fn fill_superview(view: *mut c_void) {
-    use objc2::msg_send;
-    use objc2::runtime::AnyObject;
-    use objc2_core_foundation::CGRect;
-    unsafe {
-        let view = view as *mut AnyObject;
-        let sup: *mut AnyObject = msg_send![view, superview];
-        if sup.is_null() {
-            return;
-        }
-        let mut target: CGRect = msg_send![sup, bounds];
-        let win: *mut AnyObject = msg_send![view, window];
-        if !win.is_null() {
-            let wf: CGRect = msg_send![win, frame];
-            let screen: *mut AnyObject = msg_send![win, screen];
-            let content: *mut AnyObject = msg_send![win, contentView];
-            if !screen.is_null() && !content.is_null() {
-                let sf: CGRect = msg_send![screen, frame];
-                let fills = (wf.size.width - sf.size.width).abs() < 1.0 && (wf.size.height - sf.size.height).abs() < 1.0;
-                if fills {
-                    let cb: CGRect = msg_send![content, bounds];
-                    target = msg_send![sup, convertRect: cb, fromView: content];
-                }
-            }
-        }
-        let old: CGRect = msg_send![view, frame];
-        if std::env::var_os("M4DX_TRACE_VIEW").is_some() {
-            eprintln!("m4dx: metal view {:?} -> {:?}", old, target);
-        }
-        if old != target {
-            let _: () = msg_send![view, setFrame: target];
-        }
-        let _: () = msg_send![view, setAutoresizingMask: 18usize]; // NSViewWidthSizable | NSViewHeightSizable
-    }
-}
-
-fn macdrv() -> Option<&'static MacdrvFunctions> {
-    let p = unsafe { dlsym(RTLD_DEFAULT, c"macdrv_functions".as_ptr()) };
-    unsafe { (p as *const MacdrvFunctions).as_ref() }
-}
 
 const PRESENT_MSL: &str = r#"
 #include <metal_stdlib>
@@ -118,7 +40,8 @@ pub struct Swapchain {
     pub back_buffers: Mutex<Vec<Arc<Texture>>>,
     /// None: offscreen (frame replay), Present only advances the frame count.
     layer: Option<Mtl<CAMetalLayer>>,
-    metal_view: usize,
+    /// The view holding `layer` (None offscreen); dropped after `Drop::drop`, so after the verify check.
+    view: Option<crate::macview::MetalView>,
     present: Mutex<PresentState>,
 }
 
@@ -193,31 +116,7 @@ fn allow_tearing() -> bool {
 impl Swapchain {
     pub fn create(queue: &Arc<Queue>, hwnd: u64, w: u32, h: u32, dxgi_format: u32, count: u32) -> Result<Swapchain, &'static str> {
         let device = &queue.device;
-        let f = macdrv().ok_or("macdrv_functions not found (needs CrossOver/Wine 11 winemac)")?;
-        let (get, rel, create_view, get_layer) = (
-            f.get_win_data.ok_or("no get_win_data")?,
-            f.release_win_data.ok_or("no release_win_data")?,
-            f.view_create_metal_view.ok_or("no view_create_metal_view")?,
-            f.view_get_metal_layer.ok_or("no view_get_metal_layer")?,
-        );
-        let (view, layer_ptr) = unsafe {
-            let data = get(hwnd as usize as *mut c_void);
-            if data.is_null() {
-                return Err("no mac window data for HWND");
-            }
-            let view = create_view((*data).client_cocoa_view, Retained::as_ptr(&device.mtl.0) as *mut c_void);
-            rel(data);
-            if view.is_null() {
-                return Err("macdrv_view_create_metal_view failed");
-            }
-            // AppKit only on the main thread: keep the Metal view covering the client view. Games that turn
-            // a captioned window borderless after creating the swapchain (HZD) otherwise show the old
-            // client area with a white margin around it.
-            dispatch_async_f(&raw const _dispatch_main_q as *mut c_void, view, fill_superview);
-            (view, get_layer(view))
-        };
-        let layer: Retained<CAMetalLayer> =
-            unsafe { Retained::retain(layer_ptr as *mut CAMetalLayer) }.ok_or("no CAMetalLayer")?;
+        let (view, layer) = crate::macview::MetalView::create(hwnd, Retained::as_ptr(&device.mtl.0) as *mut c_void)?;
         let dfmt = drawable_format(dxgi_format);
         layer.setDevice(Some(&device.mtl));
         layer.setPixelFormat(dfmt);
@@ -225,6 +124,7 @@ impl Swapchain {
         layer.setDrawableSize(CGSize { width: w as f64, height: h as f64 });
         layer.setMaximumDrawableCount(3);
         layer.setDisplaySyncEnabled(true);
+        view.layer_configured();
         queue.mtl.addResidencySet(&layer.residencySet());
 
         let back_buffers = make_back_buffers(device, w, h, dxgi_format, count)?;
@@ -237,7 +137,7 @@ impl Swapchain {
             queue: queue.clone(),
             back_buffers: Mutex::new(back_buffers),
             layer: Some(Mtl(layer)),
-            metal_view: view as usize,
+            view: Some(view),
             present: Mutex::new(PresentState {
                 pipeline: Mtl(pipeline),
                 table: Mtl(table),
@@ -262,7 +162,7 @@ impl Swapchain {
             queue: queue.clone(),
             back_buffers: Mutex::new(back_buffers),
             layer: None,
-            metal_view: 0,
+            view: None,
             present: Mutex::new(PresentState { pipeline: Mtl(pipeline), table: Mtl(table), display_sync: true, frame: 0, drawable_format: dfmt, verify: None }),
         })
     }
@@ -279,7 +179,9 @@ impl Swapchain {
         };
         // Re-fit the Metal view now and then (window style/size changes happen after swapchain creation).
         if frame % 120 == 0 {
-            unsafe { dispatch_async_f(&raw const _dispatch_main_q as *mut c_void, self.metal_view as *mut c_void, fill_superview) };
+            if let Some(v) = &self.view {
+                v.refit();
+            }
         }
         let capturing = capture_frame() == Some(frame);
         if capturing {
@@ -462,9 +364,6 @@ impl Drop for Swapchain {
             self.queue.wait_idle(&st);
             v.poll(self.queue.timeline_values(&st).0);
             eprintln!("m4dx: present-verify: {} presents checked, {} out of sequence", v.checked, v.bad);
-        }
-        if let Some(rel) = macdrv().and_then(|f| f.view_release_metal_view) {
-            unsafe { rel(self.metal_view as *mut c_void) };
         }
     }
 }
