@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use objc2_metal::*;
 
+pub mod calls;
 pub mod capture;
 pub mod clear;
 pub mod device;

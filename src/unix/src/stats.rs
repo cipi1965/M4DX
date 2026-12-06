@@ -7,6 +7,7 @@
 //! M4DX_STATS=2 (or M4DX_STATS=1 with M4DX_STATS_OPS=1) also times every encoded opcode (`op_ms`). That
 //! is an `Instant::now` pair around every record and draw (~2.6 ms CPU per frame on HZD), so it is
 //! opt-in: speed runs (popcheck, gate.py) use M4DX_STATS=1 and must not pay it.
+//! M4DX_STATS_CALLS=1 adds a census of the Metal calls made while encoding (`mtl_calls`, calls.rs).
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -86,14 +87,18 @@ pub const PRESENT_THREAD: usize = 47;
 // into a query heap for a GPU reader (count only).
 pub const TS_CPU_JOBS: usize = 48;
 pub const TS_MATERIALIZED: usize = 49;
-const N_SLOTS: usize = 50;
+// On-CPU time (CLOCK_THREAD_CPUTIME_ID) of the queue threads' ops (submit_thread) and of the helpers'
+// chunks (queue_par_chunks): their CPU cost without the time preempted or waiting.
+pub const SUBMIT_THREAD_CPU: usize = 50;
+pub const QUEUE_PAR_CPU: usize = 51;
+const N_SLOTS: usize = 52;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
     "pso_variant", "pso_dedupe", "pso_archive", "pso_archive_miss", "pso_archive_store", "encode_close", "encode_async", "ecl_wait", "submit_thread", "queue_drain", "pass_carried", "queue_chunks",
     "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss", "ts_resolves", "ts_deferred_copies", "queue_wait", "wait_skipped",
     "pso_deferred", "pso_defer_wait", "stage_memo_hit",
-    "present_drain", "drawable_wait", "present_thread", "ts_cpu_jobs", "ts_materialized"];
+    "present_drain", "drawable_wait", "present_thread", "ts_cpu_jobs", "ts_materialized", "submit_thread_cpu", "queue_par_cpu"];
 
 struct Slot {
     n: AtomicU64,
@@ -185,6 +190,27 @@ pub fn timed<R>(slot: usize, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// `timed`, also adding the calling thread's CPU time to `cpu_slot`.
+pub fn timed_cpu<R>(slot: usize, cpu_slot: usize, f: impl FnOnce() -> R) -> R {
+    if start().is_none() {
+        return f();
+    }
+    let c0 = thread_cpu_ns();
+    let r = timed(slot, f);
+    let s = &SLOTS[cpu_slot];
+    s.n.fetch_add(1, Relaxed);
+    s.ns.fetch_add(thread_cpu_ns().saturating_sub(c0), Relaxed);
+    r
+}
+
+fn thread_cpu_ns() -> u64 {
+    unsafe extern "C" {
+        fn clock_gettime_nsec_np(clock: u32) -> u64;
+    }
+    const CLOCK_THREAD_CPUTIME_ID: u32 = 16; // <time.h>
+    unsafe { clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) }
+}
+
 fn report(t0: &Instant) {
     let now = t0.elapsed().as_millis() as u64;
     let last = LAST.load(Relaxed);
@@ -238,6 +264,8 @@ fn write_report(now: u64, last: u64) {
     }
     // M4DX_STATS_GPUFREQ: the GPU clock (DVFS state) over the window (gpufreq.rs).
     line += &crate::gpufreq::report();
+    // M4DX_STATS_CALLS: Metal calls made while encoding, by kind (calls.rs).
+    line += &crate::calls::report();
     // Render passes ended, by the command that ended them (most frequent first).
     let mut ends: Vec<(u64, usize)> = PASS_ENDS.iter().enumerate().map(|(i, c)| (c.swap(0, Relaxed), i)).filter(|e| e.0 > 0).collect();
     if !ends.is_empty() {
