@@ -98,6 +98,61 @@ pub fn queue_chunk() -> (u32, u64) {
     })
 }
 
+/// `M4DX_QUEUE_THREADS=<n>` (with `M4DX_ENCODE_ASYNC=queue`): threads that encode the chunks of one
+/// ExecuteCommandLists call: the queue's thread plus `n - 1` helpers shared by all queues (`helper`).
+/// Default 1: the queue's thread encodes every chunk itself (#210). Read once.
+pub fn queue_threads() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("M4DX_QUEUE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 16))
+}
+
+/// `M4DX_QUEUE_PAR_CHUNKS=<k>`: a call encoded on `queue_threads` threads is cut into about k chunks per
+/// thread (default 2), at list boundaries only. Read once.
+pub fn queue_par_chunks() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("M4DX_QUEUE_PAR_CHUNKS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(2).clamp(1, 64))
+}
+
+type HelperJob = Box<dyn FnOnce() + Send>;
+
+struct Helpers {
+    jobs: Mutex<VecDeque<HelperJob>>,
+    cv: Condvar,
+}
+
+/// Runs `job` on one of the `queue_threads() - 1` helper threads (started on first use). The caller
+/// must not depend on a helper ever starting it: a queue thread takes back chunks no helper has started.
+pub(crate) fn helper(job: HelperJob) {
+    static H: OnceLock<Helpers> = OnceLock::new();
+    static START: Once = Once::new();
+    let h = H.get_or_init(|| Helpers { jobs: Mutex::new(VecDeque::new()), cv: Condvar::new() });
+    START.call_once(|| {
+        for i in 0..queue_threads().saturating_sub(1) {
+            let r = std::thread::Builder::new().name(format!("m4dx-chunk-{i}")).stack_size(8 << 20).spawn(move || {
+                unsafe { set_interactive_qos() };
+                let h = H.get().expect("helpers");
+                loop {
+                    let job = {
+                        let mut q = h.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(j) = q.pop_front() {
+                                break j;
+                            }
+                            q = h.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    objc2::rc::autoreleasepool(|_| job());
+                }
+            });
+            if let Err(e) = r {
+                crate::log(&format!("queue chunk helper {i}: {e}"));
+            }
+        }
+    });
+    h.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
+    h.cv.notify_one();
+}
+
 struct State {
     jobs: VecDeque<Arc<Encoded>>,
     next_ticket: u64,

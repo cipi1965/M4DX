@@ -498,6 +498,145 @@ impl Queue {
         err
     }
 
+    /// M4DX_QUEUE_THREADS (queue mode): encodes the lists of one call in chunks (`plan_chunks`), the first
+    /// on this thread, the others on the helper threads (each in its own encode context, as
+    /// `submit_parallel`), and commits each chunk as soon as it and every chunk before it are encoded.
+    /// A chunk no helper has started yet, or one that has to wait for the GPU mid-stream (DEFERRED), is
+    /// encoded here at its place. Inside a chunk the lists share one command buffer and may carry a
+    /// render pass across their boundary as in `submit_now`; between chunks nothing carries over (the
+    /// plan only cuts where the next list can't continue the previous list's pass), and the ECL barrier
+    /// is the first encoder of the first chunk.
+    fn submit_chunks(&self, streams: &[&[u8]], starts: &[usize]) -> Result<(), &'static str> {
+        let mut st = self.lock_now();
+        let done = st.timeline.signaledValue();
+        st.inflight.retain(|(_, v)| *v > done);
+        crate::passlog::line(|| format!("S {:x} {}", self as *const _ as usize, COMMIT_TAG.load(std::sync::atomic::Ordering::Relaxed)));
+        self.device.commit_residency();
+        let window = (done, st.next_value + 1);
+        let ranges: Vec<std::ops::Range<usize>> =
+            starts.iter().enumerate().map(|(i, &a)| a..starts.get(i + 1).copied().unwrap_or(streams.len())).collect();
+        // Every context first: once a job is queued this call must not return before taking it back.
+        let mut ctxs: Vec<EncodeContext> = Vec::with_capacity(ranges.len() - 1);
+        while ctxs.len() < ranges.len() - 1 {
+            match st.ctxs.iter().position(|(_, r)| *r <= done) {
+                Some(i) => ctxs.push(st.ctxs.swap_remove(i).0),
+                None => ctxs.push(EncodeContext::create(&self.device).ok_or("no encode context")?),
+            }
+        }
+        let jobs: Vec<Arc<ChunkJob>> = ranges[1..]
+            .iter()
+            .zip(ctxs)
+            .map(|(r, ctx)| {
+                let job = Arc::new(ChunkJob {
+                    st: Mutex::new(ChunkState::Queued(ctx)),
+                    cv: std::sync::Condvar::new(),
+                    lists: streams[r.clone()].iter().map(|s| (s.as_ptr() as usize, s.len())).collect(),
+                    window,
+                });
+                let j = job.clone();
+                crate::encode_pool::helper(Box::new(move || j.run()));
+                job
+            })
+            .collect();
+        crate::stats::count(crate::stats::QUEUE_CHUNKS, jobs.len() as u64);
+        crate::stats::barrier_kind("ecl", 0, 0);
+        let ecl = self.ecl_barrier_wanted(&st);
+        let mut err = self.encode_chunk_here(&mut st, &streams[ranges[0].clone()], ecl);
+        let mut back: Vec<EncodeContext> = Vec::with_capacity(jobs.len());
+        for (job, r) in jobs.iter().zip(&ranges[1..]) {
+            let taken = {
+                let mut g = job.st.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*g, ChunkState::Running) {
+                    let t = std::time::Instant::now();
+                    while matches!(*g, ChunkState::Running) {
+                        g = job.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
+                    crate::stats::add_time(crate::stats::QUEUE_PAR_WAIT, t.elapsed().as_nanos() as u64);
+                }
+                std::mem::replace(&mut *g, ChunkState::Taken)
+            };
+            match taken {
+                ChunkState::Queued(ctx) => {
+                    back.push(ctx);
+                    if err.is_ok() {
+                        err = self.encode_chunk_here(&mut st, &streams[r.clone()], false);
+                    }
+                }
+                ChunkState::Done(ctx, res) => {
+                    back.push(ctx);
+                    if err.is_ok() {
+                        match res {
+                            Ok((groups, log)) => {
+                                if crate::passlog::on() {
+                                    crate::passlog::write(&log);
+                                }
+                                for cbs in &groups {
+                                    let refs: Vec<&ProtocolObject<dyn MTL4CommandBuffer>> = cbs.iter().map(|c| &*c.0).collect();
+                                    self.commit_ended(&mut st, &refs);
+                                }
+                                crate::stats::count(crate::stats::QUEUE_CHUNKS, groups.len() as u64 - 1);
+                            }
+                            Err(e) if e == DEFERRED => err = self.encode_chunk_here(&mut st, &streams[r.clone()], false),
+                            Err(e) => err = Err(e),
+                        }
+                    }
+                }
+                ChunkState::Running | ChunkState::Taken => {}
+            }
+        }
+        let retire = st.next_value;
+        st.ctxs.extend(back.into_iter().map(|c| (c, retire)));
+        if crate::env_flags::verify_copies() || crate::env_flags::sync() {
+            self.wait_idle(&st);
+        }
+        if crate::env_flags::verify_copies() {
+            let done: Vec<_> = VERIFY.lock().unwrap().drain(..).collect();
+            for (t, src, c) in &done {
+                verify_copy(t, src, c, "copy");
+            }
+            VERIFIED.lock().unwrap().extend(done);
+        }
+        err
+    }
+
+    /// One chunk of `submit_chunks` on the queue's thread: its lists in one command buffer, committed (and
+    /// at list boundaries where `chunk_due`, as `submit_now`). `ecl`: the ExecuteCommandLists barrier first.
+    fn encode_chunk_here(&self, st: &mut QueueState, lists: &[&[u8]], ecl: bool) -> Result<(), &'static str> {
+        let mut c = self.begin(st).ok_or("no command buffer")?;
+        if ecl {
+            crate::passlog::line(|| "X".to_string());
+            encode_ecl_barrier(&c).ok_or("no compute encoder")?;
+        }
+        let mut carry: Option<Carry> = None;
+        let mut ecl = chunk_ecl(lists);
+        let mut group_start = (encoders_here(), std::time::Instant::now());
+        for (i, bytes) in lists.iter().enumerate() {
+            let mut up = std::mem::take(&mut st.upload);
+            let r = self.enc.encode_stream_carry(&mut up, &mut QueueSink { q: self, st: &mut *st }, c, bytes, Some(&mut carry), None, ecl.as_mut());
+            st.upload = up;
+            if crate::passlog::on() {
+                crate::passlog::write(&["L s".to_string()]);
+                crate::passlog::write(&crate::passlog::take());
+            }
+            c = r?;
+            if carry.is_none() && i + 1 < lists.len() && chunk_due(group_start) {
+                crate::stats::count(crate::stats::QUEUE_CHUNKS, 1);
+                self.end_and_commit(st, &c);
+                c = self.begin(st).ok_or("no command buffer")?;
+                group_start = (encoders_here(), std::time::Instant::now());
+            }
+        }
+        if let Some(k) = carry.take() {
+            end_chunk_carry(k, ecl.take(), &c);
+            if crate::passlog::on() {
+                crate::passlog::write(&crate::passlog::take());
+            }
+        }
+        crate::passlog::line(|| "U p".to_string());
+        self.end_and_commit(st, &c);
+        Ok(())
+    }
+
     /// Blocks until everything committed so far has completed.
     pub fn wait_idle(&self, st: &QueueState) -> bool {
         st.timeline.waitUntilSignaledValue_timeoutMS(st.next_value, 5000)
@@ -530,6 +669,12 @@ impl Queue {
         crate::stats::count(crate::stats::LISTS, streams.len() as u64);
         if streams.len() >= 2 && parallel_encode() && lists.iter().all(|l| l.enc == 0) {
             return self.submit_parallel(&streams);
+        }
+        // M4DX_QUEUE_THREADS > 1: the call's chunks are encoded in parallel and committed in order.
+        if one_cb && streams.len() >= 2 && crate::encode_pool::queue_threads() > 1 {
+            if let Some(starts) = plan_chunks(&streams) {
+                return self.submit_chunks(&streams, &starts);
+            }
         }
         // M4DX_ENCODE_ASYNC: the lists' encodes finish before the queue is locked (each one encoded here
         // if no pool thread has started it).
@@ -681,6 +826,118 @@ fn note_encoder() {
 
 fn encoders_here() -> u32 {
     ENCODERS_HERE.with(|c| c.get())
+}
+
+/// M4DX_QUEUE_THREADS: the first list of each chunk of a call (the first is 0), or None for one chunk.
+/// About `queue_par_chunks` chunks per thread by stream size, cut only before a list that can't continue
+/// a render pass the list before it left open (`may_adopt_carry`): at such a boundary the pass would end
+/// before the next list's first encoder anyway, so ending it with the chunk encodes the same work, and
+/// the next list starts from the list-start rules (Sync::default) either way.
+fn plan_chunks(streams: &[&[u8]]) -> Option<Vec<usize>> {
+    let total: usize = streams.iter().map(|s| s.len()).sum();
+    let target = (total / (crate::encode_pool::queue_threads() * crate::encode_pool::queue_par_chunks())).max(1);
+    let mut starts = vec![0];
+    let mut acc = 0;
+    for (i, s) in streams.iter().enumerate() {
+        if i > 0 && acc >= target && !may_adopt_carry(s) {
+            starts.push(i);
+            acc = 0;
+        }
+        acc += s.len();
+    }
+    (starts.len() > 1).then_some(starts)
+}
+
+/// M4DX_QUEUE_THREADS: the discard state (discard::Ecl) a chunk's lists hand on to each other, as
+/// `submit_now` does for a whole call. It covers the chunk only (chunks are encoded independently):
+/// across a chunk boundary nothing is known, so loads and stores there stay Load/Store.
+/// The chunked paths hand no SyncTail between lists (M4DX_LIST_CARRY & co.): a chunk's last list would
+/// leave its pending barrier for a next list in another chunk, which can't adopt it. Every list ends
+/// with its own tail barrier instead (encode_tail_barrier), as without those flags.
+fn chunk_ecl(lists: &[&[u8]]) -> Option<crate::discard::Ecl> {
+    (crate::discard::mode() != 0).then(|| crate::discard::Ecl { scan: crate::discard::Scan::build(lists), ..Default::default() })
+}
+
+/// M4DX_QUEUE_THREADS: ends the render pass a chunk's last list left open. The next chunk, if any, is
+/// in the same call (no ExecuteCommandLists barrier before it) and can't continue the pass, so what the
+/// list's barriers left pending (Sync::tail) is issued here as the end-of-list barrier.
+fn end_chunk_carry(k: Carry, ecl: Option<crate::discard::Ecl>, cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
+    let mut e = ecl.unwrap_or_default();
+    let tail = k.sync.tail();
+    k.end(&e.scan, u32::MAX, &mut e.undef);
+    if let Some((after, before)) = tail {
+        encode_tail_barrier(cb, after, before);
+    }
+}
+
+/// M4DX_QUEUE_CHUNK / _US: the command buffer begun at `start` (encoders on this thread, time) holds
+/// enough to commit it at the next list boundary.
+fn chunk_due(start: (u32, std::time::Instant)) -> bool {
+    let (enc, us) = crate::encode_pool::queue_chunk();
+    let n = encoders_here().wrapping_sub(start.0);
+    (enc != 0 && n >= enc) || (us != 0 && start.1.elapsed().as_micros() as u64 >= us)
+}
+
+/// The list may continue the previous list's open render pass (Interp::adopt_carry): a draw comes before
+/// any command other than state and barriers (anything else ends a carried pass, encode_stream_carry).
+fn may_adopt_carry(mut bytes: &[u8]) -> bool {
+    while bytes.len() >= size_of::<wire::m4dx_cmd_header>() {
+        let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const _) };
+        let size = h.size as usize;
+        if size < size_of::<wire::m4dx_cmd_header>() || size > bytes.len() {
+            return true;
+        }
+        let op = h.op as u32;
+        if op == wire::M4DX_OP_DRAW || op == wire::M4DX_OP_DRAW_INDEXED {
+            return true;
+        }
+        if !(clear_neutral(op) || op == wire::M4DX_OP_BARRIER) {
+            return false;
+        }
+        bytes = &bytes[size..];
+    }
+    false
+}
+
+/// One chunk of `Queue::submit_chunks` for a helper thread. The streams are the call's (owned by the
+/// queue thread's op): only read while Queued -> Running -> Done, and the queue thread doesn't return
+/// before it took every job back (Queued or Done).
+struct ChunkJob {
+    st: Mutex<ChunkState>,
+    cv: std::sync::Condvar,
+    lists: Vec<(usize, usize)>,
+    window: (u64, u64),
+}
+
+#[allow(clippy::type_complexity)]
+enum ChunkState {
+    Queued(EncodeContext),
+    Running,
+    Done(EncodeContext, Result<(Vec<Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>>>, Vec<String>), &'static str>),
+    Taken,
+}
+
+// SAFETY: see ChunkJob; the context and the ended buffers are used by one thread at a time.
+unsafe impl Send for ChunkJob {}
+unsafe impl std::marker::Sync for ChunkJob {}
+
+impl ChunkJob {
+    fn run(&self) {
+        let mut ctx = {
+            let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner());
+            match std::mem::replace(&mut *g, ChunkState::Running) {
+                ChunkState::Queued(c) => c,
+                other => {
+                    *g = other;
+                    return;
+                }
+            }
+        };
+        let lists: Vec<&[u8]> = self.lists.iter().map(|&(p, n)| unsafe { std::slice::from_raw_parts(p as *const u8, n) }).collect();
+        let r = crate::stats::timed(crate::stats::QUEUE_PAR_CHUNKS, || ctx.encode_lists(&lists, self.window));
+        *self.st.lock().unwrap_or_else(|e| e.into_inner()) = ChunkState::Done(ctx, r);
+        self.cv.notify_all();
+    }
 }
 
 /// The ExecuteCommandLists barrier encoder (see `Queue::ecl_barrier`), at the start of `cb`.
@@ -969,6 +1226,62 @@ impl EncodeContext {
         last.endCommandBuffer();
         sink.out.push(Mtl(last));
         Ok(sink.out)
+    }
+}
+
+impl EncodeContext {
+    /// M4DX_QUEUE_THREADS: consecutive lists of one call into ended command buffers, with render passes
+    /// carried between them as on the queue thread (`Queue::encode_chunk_here`), in groups to commit one
+    /// by one (cut where the queue thread would commit, `chunk_due`); and their M4DX_PASSLOG lines.
+    #[allow(clippy::type_complexity)]
+    fn encode_lists(&mut self, lists: &[&[u8]], window: (u64, u64)) -> Result<(Vec<Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>>>, Vec<String>), &'static str> {
+        let EncodeContext { enc, alloc, up } = self;
+        alloc.reset();
+        let begin = || -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
+            let cb = enc.device.mtl.newCommandBuffer().ok_or("no command buffer")?;
+            cb.beginCommandBufferWithAllocator(alloc);
+            Ok(cb)
+        };
+        let mut sink = CollectSink { begin: &begin, window, out: Vec::new() };
+        let mut log = Vec::new();
+        let mut groups = Vec::new();
+        let mut cur = begin()?;
+        let mut carry: Option<Carry> = None;
+        let mut ecl = chunk_ecl(lists);
+        let mut group_start = (encoders_here(), std::time::Instant::now());
+        for (i, bytes) in lists.iter().enumerate() {
+            match enc.encode_stream_carry(up, &mut sink, cur, bytes, Some(&mut carry), None, ecl.as_mut()) {
+                Ok(c) => cur = c,
+                Err(e) => {
+                    // The queue thread encodes the chunk again (DEFERRED) or gives up: drop this attempt's lines.
+                    crate::passlog::take();
+                    return Err(e);
+                }
+            }
+            if crate::passlog::on() {
+                log.push("L p".to_string());
+                log.extend(crate::passlog::take());
+            }
+            // As on the queue thread (M4DX_QUEUE_CHUNK): a commit of its own at a list boundary.
+            if carry.is_none() && i + 1 < lists.len() && chunk_due(group_start) {
+                cur.endCommandBuffer();
+                sink.out.push(Mtl(cur));
+                groups.push(std::mem::take(&mut sink.out));
+                cur = begin()?;
+                group_start = (encoders_here(), std::time::Instant::now());
+            }
+        }
+        if let Some(k) = carry.take() {
+            end_chunk_carry(k, ecl.take(), &cur);
+            log.extend(crate::passlog::take());
+        }
+        if crate::passlog::on() {
+            log.push("U p".to_string());
+        }
+        cur.endCommandBuffer();
+        sink.out.push(Mtl(cur));
+        groups.push(sink.out);
+        Ok((groups, log))
     }
 }
 
