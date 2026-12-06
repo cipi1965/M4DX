@@ -48,6 +48,8 @@ pub enum DeferredOp {
     /// The streams of one ExecuteCommandLists call (copied: the app may reset its lists right away).
     Submit(Vec<Vec<u8>>),
     Signal(Arc<crate::device::Fence>, u64),
+    /// M4DX_PRESENT_ASYNC=1: IDXGISwapChain::Present of this back buffer with this sync interval.
+    Present(Arc<crate::swapchain::Swapchain>, Arc<crate::device::Texture>, u32),
 }
 
 // SAFETY: fences and streams are only used by the queue's thread once queued.
@@ -230,7 +232,7 @@ impl Queue {
         self.lock_now()
     }
 
-    fn lock_now(&self) -> MutexGuard<'_, QueueState> {
+    pub(crate) fn lock_now(&self) -> MutexGuard<'_, QueueState> {
         self.state.lock().unwrap()
     }
 
@@ -316,6 +318,15 @@ impl Queue {
                 // another queue's later signal, and that must not turn this one into a CPU rewind.
                 let mut st = self.lock_now();
                 self.signal_gpu(&mut st, &f, v);
+            }
+            DeferredOp::Present(sc, back, sync_interval) => {
+                if let Err(e) = crate::stats::timed(crate::stats::PRESENT_THREAD, || sc.present_now(&back, sync_interval, true)) {
+                    // The app already got S_OK; a missing drawable (window occluded, 1 s timeout) repeats every frame.
+                    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                        eprintln!("m4dx: present (queued): {e}");
+                    }
+                }
             }
         }
     }
@@ -687,6 +698,11 @@ impl Queue {
     }
 
     /// Blocks until everything committed so far has completed.
+    /// (timeline value the GPU passed, value of the last commit).
+    pub(crate) fn timeline_values(&self, st: &QueueState) -> (u64, u64) {
+        (st.timeline.signaledValue(), st.next_value)
+    }
+
     pub fn wait_idle(&self, st: &QueueState) -> bool {
         st.timeline.waitUntilSignaledValue_timeoutMS(st.next_value, 5000)
     }

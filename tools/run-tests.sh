@@ -30,6 +30,13 @@ check timestamptest "$RUN" "$T/timestamptest.exe" "Z:$ROOT/tests/sync"
 check tsordertest  "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
 check readbacktest  "$RUN" "$T/readbacktest.exe" "Z:$ROOT/tests/sync"
 check latencytest   "$RUN" "$T/latencytest.exe" "Z:$ROOT/tests/sync"
+check latencytest-presentasync env M4DX_PRESENT_ASYNC=1 "$RUN" "$T/latencytest.exe" "Z:$ROOT/tests/sync"
+# Presented frames in order (M4DX_PRESENT_VERIFY reads back what each present shows): plain and waitable
+# swapchains, one ECL call per frame with queue chunks and helper threads, sync and queued presents.
+for pa in 0 1; do
+  check "presentorder-async$pa" sh -c "M4DX_PRESENT_ASYNC=$pa M4DX_PRESENT_VERIFY=1 ORDER=1 DRAW=1 FRAMES=200 CPU_US=0 SYNC=0 LISTS=6 DISPATCHES=20 \"$RUN\" \"$T/presentbench.exe\" \"Z:$ROOT/tests/presentbench\" 2>&1 | grep -q ' 0 out of sequence' && echo PASS"
+  check "presentorder-batch-async$pa" sh -c "M4DX_PRESENT_ASYNC=$pa M4DX_PRESENT_VERIFY=1 M4DX_QUEUE_THREADS=4 M4DX_QUEUE_CHUNK=1 ORDER=1 DRAW=1 BATCH=1 BB_LIST=3 DISCARD_AFTER=1 WAITABLE=1 FRAMES=200 CPU_US=0 SYNC=0 LISTS=6 DISPATCHES=20 \"$RUN\" \"$T/presentbench.exe\" \"Z:$ROOT/tests/presentbench\" 2>&1 | grep -q ' 0 out of sequence' && echo PASS"
+done
 check depthtest     "$RUN" "$T/depthtest.exe" "Z:$ROOT/tests/triangle"
 check heapstest     "$RUN" "$T/heapstest.exe"
 check misctest      "$RUN" "$T/misctest.exe" "Z:$ROOT/tests/compute"
