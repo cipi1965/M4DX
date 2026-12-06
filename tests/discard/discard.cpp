@@ -6,7 +6,7 @@
  * discard, and a discard of another subresource. Plus one full-coverage draw after a discard (the
  * DontCare case), whose result is fully defined. A 64x64 RGBA8 target (2 mips) gets a green
  * left-half quad drawn over it; the right half must keep what was there.
- * M4DX may also skip *storing* an attachment that is discarded before anything reads it (in the pass
+ * With M4DX_DISCARD_STORE=1 (opt-in), M4DX may also skip *storing* an attachment that is discarded before anything reads it (in the pass
  * after its last draw, or later in the same ExecuteCommandLists call): cases 6-9 check that it still
  * stores when a draw follows the discard, when only another subresource is discarded, and when the
  * contents are read before a discard in a later list of the call. Run it with M4DX_ENCODE_ASYNC=queue
