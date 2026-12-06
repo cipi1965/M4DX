@@ -30,6 +30,8 @@ check timestamptest "$RUN" "$T/timestamptest.exe" "Z:$ROOT/tests/sync"
 check tsordertest  "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
 check readbacktest  "$RUN" "$T/readbacktest.exe" "Z:$ROOT/tests/sync"
 check latencytest   "$RUN" "$T/latencytest.exe" "Z:$ROOT/tests/sync"
+check fenceevents   "$RUN" "$T/fenceevents.exe" 50
+check fencelat      "$RUN" "$T/fencelat.exe" 8 20
 check latencytest-presentasync env M4DX_PRESENT_ASYNC=1 "$RUN" "$T/latencytest.exe" "Z:$ROOT/tests/sync"
 # Presented frames in order (M4DX_PRESENT_VERIFY reads back what each present shows): plain and waitable
 # swapchains, one ECL call per frame with queue chunks and helper threads, sync and queued presents.
