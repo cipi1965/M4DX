@@ -71,6 +71,9 @@ pub struct QueueState {
     /// call with as many lists was cut there, keyed by (lists, first list): a helper thread encodes the
     /// chunk from it (`ChunkIn`), and the chunk is committed only if the actual state matches.
     chunk_hist: std::collections::HashMap<(usize, usize), ChunkIn>,
+    /// M4DX_PASS_MERGE: command buffers ended (in order) but not committed yet; the next commit puts
+    /// them first (Sink::defer).
+    ended: Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>>,
 }
 
 const UPLOAD_CHUNK: u64 = 1 << 20;
@@ -220,7 +223,7 @@ impl Queue {
             mtl: Mtl(mtl),
             enc: Encoder::create(device)?,
             deferred: Arc::new(Deferred::default()),
-            state: Mutex::new(QueueState { timeline: Mtl(timeline), next_value: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new() }),
+            state: Mutex::new(QueueState { timeline: Mtl(timeline), next_value: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new(), ended: Vec::new() }),
         })
     }
 
@@ -419,9 +422,18 @@ impl Queue {
 
     /// Commits ended command buffers, in order, with one commit call; then advances the timeline.
     fn commit_ended(&self, st: &mut QueueState, cbs: &[&ProtocolObject<dyn MTL4CommandBuffer>]) {
-        if cbs.is_empty() {
+        if cbs.is_empty() && st.ended.is_empty() {
             return;
         }
+        // M4DX_PASS_MERGE: command buffers ended earlier go first.
+        let ended = std::mem::take(&mut st.ended);
+        let all: Vec<&ProtocolObject<dyn MTL4CommandBuffer>>;
+        let cbs: &[&ProtocolObject<dyn MTL4CommandBuffer>] = if ended.is_empty() {
+            cbs
+        } else {
+            all = ended.iter().map(|c| &*c.0).chain(cbs.iter().copied()).collect();
+            &all
+        };
         // Encoding may have created resources (upload-ring chunks); they must be resident too.
         self.device.commit_residency();
         let mut ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(*c)).collect();
@@ -657,7 +669,7 @@ impl Queue {
         let mut group_start = (encoders_here(), std::time::Instant::now());
         for (i, bytes) in lists.iter().enumerate() {
             let mut up = std::mem::take(&mut st.upload);
-            let r = self.enc.encode_stream_carry(&mut up, &mut QueueSink { q: self, st: &mut *st }, c, bytes, Some(&mut carry), tailed.then_some(&mut tail), ecl.as_mut());
+            let r = self.enc.encode_stream_carry(&mut up, &mut QueueSink { q: self, st: &mut *st }, c, bytes, Some(&mut carry), tailed.then_some(&mut tail), ecl.as_mut(), None);
             st.upload = up;
             if crate::passlog::on() {
                 crate::passlog::write(&["L s".to_string()]);
@@ -802,6 +814,12 @@ impl Queue {
             }
             flush(self, &mut st, &mut pending, &mut held);
             let bytes = unsafe { std::slice::from_raw_parts(list.data as *const u8, list.size as usize) };
+            // M4DX_PASS_MERGE: the next list encoded here, for Interp's parking decisions (park_pays).
+            let next = lists[i + 1..]
+                .iter()
+                .find(|l| l.data != 0 && l.size != 0)
+                .filter(|l| l.enc == 0)
+                .map(|l| unsafe { std::slice::from_raw_parts(l.data as *const u8, l.size as usize) });
             let c = match cb.take() {
                 Some(c) => c,
                 None => {
@@ -816,7 +834,7 @@ impl Queue {
                 }
             };
             let mut up = std::mem::take(&mut st.upload);
-            let r = self.enc.encode_stream_carry(&mut up, &mut QueueSink { q: self, st: &mut st }, c, bytes, one_cb.then_some(&mut carry), tailed.then_some(&mut tail), ecl.as_mut());
+            let r = self.enc.encode_stream_carry(&mut up, &mut QueueSink { q: self, st: &mut st }, c, bytes, one_cb.then_some(&mut carry), tailed.then_some(&mut tail), ecl.as_mut(), next);
             st.upload = up;
             if crate::passlog::on() {
                 crate::passlog::write(&["L s".to_string()]);
@@ -837,15 +855,20 @@ impl Queue {
             cb = Some(c);
         }
         flush(self, &mut st, &mut pending, &mut held);
+        let mut side = None;
         if let Some(k) = carry.take() {
             let mut e = ecl.take().unwrap_or_default();
-            k.end(&e.scan, u32::MAX, &mut e.undef);
+            side = k.end(&e.scan, u32::MAX, &mut e.undef);
             if crate::passlog::on() {
                 crate::passlog::write(&crate::passlog::take());
             }
         }
         if let Some(c) = cb {
             self.end_and_commit(&mut st, &c);
+        }
+        // M4DX_PASS_MERGE: the side command buffer of a pass pair still open at the call's end.
+        if let Some(s) = side {
+            self.end_and_commit(&mut st, &s);
         }
         let verify = crate::env_flags::verify_copies();
         if verify || crate::env_flags::sync() {
@@ -922,7 +945,8 @@ fn end_chunk_carry(k: Carry, ecl: &mut Option<crate::discard::Ecl>, cb: &Protoco
     let mut none = crate::discard::Ecl::default();
     let e = ecl.as_mut().unwrap_or(&mut none);
     let tail = if last { None } else { k.sync.tail() };
-    k.end(&e.scan, u32::MAX, &mut e.undef);
+    // No parked passes with M4DX_QUEUE_THREADS (Interp::park_ok).
+    let _ = k.end(&e.scan, u32::MAX, &mut e.undef);
     if let Some((after, before)) = tail {
         encode_tail_barrier(cb, after, before);
     }
@@ -1060,6 +1084,16 @@ pub(crate) trait Sink {
     /// must have completed on the GPU first (SetPredication, emulated ExecuteIndirect); a sink that
     /// can't wait (encoding at Close) returns Err(DEFERRED).
     fn split(&mut self, cur: &ProtocolObject<dyn MTL4CommandBuffer>, wait: bool) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str>;
+    /// M4DX_PASS_MERGE: a second command buffer, encoded alongside the current one and committed after
+    /// it (Sink::defer). None where the sink can't (encoding at Close).
+    fn side(&mut self) -> Option<Retained<ProtocolObject<dyn MTL4CommandBuffer>>> {
+        None
+    }
+    /// M4DX_PASS_MERGE: ends `cur`, to be committed first by the next commit (before the side command
+    /// buffer that continues the stream).
+    fn defer(&mut self, _cur: Retained<ProtocolObject<dyn MTL4CommandBuffer>>) {
+        unreachable!("defer without side")
+    }
 }
 
 pub(crate) const DEFERRED: &str = "deferred: the list waits for the GPU mid-stream";
@@ -1345,7 +1379,7 @@ impl EncodeContext {
         let mut carry: Option<Carry> = None;
         let mut group_start = (encoders_here(), std::time::Instant::now());
         for (i, bytes) in lists.iter().enumerate() {
-            match enc.encode_stream_carry(up, &mut sink, cur, bytes, Some(&mut carry), tailed.then_some(&mut tail), ecl.as_mut()) {
+            match enc.encode_stream_carry(up, &mut sink, cur, bytes, Some(&mut carry), tailed.then_some(&mut tail), ecl.as_mut(), None) {
                 Ok(c) => cur = c,
                 Err(e) => {
                     // The queue thread encodes the chunk again (DEFERRED) or gives up: drop this attempt's lines.
@@ -1423,6 +1457,13 @@ impl Sink for QueueSink<'_> {
         }
         self.q.begin(self.st).ok_or("no command buffer")
     }
+    fn side(&mut self) -> Option<Retained<ProtocolObject<dyn MTL4CommandBuffer>>> {
+        self.q.begin(self.st)
+    }
+    fn defer(&mut self, cur: Retained<ProtocolObject<dyn MTL4CommandBuffer>>) {
+        crate::timestamps::end(&cur);
+        self.st.ended.push(Mtl(cur));
+    }
 }
 
 /// Translates recorded command streams into Metal. Owns the argument table it binds, so encoders
@@ -1450,7 +1491,7 @@ impl Encoder {
         cur: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
         bytes: &[u8],
     ) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
-        self.encode_stream_carry(up, sink, cur, bytes, None, None, None)
+        self.encode_stream_carry(up, sink, cur, bytes, None, None, None, None)
     }
 
     /// `encode_stream`; with `carry` (M4DX_ENCODE_ASYNC=queue, consecutive lists of one call in one command
@@ -1468,9 +1509,11 @@ impl Encoder {
         mut carry: Option<&mut Option<Carry>>,
         mut tail: Option<&mut Option<SyncTail>>,
         mut ecl: Option<&mut crate::discard::Ecl>,
+        next: Option<&[u8]>,
     ) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
         let mut it = Interp::default();
         it.carry = carry.as_mut().and_then(|c| c.take());
+        it.park_ok = carry.is_some() && pass_merge() && crate::encode_pool::queue_threads() <= 1;
         if let Some(t) = tail.as_mut().and_then(|t| t.take()) {
             it.sync.adopt_tail(t);
         }
@@ -1512,6 +1555,15 @@ impl Encoder {
             records += 1;
             it.pos = base + index;
             index += 1;
+            // M4DX_PASS_MERGE: anything a parked pass can't stay open across ends both first.
+            if it.any_parked() {
+                let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const _) };
+                let size = (h.size as usize).clamp(size_of::<wire::m4dx_cmd_header>(), bytes.len());
+                if records >= RECORDS_PER_CB || !it.park_holds(h.op as u32, &bytes[..size]) {
+                    it.op = h.op as u32;
+                    cur = self.unpark(&mut it, sink, cur);
+                }
+            }
             if it.carry.is_some() {
                 let op = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const wire::m4dx_cmd_header) }.op as u32;
                 // Only state, barriers and draws keep the previous list's pass open (draws: prepare_draw).
@@ -1537,7 +1589,60 @@ impl Encoder {
                 bytes = &bytes[size..];
                 continue;
             }
+            // M4DX_PASS_MERGE: SetRenderTargets may park the open pass, resume the parked one, or end both.
+            let mut rts_done = false;
+            if it.park_ok {
+                let op = h.op as u32;
+                if op == wire::M4DX_OP_SET_RENDER_TARGETS && it.carry.is_none() {
+                    let c = read::<wire::m4dx_cmd_set_render_targets>(rec)?;
+                    let keep = it.enc.is_some() && same_rts() && c.has_depth & 6 == 0 && it.rts.as_ref().is_some_and(|r| same_views(r, &c));
+                    if let Some(p) = &it.parked {
+                        if rts_eq(&p.rts, &c) {
+                            if it.may_swap() {
+                                it.swap_parked();
+                                rts_done = true;
+                            } else {
+                                it.op = op;
+                                cur = self.unpark(&mut it, sink, cur);
+                            }
+                        } else if (it.enc.is_some() && !keep) || (it.enc.is_none() && !rts_disjoint(&p.rts, &c)) {
+                            it.op = op;
+                            cur = self.unpark(&mut it, sink, cur);
+                        }
+                    } else if !keep
+                        && it.may_park()
+                        && it.rts.as_ref().is_some_and(|r| rts_disjoint(r, &c) && park_pays(&bytes[size..], next, r, &c))
+                    {
+                        let p = it.take_pass().unwrap();
+                        crate::passlog::ev(|| format!("m park {}", p.draws));
+                        it.parked = Some(p);
+                        it.parked_on_main = true;
+                        it.rts = Some(c);
+                        rts_done = true;
+                    }
+                }
+                // A list continuing a carried pass pair with the parked one's render targets.
+                if matches!(op, wire::M4DX_OP_DRAW | wire::M4DX_OP_DRAW_INDEXED) && it.enc.is_none() {
+                    if let (Some(k), Some(r)) = (it.carry.as_mut(), it.rts.as_ref()) {
+                        if k.parked.as_ref().is_some_and(|p| rts_eq(&p.rts, r)) && !rts_eq(&k.rts, r) {
+                            k.swap();
+                        }
+                    }
+                }
+                // The first draw of a new pass while one is parked opens it in the side command buffer.
+                if matches!(op, wire::M4DX_OP_DRAW | wire::M4DX_OP_DRAW_INDEXED) && it.parked.is_some() && it.enc.is_none() && it.side.is_none() {
+                    match sink.side() {
+                        Some(s) => it.side = Some(s),
+                        None => {
+                            it.op = op;
+                            cur = self.unpark(&mut it, sink, cur);
+                        }
+                    }
+                }
+            }
+            let side_open = if it.parked.is_some() && it.enc.is_none() { it.side.clone() } else { None };
             let cb: &ProtocolObject<dyn MTL4CommandBuffer> = &cur;
+            let draw_cb: &ProtocolObject<dyn MTL4CommandBuffer> = side_open.as_deref().unwrap_or(cb);
             let mut predicate: Option<(*const u64, u32)> = None;
             // ExecuteIndirect with an emulated (mesh) pipeline: (records in upload memory, count,
             // stride, kind), drawn one by one after a GPU round trip.
@@ -1584,6 +1689,7 @@ impl Encoder {
                         self.encode_clear_rtv(cb, &mut it.sync, &c);
                     }
                 }
+                wire::M4DX_OP_SET_RENDER_TARGETS if rts_done => {}
                 wire::M4DX_OP_SET_RENDER_TARGETS => {
                     let c = read::<wire::m4dx_cmd_set_render_targets>(rec)?;
                     // Rebinding the views of the open pass keeps it (a split stores and reloads every
@@ -1642,7 +1748,7 @@ impl Encoder {
                 }
                 wire::M4DX_OP_DRAW => {
                     let c = read::<wire::m4dx_cmd_draw>(rec)?;
-                    if self.prepare_draw(cb, &mut it, up, done, retire) {
+                    if self.prepare_draw(draw_cb, &mut it, up, done, retire) {
                         if let Some(emu) = it.pipeline.as_ref().and_then(|p| p.emu) {
                             self.emu_draw(cb, &mut it, up, done, retire, emu, None, c.vertex_count, c.instance_count, c.start_vertex, c.start_instance)?;
                             bytes = &bytes[size..];
@@ -1680,7 +1786,7 @@ impl Encoder {
                             }
                         }
                     }
-                    if ib.gpu_va != 0 && self.prepare_draw(cb, &mut it, up, done, retire) {
+                    if ib.gpu_va != 0 && self.prepare_draw(draw_cb, &mut it, up, done, retire) {
                         if let Some(emu) = it.pipeline.as_ref().and_then(|p| p.emu) {
                             let indexed = Some((index_is_32(ib.format), ib.gpu_va, c.start_index, c.base_vertex as i32));
                             self.emu_draw(cb, &mut it, up, done, retire, emu, indexed, c.index_count, c.instance_count, 0, c.start_instance)?;
@@ -2612,7 +2718,15 @@ impl Encoder {
         }
         it.op = crate::stats::PASS_END_LIST;
         it.pos = base + index;
+        // A pass pair carried from the previous list that this list never continued.
+        if it.carry.as_ref().is_some_and(|k| k.parked.is_some()) {
+            cur = self.unpark(&mut it, sink, cur);
+        }
         it.end_carry();
+        // M4DX_PASS_MERGE: a pair goes on only into a next list encoded here (park_pays looked at it).
+        if (it.parked.is_some() || it.side.is_some()) && next.is_none() {
+            cur = self.unpark(&mut it, sink, cur);
+        }
         if let Some(slot) = carry {
             if it.can_carry() {
                 it.end_compute();
@@ -2643,9 +2757,17 @@ impl Encoder {
                     hold_uav: std::mem::take(&mut it.hold_uav),
                     draws: it.pl_draws,
                     dstore: std::mem::take(&mut it.dstore),
+                    parked: it.parked.take(),
+                    side: it.side.take(),
+                    parked_on_main: it.parked_on_main,
+                    unplain: it.pass_unplain,
                 });
                 crate::passlog::ev(|| "k".to_string());
             }
+        }
+        // M4DX_PASS_MERGE: a pair not carried into the next list ends here.
+        if it.parked.is_some() || it.side.is_some() {
+            cur = self.unpark(&mut it, sink, cur);
         }
         let t = timing.then(std::time::Instant::now);
         it.end_encoder();
@@ -3581,8 +3703,41 @@ impl Encoder {
         it.carried_frag_uav = false;
         it.dstore = dstore;
         it.hold_uav = false;
+        it.pass_unplain = false;
         it.enc = Some(enc);
         true
+    }
+
+    /// M4DX_PASS_MERGE: ends a parked pass pair (here or carried from the previous list) and the open
+    /// pass. The command buffer being encoded is ended for the next commit, and the side command buffer
+    /// (committed after it) continues the stream.
+    fn unpark(&self, it: &mut Interp, sink: &mut dyn Sink, cur: Retained<ProtocolObject<dyn MTL4CommandBuffer>>) -> Retained<ProtocolObject<dyn MTL4CommandBuffer>> {
+        if it.carry.as_ref().is_some_and(|k| k.parked.is_some()) {
+            let k = it.carry.take().unwrap();
+            let tail = k.sync.tail();
+            if let Some(s) = k.end(&it.scan, it.pos, &mut it.undef) {
+                it.side = Some(s);
+            }
+            it.sync.inherit(tail);
+        }
+        if let Some(p) = it.parked.take() {
+            let op = it.op;
+            if it.parked_on_main {
+                p.end(op, &it.scan, it.pos, &mut it.undef);
+                it.end_render();
+            } else {
+                it.end_render();
+                p.end(op, &it.scan, it.pos, &mut it.undef);
+            }
+        }
+        match it.side.take() {
+            Some(s) => {
+                crate::passlog::ev(|| "m unpark".to_string());
+                sink.defer(cur);
+                s
+            }
+            None => cur,
+        }
     }
 
     /// The first draw of a list continues the render pass the previous list of the call left open
@@ -3650,6 +3805,10 @@ impl Encoder {
         it.rebound = true;
         it.pl_draws = k.draws;
         it.dstore = k.dstore;
+        it.parked = k.parked;
+        it.side = k.side;
+        it.parked_on_main = k.parked_on_main;
+        it.pass_unplain = k.unplain;
         crate::stats::count(crate::stats::PASS_CARRIED, 1);
         crate::passlog::ev(|| "K".to_string());
         true
@@ -3705,6 +3864,7 @@ impl Encoder {
             return false;
         }
         it.pl_draws += 1;
+        it.pass_unplain |= !plain_pipeline(&p);
         it.pass_uav |= p.writes_uavs;
         it.pass_geo_uav |= p.geo_writes_uavs;
         it.sync.note_draw_uavs(p.geo_uav_access, p.uav_access);
@@ -4023,6 +4183,47 @@ struct Interp {
     hold_uav: bool,
     /// The pending barrier of a kept UAV barrier (hold_uav) goes into the open pass at its next draw.
     in_pass_due: bool,
+    /// M4DX_PASS_MERGE: this list may park render passes (queue mode, one encoding thread, Interp::park).
+    park_ok: bool,
+    /// M4DX_PASS_MERGE: a render pass kept open while the pass of other attachments in `enc` draws.
+    /// One of the two is in the command buffer being encoded (`parked_on_main`: the parked one), the
+    /// other in `side`, which is committed after it and continues the stream once they end (unpark).
+    parked: Option<Parked>,
+    side: Option<Retained<ProtocolObject<dyn MTL4CommandBuffer>>>,
+    parked_on_main: bool,
+    /// Some draw in the open render pass binds UAVs, stream output or an emulated pipeline: it can't
+    /// be parked (M4DX_PASS_MERGE).
+    pass_unplain: bool,
+}
+
+/// M4DX_PASS_MERGE (queue mode): a render pass kept open (Interp::parked) while passes of other,
+/// disjoint attachments draw, so that a later return to its attachments continues it. HZD draws its
+/// shadow maps as interleaved per-list segments (map A, map B, map A, ...) with nothing between them but
+/// UAV barriers that order nothing: each map becomes one encoder, without the store and load of every
+/// split. Only render passes whose draws bind no UAVs park, and only state, draws of such pipelines and
+/// no-op UAV barriers may come while one is parked (`park_holds`); anything else ends both (unpark).
+pub(crate) struct Parked {
+    enc: Retained<ProtocolObject<dyn MTL4RenderCommandEncoder>>,
+    rts: wire::m4dx_cmd_set_render_targets,
+    rt_size: (u32, u32),
+    pass_mask: u16,
+    draws: u32,
+    dstore: Vec<crate::discard::PendingStore>,
+    /// Its Sync::producer and Sync::geo_pass, issued when it ends.
+    producer: MTLStages,
+    geo_pass: bool,
+    rebound: bool,
+}
+
+impl Parked {
+    fn end(self, op: u32, scan: &crate::discard::Scan, pos: u32, undef: &mut crate::discard::Undef) {
+        crate::stats::pass_end(op);
+        crate::passlog::ev(|| format!("r {} {}", self.draws, crate::stats::pass_end_name(op)));
+        resolve_stores(&self.enc, self.dstore, scan, pos, undef);
+        let mut s = Sync { producer: self.producer, geo_pass: self.geo_pass, ..Sync::default() };
+        s.end(ProtocolObject::from_ref(&*self.enc), Sync::RENDER);
+        self.enc.endEncoding();
+    }
 }
 
 /// A render pass left open at the end of a list for the next list of the same ExecuteCommandLists call
@@ -4042,11 +4243,57 @@ pub(crate) struct Carry {
     draws: u32,
     /// Interp::dstore.
     dstore: Vec<crate::discard::PendingStore>,
+    /// M4DX_PASS_MERGE: Interp::parked, side, parked_on_main.
+    parked: Option<Parked>,
+    side: Option<Retained<ProtocolObject<dyn MTL4CommandBuffer>>>,
+    parked_on_main: bool,
+    /// Interp::pass_unplain.
+    unplain: bool,
 }
 
 impl Carry {
     /// Ends the pass as the list that opened it would have, at `pos` of `scan` (discard store actions).
-    fn end(mut self, scan: &crate::discard::Scan, pos: u32, undef: &mut crate::discard::Undef) {
+    /// With a parked pass (M4DX_PASS_MERGE) both end, the one in the current command buffer first; the
+    /// side command buffer is returned, to be committed after the current one.
+    fn end(mut self, scan: &crate::discard::Scan, pos: u32, undef: &mut crate::discard::Undef) -> Option<Retained<ProtocolObject<dyn MTL4CommandBuffer>>> {
+        let parked = self.parked.take();
+        let side = self.side.take();
+        let main_first = self.parked_on_main;
+        match parked {
+            Some(p) if main_first => {
+                p.end(crate::stats::PASS_END_LIST, scan, pos, undef);
+                self.end_one(scan, pos, undef);
+            }
+            Some(p) => {
+                self.end_one(scan, pos, undef);
+                p.end(crate::stats::PASS_END_LIST, scan, pos, undef);
+            }
+            None => self.end_one(scan, pos, undef),
+        }
+        side
+    }
+
+    /// M4DX_PASS_MERGE: the parked pass becomes the carried one and the other way round (the list
+    /// continues the parked one first). Both are plain (no UAV state to swap).
+    fn swap(&mut self) {
+        let Some(p) = self.parked.take() else { return };
+        let old = Parked {
+            enc: std::mem::replace(&mut self.enc, p.enc),
+            rts: std::mem::replace(&mut self.rts, p.rts),
+            rt_size: std::mem::replace(&mut self.rt_size, p.rt_size),
+            pass_mask: std::mem::replace(&mut self.pass_mask, p.pass_mask),
+            draws: std::mem::replace(&mut self.draws, p.draws),
+            dstore: std::mem::replace(&mut self.dstore, p.dstore),
+            producer: std::mem::replace(&mut self.sync.producer, p.producer),
+            geo_pass: std::mem::replace(&mut self.sync.geo_pass, p.geo_pass),
+            rebound: true,
+        };
+        self.parked = Some(old);
+        self.parked_on_main = !self.parked_on_main;
+        crate::passlog::ev(|| format!("m swapk {}", self.draws));
+    }
+
+    fn end_one(&mut self, scan: &crate::discard::Scan, pos: u32, undef: &mut crate::discard::Undef) {
         crate::stats::pass_end(crate::stats::PASS_END_LIST);
         crate::passlog::ev(|| format!("r {} {}", self.draws, crate::stats::pass_end_name(crate::stats::PASS_END_LIST)));
         resolve_stores(&self.enc, std::mem::take(&mut self.dstore), scan, pos, undef);
@@ -4118,12 +4365,146 @@ impl Interp {
         self.end_compute();
     }
 
+    /// M4DX_PASS_MERGE: the open render pass, taken out of the Interp (Parked).
+    fn take_pass(&mut self) -> Option<Parked> {
+        let enc = self.enc.take()?;
+        Some(Parked {
+            enc,
+            rts: self.rts.unwrap_or(unsafe { std::mem::zeroed() }),
+            rt_size: self.rt_size,
+            pass_mask: self.pass_mask,
+            draws: self.pl_draws,
+            dstore: std::mem::take(&mut self.dstore),
+            producer: std::mem::replace(&mut self.sync.producer, MTLStages::empty()),
+            geo_pass: std::mem::take(&mut self.sync.geo_pass),
+            rebound: std::mem::take(&mut self.rebound),
+        })
+    }
+
+    /// M4DX_PASS_MERGE: the open render pass may be parked: its draws wrote only its attachments
+    /// (plain pipelines), nothing is pending inside it, and no render barrier is pending.
+    fn may_park(&self) -> bool {
+        self.park_ok
+            && self.enc.is_some()
+            && self.parked.is_none()
+            && self.carry.is_none()
+            && !self.pass_unplain
+            && !self.pass_uav
+            && !self.pass_geo_access
+            && !self.carried_frag_uav
+            && !self.hold_uav
+            && !self.in_pass_due
+            && !self.pass_vis
+            && self.qops.is_none()
+            && self.visibility.is_none()
+            && !self.occlusion_seen
+            && self.pending_clears.is_empty()
+            && self.cenc.is_none()
+            && self.sync.geo_recent.is_empty()
+            && !self.sync.render_pending()
+    }
+
+    /// M4DX_PASS_MERGE: SetRenderTargets of the parked pass's targets: it becomes the open pass again,
+    /// and the open one (if a draw opened it) is parked in its place.
+    fn swap_parked(&mut self) {
+        let Some(p) = self.parked.take() else { return };
+        if let Some(cur) = self.take_pass() {
+            self.parked = Some(cur);
+            self.parked_on_main = !self.parked_on_main;
+        }
+        crate::passlog::ev(|| format!("m swap {}", p.draws));
+        self.enc = Some(p.enc);
+        self.rts = Some(p.rts);
+        self.rt_size = p.rt_size;
+        self.pass_mask = p.pass_mask;
+        self.pl_draws = p.draws;
+        self.dstore = p.dstore;
+        self.sync.producer = p.producer;
+        self.sync.geo_pass = p.geo_pass;
+        self.rebound = p.rebound;
+        // Parked passes are plain (may_park, park_holds).
+        self.pass_uav = false;
+        self.pass_geo_uav = false;
+        self.pass_geo_access = false;
+        self.carried_frag_uav = false;
+        self.hold_uav = false;
+        self.in_pass_due = false;
+        self.pass_unplain = false;
+        self.pass_vis = false;
+    }
+
+    /// M4DX_PASS_MERGE: a parked pass (here or in the carried pass) may stay parked across the record
+    /// `op` / `rec`: state, draws of plain pipelines into one of the two passes (a new one only with
+    /// attachments of its own, checked at SetRenderTargets), and UAV barriers that order nothing (no
+    /// shader stage accessed UAVs since the last one). SetRenderTargets is decided where it's encoded.
+    fn park_holds(&self, op: u32, rec: &[u8]) -> bool {
+        match op {
+            wire::M4DX_OP_DRAW | wire::M4DX_OP_DRAW_INDEXED => {
+                let Some(p) = self.pipeline.as_ref() else { return true };
+                if p.skip {
+                    return true;
+                }
+                if !plain_pipeline(p) || !self.pending_clears.is_empty() || self.occlusion_seen || self.visibility.is_some() {
+                    return false;
+                }
+                if op == wire::M4DX_OP_DRAW_INDEXED && strip_cut_rewrite(self, &self.ib).is_some() {
+                    return false;
+                }
+                let key = pass_key(self.rts.as_ref(), Some(p));
+                match (&self.carry, self.rts.as_ref()) {
+                    (Some(k), Some(r)) if k.parked.is_some() => {
+                        let pk = k.parked.as_ref().unwrap();
+                        (rts_eq(r, &k.rts) && key == k.pass_mask) || (rts_eq(r, &pk.rts) && key == pk.pass_mask)
+                    }
+                    (Some(_), _) => false,
+                    _ => self.enc.is_none() || key == self.pass_mask,
+                }
+            }
+            wire::M4DX_OP_BARRIER => {
+                let Ok(c) = read::<wire::m4dx_cmd_barrier>(rec) else { return false };
+                c.texture == 0
+                    && c.state_before == 0x8
+                    && c.state_after == 0x8
+                    && self.sync.uav_tracked()
+                    && !uav_full()
+                    && self.sync.uav_access.is_empty()
+                    && !self.sync.render_pending()
+                    && self.sync.geo_recent.is_empty()
+            }
+            wire::M4DX_OP_SET_RENDER_TARGETS => true,
+            wire::M4DX_OP_DISCARD => false,
+            op => clear_neutral(op),
+        }
+    }
+
+    /// M4DX_PASS_MERGE: the parked pass may take over from the open one (swap_parked).
+    fn may_swap(&self) -> bool {
+        self.pending_clears.is_empty()
+            && self.cenc.is_none()
+            && self.qops.is_none()
+            && self.visibility.is_none()
+            && !self.occlusion_seen
+            && self.sync.geo_recent.is_empty()
+            && !self.sync.render_pending()
+            && match &self.enc {
+                None => self.side.is_none(),
+                Some(_) => !self.pass_unplain && !self.pass_uav && !self.pass_geo_access && !self.carried_frag_uav && !self.hold_uav && !self.in_pass_due && !self.pass_vis,
+            }
+    }
+
+    /// A parked pass exists, here or in the carried pass.
+    fn any_parked(&self) -> bool {
+        self.parked.is_some() || self.carry.as_ref().is_some_and(|k| k.parked.is_some())
+    }
+
     /// Ends the previous list's carried render pass; what its list's barriers left pending (Sync::tail)
     /// now orders this list's work.
     fn end_carry(&mut self) {
         if let Some(k) = self.carry.take() {
             let tail = k.sync.tail();
-            k.end(&self.scan, self.pos, &mut self.undef);
+            // A carried parked pass is ended by Encoder::unpark, which can switch command buffers.
+            debug_assert!(k.parked.is_none() && k.side.is_none());
+            let _ = k.end(&self.scan, self.pos, &mut self.undef);
             self.sync.inherit(tail);
         }
     }
@@ -4454,6 +4835,11 @@ impl Sync {
     /// A barrier (after, before) as slots: each kind's 'before' stages.
     fn slots(after: MTLStages, before: MTLStages) -> [Option<(MTLStages, MTLStages)>; 2] {
         Sync::KINDS.map(|k| if before.intersects(k) { Some((after, before & k)) } else { None })
+    }
+
+    /// M4DX_PASS_MERGE: a pending barrier render work would have to take.
+    fn render_pending(&self) -> bool {
+        self.view(1).is_some_and(|(_, b)| b.intersects(Sync::RENDER))
     }
 
     /// Both slots as one barrier.
@@ -4988,6 +5374,69 @@ fn narrow_stages() -> bool {
 fn uav_in_pass() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("M4DX_UAV_IN_PASS").is_ok_and(|v| v == "0"))
+}
+
+/// M4DX_PASS_MERGE=1 (queue mode, M4DX_QUEUE_THREADS=1): park render passes (Interp::parked) so that
+/// interleaved passes of disjoint attachments become one encoder each. Off by default.
+fn pass_merge() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_PASS_MERGE").is_ok_and(|v| v == "1"))
+}
+
+/// A pipeline whose draws write only their attachments and read no UAVs: no UAV access from any
+/// stage (which also covers resource-heap indexing), no stream output, not emulated.
+fn plain_pipeline(p: &Pipeline) -> bool {
+    !p.uav_access && !p.geo_uav_access && !p.writes_uavs && p.so.is_none() && p.emu.is_none()
+}
+
+/// The two records are identical (as Interp::adopt_carry compares them).
+fn rts_eq(a: &wire::m4dx_cmd_set_render_targets, b: &wire::m4dx_cmd_set_render_targets) -> bool {
+    let bytes = |r: &wire::m4dx_cmd_set_render_targets| unsafe { std::slice::from_raw_parts(r as *const _ as *const u8, size_of::<wire::m4dx_cmd_set_render_targets>()) };
+    bytes(a) == bytes(b)
+}
+
+/// The two render-target sets share no texture, and `b` has attachments.
+fn rts_disjoint(a: &wire::m4dx_cmd_set_render_targets, b: &wire::m4dx_cmd_set_render_targets) -> bool {
+    let (x, y) = (attachments(Some(a)), attachments(Some(b)));
+    y.iter().any(|t| *t != 0) && !y.iter().any(|t| *t != 0 && x.contains(t))
+}
+
+/// M4DX_PASS_MERGE: parking the open pass (render targets `k1`) at a SetRenderTargets of `k2` pays: from
+/// `rest` (the records after it), then `next` (the next list of the call), only state, draws and UAV
+/// barriers come before a SetRenderTargets of `k1` again (another of `k2` is fine).
+fn park_pays(rest: &[u8], next: Option<&[u8]>, k1: &wire::m4dx_cmd_set_render_targets, k2: &wire::m4dx_cmd_set_render_targets) -> bool {
+    for mut bytes in std::iter::once(rest).chain(next) {
+        while bytes.len() >= size_of::<wire::m4dx_cmd_header>() {
+            let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const _) };
+            let size = h.size as usize;
+            if size < size_of::<wire::m4dx_cmd_header>() || size > bytes.len() {
+                return false;
+            }
+            let rec = &bytes[..size];
+            match h.op as u32 {
+                wire::M4DX_OP_SET_RENDER_TARGETS => {
+                    let Ok(c) = read::<wire::m4dx_cmd_set_render_targets>(rec) else { return false };
+                    if rts_eq(&c, k1) {
+                        return true;
+                    }
+                    if !rts_eq(&c, k2) {
+                        return false;
+                    }
+                }
+                wire::M4DX_OP_BARRIER => {
+                    let Ok(c) = read::<wire::m4dx_cmd_barrier>(rec) else { return false };
+                    if !(c.texture == 0 && c.state_before == 0x8 && c.state_after == 0x8) {
+                        return false;
+                    }
+                }
+                wire::M4DX_OP_DISCARD => return false,
+                op if clear_neutral(op) => {}
+                _ => return false,
+            }
+            bytes = &bytes[size..];
+        }
+    }
+    false
 }
 
 /// M4DX_LIST_CARRY=1 (queue mode): a list starts from the barrier state the previous list of the same
