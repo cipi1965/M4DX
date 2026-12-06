@@ -37,13 +37,16 @@ fn pso_bench(pend: Vec<PendingPipe>, threads: usize) -> (usize, usize, f64) {
     let queue = Mutex::new(pend);
     let made = Mutex::new(Vec::new());
     let failed = std::sync::atomic::AtomicUsize::new(0);
+    let lat = Mutex::new(Vec::with_capacity(n));
     let t = Instant::now();
     std::thread::scope(|sc| {
         for _ in 0..threads {
             sc.spawn(|| loop {
                 let Some(mut p) = queue.lock().unwrap().pop() else { break };
                 set_blob_ptrs(p.call, &mut p.params, &p.blobs);
+                let t1 = Instant::now();
                 let st = unsafe { m4dxbridge::REAL[p.call as usize](p.params.as_mut_ptr() as *mut _) };
+                lat.lock().unwrap().push(t1.elapsed().as_secs_f64() * 1e3);
                 let h = u64_at(&p.params, handle_fields(p.call).1[0]);
                 if st != 0 || h == 0 {
                     failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -54,6 +57,36 @@ fn pso_bench(pend: Vec<PendingPipe>, threads: usize) -> (usize, usize, f64) {
         }
     });
     let wall = t.elapsed().as_secs_f64();
+    // Per-call latency (what a thread creating one PSO waits) and, with M4DX_PSO_DEFER, the time until
+    // every deferred compile has finished (first uses, in creation order, on this thread).
+    let mut lat = lat.into_inner().unwrap();
+    lat.sort_by(|a, b| a.total_cmp(b));
+    let pct = |q: f64| lat.get(((lat.len() as f64 - 1.0) * q).round() as usize).copied().unwrap_or(0.0);
+    let (mut waited, mut first_use_max) = (0.0f64, 0.0f64);
+    for &h in made.lock().unwrap().iter() {
+        let t1 = Instant::now();
+        match unsafe { handles::get(h) } {
+            Some(Object::Pipeline(p)) => {
+                let _ = p.state.get();
+            }
+            Some(Object::ComputePipeline(p)) => {
+                let _ = p.state.get();
+            }
+            _ => {}
+        }
+        let w = t1.elapsed().as_secs_f64() * 1e3;
+        waited += w;
+        first_use_max = first_use_max.max(w);
+    }
+    let ready = t.elapsed().as_secs_f64();
+    eprintln!(
+        "m4dx-replay: pso-bench call_ms p50={:.3} p90={:.3} p99={:.3} max={:.3} sum={:.1}; ready_s={ready:.3} first_use_wait_ms sum={waited:.1} max={first_use_max:.3}",
+        pct(0.5),
+        pct(0.9),
+        pct(0.99),
+        pct(1.0),
+        lat.iter().sum::<f64>()
+    );
     let t = Instant::now();
     m4dxbridge::pso_cache::wait_stores();
     eprintln!("m4dx-replay: pso-bench archive stores drained in {:.3} s", t.elapsed().as_secs_f64());

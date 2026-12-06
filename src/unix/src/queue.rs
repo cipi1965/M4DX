@@ -2072,7 +2072,8 @@ impl Encoder {
                     }
                     if c.kind == wire::M4DX_INDIRECT_DISPATCH {
                         it.end_render();
-                        if let Some(p) = it.compute.clone().filter(|p| !p.skip && c.max_count > 0) {
+                        // M4DX_PSO_DEFER: `get` waits for the compile; a failed one drops the dispatches.
+                        if let Some(p) = it.compute.clone().filter(|p| !p.skip && c.max_count > 0 && p.state.get().is_some()) {
                             // All the commands in one compute encoder, like consecutive Dispatch calls
                             // (D3D12 doesn't order them either). One encoder per command made
                             // vkd3d's test_execute_indirect_state_predication (~800k dispatches in
@@ -2090,7 +2091,7 @@ impl Encoder {
                                     e
                                 }
                             };
-                            enc.setComputePipelineState(&p.state);
+                            enc.setComputePipelineState(p.state.get().unwrap());
                             self.bind_root(&it, 1, up, done, retire)?;
                             for i in 0..c.max_count as u64 {
                                 if let Some((t, ts)) = tlabs {
@@ -2914,6 +2915,8 @@ impl Encoder {
         if c.x == 0 || c.y == 0 || c.z == 0 || p.skip {
             return Ok(());
         }
+        // M4DX_PSO_DEFER: waits for the compile; a failed one drops the dispatch.
+        let Some(state) = p.state.get() else { return Ok(()) };
         // Consecutive dispatches share one compute encoder (MTL4 runs them concurrently unless a
         // barrier says otherwise; D3D12 orders them only through barriers too). A queue barrier
         // inside the encoder also orders the dispatches before it in this encoder.
@@ -2935,7 +2938,7 @@ impl Encoder {
             }
         };
         crate::passlog::ev(|| format!("D {:x} {}", p.hash, c.x as u64 * c.y as u64 * c.z as u64));
-        enc.setComputePipelineState(&p.state);
+        enc.setComputePipelineState(state);
         self.bind_root(it, 1, up, done, retire)?;
         enc.setArgumentTable(Some(&self.table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(
@@ -3371,7 +3374,7 @@ impl Encoder {
                 it.undef.written(v.texture, v.mip, v.slice, v.slices, 1);
             }
             // Discarded later in this unit: the store action is decided when the pass ends.
-            if !it.scan.is_empty() && !crate::discard::no_defer() && it.scan.later(v.texture, it.pos) {
+            if !it.scan.is_empty() && crate::discard::stores() && it.scan.later(v.texture, it.pos) {
                 att.setStoreAction(MTLStoreAction::Unknown);
                 dstore.push(crate::discard::PendingStore { slot: i as u8, tex: v.texture, mip: v.mip, slice: v.slice, slices: v.slices, plane: 1, discarded: false, kind: 0 });
             }
@@ -3430,7 +3433,7 @@ impl Encoder {
                         it.undef.written(d.texture, d.mip, d.slice, d.slices, planes);
                     }
                 }
-                if d.mip == 0 && !it.scan.is_empty() && !crate::discard::no_defer() && it.scan.later(d.texture, it.pos) {
+                if d.mip == 0 && !it.scan.is_empty() && crate::discard::stores() && it.scan.later(d.texture, it.pos) {
                     da.setStoreAction(MTLStoreAction::Unknown);
                     dstore.push(crate::discard::PendingStore { slot: crate::discard::SLOT_DEPTH, tex: d.texture, mip: 0, slice: d.slice, slices: d.slices, plane: 1, discarded: false, kind: 0 });
                     if has_stencil {
@@ -3663,6 +3666,9 @@ impl Encoder {
         if p.skip {
             return false;
         }
+        // M4DX_PSO_DEFER: waits for the compile (before any pass is opened for the draw); a failed one
+        // drops the draw.
+        let Some(base_state) = p.state.get() else { return false };
         if crate::env_flags::trace() {
             if let Some(rts) = &it.rts {
                 let bound: Vec<(u32, u32)> = (0..rts.count.min(8) as usize).map(|i| (rts.rt[i].format, unsafe { handles::texture(rts.rt[i].texture) }.map_or(0, |t| t.dxgi_format))).collect();
@@ -3728,7 +3734,7 @@ impl Encoder {
                 enc.setDepthStencilState(Some(ds));
             }
         } else {
-            enc.setRenderPipelineState(&p.state);
+            enc.setRenderPipelineState(base_state);
             if let Some(ds) = &p.depth_stencil[ro] {
                 enc.setDepthStencilState(Some(ds));
             }
@@ -4324,7 +4330,7 @@ struct Sync {
     /// The open render encoder took deferred geometry waits: it ends with a producer barrier from its
     /// vertex-side stages to later vertex-side stages, which then carries them.
     geo_pass: bool,
-    /// M4DX_UAV_TRACK=1: shader stages that may have accessed UAVs (read or write) since the last UAV
+    /// M4DX_UAV_TRACK: shader stages that may have accessed UAVs (read or write) since the last UAV
     /// barrier or full barrier of this list; all shader stages at the list start (earlier lists of the
     /// call are unknown). A UAV barrier, and a transition out of UNORDERED_ACCESS to a shader-read
     /// state, wait only for these stages: a dispatch after render passes that bind no UAVs no longer
@@ -4804,7 +4810,7 @@ impl Sync {
     /// Every shader stage (UNORDERED_ACCESS's stages).
     const SHADERS: MTLStages = MTLStages::Vertex.union(MTLStages::Object).union(MTLStages::Mesh).union(MTLStages::Fragment).union(MTLStages::Dispatch);
 
-    /// M4DX_UAV_TRACK=1 with the default barrier mode.
+    /// M4DX_UAV_TRACK (default on in queue mode) with the default barrier mode.
     fn uav_tracked(&self) -> bool {
         uav_track() && !Sync::full() && barrier_mode() == 0 && !list_sync_full()
     }
@@ -5161,11 +5167,13 @@ fn uav_in_pass() -> bool {
     *V.get_or_init(|| !std::env::var("M4DX_UAV_IN_PASS").is_ok_and(|v| v == "0"))
 }
 
-/// M4DX_LIST_CARRY=1 (queue mode): a list starts from the barrier state the previous list of the same
-/// ExecuteCommandLists call ended with (Sync::adopt_tail) instead of assuming every stage was touched.
+/// M4DX_LIST_CARRY (queue mode, on by default since 2026-12-06; `=0` turns it off): a list starts from the
+/// barrier state the previous list of the same ExecuteCommandLists call ended with (Sync::adopt_tail)
+/// instead of assuming every stage was touched. Only lists encoded together in queue mode hand a state on
+/// (`submit_now`'s `one_cb`), so it changes nothing with M4DX_ENCODE_ASYNC=0.
 fn list_carry() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_LIST_CARRY").is_ok_and(|v| v == "1"))
+    *V.get_or_init(|| !std::env::var("M4DX_LIST_CARRY").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// M4DX_COPY_NARROW=1 (queue mode): a copy whose source and destination are in copy states by the
@@ -5176,13 +5184,13 @@ fn copy_narrow() -> bool {
     *V.get_or_init(|| std::env::var("M4DX_COPY_NARROW").is_ok_and(|v| v == "1"))
 }
 
-/// M4DX_PRODUCER_NARROW=1 (queue mode): an encoder that took part of a pending barrier passes it on
+/// M4DX_PRODUCER_NARROW (queue mode, on by default since 2026-12-06; `=0` turns it off): an encoder that took part of a pending barrier passes it on
 /// only to later encoders of its own kind; the other kind's part stays pending for the next encoder
 /// of that kind (Sync::emit), so a dispatch after a render pass that waited for a barrier no longer
 /// waits for that pass (and the reverse) unless the barrier's own 'after' stages say so.
 fn producer_narrow() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_PRODUCER_NARROW").is_ok_and(|v| v == "1"))
+    *V.get_or_init(|| !std::env::var("M4DX_PRODUCER_NARROW").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// Any of the queue-mode carries is on, with the default barrier modes: the lists of one call are
@@ -5197,11 +5205,16 @@ fn uav_full() -> bool {
     *V.get_or_init(|| std::env::var("M4DX_UAV_FULL").is_ok_and(|v| v == "1"))
 }
 
-/// M4DX_UAV_TRACK=1: UAV barriers wait only for the shader stages that bound UAVs since the last one
-/// (Sync::uav_access). Off by default (needs an M2 Pro A/B and an HZD popcheck).
+/// M4DX_UAV_TRACK: UAV barriers wait only for the shader stages that bound UAVs since the last one
+/// (Sync::uav_access). `=1` on, `=0` off; unset (or anything else): on in queue mode (the default since
+/// 2026-12-06), off in the other M4DX_ENCODE_ASYNC modes, so M4DX_ENCODE_ASYNC=0 keeps the old path.
 fn uav_track() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_UAV_TRACK").is_ok_and(|v| v == "1"))
+    *V.get_or_init(|| match std::env::var("M4DX_UAV_TRACK").as_deref().map(str::trim) {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => crate::encode_pool::deferred_submit(),
+    })
 }
 
 /// M4DX_LIST_SYNC=1: every command list waits for all earlier work (no per-call barrier).
