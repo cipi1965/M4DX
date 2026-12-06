@@ -44,6 +44,15 @@ pub fn force_load() -> bool {
     *V.get_or_init(|| std::env::var("M4DX_DISCARD_FORCE_LOAD").is_ok_and(|v| v == "1"))
 }
 
+/// `M4DX_DISCARD_STORE=1` (opt-in, with `M4DX_DISCARD` 1 or 2): DontCare *stores* too (passes that
+/// attach a texture discarded later in the unit defer their store action, `Scan`). Off by default:
+/// an app that discards a target before its last reader in the same call (invalid D3D12, but native
+/// drivers treat the discard as a hint) then reads stale contents, and on HZD no store ever qualified.
+pub fn stores() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_DISCARD_STORE").is_ok_and(|v| v == "1") && !no_defer())
+}
+
 /// `M4DX_DISCARD_NO_DEFER=1` (debug): passes never defer their store action (no MTLStoreActionUnknown,
 /// always Store; so no DontCare stores either).
 pub fn no_defer() -> bool {
@@ -263,7 +272,7 @@ impl Scan {
     /// `streams`: the unit's command lists in submission order.
     pub fn build(streams: &[&[u8]]) -> Scan {
         let mut s = Scan::default();
-        if mode() == 0 || no_defer() || !Scan::any_discard(streams) {
+        if mode() == 0 || !stores() || !Scan::any_discard(streams) {
             return s;
         }
         let mut pos = 0u32;

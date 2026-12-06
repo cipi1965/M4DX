@@ -3369,7 +3369,7 @@ impl Encoder {
                 it.undef.written(v.texture, v.mip, v.slice, v.slices, 1);
             }
             // Discarded later in this unit: the store action is decided when the pass ends.
-            if !it.scan.is_empty() && !crate::discard::no_defer() && it.scan.later(v.texture, it.pos) {
+            if !it.scan.is_empty() && crate::discard::stores() && it.scan.later(v.texture, it.pos) {
                 att.setStoreAction(MTLStoreAction::Unknown);
                 dstore.push(crate::discard::PendingStore { slot: i as u8, tex: v.texture, mip: v.mip, slice: v.slice, slices: v.slices, plane: 1, discarded: false, kind: 0 });
             }
@@ -3428,7 +3428,7 @@ impl Encoder {
                         it.undef.written(d.texture, d.mip, d.slice, d.slices, planes);
                     }
                 }
-                if d.mip == 0 && !it.scan.is_empty() && !crate::discard::no_defer() && it.scan.later(d.texture, it.pos) {
+                if d.mip == 0 && !it.scan.is_empty() && crate::discard::stores() && it.scan.later(d.texture, it.pos) {
                     da.setStoreAction(MTLStoreAction::Unknown);
                     dstore.push(crate::discard::PendingStore { slot: crate::discard::SLOT_DEPTH, tex: d.texture, mip: 0, slice: d.slice, slices: d.slices, plane: 1, discarded: false, kind: 0 });
                     if has_stencil {
