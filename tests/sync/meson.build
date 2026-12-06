@@ -11,3 +11,21 @@ executable('copysynctest', 'copysync.cpp',
   install : true,
   install_dir : 'tests',
 )
+executable('uavrestest', 'uavres.cpp',
+  dependencies : m4dxbridge_dep,
+  link_args : ['-ld3d12', '-ldxgi', '-luser32'],
+  install : true,
+  install_dir : 'tests',
+)
+executable('encfencetest', 'encfence.cpp',
+  dependencies : m4dxbridge_dep,
+  link_args : ['-ld3d12', '-ldxgi', '-luser32'],
+  install : true,
+  install_dir : 'tests',
+)
+executable('renderdepstest', 'renderdeps.cpp',
+  dependencies : m4dxbridge_dep,
+  link_args : ['-ld3d12', '-ldxgi', '-luser32'],
+  install : true,
+  install_dir : 'tests',
+)

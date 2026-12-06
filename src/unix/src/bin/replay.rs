@@ -886,6 +886,7 @@ fn run(cap: &Path, out: &Path, images: bool) -> std::io::Result<()> {
     // v29 added only unix calls captures do not record. v30 added a stream op (M4DX_OP_DISCARD), with the
     // same number as in the #193 test build that made v29 captures carrying it (hzd4); older captures
     // just have none.
+    // v31: UAV barriers name their resource in the same record (older captures: 0, every UAV).
     const SAME_CAPTURE_FORMAT_SINCE: u32 = 27;
     if !(SAME_CAPTURE_FORMAT_SINCE..=M4DX_WIRE_VERSION).contains(&wire) {
         eprintln!("m4dx-replay: capture wire version {wire}, this build {M4DX_WIRE_VERSION}: trying anyway");

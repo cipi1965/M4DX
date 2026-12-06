@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 30u
+#define M4DX_WIRE_VERSION 31u /* 30 is taken by #211 (discard2) */
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -637,6 +637,9 @@ struct m4dx_cmd_draw {
     struct m4dx_cmd_header h;
     uint32_t vertex_count, instance_count, start_vertex, start_instance;
 };
+/* Transitions: the resource (texture or buffer handle) and its states. UAV barriers: both states
+ * UNORDERED_ACCESS, with the resource it names (v31; 0 = every UAV, as in older captures). Aliasing
+ * barriers: all zero (a full barrier). */
 struct m4dx_cmd_barrier {
     struct m4dx_cmd_header h;
     uint64_t texture;

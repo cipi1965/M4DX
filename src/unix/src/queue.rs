@@ -1331,6 +1331,8 @@ impl Sink for QueueSink<'_> {
 pub struct Encoder {
     pub device: Arc<Device>,
     table: Mtl<ProtocolObject<dyn MTL4ArgumentTable>>,
+    /// M4DX_ENC_FENCE: fences from producer render encoders to consumer compute encoders (FencePool).
+    fences: Arc<FencePool>,
 }
 
 impl Encoder {
@@ -1339,7 +1341,7 @@ impl Encoder {
         td.setMaxBufferBindCount(31);
         td.setSupportAttributeStrides(true);
         let table = device.mtl.newArgumentTableWithDescriptor_error(&td).ok()?;
-        Some(Encoder { device: device.clone(), table: Mtl(table) })
+        Some(Encoder { device: device.clone(), table: Mtl(table), fences: Arc::new(FencePool::new(device)) })
     }
 
     /// Encodes one command list into `cur`. Returns the command buffer to continue in: SetPredication
@@ -1372,6 +1374,9 @@ impl Encoder {
     ) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
         let mut it = Interp::default();
         it.carry = carry.as_mut().and_then(|c| c.take());
+        if tail.is_some() && enc_fence() {
+            it.sync.fpool = Some(self.fences.clone());
+        }
         if let Some(t) = tail.as_mut().and_then(|t| t.take()) {
             it.sync.adopt_tail(t);
         }
@@ -1446,7 +1451,8 @@ impl Encoder {
             it.op = h.op as u32;
             if !it.pending_clears.is_empty() && !clear_neutral(h.op as u32) {
                 let keep = h.op as u32 == wire::M4DX_OP_BARRIER && {
-                    let b = read::<wire::m4dx_cmd_barrier>(rec)?;
+                    let mut b = read::<wire::m4dx_cmd_barrier>(rec)?;
+                    uav_barrier_resource(&mut b);
                     b.texture != 0 && !it.pending_clears.iter().any(|p| p.texture() == b.texture)
                 } || (matches!(h.op as u32, wire::M4DX_OP_CLEAR_RTV | wire::M4DX_OP_CLEAR_DSV) && defer_clears());
                 if !keep {
@@ -1543,6 +1549,7 @@ impl Encoder {
                 }
                 wire::M4DX_OP_DRAW => {
                     let c = read::<wire::m4dx_cmd_draw>(rec)?;
+                    it.draw_extra = [0; 3];
                     if self.prepare_draw(cb, &mut it, up, done, retire) {
                         if let Some(emu) = it.pipeline.as_ref().and_then(|p| p.emu) {
                             self.emu_draw(cb, &mut it, up, done, retire, emu, None, c.vertex_count, c.instance_count, c.start_vertex, c.start_instance)?;
@@ -1563,6 +1570,7 @@ impl Encoder {
                 wire::M4DX_OP_DRAW_INDEXED => {
                     let mut c = read::<wire::m4dx_cmd_draw_indexed>(rec)?;
                     let mut ib = it.ib;
+                    it.draw_extra = [ib.gpu_va, 0, 0];
                     if ib.gpu_va == 0 && c.index_count != 0 {
                         // No index buffer (NULL view or address): every index reads as 0, like
                         // the native drivers vkd3d-proton tests against.
@@ -1972,6 +1980,19 @@ impl Encoder {
                     if c.kind == wire::M4DX_INDIRECT_DISPATCH {
                         it.end_render();
                         if let Some(p) = it.compute.clone().filter(|p| !p.skip && c.max_count > 0) {
+                            // M4DX_UAV_RESOURCE: per-command root arguments may bind other UAVs: any.
+                            let uav = it.sync.uav_res_on().then(|| if tlabs.is_some() { vec![crate::uavres::ANY] } else { uav_keys(&p.uav, &it.root[1]) });
+                            if let Some(k) = &uav {
+                                it.sync.uav_before_dispatch(p.uav.writes, k);
+                                if it.sync.rd_on() {
+                                    let mut reads = if tlabs.is_some() { vec![crate::uavres::ANY] } else { uav_keys(&p.rd, &it.root[1]) };
+                                    reads.extend(crate::uavres::buffer_key(args.gpu_va + c.args_offset));
+                                    if counted {
+                                        reads.extend(unsafe { handles::buffer(c.count_buffer) }.and_then(|b| crate::uavres::buffer_key(b.gpu_va + c.count_offset)));
+                                    }
+                                    it.sync.rd_dispatch(if p.uav.access { k } else { &[] }, p.uav.writes, &reads);
+                                }
+                            }
                             // All the commands in one compute encoder, like consecutive Dispatch calls
                             // (D3D12 doesn't order them either). One encoder per command made
                             // vkd3d's test_execute_indirect_state_predication (~800k dispatches in
@@ -1989,6 +2010,11 @@ impl Encoder {
                                     e
                                 }
                             };
+                            if let Some(k) = &uav {
+                                if p.uav.access {
+                                    it.sync.uav_note(MTLStages::Dispatch, p.uav.writes, k);
+                                }
+                            }
                             enc.setComputePipelineState(&p.state);
                             self.bind_root(&it, 1, up, done, retire)?;
                             for i in 0..c.max_count as u64 {
@@ -2016,7 +2042,21 @@ impl Encoder {
                             enc.endEncoding();
                             emu_indirect = Some((cpu as *const u32, n, stride, c.kind));
                         }
-                    } else if self.prepare_draw(cb, &mut it, up, done, retire) {
+                    } else if {
+                        let indexed = if c.kind == wire::M4DX_INDIRECT_DRAW_INDEXED { it.ib.gpu_va } else { 0 };
+                        let count = if counted { unsafe { handles::buffer(c.count_buffer) }.map_or(0, |b| b.gpu_va + c.count_offset) } else { 0 };
+                        it.draw_extra = [args.gpu_va + c.args_offset, count, indexed];
+                        self.prepare_draw(cb, &mut it, up, done, retire)
+                    } {
+                        // M4DX_UAV_RESOURCE: per-command root arguments may bind other UAVs: any.
+                        if tlabs.is_some() && it.sync.uav_res_on() {
+                            if let Some(p) = it.pipeline.clone().filter(|p| p.uav_access) {
+                                if p.geo_uav_access {
+                                    it.sync.uav_note(MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh, p.uav_geo.writes, &[crate::uavres::ANY]);
+                                }
+                                it.sync.uav_note(MTLStages::Fragment, p.uav_geo.writes || p.uav_ps.writes, &[crate::uavres::ANY]);
+                            }
+                        }
                         let enc = it.enc.as_ref().unwrap();
                         let ib = it.ib;
                         for i in 0..c.max_count as u64 {
@@ -2391,7 +2431,10 @@ impl Encoder {
                 // Barriers are hints; hazards are tracked by the layer (P5). The reference
                 // interpreter puts a full queue barrier in front of every encoder instead.
                 wire::M4DX_OP_BARRIER => {
-                    let c = read::<wire::m4dx_cmd_barrier>(rec)?;
+                    let mut c = read::<wire::m4dx_cmd_barrier>(rec)?;
+                    // A UAV barrier naming its resource (wire v31) goes on as one without (texture 0) to
+                    // everything but M4DX_UAV_RESOURCE's Sync::uav_barrier_on.
+                    let uav_res = uav_barrier_resource(&mut c);
                     crate::passlog::ev(|| format!("B {:x} {:x} {:x}", c.texture, c.state_before, c.state_after));
                     // A transition of the open previous pass's attachments ends it. Barriers without a
                     // resource (UAV, aliasing; both are texture 0 in v27 captures) don't: nothing ran
@@ -2415,7 +2458,11 @@ impl Encoder {
                     // a dispatch, copy or clear, go to the next encoder as before.
                     let hold = it.enc.is_some() && !it.pass_geo_access && Sync::uav_barrier(c.texture, c.state_before, c.state_after) && uav_in_pass();
                     let recent = it.sync.geo_recent;
-                    it.sync.barrier(c.texture, c.state_before, c.state_after);
+                    if uav_res != 0 && it.sync.uav_res_on() {
+                        it.sync.uav_barrier_on(uav_res);
+                    } else {
+                        it.sync.barrier(c.texture, c.state_before, c.state_after);
+                    }
                     if hold && it.sync.geo_recent != recent {
                         it.hold_uav = true;
                         it.in_pass_due = true;
@@ -2502,9 +2549,16 @@ impl Encoder {
                     if it.hold_uav {
                         it.sync.geo_wait |= state_stages(0x8);
                     }
-                    let mut k = Sync { pending: [None, None], geo_wait: MTLStages::empty(), uav_access: MTLStages::empty(), ..Sync::default() };
+                    let mut k = Sync { pending: [None, None], geo_wait: MTLStages::empty(), uav_access: MTLStages::empty(), uav_log: Vec::new(), ..Sync::default() };
                     k.producer = std::mem::replace(&mut it.sync.producer, MTLStages::empty());
                     k.geo_pass = std::mem::take(&mut it.sync.geo_pass);
+                    // M4DX_RENDER_DEPS: the encoder's own state (Dispatch waits taken, diagnostics).
+                    k.rd.enc = it.sync.rd.enc;
+                    k.rd.enc_shadow = std::mem::take(&mut it.sync.rd.enc_shadow);
+                    k.rd.freed = it.sync.rd.freed;
+                    k.fpool = it.sync.fpool.clone();
+                    k.fcur = it.sync.fcur.take();
+                    k.fcur_att = std::mem::take(&mut it.sync.fcur_att);
                     k
                 } else {
                     std::mem::take(&mut it.sync)
@@ -2534,6 +2588,9 @@ impl Encoder {
         // ExecuteCommandLists barrier. A carried render pass hands them to the next list (`Carry`, then
         // adopt_carry / end_carry); otherwise they are issued here, in every encode mode, since the next
         // list (encoded at Close, possibly before this one) can't know.
+        if !(tail.is_some() && list_carry()) {
+            it.sync.uav_flush_war();
+        }
         if let Some(slot) = tail {
             *slot = Some(it.sync.take_tail());
         } else if let Some((after, before)) = it.sync.tail() {
@@ -2792,6 +2849,17 @@ impl Encoder {
         if c.x == 0 || c.y == 0 || c.z == 0 || p.skip {
             return Ok(());
         }
+        // M4DX_UAV_RESOURCE: the UAVs it may access; it waits for earlier reads of those it may write
+        // that a UAV barrier on them left to later writers (Sync::uav_war).
+        let uav = it.sync.uav_res_on().then(|| uav_keys(&p.uav, &it.root[1]));
+        if let Some(k) = &uav {
+            it.sync.uav_before_dispatch(p.uav.writes, k);
+            // M4DX_RENDER_DEPS: what render work after a barrier may have to wait for.
+            if it.sync.rd_on() {
+                let reads = uav_keys(&p.rd, &it.root[1]);
+                it.sync.rd_dispatch(if p.uav.access { k } else { &[] }, p.uav.writes, &reads);
+            }
+        }
         // Consecutive dispatches share one compute encoder (MTL4 runs them concurrently unless a
         // barrier says otherwise; D3D12 orders them only through barriers too). A queue barrier
         // inside the encoder also orders the dispatches before it in this encoder.
@@ -2811,6 +2879,16 @@ impl Encoder {
                 e
             }
         };
+        if let Some(k) = &uav {
+            if p.uav.access {
+                it.sync.uav_note(MTLStages::Dispatch, p.uav.writes, k);
+            }
+        }
+        if uav.is_some() && p.srv.access && crate::passlog::on() {
+            // Diagnostics: the SRVs it reads (tools: transitions that a per-resource rule could skip).
+            let k = uav_keys(&p.srv, &it.root[1]);
+            crate::passlog::ev(|| format!("s {}", k.iter().map(|k| format!("{k:x}")).collect::<Vec<_>>().join(" ")));
+        }
         enc.setComputePipelineState(&p.state);
         self.bind_root(it, 1, up, done, retire)?;
         enc.setArgumentTable(Some(&self.table));
@@ -3504,14 +3582,21 @@ impl Encoder {
         } else {
             it.sync.carry_in(e);
         }
-        let k = it.carry.take().unwrap();
+        let mut k = it.carry.take().unwrap();
         it.sync.producer |= k.sync.producer;
         it.sync.geo_pass |= k.sync.geo_pass;
+        it.sync.rd.enc |= k.sync.rd.enc;
+        it.sync.rd.enc_shadow |= k.sync.rd.enc_shadow;
+        it.sync.rd.freed += k.sync.rd.freed;
+        if let Some(f) = k.sync.fcur.take() {
+            it.sync.fcur = Some(f);
+        }
         for a in attachments(it.rts.as_ref()) {
             if a != 0 && !it.sync.attachments.contains(&a) {
                 it.sync.attachments.push(a);
             }
         }
+        it.sync.note_writes(&attachments(it.rts.as_ref()));
         if it.viewports.is_none() {
             // A new encoder's default viewport: the whole render target.
             enc.setViewport(MTLViewport { originX: 0.0, originY: 0.0, width: k.rt_size.0 as f64, height: k.rt_size.1 as f64, znear: 0.0, zfar: 1.0 });
@@ -3587,6 +3672,26 @@ impl Encoder {
         it.pass_geo_uav |= p.geo_writes_uavs;
         it.sync.note_draw_uavs(p.geo_uav_access, p.uav_access);
         it.pass_geo_access |= p.geo_uav_access;
+        if it.sync.uav_res_on() && p.uav_access {
+            // M4DX_UAV_RESOURCE: which UAVs. The pixel stage's entry covers the vertex-side UAVs too, as
+            // note_draw_uavs counts the fragment stage for any of them.
+            let (hash, data) = it.root[0].sig.as_ref().map_or((0, &[][..]), |s| (s.ir.1, &it.root[0].data[..]));
+            let mut g = Vec::new();
+            crate::uavres::resolve(&p.uav_geo, hash, data, &mut g);
+            let mut f = g.clone();
+            crate::uavres::resolve(&p.uav_ps, hash, data, &mut f);
+            if p.geo_uav_access {
+                it.sync.uav_note(MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh, p.uav_geo.writes, &g);
+            }
+            it.sync.uav_note(MTLStages::Fragment, p.uav_geo.writes || p.uav_ps.writes, &f);
+        }
+        if it.sync.rd.enc_shadow || it.sync.rd_pending() {
+            // M4DX_RENDER_DEPS: what the draw may read and write, by stage group.
+            let (geo, ps) = if it.sync.rd_pending() { rd_draw_keys(it, &p) } else { Default::default() };
+            let enc = it.enc.clone().unwrap();
+            let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
+            it.sync.rd_draw(ProtocolObject::from_ref(&*enc), &[(&geo.0, &geo.1, geometry | MTLStages::Fragment), (&ps.0, &ps.1, MTLStages::Fragment)]);
+        }
         let t_state = crate::stats::ops_enabled().then(std::time::Instant::now);
         let enc = it.enc.as_ref().unwrap();
         it.sync.draw(ProtocolObject::from_ref(&**enc), p.geo_reads);
@@ -3897,6 +4002,9 @@ struct Interp {
     hold_uav: bool,
     /// The pending barrier of a kept UAV barrier (hold_uav) goes into the open pass at its next draw.
     in_pass_due: bool,
+    /// M4DX_RENDER_DEPS: GPU addresses the next draw reads besides its bindings (index buffer, indirect
+    /// arguments and count; 0: none).
+    draw_extra: [u64; 3],
 }
 
 /// A render pass left open at the end of a list for the next list of the same ExecuteCommandLists call
@@ -4203,11 +4311,161 @@ struct Sync {
     int_before: MTLStages,
     /// M4DX_COPY_NARROW: the last D3D12 state each resource was transitioned to in this call.
     states: Vec<(u64, u32)>,
+    /// M4DX_UAV_RESOURCE: the UAV accesses behind `uav_access`, by resource (crate::uavres; ANY for
+    /// unknown): which stages may have read or written which UAVs since the UAV barriers that ordered
+    /// them. `uav_access` is the union of their stages. Empty when the flag is off.
+    uav_log: Vec<UavAcc>,
+    /// M4DX_UAV_RESOURCE: reads a UAV barrier on a resource left to later writers of it (Sync::uav_barrier_on):
+    /// (resource, stages that may have read it). Render work waited for them at the barrier; a dispatch
+    /// that may write the resource waits for them (uav_before_dispatch).
+    uav_war: Vec<(u64, MTLStages)>,
     /// (after, before) stages of the D3D12 barriers recorded since the pending barrier was last taken
     /// in full. What of them is still pending at the end of the list (`tail`) must order the next
     /// lists: the end of encode_stream_carry issues it (encode_tail_barrier), or a carried render pass
     /// hands it to the next list.
     recorded: Option<(MTLStages, MTLStages)>,
+    /// M4DX_ENC_FENCE: the queue's fence pool (tailed lists only; None = off, see Sync::fenced).
+    fpool: Option<Arc<FencePool>>,
+    /// The fence the open app render encoder updates when it ends (Sync::end).
+    fcur: Option<FenceRef>,
+    /// (texture handle, render encoder) for attachments a render pass wrote since the handle's last
+    /// transition in this call: a transition out of RENDER_TARGET / DEPTH_WRITE waits for that encoder.
+    writers: Vec<(u64, FenceRef)>,
+    /// Every list of the call so far kept `writers` (tailed, fenced): a handle not in it had no
+    /// attachment write since its last transition in this call (earlier calls: the call's barrier).
+    writers_all: bool,
+    /// Attachments of the open render encoder (fcur): a transition of one keeps it as their writer.
+    fcur_att: Vec<u64>,
+    /// (handle, FencePool era) at each resource's last transition in this call: render encoders after
+    /// that era are the only ones that can have accessed it in its current state.
+    trans: Vec<(u64, u64)>,
+    /// The FencePool era when the call began (with writers_all).
+    call_era: Option<u64>,
+    /// Render encoders whose draws may have accessed UAVs since the last UAV barrier or full barrier;
+    /// None when not all of them are known (list start without a tail, too many, no fence).
+    uav_encs: Option<Vec<FenceRef>>,
+    /// Fence waits of the compute slot of `pending`: (producer encoder, the 'after' stages to wait for
+    /// with a queue barrier instead if the fence can't be used). Their stages are not in pending[0].
+    fwait: Vec<(FenceRef, MTLStages)>,
+    /// M4DX_RENDER_DEPS: which render work has to wait for earlier dispatches (RenderDeps).
+    rd: RenderDeps,
+}
+
+/// M4DX_RENDER_DEPS (queue.rs Sync::rd_*): instead of making every later render encoder wait for every
+/// earlier dispatch, a D3D12 barrier whose 'before' state includes compute work leaves an obligation on
+/// the resource it names, if a dispatch not yet ordered before later render work may have accessed it.
+/// A render pass or draw that may access such a resource waits for Dispatch (a queue barrier in its
+/// encoder); others don't.
+struct RenderDeps {
+    /// Accesses of dispatches not yet ordered before all later render work: (resource or ANY, write,
+    /// through a UAV).
+    log: Vec<RdAcc>,
+    /// Obligations: render work that may access `res` waits for Dispatch first.
+    due: Vec<RdDue>,
+    /// The base rules would have left a Dispatch wait pending for the next render encoder (diagnostics).
+    shadow: bool,
+    /// The open render encoder: stages that waited for Dispatch in it (an M4DX_RENDER_DEPS queue barrier).
+    enc: MTLStages,
+    /// The open render encoder would have waited for Dispatch with the base rules; draws in it that didn't
+    /// (diagnostics: passlog `D`).
+    enc_shadow: bool,
+    freed: u32,
+}
+
+impl Default for RenderDeps {
+    fn default() -> RenderDeps {
+        RenderDeps { log: Vec::new(), due: Vec::new(), shadow: false, enc: MTLStages::empty(), enc_shadow: false, freed: 0 }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct RdAcc {
+    res: u64,
+    write: bool,
+    uav: bool,
+}
+
+/// A dispatch wrote (`wrote`) or only read (`read`) `res` before a barrier that orders it for later
+/// render work.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct RdDue {
+    res: u64,
+    wrote: bool,
+    read: bool,
+}
+
+/// A fence of the queue's FencePool, given to one producer render encoder.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct FenceRef {
+    slot: u32,
+    era: u64,
+}
+
+/// M4DX_ENC_FENCE: a ring of MTLFences for one queue's in-order encoding (queue mode). Each app render
+/// encoder of a tailed list gets the next one and updates it when it ends (after its vertex and fragment
+/// stages); a compute encoder that consumes its output waits for that fence instead of a queue barrier on
+/// every earlier fragment stage (bench/fencebench.m). A slot handed to a newer encoder (`era`) or not
+/// updated yet can't be waited for: the waiter falls back to the queue barrier.
+pub(crate) struct FencePool {
+    device: Arc<Device>,
+    inner: Mutex<FencePoolInner>,
+}
+
+#[derive(Default)]
+struct FencePoolInner {
+    fences: Vec<Mtl<ProtocolObject<dyn MTLFence>>>,
+    /// Per slot: (era = allocation number of its current encoder, its update was encoded).
+    state: Vec<(u64, bool)>,
+    next: u64,
+}
+
+impl FencePool {
+    const SLOTS: usize = 256;
+
+    fn new(device: &Arc<Device>) -> FencePool {
+        FencePool { device: device.clone(), inner: Mutex::new(FencePoolInner::default()) }
+    }
+
+    /// The next fence, for a new producer encoder.
+    fn alloc(&self) -> Option<FenceRef> {
+        let mut p = self.inner.lock().unwrap();
+        if p.fences.is_empty() {
+            let f = (0..FencePool::SLOTS).map(|_| self.device.mtl.newFence().map(Mtl)).collect::<Option<Vec<_>>>()?;
+            p.fences = f;
+            p.state = vec![(0, false); FencePool::SLOTS];
+        }
+        p.next += 1;
+        let era = p.next;
+        let f = FencePool::of_era(era);
+        p.state[f.slot as usize] = (era, false);
+        Some(f)
+    }
+
+    /// The era of the last encoder given a fence (0: none yet).
+    fn now(&self) -> u64 {
+        self.inner.lock().unwrap().next
+    }
+
+    /// The fence of the encoder given era `era`.
+    fn of_era(era: u64) -> FenceRef {
+        FenceRef { slot: (era % FencePool::SLOTS as u64) as u32, era }
+    }
+
+    /// The producer encoder ends: encodes the update and marks the fence as waitable.
+    fn update(&self, f: FenceRef, enc: &ProtocolObject<dyn MTL4CommandEncoder>, stages: MTLStages) {
+        let mut p = self.inner.lock().unwrap();
+        if p.state[f.slot as usize].0 != f.era {
+            return;
+        }
+        enc.updateFence_afterEncoderStages(&p.fences[f.slot as usize], stages);
+        p.state[f.slot as usize].1 = true;
+    }
+
+    /// The fence still belongs to `f`'s encoder and its update is encoded (earlier on this queue).
+    fn waitable(&self, f: FenceRef) -> Option<Retained<ProtocolObject<dyn MTLFence>>> {
+        let p = self.inner.lock().unwrap();
+        (p.state.get(f.slot as usize) == Some(&(f.era, true))).then(|| p.fences[f.slot as usize].0.clone())
+    }
 }
 
 /// The barrier state a list ends with, for the next list of the same ExecuteCommandLists call when
@@ -4220,11 +4478,46 @@ pub(crate) struct SyncTail {
     geo_wait: MTLStages,
     uav_access: MTLStages,
     states: Vec<(u64, u32)>,
+    writers: Vec<(u64, FenceRef)>,
+    writers_all: bool,
+    trans: Vec<(u64, u64)>,
+    call_era: Option<u64>,
+    uav_encs: Option<Vec<FenceRef>>,
+    fwait: Vec<(FenceRef, MTLStages)>,
+    uav_log: Vec<UavAcc>,
+    uav_war: Vec<(u64, MTLStages)>,
+    rd: RenderDeps,
+}
+
+/// M4DX_UAV_RESOURCE: shader `stages` may have read (or, with `write`, written) UAV resource `res`
+/// (crate::uavres::ANY: any UAV).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct UavAcc {
+    stages: MTLStages,
+    write: bool,
+    res: u64,
 }
 
 impl Default for SyncTail {
     fn default() -> SyncTail {
-        SyncTail { pending: [None, None], attachments: Vec::new(), geo_wait: MTLStages::empty(), uav_access: MTLStages::empty(), states: Vec::new() }
+        // The first list of a call: the call's barrier ordered everything earlier, so no UAV access is
+        // outstanding (uav_access empty) and every one later is known.
+        SyncTail {
+            pending: [None, None],
+            attachments: Vec::new(),
+            geo_wait: MTLStages::empty(),
+            uav_access: MTLStages::empty(),
+            states: Vec::new(),
+            writers: Vec::new(),
+            writers_all: true,
+            trans: Vec::new(),
+            call_era: None,
+            uav_encs: Some(Vec::new()),
+            fwait: Vec::new(),
+            uav_log: Vec::new(),
+            uav_war: Vec::new(),
+            rd: RenderDeps::default(),
+        }
     }
 }
 
@@ -4240,14 +4533,117 @@ impl Default for Sync {
         // for everything.
         let geo_wait = if narrow_stages() { MTLStages::All } else { MTLStages::empty() };
         let uav_access = if uav_track() { Sync::SHADERS } else { MTLStages::empty() };
+        // M4DX_UAV_RESOURCE: earlier lists' accesses are unknown, as for uav_access.
+        let uav_log = if crate::uavres::enabled() { vec![UavAcc { stages: Sync::SHADERS, write: true, res: crate::uavres::ANY }] } else { Vec::new() };
         let start = Sync::slots(start.0, start.1);
-        Sync { pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None }
+        Sync { pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), uav_log, uav_war: Vec::new(), recorded: None, fpool: None, fcur: None, writers: Vec::new(), writers_all: false, fcur_att: Vec::new(), trans: Vec::new(), call_era: None, uav_encs: None, fwait: Vec::new(), rd: RenderDeps::default() }
     }
 }
 
 impl Sync {
     fn full() -> bool {
         barrier_mode() == 3
+    }
+
+    /// M4DX_ENC_FENCE applies: a tailed list (queue mode) with M4DX_LIST_CARRY and M4DX_PRODUCER_NARROW,
+    /// default barrier modes. Producer render encoders update fences; compute encoders whose pending
+    /// barrier comes from known render encoders wait for those fences instead of every earlier stage.
+    fn fenced(&self) -> bool {
+        self.fpool.is_some() && self.tailed && list_carry() && producer_narrow() && !Sync::full() && barrier_mode() == 0 && !list_sync_full()
+    }
+
+    /// The open render encoder (fcur) writes `attachments`: it is their last writer.
+    fn note_writes(&mut self, attachments: &[u64]) {
+        if !self.fenced() {
+            return;
+        }
+        let Some(f) = self.fcur else {
+            // An attachment write without a fence: `writers` no longer knows every writer.
+            self.writers_all = false;
+            return;
+        };
+        self.fcur_att = attachments.to_vec();
+        for a in attachments.iter().filter(|a| **a != 0) {
+            self.writers.retain(|(h, _)| h != a);
+            self.writers.push((*a, f));
+        }
+    }
+
+    /// The fences to wait for, instead of `a`'s render stages, for the compute part of a barrier on
+    /// `resource` (0 = UAV barrier) from `before`: the render encoders that made the accesses it orders.
+    /// None: not known, the queue barrier stays. Called before the transition updates `writers`.
+    fn fence_producers(&self, resource: u64, before: u32, after: u32) -> Option<Vec<FenceRef>> {
+        if !self.fenced() {
+            return None;
+        }
+        if before == 0x8 && uav_track() && !uav_full() && (resource == 0 && after == 0x8 || resource != 0 && after & !(0x1 | 0x8 | 0x40 | 0x80) == 0) {
+            // A UAV barrier, or UAV -> shader read of one resource: the render encoders that accessed
+            // UAVs since the last UAV barrier (uav_access's render stages).
+            return self.uav_encs.clone().filter(|v| !v.is_empty());
+        }
+        if resource != 0 && (before == 0x4 || before == 0x10) {
+            // Out of RENDER_TARGET / DEPTH_WRITE: only attachment writes of render passes happen in those
+            // states; the last pass writing it waited for the earlier ones (Sync::pass, Fragment->Fragment).
+            // No pass of this call wrote it since its last transition: nothing to wait for (writes of
+            // earlier calls are ordered by the call's barrier).
+            return match self.writers.iter().find(|(h, _)| *h == resource) {
+                Some((_, f)) => Some(vec![*f]),
+                None => self.writers_all.then(Vec::new),
+            };
+        }
+        if resource != 0 && before != 0 && before & !0xc00 == 0 && !copy_narrow() {
+            // Out of COPY_DEST / COPY_SOURCE: only copies access it in those states, and without
+            // M4DX_COPY_NARROW every copy is synchronised on both sides (Sync::transfer, a full barrier
+            // that every later encoder is ordered after); the render stages in the copy states stand
+            // for copies done with render passes, which are M4DX's own (also full barriers).
+            return Some(Vec::new());
+        }
+        if resource != 0 && after != 0 && after & !0xc00 == 0 && !copy_narrow() {
+            // Into COPY_DEST / COPY_SOURCE: only copies consume it, and each waits for everything itself.
+            return Some(Vec::new());
+        }
+        if resource != 0 && self.writers_all {
+            // Any other state: the render encoders that can have accessed it since its last transition
+            // in this call (or since the call began: earlier work is ordered by the call's barrier), if
+            // they are few. The open one counts (its era is in the range).
+            let since = self.trans.iter().find(|(h, _)| *h == resource).map(|(_, e)| *e).or(self.call_era)?;
+            let now = self.fpool.as_ref()?.now();
+            if now.saturating_sub(since) as usize <= enc_fence_max() {
+                return Some((since + 1..=now).map(FencePool::of_era).collect());
+            }
+        }
+        None
+    }
+
+    /// `need_recorded(a, b)`, with the compute part waiting for `fences` instead of `a`'s render stages
+    /// when there are any.
+    fn need_fenced(&mut self, a: MTLStages, b: MTLStages, fences: &Option<Vec<FenceRef>>) {
+        let Some(fences) = fences.as_ref().filter(|_| b.intersects(Sync::COMPUTE) && a.intersects(Sync::RENDER)) else {
+            // (Some(empty) fences: no render encoder made the accesses; the compute part waits only for
+            // the non-render stages.)
+            self.need_recorded(a, b);
+            return;
+        };
+        self.need_recorded(a, b & !Sync::COMPUTE);
+        let fa = a & Sync::RENDER;
+        let qa = a & !Sync::RENDER;
+        Sync::or_into(&mut self.pending, qa, b & Sync::COMPUTE);
+        Sync::or_into(&mut self.app, qa, b & Sync::COMPUTE);
+        let (ra, rb) = self.recorded.unwrap_or((MTLStages::empty(), MTLStages::empty()));
+        self.recorded = Some((ra | a, rb | b));
+        for f in fences {
+            let n = self.fwait.len();
+            match self.fwait.iter_mut().find(|(g, _)| g == f) {
+                Some(w) => w.1 |= fa,
+                None if n < enc_fence_max() => self.fwait.push((*f, fa)),
+                None => {
+                    // Too many producers: the queue barrier for the rest.
+                    Sync::or_into(&mut self.pending, fa, b & Sync::COMPUTE);
+                    Sync::or_into(&mut self.app, fa, b & Sync::COMPUTE);
+                }
+            }
+        }
+        crate::passlog::ev(|| format!("f {} {:x} {:x}", fences.len(), fa.0, qa.0));
     }
 
     /// The list continues the previous list of its call (SyncTail). M4DX_LIST_CARRY: the tail
@@ -4264,7 +4660,19 @@ impl Sync {
             self.geo_wait = t.geo_wait;
             if uav_track() {
                 self.uav_access = t.uav_access;
+                self.uav_log = t.uav_log;
+                self.uav_war = t.uav_war;
             }
+            if self.fenced() {
+                self.writers = t.writers;
+                self.writers_all = t.writers_all;
+                self.trans = t.trans;
+                // The first list of the call: render encoders from here on are this call's.
+                self.call_era = t.call_era.or_else(|| self.fpool.as_ref().filter(|_| t.writers_all).map(|p| p.now()));
+                self.uav_encs = if uav_track() { t.uav_encs } else { None };
+                self.fwait = t.fwait;
+            }
+            self.rd = t.rd;
         } else {
             for (a, b) in t.pending.into_iter().flatten() {
                 self.need(a, b);
@@ -4279,12 +4687,26 @@ impl Sync {
 
     /// What the next list of the call starts from (after the list's encoders ended).
     fn take_tail(&mut self) -> SyncTail {
+        if self.int_before.intersects(Sync::RENDER) {
+            // M4DX_RENDER_DEPS: M4DX's own work that no render encoder of this list waited for (its waits
+            // end with the list): barriers in the next lists keep render work waiting for it.
+            self.rd_unknown();
+        }
         SyncTail {
             pending: std::mem::take(&mut self.app),
             attachments: std::mem::take(&mut self.attachments),
             geo_wait: self.geo_wait,
             uav_access: self.uav_access,
             states: std::mem::take(&mut self.states),
+            uav_log: std::mem::take(&mut self.uav_log),
+            uav_war: std::mem::take(&mut self.uav_war),
+            writers: std::mem::take(&mut self.writers),
+            writers_all: self.writers_all,
+            trans: std::mem::take(&mut self.trans),
+            call_era: self.call_era,
+            uav_encs: self.uav_encs.take(),
+            fwait: std::mem::take(&mut self.fwait),
+            rd: RenderDeps { log: std::mem::take(&mut self.rd.log), due: std::mem::take(&mut self.rd.due), shadow: self.rd.shadow, ..Default::default() },
         }
     }
 
@@ -4334,7 +4756,13 @@ impl Sync {
     /// `after`: without the split the other slot keeps waiting for the union's 'after' stages (one
     /// barrier, as before). The D3D12 and own parts go too.
     fn taken(&mut self, k: usize, after: MTLStages) {
+        if crate::uavres::enabled() {
+            crate::passlog::ev(|| format!("x {k}"));
+        }
         self.pending[k] = None;
+        if k == 0 {
+            self.fwait.clear();
+        }
         if !self.split() {
             if let Some(p) = &mut self.pending[1 - k] {
                 p.0 = after;
@@ -4355,6 +4783,9 @@ impl Sync {
 
     /// A wait M4DX's own work needs (not a D3D12 one): it ends with the list (SyncTail).
     fn need_int(&mut self, after: MTLStages, before: MTLStages) {
+        if crate::uavres::enabled() {
+            crate::passlog::ev(|| format!("n {:x} {:x} i", after.0, before.0));
+        }
         Sync::or_into(&mut self.pending, after, before);
         self.int_before |= before & (Sync::COMPUTE | Sync::RENDER);
     }
@@ -4370,6 +4801,7 @@ impl Sync {
     /// Everything after waits for everything before (M4DX's own passes).
     fn pending_all(&mut self) {
         self.pending = Sync::slots(MTLStages::All, MTLStages::All);
+        self.fwait.clear();
         self.app = [None, None];
         self.int_before = Sync::COMPUTE | Sync::RENDER;
         self.recorded = None;
@@ -4411,6 +4843,7 @@ impl Sync {
     /// requires. `cont`: it follows other work in the open compute encoder.
     fn copy(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, cont: bool) {
         crate::passlog::ev(|| "Y".to_string());
+        self.rd_unknown();
         if cont {
             if barrier_mode() != 2 {
                 let compute_pending = self.pending[0].is_some();
@@ -4433,6 +4866,9 @@ impl Sync {
     }
 
     fn need(&mut self, after: MTLStages, before: MTLStages) {
+        if crate::uavres::enabled() {
+            crate::passlog::ev(|| format!("n {:x} {:x}", after.0, before.0));
+        }
         Sync::or_into(&mut self.pending, after, before);
         Sync::or_into(&mut self.app, after, before);
     }
@@ -4465,6 +4901,21 @@ impl Sync {
 
     /// A recorded D3D12 barrier: a transition of `resource` (0 for UAV/aliasing barriers).
     fn barrier(&mut self, resource: u64, before: u32, after: u32) {
+        let fences = self.fence_producers(resource, before, after);
+        if resource != 0 && self.fenced() {
+            // A transition: later attachment writes start a new history (the open pass still writes its
+            // attachments after it).
+            self.writers.retain(|(h, _)| *h != resource);
+            if let Some(f) = self.fcur.filter(|_| self.fcur_att.contains(&resource)) {
+                self.writers.push((resource, f));
+            }
+            // Render encoders after this one may access it in the new state; the open one too.
+            if let Some(p) = self.fpool.as_ref() {
+                let era = p.now() - self.fcur.map_or(0, |_| 1);
+                self.trans.retain(|(h, _)| *h != resource);
+                self.trans.push((resource, era));
+            }
+        }
         if resource != 0 && self.tailed && copy_narrow() {
             match self.states.iter_mut().find(|(h, _)| *h == resource) {
                 Some(e) => e.1 = after,
@@ -4485,8 +4936,17 @@ impl Sync {
             // earlier ones are ordered by the last UAV barrier, which made every later shader stage wait.
             if resource == 0 && after == 0x8 && !uav_full() {
                 a = self.uav_access;
+                // M4DX_UAV_RESOURCE: reads that earlier UAV barriers on one resource left to its later
+                // writers are ordered by this one too.
+                for (_, st) in self.uav_war.drain(..) {
+                    a |= st;
+                }
+                self.uav_log.clear();
                 // Its 'before' is every shader stage: all later accesses are ordered after these.
                 self.uav_access = MTLStages::empty();
+                if self.fenced() {
+                    self.uav_encs = Some(Vec::new());
+                }
                 crate::passlog::ev(|| format!("u {:x}", a.0));
                 if a.is_empty() {
                     return;
@@ -4494,15 +4954,35 @@ impl Sync {
             } else if resource != 0 && after & !(0x1 | 0x8 | 0x40 | 0x80) == 0 {
                 // A transition to shader-read (or UAV) states: only shaders consume it, and the last UAV
                 // barrier made them all wait for the accesses it covered. Not reset (one resource).
-                a &= self.uav_access;
+                // M4DX_UAV_RESOURCE: only writes of this resource matter to later reads.
+                a &= if self.uav_res_on() { self.uav_stages(resource, true) } else { self.uav_access };
                 crate::passlog::ev(|| format!("u {:x}", a.0));
                 if a.is_empty() {
                     return;
                 }
             }
         }
+        // M4DX_RENDER_DEPS: render work waits for the dispatches this barrier covers only where it may
+        // access the resource (Sync::rd_oblige, rd_draw); the compute part stays as it is.
+        if a.contains(MTLStages::Dispatch) && b.intersects(Sync::RENDER) && self.rd_on() && self.rd_oblige(resource, before, after) {
+            let (bc, br) = (b & !Sync::RENDER, b & Sync::RENDER);
+            if !bc.is_empty() {
+                self.barrier_tail(resource, before, after, a, bc, &fences);
+            }
+            let ar = a & !MTLStages::Dispatch;
+            if !ar.is_empty() {
+                self.barrier_tail(resource, before, after, ar, br, &None);
+            }
+            return;
+        }
+        self.barrier_tail(resource, before, after, a, b, &fences);
+    }
+
+    /// The pending barrier (and deferred geometry waits) for a D3D12 barrier waiting for `a` stages and
+    /// making `b` stages wait.
+    fn barrier_tail(&mut self, resource: u64, before: u32, after: u32, a: MTLStages, b: MTLStages, fences: &Option<Vec<FenceRef>>) {
         if !narrow_stages() || after == 0 || b == MTLStages::All || Sync::full() || barrier_mode() == 2 {
-            self.need_recorded(a, b);
+            self.need_fenced(a, b, fences);
             return;
         }
         // Narrow: vertex-side stages reach SRV (NON_PIXEL_SHADER_RESOURCE) and UAV states only
@@ -4518,7 +4998,7 @@ impl Sync {
             self.geo_recent |= a;
             self.recent_other |= !Sync::uav_barrier(resource, before, after);
         }
-        self.need_recorded(a, b & !defer);
+        self.need_fenced(a, b & !defer, fences);
     }
 
     /// Narrow: a draw whose vertex-side shaders may access SRVs or UAVs takes the deferred geometry
@@ -4545,6 +5025,109 @@ impl Sync {
         self.recent_other = false;
         // A full barrier: everything later waits for all earlier UAV accesses too.
         self.uav_access = MTLStages::empty();
+        self.uav_log.clear();
+        self.uav_war.clear();
+        if self.fenced() {
+            self.uav_encs = Some(Vec::new());
+            self.writers.clear();
+        }
+    }
+
+    /// M4DX_UAV_RESOURCE (with M4DX_UAV_TRACK and the default barrier mode).
+    pub(crate) fn uav_res_on(&self) -> bool {
+        crate::uavres::enabled() && self.uav_tracked()
+    }
+
+    /// Stages that may have written (`write`) or read or written resource `r` since the UAV barriers
+    /// that ordered them (`uav_log`).
+    fn uav_stages(&self, r: u64, write: bool) -> MTLStages {
+        self.uav_log.iter().filter(|e| (e.write || !write) && (e.res == crate::uavres::ANY || e.res == r)).fold(MTLStages::empty(), |a, e| a | e.stages)
+    }
+
+    /// M4DX_UAV_RESOURCE: `stages` may have accessed the UAVs `keys` (ANY: any UAV).
+    fn uav_note(&mut self, stages: MTLStages, write: bool, keys: &[u64]) {
+        if !self.uav_res_on() || keys.is_empty() {
+            return;
+        }
+        // Many distinct resources: fold into one entry for any UAV (conservative).
+        let any = keys.contains(&crate::uavres::ANY) || self.uav_log.len() + keys.len() > 512;
+        let keys: &[u64] = if any { &[crate::uavres::ANY] } else { keys };
+        crate::passlog::ev(|| format!("a {:x} {} {}", stages.0, write as u8, keys.iter().map(|k| format!("{k:x}")).collect::<Vec<_>>().join(" ")));
+        for &res in keys {
+            let e = UavAcc { stages, write, res };
+            // An entry for any UAV with these stages (and at least this access) already covers it.
+            if self.uav_log.iter().any(|o| o.stages.contains(stages) && (o.write || !write) && (o.res == res || o.res == crate::uavres::ANY)) {
+                continue;
+            }
+            self.uav_log.push(e);
+        }
+        self.uav_access |= stages;
+    }
+
+    /// M4DX_UAV_RESOURCE: a UAV barrier on resource `r`. Shaders after it wait for the stages that may
+    /// have written `r`; render work also for the stages that may only have read it (a later write
+    /// would need that; render writers aren't checked), dispatches only once one may write `r`
+    /// (uav_before_dispatch, `uav_war`). Accesses of other UAVs stay unordered.
+    fn uav_barrier_on(&mut self, r: u64) {
+        let w = self.uav_stages(r, true);
+        let rd = self.uav_stages(r, false) & !w;
+        // Its accesses of `r` are ordered now (reads by `uav_war`); accesses of any UAV stay.
+        self.uav_log.retain(|e| e.res != r);
+        self.uav_access = self.uav_log.iter().fold(MTLStages::empty(), |a, e| a | e.stages);
+        if !rd.is_empty() {
+            match self.uav_war.iter_mut().find(|(k, _)| *k == r) {
+                Some(e) => e.1 |= rd,
+                None => self.uav_war.push((r, rd)),
+            }
+        }
+        let rend = w | rd;
+        crate::passlog::ev(|| format!("u {:x} r {:x} {:x}", rend.0, w.0, r));
+        let b = state_stages(0x8);
+        // M4DX_ENC_FENCE: the render encoders that accessed UAVs since the last UAV barrier (a superset).
+        let fences = self.fence_producers(0, 0x8, 0x8);
+        if !w.is_empty() {
+            self.barrier_tail(0, 0x8, 0x8, w, b & Sync::COMPUTE, &fences);
+        }
+        let mut rend = rend;
+        if rend.contains(MTLStages::Dispatch) && self.rd_on() && self.rd_oblige(r, 0x8, 0x8) {
+            // M4DX_RENDER_DEPS: only render work that may access `r` waits for the dispatches.
+            rend &= !MTLStages::Dispatch;
+        }
+        if !rend.is_empty() {
+            self.barrier_tail(0, 0x8, 0x8, rend, b & !Sync::COMPUTE, &None);
+        }
+    }
+
+    /// M4DX_UAV_RESOURCE: a dispatch that may access UAVs `keys` (writing them with `write`) follows: it
+    /// waits for the reads UAV barriers left to later writers of them.
+    fn uav_before_dispatch(&mut self, write: bool, keys: &[u64]) {
+        if !write || self.uav_war.is_empty() || !self.uav_res_on() {
+            return;
+        }
+        let any = keys.contains(&crate::uavres::ANY);
+        let mut a = MTLStages::empty();
+        self.uav_war.retain(|(k, st)| {
+            let hit = any || keys.contains(k);
+            if hit {
+                a |= *st;
+            }
+            !hit
+        });
+        if !a.is_empty() {
+            crate::passlog::ev(|| format!("w {:x}", a.0));
+            self.need_recorded(a, MTLStages::Dispatch);
+        }
+    }
+
+    /// M4DX_UAV_RESOURCE, at the end of a list whose state doesn't go on to the next one in full
+    /// (M4DX_LIST_CARRY's SyncTail): reads left to later writers become a wait for dispatches now,
+    /// which the list's tail carries on.
+    fn uav_flush_war(&mut self) {
+        let a = self.uav_war.drain(..).fold(MTLStages::empty(), |a, (_, st)| a | st);
+        if !a.is_empty() {
+            crate::passlog::ev(|| format!("w {:x}", a.0));
+            self.need_recorded(a, MTLStages::Dispatch);
+        }
     }
 
     /// Every shader stage (UNORDERED_ACCESS's stages).
@@ -4565,6 +5148,13 @@ impl Sync {
         }
         if any {
             self.uav_access |= MTLStages::Fragment;
+        }
+        if (geo || any) && self.fenced() {
+            match (self.fcur, self.uav_encs.as_mut()) {
+                (Some(f), Some(v)) if v.contains(&f) => {}
+                (Some(f), Some(v)) if v.len() < enc_fence_max() => v.push(f),
+                _ => self.uav_encs = None,
+            }
         }
     }
 
@@ -4587,13 +5177,34 @@ impl Sync {
             return;
         }
         let k = Sync::kind(stages);
-        if let Some((after, before)) = self.view(k) {
+        if let Some((mut after, before)) = self.view(k) {
             let now = before & stages;
-            if !now.is_empty() {
+            // M4DX_ENC_FENCE: the compute slot's fence waits; the queue barrier covers those that can't.
+            let mut waits = Vec::new();
+            if k == 0 && !self.fwait.is_empty() {
+                let pool = self.fpool.clone().unwrap();
+                for (f, fa) in std::mem::take(&mut self.fwait) {
+                    match pool.waitable(f) {
+                        Some(fence) => waits.push(fence),
+                        None => after |= fa,
+                    }
+                }
+            }
+            if !now.is_empty() && !(after.is_empty() && (!waits.is_empty() || self.fenced())) {
                 crate::passlog::ev(|| format!("Q {:x} {:x}", after.0, now.0));
                 barrier("emit", enc, after, now);
             }
+            if !now.is_empty() && !waits.is_empty() {
+                crate::passlog::ev(|| format!("F {} {:x}", waits.len(), now.0));
+                crate::stats::barrier_kind("fence_wait", waits.len() as u64, now.bits() as u64);
+                for w in &waits {
+                    enc.waitForFence_beforeEncoderStages(w, now);
+                }
+            }
             self.producer |= self.producer_for(before, stages);
+            if k == 1 {
+                self.rd_taken(after, before);
+            }
             // The rest (the other kind's stages) stays pending for the next encoder of that kind.
             self.taken(k, after);
         }
@@ -4601,6 +5212,17 @@ impl Sync {
 
     /// The open app encoder (running `stages`) ends: the producer barrier, if it waited for one.
     fn end(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, stages: MTLStages) {
+        if stages == Sync::RENDER {
+            if let (Some(f), Some(pool)) = (self.fcur.take(), self.fpool.as_ref()) {
+                // M4DX_ENC_FENCE: consumers of this pass's output may wait for this instead of a queue barrier.
+                crate::passlog::ev(|| format!("g {}", f.slot));
+                self.fcur_att.clear();
+                pool.update(f, enc, MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh | MTLStages::Fragment);
+            }
+        }
+        if stages == Sync::RENDER && std::mem::take(&mut self.rd.enc_shadow) {
+            crate::passlog::ev(|| format!("D {} {}", self.rd.freed, !self.rd.enc.is_empty() as u8));
+        }
         let before = std::mem::replace(&mut self.producer, MTLStages::empty());
         let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
         if std::mem::take(&mut self.geo_pass) && !before.contains(geometry) && !Sync::full() && barrier_mode() != 2 {
@@ -4635,7 +5257,10 @@ impl Sync {
             self.recent_other = false;
             self.need_recorded(a, MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh);
         }
-        let Some((after, before)) = self.view(1) else { return true };
+        let Some((after, before)) = self.view(1) else {
+            self.rd_shadow_in();
+            return true;
+        };
         let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
         if before.intersects(geometry) && after.intersects(MTLStages::Fragment) {
             return false;
@@ -4646,6 +5271,8 @@ impl Sync {
         let render = MTLStages::Fragment | geometry;
         // Later non-render work (dispatches, copies) still needs it as well (it stays pending).
         self.producer |= self.producer_for(before, Sync::RENDER);
+        self.rd_shadow_in();
+        self.rd_taken(after, before);
         self.taken(1, after);
         if before.intersects(render) {
             crate::passlog::ev(|| format!("q {:x} {:x}", after.0, (before & render).0));
@@ -4671,8 +5298,180 @@ impl Sync {
                 barrier("carry", enc, after, render);
             }
             self.producer |= self.producer_for(before, Sync::RENDER);
+            self.rd_taken(after, before);
             // Compute stages stay pending.
             self.taken(1, after);
+        }
+        self.rd_shadow_in();
+    }
+
+    /// M4DX_RENDER_DEPS is on for this list: queue mode with a tail, M4DX_LIST_CARRY and the per-kind
+    /// pending barriers of M4DX_PRODUCER_NARROW (Sync::split), and M4DX_UAV_RESOURCE's bindings.
+    fn rd_on(&self) -> bool {
+        crate::uavres::render_deps() && self.split() && list_carry() && self.uav_res_on()
+    }
+
+    /// Render stages that M4DX_RENDER_DEPS waits for or makes wait.
+    const RD_STAGES: MTLStages = MTLStages::Vertex.union(MTLStages::Object).union(MTLStages::Mesh).union(MTLStages::Fragment);
+
+    /// A render encoder took a pending barrier (`after`, `before`). If it waits for Dispatch with every
+    /// render stage, its producer barrier orders all later render work after every earlier dispatch:
+    /// no obligation is left.
+    fn rd_taken(&mut self, after: MTLStages, before: MTLStages) {
+        if after.contains(MTLStages::Dispatch) && before.contains(Sync::RD_STAGES) && !(self.rd.log.is_empty() && self.rd.due.is_empty()) {
+            crate::passlog::ev(|| format!("o retire {} {}", self.rd.log.len(), self.rd.due.len()));
+            self.rd.log.clear();
+            self.rd.due.clear();
+        }
+        if after.contains(MTLStages::Dispatch) {
+            self.rd.shadow = false;
+            // The draws after this barrier in the encoder wait for every earlier dispatch already.
+            self.rd.enc |= before & Sync::RD_STAGES;
+        }
+    }
+
+    /// Diagnostics: the base rules would have made the open render encoder wait for Dispatch here.
+    fn rd_shadow_in(&mut self) {
+        if std::mem::take(&mut self.rd.shadow) {
+            self.rd.enc_shadow = true;
+        }
+    }
+
+    /// M4DX_RENDER_DEPS: a dispatch follows that may access the UAVs `uav` (writing them with `write`)
+    /// and read `reads` (SRVs, CBVs, indirect arguments).
+    fn rd_dispatch(&mut self, uav: &[u64], write: bool, reads: &[u64]) {
+        if !self.rd_on() {
+            return;
+        }
+        let log = &mut self.rd.log;
+        let mut add = |res: u64, write: bool, uav: bool| {
+            if !log.iter().any(|e| e.res == res && (e.write || !write) && (e.uav || !uav)) {
+                log.push(RdAcc { res, write, uav });
+            }
+        };
+        for &k in uav {
+            add(k, write, true);
+        }
+        for &k in reads {
+            add(k, false, false);
+        }
+        if self.rd.log.len() > 1024 {
+            // Many distinct resources: any (every barrier after leaves obligations on its resource).
+            crate::passlog::ev(|| "o fold".to_string());
+            self.rd.log = vec![RdAcc { res: crate::uavres::ANY, write: true, uav: true }];
+        }
+    }
+
+    /// M4DX_RENDER_DEPS: a barrier (`resource` 0: a UAV barrier on every UAV) orders accesses of earlier
+    /// dispatches before later render work. Leaves obligations on the resources dispatches may have
+    /// accessed (none if none did; any resource after a dispatch with unknown UAVs) and returns true, or
+    /// false when render work must wait for Dispatch as before (aliasing barriers, too many obligations).
+    fn rd_oblige(&mut self, resource: u64, before: u32, after: u32) -> bool {
+        let mut due: Vec<RdDue> = Vec::new();
+        let mut push = |res: u64, write: bool| match due.iter_mut().find(|d| d.res == res) {
+            Some(d) => {
+                d.wrote |= write;
+                d.read |= !write;
+            }
+            None => due.push(RdDue { res, wrote: write, read: !write }),
+        };
+        if resource != 0 {
+            for e in self.rd.log.iter().filter(|e| e.res == resource || e.res == crate::uavres::ANY) {
+                push(resource, e.write);
+            }
+        } else if Sync::uav_barrier(resource, before, after) {
+            // (A dispatch with unknown UAVs: an obligation on any resource, which the next render work
+            // that touches any resource takes.)
+            for e in self.rd.log.iter().filter(|e| e.uav) {
+                push(e.res, e.write);
+            }
+        } else {
+            crate::passlog::ev(|| "o* global".to_string());
+            return false;
+        }
+        crate::passlog::ev(|| format!("o {:x} {}", resource, due.iter().map(|d| format!("{:x}:{}{}", d.res, if d.wrote { "w" } else { "" }, if d.read { "r" } else { "" })).collect::<Vec<_>>().join(" ")));
+        for d in due {
+            match self.rd.due.iter_mut().find(|e| e.res == d.res) {
+                Some(e) => {
+                    e.wrote |= d.wrote;
+                    e.read |= d.read;
+                }
+                None => self.rd.due.push(d),
+            }
+        }
+        if self.rd.due.len() > 256 {
+            // Too many: render work waits for Dispatch as before (the obligations stay until then).
+            crate::passlog::ev(|| "o* many".to_string());
+            return false;
+        }
+        self.rd.shadow = true;
+        true
+    }
+
+    /// M4DX_RENDER_DEPS: compute-side work whose accesses aren't tracked (narrowed copies; M4DX's own
+    /// passes, copies, UAV clears and resolves left at a list's end: Sync::take_tail) may have accessed
+    /// anything: until render work waits for it, a barrier on any resource leaves an obligation on that
+    /// resource, and a UAV barrier on every UAV keeps the wait. (Within a list their own All->All wait,
+    /// pending until a render encoder takes it, orders them: Sync::pending_all.)
+    fn rd_unknown(&mut self) {
+        if self.rd_on() && !self.rd.log.iter().any(|e| e.res == crate::uavres::ANY && e.write && e.uav) {
+            self.rd.log.push(RdAcc { res: crate::uavres::ANY, write: true, uav: true });
+        }
+    }
+
+    /// M4DX_RENDER_DEPS has obligations for the open render encoder to check.
+    fn rd_pending(&self) -> bool {
+        !self.rd.due.is_empty() && self.rd.enc != Sync::RD_STAGES
+    }
+
+    /// The stages a draw (or pass) has to wait for Dispatch with: those of the groups whose resources
+    /// `(reads, writes, stages)` meet an obligation (ANY: any resource).
+    fn rd_hazard(&self, groups: &[(&[u64], &[u64], MTLStages)]) -> MTLStages {
+        let any = crate::uavres::ANY;
+        let hit = |keys: &[u64], f: &dyn Fn(&RdDue) -> bool| keys.iter().any(|&k| self.rd.due.iter().any(|d| f(d) && (k == any || d.res == any || k == d.res)));
+        let mut st = MTLStages::empty();
+        for &(reads, writes, stages) in groups {
+            if hit(reads, &|d| d.wrote) || hit(writes, &|d| d.wrote || d.read) {
+                st |= stages;
+                crate::passlog::ev(|| {
+                    let m = |keys: &[u64], f: &dyn Fn(&RdDue) -> bool| {
+                        keys.iter().filter(|&&k| self.rd.due.iter().any(|d| f(d) && (k == any || d.res == any || k == d.res))).map(|k| format!("{k:x}")).collect::<Vec<_>>().join(",")
+                    };
+                    format!("Dh {:x} r:{} w:{}", stages.0, m(reads, &|d| d.wrote), m(writes, &|d| d.wrote || d.read))
+                });
+            }
+        }
+        st
+    }
+
+    /// M4DX_RENDER_DEPS: the next draw of the open render encoder (or the pass itself) waits for Dispatch
+    /// with `stages`. The encoder's producer barrier then orders all later render work after it, as the
+    /// base rules do for the encoder that takes a barrier, which leaves no obligation. (Keeping the
+    /// obligations instead, for later render work that touches them, made 101 of HZD's 143 render
+    /// encoders per frame wait for Dispatch, vs 17: each such wait also waits for later dispatches.)
+    /// It waits with every render stage even when only the pixel stage touches the resource: the
+    /// obligations go, and later draws of the encoder may touch them from vertex-side stages.
+    fn rd_wait(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, stages: MTLStages) {
+        let st = (stages | Sync::RD_STAGES) & !self.rd.enc;
+        if st.is_empty() {
+            return;
+        }
+        crate::passlog::ev(|| format!("q {:x} {:x} d", MTLStages::Dispatch.0, st.0));
+        barrier("render_deps", enc, MTLStages::Dispatch, st);
+        self.producer |= Sync::RD_STAGES;
+        self.rd.enc = Sync::RD_STAGES;
+        self.rd.log.clear();
+        self.rd.due.clear();
+    }
+
+    /// M4DX_RENDER_DEPS: a draw in the open render encoder that may access `groups` (Sync::rd_hazard).
+    fn rd_draw(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, groups: &[(&[u64], &[u64], MTLStages)]) {
+        let st = if self.rd_pending() { self.rd_hazard(groups) } else { MTLStages::empty() };
+        if !st.is_empty() {
+            self.rd_wait(enc, st);
+        }
+        if self.rd.enc_shadow && self.rd.enc.is_empty() {
+            self.rd.freed += 1;
         }
     }
 
@@ -4740,13 +5539,31 @@ impl Sync {
         }
         crate::stats::count(crate::stats::ENCODERS, 1);
         note_encoder();
+        self.rd.enc = MTLStages::empty();
+        self.rd.enc_shadow = false;
+        self.rd.freed = 0;
         self.emit(enc, Sync::RENDER);
+        if self.rd_on() {
+            self.rd_shadow_in();
+            // M4DX_RENDER_DEPS: attachment loads and stores (fragment stage) write them.
+            if self.rd_pending() {
+                let att: Vec<u64> = attachments.iter().copied().filter(|a| *a != 0).collect();
+                let st = self.rd_hazard(&[(&[], &att, MTLStages::Fragment)]);
+                if !st.is_empty() {
+                    self.rd_wait(enc, st);
+                }
+            }
+        }
         self.geo_recent = MTLStages::empty();
         self.recent_other = false;
         for a in attachments {
             if *a != 0 && !self.attachments.contains(a) {
                 self.attachments.push(*a);
             }
+        }
+        if self.fenced() {
+            self.fcur = self.fpool.as_ref().and_then(|p| p.alloc());
+            self.note_writes(attachments);
         }
     }
 
@@ -4881,10 +5698,69 @@ pub(crate) fn tail_wanted() -> bool {
     (list_carry() || copy_narrow() || producer_narrow()) && barrier_mode() == 0 && !list_sync_full()
 }
 
+/// M4DX_ENC_FENCE=1 (queue mode, with M4DX_LIST_CARRY=1 and M4DX_PRODUCER_NARROW=1): a compute encoder
+/// that waits for render work a barrier names (a transition out of RENDER_TARGET / DEPTH_WRITE of a
+/// texture a known pass wrote; a UAV barrier or UAV -> SRV transition after known UAV-accessing passes,
+/// with M4DX_UAV_TRACK=1) waits for fences those render encoders update instead of a queue barrier on
+/// every earlier vertex/fragment stage (Sync::need_fenced, FencePool). Off by default.
+fn enc_fence() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_ENC_FENCE").is_ok_and(|v| v == "1"))
+}
+
+/// M4DX_ENC_FENCE_MAX (default 8): fence waits per compute encoder (and UAV-accessing render encoders
+/// tracked between UAV barriers); more fall back to the queue barrier.
+fn enc_fence_max() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_ENC_FENCE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
+}
+
 /// M4DX_UAV_FULL=1: UAV barriers are full barriers (the old behaviour).
 fn uav_full() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_UAV_FULL").is_ok_and(|v| v == "1"))
+}
+
+/// A UAV barrier naming its resource (wire v31: the resource with both states UNORDERED_ACCESS) becomes
+/// one without (texture 0), as older captures and the PE side before v31 sent it; returns the resource
+/// (0 for anything else). D3D12 transitions always change the state, so these can't be transitions.
+fn uav_barrier_resource(c: &mut wire::m4dx_cmd_barrier) -> u64 {
+    if c.texture != 0 && c.state_before == 0x8 && c.state_after == 0x8 {
+        std::mem::replace(&mut c.texture, 0)
+    } else {
+        0
+    }
+}
+
+/// M4DX_UAV_RESOURCE: the UAVs a compute pipeline may access with the bound root arguments.
+fn uav_keys(u: &crate::uavres::UavUse, root: &RootState) -> Vec<u64> {
+    let mut k = Vec::new();
+    let (hash, data) = root.sig.as_ref().map_or((0, &[][..]), |s| (s.ir.1, &root.data[..]));
+    crate::uavres::resolve(u, hash, data, &mut k);
+    k
+}
+
+/// M4DX_RENDER_DEPS: the resources a draw with pipeline `p` may (read, write) with the bound state, for its
+/// vertex-side stages and its pixel stage (attachments count as pixel-stage writes). ANY for unknown.
+#[allow(clippy::type_complexity)]
+fn rd_draw_keys(it: &Interp, p: &Pipeline) -> ((Vec<u64>, Vec<u64>), (Vec<u64>, Vec<u64>)) {
+    let (hash, data) = it.root[0].sig.as_ref().map_or((0, &[][..]), |s| (s.ir.1, &it.root[0].data[..]));
+    let (mut gr, mut gw, mut pr, mut pw) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    crate::uavres::resolve(&p.rd_geo, hash, data, &mut gr);
+    crate::uavres::resolve(&p.uav_geo, hash, data, if p.uav_geo.writes { &mut gw } else { &mut gr });
+    for vb in &it.vbs {
+        gr.extend(crate::uavres::buffer_key(vb.gpu_va));
+    }
+    for va in it.draw_extra {
+        gr.extend(crate::uavres::buffer_key(va));
+    }
+    if p.so.is_some() {
+        gw.push(crate::uavres::ANY);
+    }
+    crate::uavres::resolve(&p.rd_ps, hash, data, &mut pr);
+    crate::uavres::resolve(&p.uav_ps, hash, data, if p.uav_ps.writes { &mut pw } else { &mut pr });
+    pw.extend(attachments(it.rts.as_ref()).into_iter().filter(|a| *a != 0));
+    ((gr, gw), (pr, pw))
 }
 
 /// M4DX_UAV_TRACK=1: UAV barriers wait only for the shader stages that bound UAVs since the last one
