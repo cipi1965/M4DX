@@ -3211,6 +3211,7 @@ impl Encoder {
         it.pl_draws += 1;
         it.pass_uav |= p.writes_uavs;
         it.pass_geo_uav |= p.geo_writes_uavs;
+        it.sync.note_draw_uavs(p.geo_uav_access, p.uav_access);
         it.pass_geo_access |= p.geo_uav_access;
         let t_state = crate::stats::ops_enabled().then(std::time::Instant::now);
         let enc = it.enc.as_ref().unwrap();
@@ -3807,6 +3808,12 @@ struct Sync {
     /// The open render encoder took deferred geometry waits: it ends with a producer barrier from its
     /// vertex-side stages to later vertex-side stages, which then carries them.
     geo_pass: bool,
+    /// M4DX_UAV_TRACK=1: shader stages that may have accessed UAVs (read or write) since the last UAV
+    /// barrier or full barrier of this list; all shader stages at the list start (earlier lists of the
+    /// call are unknown). A UAV barrier, and a transition out of UNORDERED_ACCESS to a shader-read
+    /// state, wait only for these stages: a dispatch after render passes that bind no UAVs no longer
+    /// waits for their vertex and fragment work. Empty when the flag is off.
+    uav_access: MTLStages,
     /// (after, before) stages of the D3D12 barriers recorded since the pending barrier was last taken
     /// in full. What of them is still pending at the end of the list (`tail`) must order the next
     /// lists: the end of encode_stream_carry issues it (encode_tail_barrier), or a carried render pass
@@ -3825,7 +3832,8 @@ impl Default for Sync {
         // deferred, and their producer barriers don't carry them: the first draws that need one wait
         // for everything.
         let geo_wait = if narrow_stages() { MTLStages::All } else { MTLStages::empty() };
-        Sync { pending: Some(start), producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, recorded: None }
+        let uav_access = if uav_track() { Sync::SHADERS } else { MTLStages::empty() };
+        Sync { pending: Some(start), producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, recorded: None, uav_access }
     }
 }
 
@@ -3881,13 +3889,34 @@ impl Sync {
     fn barrier(&mut self, resource: u64, before: u32, after: u32) {
         // A UAV barrier (texture 0, both states UNORDERED_ACCESS) orders UAV accesses, which only shaders
         // make: shader stages on both sides. M4DX_UAV_FULL=1: a full barrier, as before.
-        let (a, b) = if resource == 0 && before == 0x8 && after == 0x8 && !uav_full() {
+        let (mut a, b) = if resource == 0 && before == 0x8 && after == 0x8 && !uav_full() {
             (state_stages(0x8), state_stages(0x8))
         } else if resource == 0 {
             (MTLStages::All, MTLStages::All)
         } else {
             (state_stages(before), state_stages(after))
         };
+        if self.uav_tracked() && before == 0x8 {
+            // M4DX_UAV_TRACK: UAV accesses before the barrier were made by the stages in uav_access;
+            // earlier ones are ordered by the last UAV barrier, which made every later shader stage wait.
+            if resource == 0 && after == 0x8 && !uav_full() {
+                a = self.uav_access;
+                // Its 'before' is every shader stage: all later accesses are ordered after these.
+                self.uav_access = MTLStages::empty();
+                crate::passlog::ev(|| format!("u {:x}", a.0));
+                if a.is_empty() {
+                    return;
+                }
+            } else if resource != 0 && after & !(0x1 | 0x8 | 0x40 | 0x80) == 0 {
+                // A transition to shader-read (or UAV) states: only shaders consume it, and the last UAV
+                // barrier made them all wait for the accesses it covered. Not reset (one resource).
+                a &= self.uav_access;
+                crate::passlog::ev(|| format!("u {:x}", a.0));
+                if a.is_empty() {
+                    return;
+                }
+            }
+        }
         if !narrow_stages() || after == 0 || b == MTLStages::All || Sync::full() || barrier_mode() == 2 {
             self.need_recorded(a, b);
             return;
@@ -3930,6 +3959,29 @@ impl Sync {
         self.geo_wait = MTLStages::empty();
         self.geo_recent = MTLStages::empty();
         self.recent_other = false;
+        // A full barrier: everything later waits for all earlier UAV accesses too.
+        self.uav_access = MTLStages::empty();
+    }
+
+    /// Every shader stage (UNORDERED_ACCESS's stages).
+    const SHADERS: MTLStages = MTLStages::Vertex.union(MTLStages::Object).union(MTLStages::Mesh).union(MTLStages::Fragment).union(MTLStages::Dispatch);
+
+    /// M4DX_UAV_TRACK=1 with the default barrier mode.
+    fn uav_tracked(&self) -> bool {
+        uav_track() && !Sync::full() && barrier_mode() == 0 && !list_sync_full()
+    }
+
+    /// A draw with a pipeline whose vertex-side (`geo`) or any (`any`) stages bind UAVs (M4DX_UAV_TRACK).
+    fn note_draw_uavs(&mut self, geo: bool, any: bool) {
+        if !uav_track() {
+            return;
+        }
+        if geo {
+            self.uav_access |= MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
+        }
+        if any {
+            self.uav_access |= MTLStages::Fragment;
+        }
     }
 
     /// Stages a compute encoder runs (dispatches, copies).
@@ -4050,6 +4102,9 @@ impl Sync {
         crate::stats::count(crate::stats::ENCODERS, 1);
         note_encoder();
         self.emit(enc, Sync::COMPUTE);
+        if uav_track() {
+            self.uav_access |= MTLStages::Dispatch;
+        }
     }
 
     /// More application work in an open encoder (the next dispatch of a compute encoder). A queue
@@ -4068,6 +4123,9 @@ impl Sync {
             }
         }
         self.emit(enc, Sync::COMPUTE);
+        if uav_track() {
+            self.uav_access |= MTLStages::Dispatch;
+        }
     }
 
     /// Copies, UAV clears and resolves: synchronised on both sides, like M4DX's own passes.
@@ -4220,6 +4278,13 @@ fn uav_in_pass() -> bool {
 fn uav_full() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_UAV_FULL").is_ok_and(|v| v == "1"))
+}
+
+/// M4DX_UAV_TRACK=1: UAV barriers wait only for the shader stages that bound UAVs since the last one
+/// (Sync::uav_access). Off by default (needs an M2 Pro A/B and an HZD popcheck).
+fn uav_track() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_UAV_TRACK").is_ok_and(|v| v == "1"))
 }
 
 /// M4DX_LIST_SYNC=1: every command list waits for all earlier work (no per-call barrier).
