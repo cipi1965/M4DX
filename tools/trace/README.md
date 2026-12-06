@@ -78,6 +78,14 @@ present (the previous frame's: async compute next to the previous frame's render
   window's totals divided by N.
 - `--cache DIR` keeps the exported tables, so later runs on the same trace take under a second.
 
+## replay_frames.py: a replay trace cut at the replay's own frames
+
+`--frames N` averages a window, idle between frames included. `replay_frames.py <trace> <replay out dir>` lines the
+trace up with the traced run's `gpu.csv` (commit GPU start/end) and cuts frame k from its first commit's GPU start
+to its last commit's GPU end, i.e. the replay's span. It prints per-frame medians (span, busy, idle in the span by
+gap class, channels, overlap, compute alongside V/F by command buffer, command buffers, encoders); idle between
+frames (Present's wait, parsing) is a class of its own. See research/oracles.md.
+
 ## passes: where two traces differ, render pass by render pass
 
 `passes` lines up the render passes of a typical frame in two traces of the same scene, for example D3DMetal
