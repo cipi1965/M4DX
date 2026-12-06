@@ -43,8 +43,10 @@ wait_ok() {
         break
     done
 }
-lock() { [ -n "${GPU_LOCK:-}" ] || return 0; until mkdir "$GPU_LOCK" 2>/dev/null; do sleep 10; done; echo msccompare > "$GPU_LOCK/owner"; }
-unlock() { [ -n "${GPU_LOCK:-}" ] && rm -rf "$GPU_LOCK"; return 0; }
+HELD=0
+lock() { [ -n "${GPU_LOCK:-}" ] || return 0; until mkdir "$GPU_LOCK" 2>/dev/null; do sleep 10; done; HELD=1; echo msccompare > "$GPU_LOCK/owner"; }
+# Only a lock this script took (never another session's).
+unlock() { if [ "$HELD" = 1 ]; then rm -rf "$GPU_LOCK"; HELD=0; fi; return 0; }
 trap unlock EXIT INT TERM
 
 for arm in msc4 msc3; do
