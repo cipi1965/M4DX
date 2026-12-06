@@ -1,0 +1,27 @@
+M2 Pro 19-core GPU, macOS 27.0 (bench/dontcarebench.m, main 2b63e7c tree)
+Apple M2 Pro, 952x618, 300 reps; GPU us per pass (median / min)
+format   previous  load           measured pass         read after
+RGBA16F  noise     Load           24.3 /   22.7      14.7 /   14.1
+RGBA16F  noise     DontCare       24.1 /   22.2      14.6 /   13.8
+RGBA16F  noise     Clear          24.7 /   22.4      14.6 /   13.9
+RGBA16F  gradient  Load           23.6 /   22.3      14.5 /   13.9
+RGBA16F  gradient  DontCare       23.2 /   22.1      14.6 /   14.0
+RGBA16F  gradient  Clear          23.4 /   22.0      14.5 /   13.8
+RGBA16F  cleared   Load           23.3 /   22.1      14.5 /   13.9
+RGBA16F  cleared   DontCare       23.3 /   22.1      14.5 /   14.0
+RGBA16F  cleared   Clear          23.4 /   22.1      14.5 /   14.0
+RGBA16F  aliased   Load           25.5 /   22.9      14.6 /   13.9
+RGBA16F  aliased   DontCare       24.6 /   22.5      14.5 /   13.9
+RGBA16F  aliased   Clear          24.3 /   22.4      14.5 /   14.0
+R16F     noise     Load           23.7 /   22.4      14.6 /   14.0
+R16F     noise     DontCare       23.0 /   21.7      14.5 /   13.8
+R16F     noise     Clear          22.9 /   21.8      14.4 /   13.9
+R16F     gradient  Load           23.1 /   22.0      14.5 /   13.7
+R16F     gradient  DontCare       22.7 /   21.9      14.5 /   13.9
+R16F     gradient  Clear          22.9 /   21.7      14.5 /   13.8
+R16F     cleared   Load           23.1 /   21.9      14.5 /   13.8
+R16F     cleared   DontCare       23.0 /   21.9      14.5 /   13.9
+R16F     cleared   Clear          23.0 /   21.7      14.5 /   13.8
+R16F     aliased   Load           24.9 /   22.6      14.5 /   13.8
+R16F     aliased   DontCare       24.2 /   22.5      14.5 /   13.9
+R16F     aliased   Clear          24.0 /   22.5      14.5 /   13.9
