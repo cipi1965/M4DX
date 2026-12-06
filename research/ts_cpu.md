@@ -73,6 +73,34 @@ a READBACK heap and only the CPU read it, and every way the app can learn that t
   value. D3D12 allows this, but no known game does it. #224's mode has no such limit.
 - `M4DX_TS_MODE=now` is an alias of `M4DX_TS_RESOLVE=now`. The default (unset) is unchanged: #224.
 
-## 4. Results
+## 4. Results (hzd4 replay, B2 flags `M4DX_UAV_TRACK=1 M4DX_LIST_CARRY=1 M4DX_PRODUCER_NARROW=1`)
 
-See the PR for the A/B tables (hzd4 ABBA, trace gap counts) and the test runs.
+Same binary, default (#224) vs `M4DX_TS_MODE=cpu`, `--no-images`, ABBA × 8 (16 runs each), median [range] of the
+per-run medians:
+
+| run | mode | GPU busy ms/frame | GPU span ms/frame | CPU ms/frame (mean) |
+|---|---|---|---|---|
+| main 4e258d9 merge, `--uav-barriers`, quiet machine | default | 5.004 [4.993–5.204] | 8.519 [8.119–8.613] | 8.530 |
+| | cpu | **4.629** [4.606–4.956] (**−7.5 %**) | **8.154** [7.973–9.698] (−4.3 %) | 8.238 |
+| 6fe774d (before the merge), no `--uav-barriers`, another agent's vkd3d running | default | 5.316 [5.258–5.590] | 9.157 [8.837–9.655] | 9.146 |
+| | cpu | **4.947** [4.923–5.245] (**−6.9 %**) | 8.861 [8.570–11.453] (−3.2 %) | 8.919 |
+
+The saving is 0.37 ms/frame, about 9 resolves × 40 µs. That is about what the "no GPU timestamps" upper bound gave
+(−8.2 % in research/xqueue_kick.md, measured on another day).
+
+`M4DX_STATS`: `ts_resolves` 9/frame → **0**; `ts_cpu_jobs` = `ts_deferred_copies` = 14/frame; `ts_materialized` 0.
+
+Metal System Trace (one trace each; the machine was loaded, so the frame windows are long):
+
+| per frame | default | cpu |
+|---|---|---|
+| unattributed n/a items | 8.85 | **0** |
+| gaps "queued: unattributed kick (event/commit?)" | 7.5 (1.149 ms) | **0** |
+
+Images vs default: worst 0.0023 % of pixels (the replay's usual noise), with and without `--uav-barriers`.
+
+Accuracy: the values are the GPU's own counter values, read through the documented CPU path, and they are bit-identical
+to the GPU resolve in the bench. timestamptest and tsordertest (which now also covers resolving in later lists, into
+READBACK and into CUSTOM + GPU copy) pass in every mode. So do vkd3d's `test_query_timestamp`,
+`test_query_timestamp_write_after_read`, `test_resolve_query_data_in_different_command_list`,
+`test_resolve_query_data_in_reordered_command_list` and `test_resolve_non_issued_query_data`.
