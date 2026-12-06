@@ -3713,20 +3713,23 @@ impl Encoder {
         let b = it.blend_factor;
         enc.setBlendColorRed_green_blue_alpha(b[0], b[1], b[2], b[3]);
         enc.setStencilFrontReferenceValue_backReferenceValue(it.stencil_ref.0, it.stencil_ref.1);
+        // Viewports and scissor rects in stack arrays (no allocation per draw).
         if let Some(v) = &it.viewports {
-            let mut vps: Vec<MTLViewport> = (0..v.count.clamp(1, 16) as usize)
-                .map(|i| {
-                    let q = &v.vp[i];
-                    MTLViewport { originX: q.x as f64, originY: q.y as f64, width: q.w as f64, height: q.h as f64, znear: q.min_depth as f64, zfar: q.max_depth as f64 }
-                })
-                .collect();
-            unsafe { enc.setViewports_count(std::ptr::NonNull::new(vps.as_mut_ptr()).unwrap(), vps.len()) };
+            let n = v.count.clamp(1, 16) as usize;
+            let mut vps = [MTLViewport { originX: 0.0, originY: 0.0, width: 0.0, height: 0.0, znear: 0.0, zfar: 0.0 }; 16];
+            for (i, d) in vps.iter_mut().enumerate().take(n) {
+                let q = &v.vp[i];
+                *d = MTLViewport { originX: q.x as f64, originY: q.y as f64, width: q.w as f64, height: q.h as f64, znear: q.min_depth as f64, zfar: q.max_depth as f64 };
+            }
+            unsafe { enc.setViewports_count(std::ptr::NonNull::new(vps.as_mut_ptr()).unwrap(), n) };
         }
         // D3D12 always scissors; Metal rects must lie inside the render target.
         let (w, h) = (it.rt_size.0 as i64, it.rt_size.1 as i64);
-        let mut rects: Vec<MTLScissorRect> = match &it.scissors {
-            Some(s) => (0..s.count.clamp(1, 16) as usize)
-                .map(|i| {
+        let mut rects = [MTLScissorRect { x: 0, y: 0, width: 0, height: 0 }; 16];
+        let n_rects = match &it.scissors {
+            Some(s) => {
+                let n = s.count.clamp(1, 16) as usize;
+                for (i, d) in rects.iter_mut().enumerate().take(n) {
                     let r = &s.rect[i];
                     let (mut l, mut t, mut rr, mut b) = (r.left as i64, r.top as i64, r.right as i64, r.bottom as i64);
                     // D3D12 also clips to the viewport, with its edges truncated to whole pixels
@@ -3740,12 +3743,13 @@ impl Encoder {
                     }
                     let (l, t) = (l.clamp(0, w), t.clamp(0, h));
                     let (rr, b) = (rr.clamp(l, w), b.clamp(t, h));
-                    MTLScissorRect { x: l as _, y: t as _, width: (rr - l) as _, height: (b - t) as _ }
-                })
-                .collect(),
-            None => vec![MTLScissorRect { x: 0, y: 0, width: 0, height: 0 }],
+                    *d = MTLScissorRect { x: l as _, y: t as _, width: (rr - l) as _, height: (b - t) as _ };
+                }
+                n
+            }
+            None => 1,
         };
-        unsafe { enc.setScissorRects_count(std::ptr::NonNull::new(rects.as_mut_ptr()).unwrap(), rects.len()) };
+        unsafe { enc.setScissorRects_count(std::ptr::NonNull::new(rects.as_mut_ptr()).unwrap(), n_rects) };
         crate::stats::lap(t_state, crate::stats::OP_DRAW_STATE);
         let t_bind = crate::stats::ops_enabled().then(std::time::Instant::now);
         let stages = if p.emu.is_some() {
