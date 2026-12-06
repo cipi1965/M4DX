@@ -30,6 +30,8 @@ check timestamptest "$RUN" "$T/timestamptest.exe" "Z:$ROOT/tests/sync"
 check tsordertest  "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
 check readbacktest  "$RUN" "$T/readbacktest.exe" "Z:$ROOT/tests/sync"
 check latencytest   "$RUN" "$T/latencytest.exe" "Z:$ROOT/tests/sync"
+check fenceevents   "$RUN" "$T/fenceevents.exe" 50
+check fencelat      "$RUN" "$T/fencelat.exe" 8 20
 check depthtest     "$RUN" "$T/depthtest.exe" "Z:$ROOT/tests/triangle"
 check heapstest     "$RUN" "$T/heapstest.exe"
 check misctest      "$RUN" "$T/misctest.exe" "Z:$ROOT/tests/compute"
