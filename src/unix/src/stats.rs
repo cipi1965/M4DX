@@ -172,6 +172,7 @@ fn report(t0: &Instant) {
 
 /// Writes the report now and starts a new period (the replayer's window boundaries).
 pub fn flush() {
+    crate::idle::flush();
     if let Some(t0) = start() {
         let now = t0.elapsed().as_millis() as u64;
         let last = LAST.swap(now, Relaxed);

@@ -252,7 +252,10 @@ impl Swapchain {
                 }
             }
         }
-        let drawable = layer.nextDrawable().ok_or("no drawable")?;
+        let drawable = {
+            let _probe = crate::idle::scope(crate::idle::NEXT_DRAWABLE);
+            layer.nextDrawable().ok_or("no drawable")?
+        };
         let as_drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
 
         let q = &self.queue;

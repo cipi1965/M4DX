@@ -44,6 +44,9 @@ check discardtest   "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
 check discardtest-queue env M4DX_ENCODE_ASYNC=queue "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
 check discardtest-off env M4DX_DISCARD=0 "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
 check d3d11probe    "$RUN" "$T/d3d11probe.exe"
+# M4DX_IDLE_PROBE (diagnostic): a run that idles the GPU 2 ms per submission on the app's CPU must be
+# attributed to cpu_late with nothing in flight and the app thread outside M4DX after its Signal.
+check idlegaptest   sh -c "M4DX_IDLE_PROBE=1 \"$RUN\" \"$T/idlegaptest.exe\" \"Z:$ROOT/tests/sync\" cpu 2>&1 | tee /dev/stderr | grep 'm4dx idle:' | grep -q 'top \\[out_after_signal|idle|inflight=0|cpu_late\\]' && echo PASS"
 check cargo-unix    sh -c "cd \"$ROOT/src/unix\" && cargo test --release --target x86_64-apple-darwin -q 2>&1 && echo PASS"
 check cargo-planner sh -c "cd \"$ROOT/src/unix/planner\" && cargo test -q 2>&1 && echo PASS"
 # Microsoft's D3D12 HelloWorld samples, if built (tools/build-samples.sh): capture frame 30 and

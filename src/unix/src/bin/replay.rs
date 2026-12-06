@@ -572,7 +572,7 @@ impl Replay {
                 p.lists = lists.as_ptr() as u64;
                 p.count = lists.len() as u32;
                 let t = Instant::now();
-                let st = unsafe { m4dxbridge::REAL[call as usize](&mut p as *mut _ as *mut _) };
+                let st = unsafe { m4dxbridge::__wine_unix_call_funcs[call as usize](&mut p as *mut _ as *mut _) };
                 self.bridge_time(call, t.elapsed().as_secs_f64());
                 if st != 0 {
                     self.stats.failed_calls += 1;
@@ -624,7 +624,8 @@ impl Replay {
             _ => set_blob_ptrs(call, &mut params, &blobs),
         }
         let t = Instant::now();
-        let st = unsafe { m4dxbridge::REAL[call as usize](params.as_mut_ptr() as *mut _) };
+        // Through the unix call table (lib.rs entry), as in Wine: M4DX_IDLE_PROBE stamps each call there.
+        let st = unsafe { m4dxbridge::__wine_unix_call_funcs[call as usize](params.as_mut_ptr() as *mut _) };
         let dt = t.elapsed().as_secs_f64();
         if matches!(call, M4DX_CALL_PIPELINE_CREATE_GRAPHICS | M4DX_CALL_PIPELINE_CREATE_COMPUTE) {
             self.stats.pipeline_secs += dt;
