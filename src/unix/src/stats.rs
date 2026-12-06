@@ -66,12 +66,16 @@ pub const QUEUE_SPEC_MISS: usize = 37;
 // ResolveQueryData copies deferred to the command buffer's end (count only).
 pub const TS_RESOLVES: usize = 38;
 pub const TS_DEFERRED_COPIES: usize = 39;
-const N_SLOTS: usize = 40;
+// M4DX_TS_MODE=cpu: CPU jobs run (READBACK values written by the CPU) and owed entries materialized
+// into a query heap for a GPU reader (count only).
+pub const TS_CPU_JOBS: usize = 40;
+pub const TS_MATERIALIZED: usize = 41;
+const N_SLOTS: usize = 42;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
     "pso_variant", "pso_dedupe", "pso_archive", "pso_archive_miss", "pso_archive_store", "encode_close", "encode_async", "ecl_wait", "submit_thread", "queue_drain", "pass_carried", "queue_chunks",
-    "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss", "ts_resolves", "ts_deferred_copies"];
+    "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss", "ts_resolves", "ts_deferred_copies", "ts_cpu_jobs", "ts_materialized"];
 
 struct Slot {
     n: AtomicU64,
