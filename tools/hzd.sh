@@ -34,6 +34,14 @@ launch)
         fi ;;
     esac
     "$0" kill >/dev/null 2>&1 || true
+    # Same in-game settings on every Mac (Gioele, #m4dx 2026-12-06): 1814x1178, no upscaling, V-sync on, no FPS cap.
+    # Overwrites every graphicsconfig.ini the game reads in this bottle (cfgredirect's AppData/Local/HZD-Mac and the
+    # default under Documents). M4DX_HZD_SETTINGS=keep leaves the bottle's own settings alone.
+    if [ "${M4DX_HZD_SETTINGS:-}" != keep ]; then
+        n=$(find "$PFX/drive_c/users" -name graphicsconfig.ini \( -path '*/HZD-Mac/*' -o -path '*/Documents/*' \) \
+            -exec cp "$ROOT/tools/hzd-settings/graphicsconfig.ini" {} \; -print 2>/dev/null | wc -l | tr -d ' ')
+        [ "$n" = 0 ] && echo "hzd.sh: no graphicsconfig.ini in $BOTTLE yet (start the game once): shared settings not applied" >&2
+    fi
     export WINEDEBUG="${WINEDEBUG:--all,err+module}"
     nohup perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' "$ROOT/tools/run-in-bottle.sh" --bottle "$BOTTLE" \
         "C:\\Program Files (x86)\\Steam\\steam.exe" -silent -applaunch 1151640 > "$LOG" 2>&1 &
