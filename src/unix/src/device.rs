@@ -416,7 +416,6 @@ impl TexShape {
         // Views with another format of the same size class (D3D12 typeless families) need this. It
         // turns off lossless compression, so M4DX_TEX_USAGE_NARROW=1 sets it only where views may
         // reinterpret (formats::needs_format_view).
-        crate::formats::DEBUG_W.with(|c| c.set(self.width));
         if crate::formats::needs_format_view(self.dxgi_format, fmt, self.flags) {
             usage |= MTLTextureUsage::PixelFormatView;
         }

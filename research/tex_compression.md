@@ -34,30 +34,31 @@ contents × usage, a fullscreen *write* pass into the target and a *read* pass (
 block, so every texel once), each its own commit, GPU time from MTL4CommitFeedback, usages interleaved per rep,
 200 reps. Contents: a smooth gradient (like a lit frame), noise (incompressible: the control), flat.
 
-3840×2160, GPU clock over the run 1382 MHz (median µs; vs RT|Read):
+3840×2160, GPU clock over the run 1452 MHz (median GPU time vs RT|Read):
 
 | format | contents | +PFV write | +PFV read | +SW write | +SW read |
 |---|---|---|---|---|---|
-| RGBA8 | gradient | +4 % | **+33 %** | 0 % | 0 % |
-| RGBA8 | flat | +39 % | +34 % | 0 % | 0 % |
+| RGBA8 | gradient | +3 % | **+33 %** | 0 % | 0 % |
+| RGBA8 | flat | +37 % | +34 % | 0 % | 0 % |
 | RGBA8 | noise | 0 % | **−18 %** | 0 % | 0 % |
-| RGBA16F | gradient | **+160 %** | **+110 %** | 0 % | −1 % |
-| RGBA16F | flat | +120 % | +119 % | 0 % | 0 % |
-| RGBA16F | noise | +17 % | +15 % | 0 % | +1 % |
-| RG11B10F | gradient | +0.5 % | +34 % | 0 % | 0 % |
-| RG11B10F | noise | +10 % | −8 % | 0 % | 0 % |
-| D32F | all | ±0.5 % | ±2 % | ±0.2 % | ±2 % |
+| RGBA16F | gradient | **+160 %** | **+109 %** | 0 % | 0 % |
+| RGBA16F | flat | +122 % | +118 % | 0 % | 0 % |
+| RGBA16F | noise | +18 % | +13 % | 0 % | 0 % |
+| RG11B10F | gradient | +1 % | +33 % | 0 % | 0 % |
+| RG11B10F | noise | +9 % | −9 % | 0 % | 0 % |
+| D32F | all | ±0.3 % | ≤ +2 % | ±0.3 % | ≤ +1.4 % |
 
-At HZD's size (1728×1117, 1620 MHz) the 15 MB targets mostly stay in the system-level cache between the write and
-the read pass, so the read deltas shrink for RGBA16F (+0.5 % gradient) but RGBA8/RG11B10F reads stay +26 %, and
-RGBA16F gradient writes are +94 %.
+At HZD's size (1728×1117, 1603 MHz) the 15 MB targets mostly stay in the system-level cache between the write
+and the read pass, so RGBA16F reads barely move (+0.6 % gradient) while RGBA16F gradient writes are +82 %, and
+RGBA8/RG11B10F reads stay +27 %. (A first run before the battery episode gave the same picture.)
 
 - **PFV turns compression off for colour formats on this GPU** (macOS too, not only "iOS GPU family 5"):
   `heapTextureSizeAndAlign` drops by the metadata (RGBA8 4K: 33,947,648 → 33,423,360 bytes) and compressible
   contents cost 25-160 % more GPU time to write or read.
-- **ShaderWrite does not** on M5 Max (contrary to the article): same size, same times. `texcompbench rw` (shader
+- **ShaderWrite does not** on M5 Max (contrary to the article): same size, same times. `texcompbench rw` (compute
   writes of every texel, a checkerboard, read-modify-write and scattered writes into rendered RT|Read|SW
-  textures, 4 formats × 3 threadgroup shapes × 10 trials) matched the uncompressed twin byte for byte every time.
+  textures, 4 formats × 3 threadgroup shapes × 10 trials) matched the uncompressed twin byte for byte every time
+  (bench/results/m5max-2026-12-06-texcompbench-rw.txt).
 - Depth32Float is unaffected by either flag.
 - Incompressible data reads *faster* uncompressed (RGBA8 noise −18 %, RGBA16F noise at 1728: −39 %): compression
   is not free when it can't compress.
@@ -85,6 +86,76 @@ copies between formats in the window). 8,859 textures live:
   window (mostly 161 small R32_FLOAT UAVs and 67 RGBA16F RT+UAV). Irrelevant here: SW doesn't cost compression.
 - 129 of the 140 render targets are **placed** (in heaps), 11 committed.
 
-## M4DX_TEX_USAGE_NARROW=1 (opt-in)
+## M4DX_TEX_USAGE_NARROW=1 (opt-in, off by default; **not safe on HZD yet**)
 
-TBD
+What it does (`formats::needs_format_view`, `TexShape::descriptor`): render-target or UAV colour textures get PFV
+only when their DXGI format is TYPELESS with members that differ by more than sRGB. Depth formats keep it (stencil
+views need it; depth compression doesn't care), and so do copy-written textures (99 % of HZD's are BC, which Metal
+never compresses, and narrowing them would change the heap size of placed textures for nothing). ShaderWrite is
+untouched (D3D12 may bind any UNORDERED_ACCESS resource as a UAV at any time, and on M5 Max it costs nothing).
+Off: byte-identical to main (images vs main: worst 0.006 %, the replay's usual noise).
+
+Why that is enough by D3D12's rules: views of a fully typed resource must use its own format, except casting
+features M4DX doesn't expose (`CastingFullyTypedFormatSupported` = 0, `RelaxedFormatCasting` = 0, no
+CreateCommittedResource3/castable formats). The sRGB RTVs DXGI allows on UNORM back buffers need no PFV. Fail-safe
+paths for what's left:
+- `device::reinterpret_check`: a view (SRV/UAV, or a cached RTV view) that reinterprets a texture without PFV
+  (invalid D3D12) logs once and is still created (Metal creates it; the data may read wrong if compressed).
+- ClearUnorderedAccessViewUint on R16F/RG16F/RGBA16F/R11G11B10F/RGB9E5 UAVs (M4DX writes the packed texel through a
+  R16Uint/R32Uint/RG32Uint alias view): without PFV, `Encoder::clear_uav_staged` fills one slice of the rect in a
+  scratch buffer with the buffer clear kernel and copies it into every cleared slice (buffer→texture copies write
+  bytes as they are: bit-exact without any view). Not hit on HZD; covered by vkd3d's clear_uav tests (below).
+- Texture-to-texture copies between two formats where either side lacks PFV stage through a buffer (raw bytes,
+  as before); a copy between different texel sizes (invalid D3D12) is dropped. Metal's own copy is bit-exact for
+  same-layout pairs (RGBA8Unorm→RGBA8Uint, RGBA16Float→RGBA16Uint, probe) but reads compressed data wrong across
+  layouts: the first vkd3d run with the flag failed test_copy_texture_mismatch_format (RGBA16F→RGBA8 CopyResource:
+  `#ffff00ff` instead of either accepted value).
+- R9G9B9E5 UAVs keep PFV: the buffer-staged uint clear came out shifted 4 bits for that format (vkd3d
+  test_clear_unordered_access_view_image test 21, 0xc04010 for 0x200c0401); R16F/RG16F/RGBA16F/R11G11B10F are fine.
+
+### Replay A/B needs `--dealias-rt`
+
+Compression adds metadata, so a texture without PFV is *larger* (`heapTextureSizeAndAlign`: RGBA16F 1728×1117
+15,613,952 vs 15,482,880 bytes). A capture bakes in the application's placements (computed from the capturing
+build's ALLOCATION_INFO), so replaying a narrow build places textures over their neighbours: failed creations and
+corrupted frames. `m4dx-replay --dealias-rt` (new, evaluation only) creates every placed colour RT/UAV texture as a
+committed texture and, at window start, copies its contents from the heap through an alias in the capturing
+build's layout (PFV usage). Both arms of an A/B must use it. Flag off with `--dealias-rt` vs main without it:
+images worst 0.009 % (noise), so de-aliasing itself changes nothing visible on hzd4 (129 textures made committed).
+
+### Results (hzd4, `--uav-barriers`, M4DX_RR_NARROW=1 M4DX_TS_MODE=cpu, M4DX_STATS=1 M4DX_STATS_GPUFREQ=1)
+
+ABBA, 8 rounds, `--no-images --dealias-rt` both arms, same binary, quiet machine (no vkd3d), medians of per-frame
+GPU busy over frames 5-59:
+
+| arm | n | GPU busy ms [min-max] | vs off | paired median | MHz |
+|---|---|---|---|---|---|
+| off | 8 | 4.927 [4.818-5.098] | | | 1608 |
+| M4DX_TEX_USAGE_NARROW=1 | 7 (1 dropped, clock) | 4.807 [4.753-4.908] | **−2.0 %** | −1.8 % (6/7 faster) | 1608 |
+
+**Images: broken.** With the flag, 30-45 of 60 frames differ in 20-76 % of pixels (a green cast over a large
+screen region, in streaks of 2-5 frames, which frames varies from run to run). Not fixed by `M4DX_BARRIERS=always`,
+`M4DX_SYNC=1`, `M4DX_DISCARD=0` or `M4DX_DISCARD_FORCE_LOAD=1`, so it's neither a missing barrier, a cross-queue race
+nor a DontCare load. Bisected (debug filter, not committed) to **one texture**: a 320×200 R16G16B16A16_FLOAT
+RENDER_TARGET|UNORDERED_ACCESS texture, single mip, placed at offset 0 of its heap (capture seq 14730). Narrowing
+every other texture (all other RGBA16F RT+UAV ones, all RT-only, all UAV-only) leaves the images identical. Its
+per-frame pattern: transitioned RT→SRV at the start of the frame (read with last frame's contents: a history
+texture), later `SetRenderTargets` on it while still in the SRV state, then SRV→RT, one 4-vertex fullscreen draw,
+RT→SRV; never in a UAV state in the window. The likely cause is an access that only works on uncompressed memory
+(e.g. the draw sampling the texture it renders to, or a raw-memory alias), but the descriptor tables are bindless
+and I couldn't confirm which. `texcompbench fb` (a pass sampling its own attachment) behaves the same compressed or
+not, so a plain feedback loop isn't enough to explain it.
+
+Not shippable as is. Next steps, in order: find which shader reads that texture during the draw (passlog/xctrace
+on the replay with the texture's resource ID), then either detect that pattern (keep PFV on textures that are
+sampled while attached) or find a creation-time signal. The 2 % (and more at higher resolutions: RGBA16F
+writes are +82-160 % uncompressed) is worth it. Needs an M2 Pro/M4 A/B too: older GPUs may treat ShaderWrite as
+the article says (no compression with SW), which would shrink the gain to RT-only textures.
+
+### Conformance with the flag on (own bottle, merged with origin/main 32ab3d4)
+
+`tools/run-tests.sh`: 42/42 PASS with and without the flag. Full Mac vkd3d-proton suite with
+`M4DX_TEX_USAGE_NARROW=1` (`-j 6`): **563 pass / 29 fail / 4 crash / 3 timeout of 599** vs pm/m166-off.csv 561; the
+only differences are the known flakes (sdk_configuration_creation and sdk_configuration_set_sdk_path pass,
+root_signature_embedded crash → timeout). The first run (before the two fixes above) had 560 with
+test_clear_unordered_access_view_image and test_copy_texture_mismatch_format failing.

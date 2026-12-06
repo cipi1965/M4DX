@@ -117,7 +117,6 @@ pub fn view_format(base: F, dxgi: u32) -> Option<F> {
 /// CreateCommittedResource3 castable formats). Depth formats keep it (stencil views; depth compression
 /// doesn't depend on the flag), and so do textures only written by copies (almost all BC, which
 /// Metal never compresses). Off: every texture (as before).
-thread_local! { pub static DEBUG_W: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
 pub fn tex_usage_narrow() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_TEX_USAGE_NARROW").is_ok_and(|v| v == "1"))
@@ -130,19 +129,10 @@ pub fn needs_format_view(dxgi: u32, base: F, flags: u32) -> bool {
     if !tex_usage_narrow() || is_depth(base) || !gpu_written {
         return true;
     }
-    // TEMP DEBUG: M4DX_TEX_NARROW_DEBUG=<dxgi list, comma>|<flag mask that must be set>|<flag mask that must be clear>
-    if let Ok(d) = std::env::var("M4DX_TEX_NARROW_DEBUG") {
-        let mut it = d.split('|');
-        let list: Vec<u32> = it.next().unwrap_or("").split(',').filter_map(|x| x.parse().ok()).collect();
-        let set: u32 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
-        let clear: u32 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
-        let widths: Vec<u32> = it.next().unwrap_or("").split(',').filter_map(|x| x.parse().ok()).collect();
-        let w = DEBUG_W.with(|c| c.get());
-        if (!list.is_empty() && !list.contains(&dxgi)) || flags & set != set || flags & clear != 0 || (!widths.is_empty() && !widths.contains(&w)) {
-            return true;
-        }
-    }
     match dxgi {
+        // R9G9B9E5 UAVs: a uint clear has to go through an R32Uint alias view (the buffer-staged
+        // fallback, Encoder::clear_uav_staged, comes out shifted: vkd3d test_clear_unordered_access_view_image).
+        67 => true,
         // B8G8R8A8/X8 and BC1/2/3/7 TYPELESS: their members differ only by sRGB, which Metal views
         // without the flag.
         90 | 92 | 70 | 73 | 76 | 97 => false,

@@ -17,7 +17,10 @@
 //
 // `texcompbench probe` instead tries, on textures WITHOUT PixelFormatView, the view reinterpretations M4DX makes
 // (sRGB<->linear, uint alias, stencil/depth views) and prints which return nil. Run it with
-// MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog to see the validation layer's verdict without an abort.
+// MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog to see the validation layer's verdict without an abort, then
+// checks texture-to-texture copies between formats without the flag.
+// `texcompbench rw [trials]`: shader writes into compressed RT|Read|ShaderWrite textures vs a PixelFormatView twin.
+// `texcompbench fb [trials]`: a render pass sampling its own attachment, compressed vs PixelFormatView.
 //
 // Build: clang -O2 -fobjc-arc -framework Metal -framework Foundation -framework IOKit -framework CoreFoundation \
 //          -lIOReport bench/texcompbench.m -o bench/texcompbench
@@ -74,6 +77,17 @@ kernel void k_write(texture2d<float, access::read_write> t [[texture(0)]], const
     }
     if (mode == 1 && ((g.x + g.y) & 1)) return;
     t.write(float4(float(g.x) / W, 1.0 - float(g.y) / H, 0.75, 1.0), g);
+}
+// Feedback (mode fb): the pass samples the texture it renders into (invalid in D3D12 and Metal, but an app's
+// temporal pass may do it): same texel (offset 0) or one in another tile (offset 37,23).
+fragment float4 fs_fb(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], constant uint &off [[buffer(0)]]) {
+    uint2 p = uint2(in.pos.xy);
+    if (off == 2) {   // bilinear between this texel and its right/lower neighbours
+        constexpr sampler ls(filter::linear, address::clamp_to_edge);
+        return t.sample(ls, (in.pos.xy + 0.5) / float2(t.get_width(), t.get_height())) * 0.5 + 0.25;
+    }
+    uint2 q = off ? uint2((p.x + 37) % t.get_width(), (p.y + 23) % t.get_height()) : p;
+    return t.read(q) * 0.5 + 0.25;
 }
 fragment float4 fs_readd(VOut in [[stage_in]], depth2d<float> t [[texture(0)]]) {
     uint2 b = uint2(in.pos.xy) * 4; float s = 0;
@@ -320,6 +334,65 @@ static int probe_rw(id<MTLLibrary> lib, int trials) {
     return bad_total;
 }
 
+// Mode fb: a render pass that reads the texture it writes, compressed (RT|Read) vs PixelFormatView twin; how many
+// of TRIALS runs differ from the previous run of the same arm (nondeterminism) and from the other arm.
+static void probe_fb(id<MTLLibrary> lib, int trials) {
+    NSError *e = nil;
+    const NSUInteger W = 320, H = 200, bpp = 8;
+    MTLTextureUsage u = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    printf("render pass sampling its own RGBA16F attachment (%lux%lu), %d trials: runs differing from run 0 of the same arm\n",
+           (unsigned long)W, (unsigned long)H, trials);
+    for (uint32_t off = 0; off < 3; off++) {
+        int diff[2] = { 0, 0 };
+        NSMutableData *first[2] = { nil, nil };
+        for (int arm = 0; arm < 2; arm++) @autoreleasepool {
+            id<MTLTexture> t = mktex(MTLPixelFormatRGBA16Float, W, H, arm ? u | MTLTextureUsagePixelFormatView : u);
+            id<MTLBuffer> b = [dev newBufferWithLength:W * H * bpp options:MTLResourceStorageModeShared];
+            NSMutableData *ref = nil;
+            id<MTLBuffer> kb = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+            *(uint32_t *)kb.contents = 0;
+            id<MTLBuffer> ob = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+            *(uint32_t *)ob.contents = off;
+            MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
+            id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rd error:&e];
+            for (id<MTLAllocation> a in @[ t, b, kb, ob ]) [rs addAllocation:a];
+            [rs commit]; [q addResidencySet:rs];
+            MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+            atd.maxBufferBindCount = 1; atd.maxTextureBindCount = 1;
+            id<MTL4ArgumentTable> atF = [dev newArgumentTableWithDescriptor:atd error:&e];
+            [atF setAddress:kb.gpuAddress atIndex:0];
+            id<MTL4ArgumentTable> atB = [dev newArgumentTableWithDescriptor:atd error:&e];
+            [atB setAddress:ob.gpuAddress atIndex:0]; [atB setTexture:t.gpuResourceID atIndex:0];
+            id<MTLRenderPipelineState> fill = mkpipe(lib, @"vs_main", @"fs_fill", MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid);
+            id<MTLRenderPipelineState> fb = mkpipe(lib, @"vs_main", @"fs_fb", MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid);
+            for (int i = 0; i < trials; i++) {
+                run(t, nil, fill, nil, atF, 3);
+                for (int k = 0; k < 4; k++) run(t, nil, fb, nil, atB, 3);   // loads (DontCare in run(): full cover)
+                [al reset];
+                id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
+                [cb beginCommandBufferWithAllocator:al];
+                id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1)
+                            toBuffer:b destinationOffset:0 destinationBytesPerRow:W * bpp destinationBytesPerImage:W * H * bpp];
+                [enc endEncoding];
+                [cb endCommandBuffer];
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                MTL4CommitOptions *o = [MTL4CommitOptions new];
+                [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { dispatch_semaphore_signal(sem); }];
+                id<MTL4CommandBuffer> arr[1] = { cb };
+                [q commit:arr count:1 options:o];
+                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+                if (!ref) ref = first[arm] = [NSMutableData dataWithBytes:b.contents length:W * H * bpp];
+                else if (memcmp(ref.bytes, b.contents, W * H * bpp)) diff[arm]++;
+            }
+            [q removeResidencySet:rs];
+        }
+        printf("  %-22s compressed %d/%d differ, PixelFormatView %d/%d differ; first runs of the two arms %s\n",
+               off == 2 ? "bilinear (+0.5 texel):" : off ? "read offset (37,23):" : "read same texel:", diff[0], trials - 1, diff[1],
+               trials - 1, memcmp(first[0].bytes, first[1].bytes, W * H * bpp) ? "DIFFER" : "identical");
+    }
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         dev = MTLCreateSystemDefaultDevice();
@@ -328,6 +401,7 @@ int main(int argc, char **argv) {
         q = [dev newMTL4CommandQueue];
         al = [dev newCommandAllocator];
         if (argc > 1 && !strcmp(argv[1], "probe")) { probe(); probe_copy(lib); return 0; }
+        if (argc > 1 && !strcmp(argv[1], "fb")) { probe_fb(lib, argc > 2 ? atoi(argv[2]) : 20); return 0; }
         if (argc > 1 && !strcmp(argv[1], "rw")) return probe_rw(lib, argc > 2 ? atoi(argv[2]) : 10) ? 1 : 0;
         int reps = argc > 1 ? atoi(argv[1]) : 40;
         NSUInteger w = argc > 2 ? atoi(argv[2]) : 3840, h = argc > 3 ? atoi(argv[3]) : 2160;

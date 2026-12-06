@@ -1956,6 +1956,47 @@ impl Encoder {
                         bytes = &bytes[size..];
                         continue;
                     }
+                    // M4DX_TEX_USAGE_NARROW: a texture-to-texture copy between two formats where either
+                    // side lacks PixelFormatView (so may be compressed) stages through a buffer: Metal's
+                    // copy between formats of different layouts reads compressed data wrong (vkd3d
+                    // test_copy_texture_mismatch_format). Same texel size: the raw bytes, as before. A
+                    // size mismatch (invalid D3D12) is dropped, which leaves the destination unchanged.
+                    let pfv = |t: &crate::device::Texture| t.mtl.usage().contains(MTLTextureUsage::PixelFormatView);
+                    if sf != df && !(pfv(&s) && pfv(&d)) {
+                        let (Some(sbpe), Some(dbpe)) = (crate::formats::bytes_per_element(sf), crate::formats::bytes_per_element(df)) else {
+                            bytes = &bytes[size..];
+                            continue;
+                        };
+                        if sbpe != dbpe {
+                            static ONCE: std::sync::Once = std::sync::Once::new();
+                            ONCE.call_once(|| eprintln!("m4dx: copy between {sf:?} and {df:?} (texel sizes differ, not valid D3D12) skipped"));
+                            bytes = &bytes[size..];
+                            continue;
+                        }
+                        let pitch = w as usize * sbpe as usize;
+                        let image = pitch * h as usize;
+                        let (buf, off) = up.scratch(&self.device, (image * dd as usize) as u64, done, retire).ok_or("scratch")?;
+                        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        it.sync.transfer(ProtocolObject::from_ref(&*enc));
+                        unsafe {
+                            enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                                &s.mtl, c.src_slice as _, c.src_mip as _, MTLOrigin { x: c.sx as _, y: c.sy as _, z: c.sz as _ },
+                                MTLSize { width: w as _, height: h as _, depth: dd as _ }, &buf, off as _, pitch, image,
+                            );
+                        }
+                        enc.endEncoding();
+                        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        full_barrier(ProtocolObject::from_ref(&*enc));
+                        unsafe {
+                            enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                                &buf, off as _, pitch, image, MTLSize { width: w as _, height: h as _, depth: dd as _ }, &d.mtl, c.dst_slice as _,
+                                c.dst_mip as _, MTLOrigin { x: c.dx as _, y: c.dy as _, z: c.dz as _ },
+                            );
+                        }
+                        enc.endEncoding();
+                        bytes = &bytes[size..];
+                        continue;
+                    }
                     let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                     if it.sync.copy_known(c.src, c.dst) {
                         crate::passlog::ev(|| "C t copy_texture n".to_string());
