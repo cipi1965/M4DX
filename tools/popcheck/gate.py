@@ -21,6 +21,8 @@ last_n = int(os.environ.get("POPCHECK_GATE_WINDOWS", "9"))
 # chunk). With fewer, longer command buffers (M4DX_ENCODE_ASYNC=queue, M4DX_QUEUE_CHUNK) that grows while the GPU
 # does less work: on the M2 Pro, =queue with chunks read 10 % slower in it and was 4 % faster in fps and in a
 # Metal System Trace (#m4dx 2026-12-06). So runs that submit differently are compared on fps.
+# Since 2026-12-06 queue mode is the default (submit_thread, queue_chunks) and M4DX_ENCODE_ASYNC=0 gives the old
+# encode-at-Close shape (encoded_at_close), so a main build from before that change is compared on fps too.
 SHAPE_KEYS = ("encoded_at_close", "submit_thread", "queue_chunks")
 
 
