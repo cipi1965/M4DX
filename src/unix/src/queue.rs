@@ -2232,16 +2232,23 @@ impl Encoder {
                         let n = if c.slices == 0 { layers.max(1) - first } else { c.slices.min(layers.max(1) - first) };
                         let ty = crate::device::view_mtl_type(c.view_type).unwrap_or(t.ty);
                         let ty = if matches!(ty, MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray) { MTLTextureType::Type2DArray } else { ty };
-                        let v = unsafe {
+                        let v = if !t.mtl.usage().contains(MTLTextureUsage::PixelFormatView) {
+                            // M4DX_TEX_USAGE_NARROW: no alias view without PixelFormatView; copy the
+                            // packed texels in from a buffer instead (just as bit-exact).
+                            self.clear_uav_staged(cb, &mut it.sync, up, done, retire, t, &c, first, n.max(1))?;
+                            skip = true;
+                            None
+                        } else { unsafe {
                             t.mtl.newTextureViewWithPixelFormat_textureType_levels_slices(
                                 fmt, ty, objc2_foundation::NSRange::new(c.mip as usize, 1), objc2_foundation::NSRange::new(first as usize, n.max(1) as usize))
-                        };
+                        } };
                         match v {
                             Some(v) => {
                                 c.view_id = v.gpuResourceID().to_raw();
                                 c.comp = wire::M4DX_CLEAR_UINT;
                                 up.keep_texture(&self.device, v, done, retire);
                             }
+                            None if skip => {}
                             None => {
                                 static ONCE: std::sync::Once = std::sync::Once::new();
                                 ONCE.call_once(|| eprintln!("m4dx: no {fmt:?} alias view for a uint UAV clear (skipped)"));
@@ -2859,6 +2866,69 @@ impl Encoder {
         unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
         sync.end(ProtocolObject::from_ref(&*enc), Sync::RENDER);
         enc.endEncoding();
+        Ok(())
+    }
+
+    /// ClearUnorderedAccessViewUint through a packed-integer alias on a texture without
+    /// PixelFormatView (M4DX_TEX_USAGE_NARROW): fills one slice of the cleared rect with the packed
+    /// texel in a scratch buffer (the buffer clear kernel), then copies it into every cleared slice
+    /// (array layers, or depth slices of a 3D texture) of the mip. Buffer-to-texture copies write the
+    /// bytes as they are, whatever the texture's format.
+    #[allow(clippy::too_many_arguments)]
+    fn clear_uav_staged(
+        &self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, sync: &mut Sync, up: &mut UploadRing, done: u64, retire: u64, t: &crate::device::Texture,
+        c: &wire::m4dx_cmd_clear_uav, first: u32, n: u32,
+    ) -> Result<(), &'static str> {
+        let e = c.elem_bytes;
+        let (w, h, d) = ((t.width >> c.mip).max(1), (t.height >> c.mip).max(1), (t.depth >> c.mip).max(1));
+        // The clear rect, clamped to the mip as clear::plan does.
+        let (ox, oy, w, h) = if c.rect_w > 0 {
+            let x0 = (c.x.max(0) as u32).min(w);
+            let y0 = (c.y.max(0) as u32).min(h);
+            let x1 = (c.x.max(0) as u32).saturating_add(c.rect_w).min(w);
+            let y1 = (c.y.max(0) as u32).saturating_add(c.rect_h).min(h);
+            (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+        } else {
+            (0, 0, w, h)
+        };
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        let three_d = t.ty == MTLTextureType::Type3D;
+        let (first, n) = if three_d { (c.first_slice.min(d - 1), if c.slices == 0 { d - c.first_slice.min(d - 1) } else { c.slices.min(d - c.first_slice.min(d - 1)) }) } else { (first, n) };
+        let pitch = w as u64 * e as u64;
+        let image = (pitch * h as u64).next_multiple_of(4);
+        let (buf, off) = up.scratch(&self.device, image, done, retire).ok_or("scratch")?;
+        let mut fill = *c;
+        fill.texture = 0;
+        fill.buffer_va = buf.gpuAddress() + off;
+        fill.buffer_size = image;
+        let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
+        let (Ok(k), Some((name, args, grid))) = (k, crate::clear::plan(&fill, None)) else { return Err("clear kernel") };
+        let p = k.pipeline(&self.device, &name).ok_or("clear kernel")?;
+        let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
+        unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
+        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+        sync.transfer(ProtocolObject::from_ref(&*enc));
+        enc.setComputePipelineState(&p);
+        unsafe { self.table.setAddress_atIndex(gpu, 0) };
+        enc.setArgumentTable(Some(&self.table));
+        enc.dispatchThreads_threadsPerThreadgroup(grid, MTLSize { width: 64, height: 1, depth: 1 });
+        enc.endEncoding();
+        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+        full_barrier(ProtocolObject::from_ref(&*enc));
+        for i in 0..n {
+            let (slice, z) = if three_d { (0, first + i) } else { (first + i, 0) };
+            unsafe {
+                enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    &buf, off as _, pitch as _, image as _, MTLSize { width: w as _, height: h as _, depth: 1 }, &t.mtl, slice as _, c.mip as _,
+                    MTLOrigin { x: ox as _, y: oy as _, z: z as _ },
+                );
+            }
+        }
+        enc.endEncoding();
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| eprintln!("m4dx: uint UAV clear of a float texture without PixelFormatView: staged through a buffer (M4DX_TEX_USAGE_NARROW)"));
         Ok(())
     }
 

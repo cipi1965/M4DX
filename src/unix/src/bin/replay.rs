@@ -30,6 +30,12 @@ type Timing = Vec<(u64, f64, f64, usize)>;
 static PSO_BENCH: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
 /// --uav-barriers (patch_stream).
 static UAV_BARRIERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+/// --dealias-rt (evaluation only): placed colour render-target/UAV textures become committed
+/// textures, their window-start contents copied from the heap through an alias in the capturing
+/// build's layout (PixelFormatView usage). For A/Bs of changes that alter a texture's heap size or
+/// layout (M4DX_TEX_USAGE_NARROW), which a capture's baked-in placements can't take; both arms
+/// must use it.
+static DEALIAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// --pso-bench: creates the deferred pipelines on `threads` threads; returns (created, failed, wall s).
 fn pso_bench(pend: Vec<PendingPipe>, threads: usize) -> (usize, usize, f64) {
@@ -146,6 +152,9 @@ struct Replay {
     queues: Vec<u64>,
     host_mem: Vec<(*mut u8, usize)>,
     stager: Option<Stager>,
+    /// --dealias-rt: the textures made committed, with the heap and offset they were placed at.
+    #[allow(clippy::type_complexity)]
+    dealiased: Vec<(std::sync::Weak<m4dxbridge::device::Texture>, std::sync::Weak<m4dxbridge::device::Heap>, u64, m4dxbridge::device::TexShape)>,
     in_window: bool,
     frame: u64,
     frame_t0: Instant,
@@ -656,6 +665,27 @@ impl Replay {
             }
             _ => set_blob_ptrs(call, &mut params, &blobs),
         }
+        let mut dealias = None;
+        if call == M4DX_CALL_TEXTURE_CREATE && DEALIAS.get().copied().unwrap_or(false) {
+            let mut p: m4dx_texture_create_params = rd(&params);
+            let colour = p.flags & (M4DX_TEXTURE_RENDER_TARGET | M4DX_TEXTURE_UNORDERED) != 0 && p.flags & M4DX_TEXTURE_DEPTH_STENCIL == 0;
+            if p.heap != 0 && colour {
+                let shape = m4dxbridge::device::TexShape {
+                    dimension: if p.dimension == 0 { 3 } else { p.dimension },
+                    width: p.width,
+                    height: p.height,
+                    depth_or_array: p.array_size,
+                    mips: p.mip_levels,
+                    samples: p.sample_count,
+                    dxgi_format: p.dxgi_format,
+                    flags: p.flags,
+                };
+                dealias = Some((p.heap, p.heap_offset, shape));
+                p.heap = 0;
+                p.heap_offset = 0;
+                params = unsafe { std::slice::from_raw_parts(&p as *const _ as *const u8, size_of::<m4dx_texture_create_params>()) }.to_vec();
+            }
+        }
         let t = Instant::now();
         // Through the unix call table (lib.rs entry), as in Wine: M4DX_IDLE_PROBE stamps each call there.
         let st = unsafe { m4dxbridge::__wine_unix_call_funcs[call as usize](params.as_mut_ptr() as *mut _) };
@@ -674,6 +704,12 @@ impl Replay {
         }
         if call == M4DX_CALL_OBJECT_RELEASE {
             return;
+        }
+        if let Some((heap, off, shape)) = dealias {
+            let (t, h) = unsafe { (handles::texture(rd::<m4dx_texture_create_params>(&params).texture), handles::heap(heap)) };
+            if let (false, Some(t), Some(h)) = (self.in_window, t, h) {
+                self.dealiased.push((Arc::downgrade(&t), Arc::downgrade(&h), off, shape));
+            }
         }
         self.map_outputs(call, seq, &captured, &params, &outs);
         // Address and resource-ID maps, CPU regions.
@@ -820,6 +856,33 @@ impl Replay {
         sg.used += bytes.len().next_multiple_of(256);
     }
 
+    /// --dealias-rt: the window-start contents of the textures made committed, from their heaps.
+    fn dealias_contents(&mut self) {
+        let list = std::mem::take(&mut self.dealiased);
+        let mut keep = Vec::new();
+        let (mut n, mut missing) = (0, 0);
+        for (tex, heap, off, shape) in list {
+            let (Some(t), Some(h)) = (tex.upgrade(), heap.upgrade()) else {
+                missing += 1; // released before the window
+                continue;
+            };
+            let (Some((desc, ..)), Some(hm)) = (shape.descriptor(), h.mtl.as_ref()) else { continue };
+            desc.setUsage(desc.usage() | MTLTextureUsage::PixelFormatView); // the capturing build's layout
+            desc.setStorageMode(hm.storageMode());
+            desc.setCpuCacheMode(hm.cpuCacheMode());
+            let Some(a) = (unsafe { hm.newTextureWithDescriptor_offset(&desc, (off + h.pad) as usize) }) else { continue };
+            let sg = self.stager();
+            unsafe { sg.encoder().copyFromTexture_toTexture(&a, &t.mtl) };
+            keep.push(a);
+            n += 1;
+        }
+        if let Some(sg) = self.stager.as_mut() {
+            sg.flush();
+            sg.used = 0;
+        }
+        eprintln!("m4dx-replay: --dealias-rt: {n} placed colour RT/UAV textures made committed, contents copied ({missing} released before the window)");
+    }
+
     fn snap(&mut self, kind: u32, p: &[u8]) {
         let (seq, off) = (u64_at(p, 0), u64_at(p, 8) as usize);
         let bytes = &p[16..];
@@ -912,6 +975,7 @@ fn main() {
     });
     let _ = PSO_BENCH.set(bench);
     let _ = UAV_BARRIERS.set(args.iter().any(|a| a == "--uav-barriers"));
+    let _ = DEALIAS.set(args.iter().any(|a| a == "--dealias-rt"));
     std::fs::create_dir_all(&out).expect("out dir");
     if let Err(e) = run(&cap, &out, images) {
         eprintln!("m4dx-replay: {e}");
@@ -954,6 +1018,7 @@ fn run(cap: &Path, out: &Path, images: bool) -> std::io::Result<()> {
         queues: Vec::new(),
         host_mem: Vec::new(),
         stager: None,
+        dealiased: Vec::new(),
         in_window: false,
         frame: 0,
         frame_t0: Instant::now(),
@@ -1004,6 +1069,9 @@ fn run(cap: &Path, out: &Path, images: bool) -> std::io::Result<()> {
                 if let Some(sg) = r.stager.as_mut() {
                     sg.flush();
                     sg.used = 0;
+                }
+                if DEALIAS.get().copied().unwrap_or(false) {
+                    r.dealias_contents();
                 }
                 r.aliases.clear();
                 t_setup = t_total.elapsed().as_secs_f64();
