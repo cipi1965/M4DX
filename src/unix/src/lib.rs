@@ -348,7 +348,7 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
 unsafe extern "C" fn fence_get(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_fence_get_params| {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
-        p.value = f.event().signaledValue();
+        p.value = f.completed();
         STATUS_SUCCESS
     })
 }
@@ -364,6 +364,9 @@ unsafe extern "C" fn fence_wait(args: *mut c_void) -> NTSTATUS {
             let current = f.event();
             if !reached || std::ptr::eq(&*e, &*current) || current.signaledValue() >= p.value {
                 p.reached = (reached && current.signaledValue() >= p.value) as u32;
+                if p.reached != 0 {
+                    f.completed(); // M4DX_FENCE_FAST=shm: the app may read the value next
+                }
                 break;
             }
         });
@@ -385,6 +388,15 @@ unsafe extern "C" fn fence_notify_wait(args: *mut c_void) -> NTSTATUS {
         let (seq, woke) = device::wait_waiter_wake(p.seq, p.timeout_ms);
         p.seq = seq;
         if woke { STATUS_SUCCESS } else { STATUS_TIMEOUT }
+    })
+}
+
+// Wire v32, M4DX_FENCE_FAST=shm: GetCompletedValue reads a value the unix side keeps current.
+unsafe extern "C" fn fence_shared_value(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_fence_shared_value_params| {
+        let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
+        p.ptr = if capture::on() { 0 } else { f.shared_value() };
+        STATUS_SUCCESS
     })
 }
 
@@ -591,7 +603,7 @@ pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] =
     entry::<0>, entry::<1>, entry::<2>, entry::<3>, entry::<4>, entry::<5>, entry::<6>, entry::<7>, entry::<8>, entry::<9>,
     entry::<10>, entry::<11>, entry::<12>, entry::<13>, entry::<14>, entry::<15>, entry::<16>, entry::<17>, entry::<18>,
     entry::<19>, entry::<20>, entry::<21>, entry::<22>, entry::<23>, entry::<24>, entry::<25>, entry::<26>, entry::<27>,
-    entry::<28>, entry::<29>, entry::<30>, entry::<31>,
+    entry::<28>, entry::<29>, entry::<30>, entry::<31>, entry::<32>,
 ];
 
 unsafe extern "C" fn entry<const ID: usize>(args: *mut c_void) -> NTSTATUS {
@@ -636,6 +648,7 @@ pub static REAL: [UnixEntry; wire::M4DX_CALL_COUNT as usize] = [
     gpu_timestamp,
     fence_notify,
     fence_notify_wait,
+    fence_shared_value,
 ];
 
 // Wire v20, encode at Close (perf plan item A).

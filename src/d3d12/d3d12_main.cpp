@@ -1284,11 +1284,32 @@ public:
 
     UINT64 STDMETHODCALLTYPE GetCompletedValue() override
     {
+        /* M4DX_FENCE_FAST=shm: a value the unix side keeps current (FENCE_SHARED_VALUE), no unix call.
+         * Events still go through completed(): it also refreshes that value before an event is set. */
+        if (const volatile UINT64 *shm = shared_value()) {
+            UINT64 v = *shm;
+            if (g_waiting_count.load(std::memory_order_relaxed))
+                fire_all();
+            return v;
+        }
         UINT64 v = completed();
         /* Reaching a value here must also set the events of fences signalled before it. */
         if (g_waiting_count.load(std::memory_order_relaxed))
             fire_all();
         return v;
+    }
+    const volatile UINT64 *shared_value()
+    {
+        static const bool on = [] { const char *e = std::getenv("M4DX_FENCE_FAST"); return e && std::strstr(e, "shm"); }();
+        if (!on)
+            return nullptr;
+        uintptr_t p = shm_.load(std::memory_order_acquire);
+        if (p == 0) {
+            m4dx_fence_shared_value_params sp = { fence_, 0 };
+            p = call(M4DX_CALL_FENCE_SHARED_VALUE, &sp) || !sp.ptr ? 1 : (uintptr_t)sp.ptr;
+            shm_.store(p, std::memory_order_release);
+        }
+        return p == 1 ? nullptr : reinterpret_cast<const volatile UINT64 *>(p);
     }
     UINT64 completed()
     {
@@ -1410,6 +1431,11 @@ private:
         static const bool v = [] { const char *e = std::getenv("M4DX_FENCE_THREAD_PER_WAIT"); return e && *e && std::strcmp(e, "0"); }();
         return v;
     }
+    static bool trace()
+    {
+        static const bool v = [] { const char *e = std::getenv("M4DX_FENCE_TRACE"); return e && !std::strcmp(e, "1"); }();
+        return v;
+    }
     static bool start_event_thread()
     {
         static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
@@ -1447,7 +1473,16 @@ private:
                 Sleep(1); /* not expected: don't spin */
                 continue;
             }
+            LARGE_INTEGER t_ret, t_set;
+            if (trace())
+                QueryPerformanceCounter(&t_ret);
             size_t fired = g_waiting_count.load(std::memory_order_relaxed) ? fire_all() : 0;
+            if (trace() && fired) {
+                /* M4DX_FENCE_TRACE=1 (measurement, tests/fencelat): when the wake returned to the PE side
+                 * and when its events were set, in QueryPerformanceCounter ticks. */
+                QueryPerformanceCounter(&t_set);
+                M4DX_LOG("fence-trace ret %lld set %lld", (long long)t_ret.QuadPart, (long long)t_set.QuadPart);
+            }
             if (st && fired && !logged) {
                 logged = true;
                 M4DX_LOG("fence events: %zu event(s) found reached by the 1 s poll, not by a wake", fired);
@@ -1504,6 +1539,7 @@ private:
     std::atomic<ULONG> public_{ 1 }, total_{ 1 };
     SRWLOCK lock_ = SRWLOCK_INIT;
     std::vector<std::shared_ptr<Waiter>> waiters_;
+    std::atomic<uintptr_t> shm_{ 0 }; /* M4DX_FENCE_FAST=shm: 0 not asked yet, 1 unavailable */
 };
 
 SRWLOCK Fence::g_wait_lock = SRWLOCK_INIT;
