@@ -15,7 +15,7 @@ All numbers: **M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3**, capture hzd3 
 | flag | what |
 |---|---|
 | `M4DX_LIST_CARRY=1` | Each list starts from the barrier state the previous list of its call ended with (`SyncTail`): the D3D12 part of the pending barrier, the attachments written since the last fragment wait, deferred geometry waits and #214's UAV-accessed stages. Replaces the list-start rules (every shader stage touched, geometry waits on everything, Fragment→Fragment). The first list of a call starts empty: the call's barrier, or an idle queue, ordered everything earlier. |
-| `M4DX_COPY_NARROW=1` / `=2` | A blit copy whose source and destination are in copy states by the call's barriers waits only for those barriers (already pending) and for earlier copies (Blit→Blit), not for everything; later work waits for it only through the barriers out of the copy states that D3D12 requires. `=1` counts a resource as in its copy state if it was transitioned into it in this call, or had no transition in this call and is an upload-heap source / readback-heap destination. `=2` accepts any resource with no transition in this call (valid D3D12 can't have touched it other than by copies). ResolveQueryData copies, staged/converted copies, resolves and UAV clears keep the full rule. |
+| `M4DX_COPY_NARROW=1` | A blit copy whose source and destination are in copy states by the call's barriers waits only for those barriers (already pending) and for earlier copies (Blit→Blit), not for everything before it. A resource counts as in its copy state if it was transitioned into it in this call, or had no transition in this call and is an upload-heap source / readback-heap destination. Later work still waits for the copy itself (its Blit stage; an own wait that ends with the list), for applications that use a copy's result without the barrier D3D12 requires. ResolveQueryData copies, staged/converted copies, resolves and UAV clears keep the full rule. (A former `=2`, which trusted any resource with no transition in the call and dropped the wait after the copy, failed `bctest` and `gathertest` every time: those tests copy into a COPY_DEST texture and sample it with no barrier. It was removed.) |
 | `M4DX_PRODUCER_NARROW=1` | The pending barrier is kept per encoder kind (compute, render). An encoder takes only its kind's part, and its producer barrier passes it on only to its own kind; the other kind's part stays pending for that kind's next encoder (and across lists: the tail). Before, an encoder that took a barrier made every later encoder of the other kind wait for it, and a wait left for one kind widened the 'after' stages of every later barrier of the other kind. M4DX's own waits (copies, internal passes) still go to both kinds. |
 
 Any of them makes the lists of a call hand on a tail; the pending barrier then survives a list end. With every flag
@@ -44,7 +44,7 @@ as unproven by it (both showed C/D failures in some batches).
 
 base = main + #214 with `M4DX_UAV_TRACK=1`; every column below has `M4DX_UAV_TRACK=1` except main.
 
-| | main | base | LIST_CARRY | COPY_NARROW=1 | PRODUCER_NARROW | all (=1) | all (=2) |
+| | main | base | LIST_CARRY | COPY_NARROW=1 | PRODUCER_NARROW | all (=1) | all (former =2, removed) |
 |---|---|---|---|---|---|---|---|
 | full barriers (copies, own passes) `I`+`T` | 50 | 50 | 50 | 28 | 50 | 28 | 16 |
 | copies taking the narrow rule | 0 | 0 | 0 | 22 | 0 | 22 | 34 |
@@ -74,7 +74,7 @@ is written by M4DX's own passes, which no D3D12 barrier orders.
 | LIST_CARRY + COPY_NARROW=1 | 5.194 | −2.3 % | −1.7 % | −1.0 % |
 | LIST_CARRY + PRODUCER_NARROW | 5.162 [5.136–5.172] | **−2.9 %** | −1.8 % | −1.7 % |
 | all three (=1) | 5.149 / 5.161 | −3.2 / −2.9 % | −1.8 / −1.7 % | −1.7 / −1.6 % |
-| all three (COPY_NARROW=2) | 5.139 [5.114–5.146] | **−3.3 %** | −2.3 % | −2.0 % |
+| all three (former COPY_NARROW=2, removed) | 5.139 [5.114–5.146] | **−3.3 %** | −2.3 % | −2.0 % |
 
 Ranges of the winning configs don't overlap base's. Images: every config differs from main by no more than main
 differs from itself (worst frame 0.0028–0.0044 % of pixels changed, max channel difference ≤ 35; main vs main
@@ -82,7 +82,7 @@ differs from itself (worst frame 0.0028–0.0044 % of pixels changed, max channe
 
 Full Mac vkd3d-proton suite (`tools/run-vkd3d.py -j 8`, own bottle, queue mode), vs pm/m166-off.csv (561 raw / 563
 with flakes): queue alone 562; LIST_CARRY 563; COPY_NARROW=1 563; PRODUCER_NARROW 563; all three (=1, with
-UAV_TRACK) 563; all three with COPY_NARROW=2 561 (lost only the known flake test_sdk_configuration1, timeout).
+UAV_TRACK) 563; all three with the former COPY_NARROW=2 561 (lost only the known flake test_sdk_configuration1, timeout).
 No test lost by any flag.
 
 ## 4. Where the overlap went (Metal System Trace, deferred, `metal_trace.py summary` / `concurrency`)
@@ -98,11 +98,31 @@ GPU performance states per run, so compare ratios, not milliseconds.
 | COPY_NARROW=1 | 70 % | 5.112 | 5.612 | 8.9 % | 0.264 | 0.110 | 0.105 |
 | PRODUCER_NARROW | 69 % | 5.130 | 5.638 | 9.0 % | 0.264 | 0.116 | 0.112 |
 | all (=1) | 44 % | 5.840 | 6.555 | 10.9 % | 0.421 | 0.137 | 0.131 |
-| all (=2) | 50 % | 5.524 | 6.262 | **11.8 %** | 0.408 | 0.183 | 0.177 |
+| all (former =2) | 50 % | 5.524 | 6.262 | **11.8 %** | 0.408 | 0.183 | 0.177 |
 
 **The gain is render/render overlap, not compute next to render.** LIST_CARRY lets the first passes of a list run
 alongside the last ones of the previous list (V&F at once +25–45 %). Compute alongside V/F stays at 0.11–0.18 ms
 (base varies 0.138–0.150 between two runs).
+
+## 4b. Follow-up (after s2's M2 Pro A/B)
+
+s2, M2 Pro, HZD live, vs A (queue mode + UAV_TRACK): **B2 = LIST_CARRY + PRODUCER_NARROW: +2.2 % GPU, +1.5 % fps,
+popcheck clean.** B4 = B2 + COPY_NARROW=2: +0.1 %, no gain over A (M2 Pro numbers are s2's).
+
+`COPY_NARROW=2` alone failed `bctest` and `gathertest` every time: both copy from an upload buffer into a texture
+created in COPY_DEST and sample it with no barrier. `=2` counted the texture as in its copy state (no transition in
+the call) and also dropped every wait after the copy, so the sampling dispatch raced it. `=2` is removed. `=1` now
+keeps a wait after every narrowed copy on the copy's own Blit stage (an own wait, dropped at the list end like the
+full rule's), so a result used without a barrier is still ordered; before the copy it still waits only for its
+barriers and earlier copies.
+
+After the change (M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3):
+- `tools/run-tests.sh`, queue mode: 24/24 pass with no flag, each flag alone, and all together (with UAV_TRACK).
+- Census: unchanged except the extra post-copy waits (22 narrowed copies per frame, 28 full barriers).
+- ABBA, 8 rounds, `--no-images`: base 5.312 ms; LIST_CARRY + PRODUCER_NARROW **−3.1 %**; all three −3.0 %;
+  COPY_NARROW=1 alone +1.1 %. COPY_NARROW adds nothing on top of B2, as on s2's M2 Pro.
+- Images within main-vs-main noise (worst 0.0022 % / 0.0045 %).
+- vkd3d: COPY_NARROW=1 561 (lost only the known flake device_factory_create_device, timeout); all three 563.
 
 ## 5. What still keeps compute away from render work
 

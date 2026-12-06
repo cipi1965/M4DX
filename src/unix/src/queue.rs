@@ -3859,24 +3859,23 @@ impl Sync {
     /// M4DX_COPY_NARROW: a copy reading `src` and writing `dst` (D3D12 resources: not a query heap)
     /// may take the narrow rule (Sync::copy). Each resource either was transitioned into its copy state
     /// earlier in this call, or had no transition in this call and is an upload-heap source or a
-    /// readback-heap destination (=1); with =2 any resource without a transition in this call. A
-    /// resource with no transition in the call kept one state since the call began, and a copy is only
-    /// valid in a copy state (or COMMON, promoted), so the call can't have written its source or used
-    /// its destination other than by copies before it; the heap rule of =1 also guards against
-    /// applications that skip barriers on GPU resources.
+    /// readback-heap destination (which no shader writes or reads). A GPU resource with no transition
+    /// in the call is not enough: applications skip barriers around copies (our bctest and gathertest
+    /// copy into a COPY_DEST texture and sample it without one), so the "it can only be in a copy state"
+    /// argument doesn't hold in practice (a former =2 that trusted it failed both).
     fn copy_known(&self, src: u64, dst: u64) -> bool {
-        if !(self.tailed && copy_narrow() > 0) || src == 0 || dst == 0 {
+        if !(self.tailed && copy_narrow()) || src == 0 || dst == 0 {
             return false;
         }
         let st = |r: u64| self.states.iter().rev().find(|(h, _)| *h == r).map(|(_, s)| *s);
         let heap = |r: u64| unsafe { handles::buffer(r) }.and_then(|b| b.heap.as_ref().map(|h| h.kind));
         let src_ok = match st(src) {
             Some(s) => s & 0x800 != 0,
-            None => copy_narrow() >= 2 || heap(src) == Some(wire::M4DX_HEAP_UPLOAD),
+            None => heap(src) == Some(wire::M4DX_HEAP_UPLOAD),
         };
         let dst_ok = match st(dst) {
             Some(s) => s == 0x400,
-            None => copy_narrow() >= 2 || heap(dst) == Some(wire::M4DX_HEAP_READBACK),
+            None => heap(dst) == Some(wire::M4DX_HEAP_READBACK),
         };
         if !(src_ok && dst_ok) {
             crate::passlog::ev(|| format!("Yf {src:x} {dst:x} {:?} {:?} {:?} {:?}", st(src), st(dst), heap(src), heap(dst)));
@@ -3887,9 +3886,10 @@ impl Sync {
     /// M4DX_COPY_NARROW: a copy whose resources are in copy states by recorded barriers (copy_known).
     /// Those barriers are in the pending barrier already and order the copy after the work that
     /// wrote its source or used its destination; it also waits for earlier copies (copy after copy
-    /// into the same destination needs no barrier in COPY_DEST). Everything else may overlap it, and
-    /// later work waits for it only through barriers out of the copy states, which D3D12 requires
-    /// before any other use. `cont`: it follows other work in the open compute encoder.
+    /// into the same destination needs no barrier in COPY_DEST). Earlier work it doesn't depend on may
+    /// overlap it. Later work still waits for the copy itself (its Blit stage only, an own wait that
+    /// ends with the list), for applications that use a copy's result without the barrier D3D12
+    /// requires. `cont`: it follows other work in the open compute encoder.
     fn copy(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, cont: bool) {
         crate::passlog::ev(|| "Y".to_string());
         if cont {
@@ -3905,6 +3905,7 @@ impl Sync {
         }
         self.need(MTLStages::Blit, MTLStages::Blit);
         self.emit(enc, Sync::COMPUTE);
+        self.need_int(MTLStages::Blit, Sync::COMPUTE | Sync::RENDER);
     }
 
     /// A UAV barrier (no resource, both states UNORDERED_ACCESS), unless M4DX_UAV_FULL=1.
@@ -3919,7 +3920,7 @@ impl Sync {
 
     /// A recorded D3D12 barrier: a transition of `resource` (0 for UAV/aliasing barriers).
     fn barrier(&mut self, resource: u64, before: u32, after: u32) {
-        if resource != 0 && self.tailed && copy_narrow() > 0 {
+        if resource != 0 && self.tailed && copy_narrow() {
             match self.states.iter_mut().find(|(h, _)| *h == resource) {
                 Some(e) => e.1 = after,
                 None => self.states.push((resource, after)),
@@ -4311,17 +4312,12 @@ fn list_carry() -> bool {
     *V.get_or_init(|| std::env::var("M4DX_LIST_CARRY").is_ok_and(|v| v == "1"))
 }
 
-/// M4DX_COPY_NARROW=1|2 (queue mode): a copy whose source and destination are in copy states by the
-/// call's barriers (Sync::copy_known: 1 or 2 differ in what counts) waits only for those barriers and
-/// earlier copies (Sync::copy), not for everything; later work no longer waits for it unless a barrier
-/// says so.
-fn copy_narrow() -> u8 {
-    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *V.get_or_init(|| match std::env::var("M4DX_COPY_NARROW").as_deref() {
-        Ok("1") => 1,
-        Ok("2") => 2,
-        _ => 0,
-    })
+/// M4DX_COPY_NARROW=1 (queue mode): a copy whose source and destination are in copy states by the
+/// call's barriers (Sync::copy_known) waits only for those barriers and earlier copies (Sync::copy),
+/// not for everything; later work waits only for the copy's own stage, not for everything before it.
+fn copy_narrow() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_COPY_NARROW").is_ok_and(|v| v == "1"))
 }
 
 /// M4DX_PRODUCER_NARROW=1 (queue mode): an encoder that took part of a pending barrier passes it on
@@ -4336,7 +4332,7 @@ fn producer_narrow() -> bool {
 /// Any of the queue-mode carries is on, with the default barrier modes: the lists of one call are
 /// encoded in order on the queue thread and hand their barrier state on (SyncTail).
 pub(crate) fn tail_wanted() -> bool {
-    (list_carry() || copy_narrow() > 0 || producer_narrow()) && barrier_mode() == 0 && !list_sync_full()
+    (list_carry() || copy_narrow() || producer_narrow()) && barrier_mode() == 0 && !list_sync_full()
 }
 
 /// M4DX_UAV_FULL=1: UAV barriers are full barriers (the old behaviour).
