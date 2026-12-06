@@ -10,7 +10,7 @@
  * after its last draw, or later in the same ExecuteCommandLists call): cases 6-9 check that it still
  * stores when a draw follows the discard, when only another subresource is discarded, and when the
  * contents are read before a discard in a later list of the call. Run it with M4DX_ENCODE_ASYNC=queue
- * too (the state carries across the lists of one call there). Off by default: run with M4DX_DISCARD=1.
+ * too (the state carries across the lists of one call there).
  * No window: offscreen target read back through a buffer.
  * Usage: discardtest.exe <dir with triangle_vs.dxil / triangle_ps.dxil>
  */
