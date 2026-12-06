@@ -15,11 +15,13 @@
  *      barrier V COPY_DEST->VERTEX_AND_CONSTANT_BUFFER | an unrelated dispatch | draw with V as its
  *      vertex buffer into a 1x1 target | copy the pixel -> readback[k]
  * Timing races: a PASS with broken ordering is possible, a FAIL is a real bug.
- * Usage: copysynctest.exe <dir with sync_*.dxil>
+ * Usage: copysynctest.exe <dir with sync_*.dxil> [repeats]   (repeats: run all four scenarios that many
+ * times in one process, default 1; the total of wrong checks is reported per scenario)
  */
 #include <windows.h>
 #include <d3d12.h>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -156,10 +158,13 @@ int main(int argc, char **argv)
     HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     UINT64 fv = 0;
     Lists L{dev};
+    // Added to every value written; changes per repeat so a step that didn't happen can't pass on the
+    // previous repeat's result.
+    UINT off = 0;
     auto slow_write = [&](ID3D12GraphicsCommandList *l, UINT k) {
         l->SetComputeRootSignature(rs);
         l->SetPipelineState(pso_write);
-        l->SetComputeRoot32BitConstant(0, k * 20, 0);
+        l->SetComputeRoot32BitConstant(0, k * 20 + off, 0);
         l->SetComputeRootUnorderedAccessView(1, x->GetGPUVirtualAddress());
         l->Dispatch(1, 1, 1);
     };
@@ -177,6 +182,11 @@ int main(int argc, char **argv)
     D3D12_RECT sc = { 0, 0, 1, 1 };
     D3D12_VERTEX_BUFFER_VIEW vbv = { v->GetGPUVirtualAddress(), 72, 24 };
 
+    const UINT REPEATS = argc > 2 ? (UINT)std::atoi(argv[2]) : 1;
+    UINT bad = 0, bad_s[4] = {};
+    const char *names[4] = { "A copy", "B copy after copy", "C dispatch after copy", "D draw after copy" };
+    for (UINT rep = 0; rep < REPEATS; rep++) {
+    off = (rep % 4) * 4;
     // A
     for (UINT k = 1; k <= ITER; k++) {
         auto *l = L.next(); slow_write(l, k); transition(l, x, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -251,8 +261,6 @@ int main(int argc, char **argv)
     }
     if (!submit()) { std::printf("FAIL: GPU timeout (D)\n"); return 1; }
 
-    UINT bad = 0;
-    const char *names[4] = { "A copy", "B copy after copy", "C dispatch after copy", "D draw after copy" };
     for (int s = 0; s < 4; s++) {
         uint8_t *m; CHECK(rb[s]->Map(0, nullptr, (void **)&m));
         for (UINT k = 1; k <= ITER; k++) {
@@ -260,11 +268,12 @@ int main(int argc, char **argv)
             if (s < 2) got = (UINT)(*(float *)(m + (k - 1) * PITCH + 8) * 255.0f + 0.5f);
             else if (s == 2) got = (UINT)(((float *)m)[k - 1] * 255.0f + 0.5f);
             else got = m[(k - 1) * PITCH];
-            if (got != k * 20) { std::printf("  %s, iteration %u: %u, expected %u\n", names[s], k, got, k * 20); bad++; }
+            if (got != k * 20 + off) { std::printf("  repeat %u: %s, iteration %u: %u, expected %u\n", rep, names[s], k, got, k * 20 + off); bad++; bad_s[s]++; }
         }
         rb[s]->Unmap(0, nullptr);
     }
-    if (bad) { std::printf("FAIL (%u of %u)\n", bad, 4 * ITER); return 1; }
+    }
+    if (bad) { std::printf("FAIL (%u of %u; A %u, B %u, C %u, D %u)\n", bad, 4 * ITER * REPEATS, bad_s[0], bad_s[1], bad_s[2], bad_s[3]); return 1; }
     std::printf("PASS\n");
     return 0;
 }

@@ -1,0 +1,12 @@
+# bench/tailbarrier 400 200000 -- M5 Max 40-core GPU, macOS 27.2.1 (2026-12-06), main 99d3237
+K=8, 400 reps, spin 200000
+empty tail encoders (M4DX)                 wrong reads 0 of 3200
+empty tail encoders, commit per list       wrong reads 0 of 3200
+tail encoders with a nop dispatch          wrong reads 0 of 3200
+consumer barrier on the next encoder       wrong reads 0 of 3200
+no T2 (wrong)                              wrong reads 2785 of 3200
+empty tail encoders (M4DX)                 wrong reads 0 of 3200
+empty tail encoders, commit per list       wrong reads 0 of 3200
+tail encoders with a nop dispatch          wrong reads 0 of 3200
+consumer barrier on the next encoder       wrong reads 0 of 3200
+no T2 (wrong)                              wrong reads 2839 of 3200
