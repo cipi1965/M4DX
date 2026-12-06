@@ -301,9 +301,17 @@ impl Queue {
     fn run_deferred(&self, op: DeferredOp) {
         match op {
             DeferredOp::Submit(streams) => {
-                let lists: Vec<wire::m4dx_cmd_list> =
-                    streams.iter().map(|s| wire::m4dx_cmd_list { data: s.as_ptr() as u64, size: s.len() as u64, enc: 0 }).collect();
-                if let Err(e) = self.submit_now(&lists, true) {
+                // M4DX_REORDER: the call's lists rewritten with independent work hoisted (reorder.rs).
+                let plan = if crate::reorder::mode() != 0 && reorder_ok() { crate::reorder::plan(&streams) } else { None };
+                let r = match plan {
+                    Some(entries) => self.submit_reordered(entries),
+                    None => {
+                        let lists: Vec<wire::m4dx_cmd_list> =
+                            streams.iter().map(|s| wire::m4dx_cmd_list { data: s.as_ptr() as u64, size: s.len() as u64, enc: 0 }).collect();
+                        self.submit_now(&lists, true)
+                    }
+                };
+                if let Err(e) = r {
                     eprintln!("m4dx: submit: {e}");
                 }
             }
@@ -522,6 +530,37 @@ impl Queue {
     /// `one_cb` (M4DX_ENCODE_ASYNC=queue): the start-of-call barrier goes into the lists' command buffer
     /// instead of one of its own, so a call is one command buffer and one commit.
     fn submit_now(&self, lists: &[wire::m4dx_cmd_list], one_cb: bool) -> Result<(), &'static str> {
+        self.submit_now_ex(lists, one_cb, None)
+    }
+
+    /// M4DX_REORDER: a call rewritten by reorder::plan. Markers go with the list after them (the last
+    /// list for trailing ones).
+    fn submit_reordered(&self, entries: Vec<crate::reorder::Entry>) -> Result<(), &'static str> {
+        use crate::reorder::Entry;
+        let mut streams: Vec<Vec<u8>> = Vec::new();
+        let mut roles: Vec<ListRole> = Vec::new();
+        let mut pre: Vec<Mark> = Vec::new();
+        for e in entries {
+            match e {
+                Entry::List(v, isolated) => {
+                    streams.push(v);
+                    roles.push(ListRole { pre: std::mem::take(&mut pre), post: Vec::new(), isolated });
+                }
+                Entry::Begin(k) => pre.push(Mark::Begin(k)),
+                Entry::End(k) => pre.push(Mark::End(k)),
+                Entry::Merge(k) => pre.push(Mark::Merge(k)),
+            }
+        }
+        match roles.last_mut() {
+            Some(r) => r.post = pre,
+            None => return Ok(()),
+        }
+        let lists: Vec<wire::m4dx_cmd_list> =
+            streams.iter().map(|s| wire::m4dx_cmd_list { data: s.as_ptr() as u64, size: s.len() as u64, enc: 0 }).collect();
+        self.submit_now_ex(&lists, true, Some(&roles))
+    }
+
+    fn submit_now_ex(&self, lists: &[wire::m4dx_cmd_list], one_cb: bool, roles: Option<&[ListRole]>) -> Result<(), &'static str> {
         let streams: Vec<&[u8]> = lists
             .iter()
             .filter(|l| l.data != 0 && l.size != 0)
@@ -579,7 +618,48 @@ impl Queue {
             st.inflight.extend(held.drain(..).map(|e| (e, v)));
             pending.clear();
         };
+        // M4DX_REORDER: per move, the tail before the hoisted work (for the work it jumped over, and as
+        // the merge base) and the tail the hoisted work left (merged where it used to be).
+        let mut saved: Vec<(Option<SyncTail>, Option<SyncTail>, Option<SyncTail>)> = Vec::new();
+        let mut marks = |ms: &[Mark], tail: &mut Option<SyncTail>, carry: &mut Option<Carry>| {
+            for m in ms {
+                match *m {
+                    Mark::Begin(k) => {
+                        // A pass left open before the hoisted work ends as its list would have ended it.
+                        if let Some(c) = carry.take() {
+                            c.end();
+                            if crate::passlog::on() {
+                                crate::passlog::write(&crate::passlog::take());
+                            }
+                        }
+                        if saved.len() <= k {
+                            saved.resize_with(k + 1, || (None, None, None));
+                        }
+                        saved[k].0 = tail.clone();
+                        saved[k].1 = tail.clone();
+                    }
+                    Mark::End(k) => {
+                        saved[k].2 = tail.take();
+                        *tail = saved[k].0.take();
+                    }
+                    Mark::Merge(k) => {
+                        if let (Some(t), Some(o), Some(b)) = (tail.as_mut(), saved[k].2.take(), saved[k].1.take()) {
+                            t.merge(o, &b);
+                        }
+                    }
+                }
+                crate::passlog::line(|| match m {
+                    Mark::Begin(k) => format!("Z b {k}"),
+                    Mark::End(k) => format!("Z e {k}"),
+                    Mark::Merge(k) => format!("Z m {k}"),
+                });
+            }
+        };
         for (i, list) in lists.iter().enumerate() {
+            let isolated = roles.is_some_and(|r| r[i].isolated);
+            if let Some(r) = roles {
+                marks(&r[i].pre, &mut tail, &mut carry);
+            }
             // Encoded at Close and not committed yet: queue its buffers for one commit.
             if list.enc != 0 {
                 if let Some(e) = unsafe { crate::handles::encoded(list.enc) } {
@@ -618,7 +698,7 @@ impl Queue {
                 }
             };
             let mut up = std::mem::take(&mut st.upload);
-            let r = self.enc.encode_stream_carry(&mut up, &mut QueueSink { q: self, st: &mut st }, c, bytes, one_cb.then_some(&mut carry), tailed.then_some(&mut tail));
+            let r = self.enc.encode_stream_carry(&mut up, &mut QueueSink { q: self, st: &mut st }, c, bytes, (one_cb && !isolated).then_some(&mut carry), tailed.then_some(&mut tail), isolated);
             st.upload = up;
             if crate::passlog::on() {
                 crate::passlog::write(&["L s".to_string()]);
@@ -637,6 +717,9 @@ impl Queue {
                 }
             }
             cb = Some(c);
+            if let Some(r) = roles {
+                marks(&r[i].post, &mut tail, &mut carry);
+            }
         }
         flush(self, &mut st, &mut pending, &mut held);
         if let Some(k) = carry.take() {
@@ -662,6 +745,29 @@ impl Queue {
         Ok(())
     }
 
+}
+
+/// M4DX_REORDER (reorder.rs): what the queue does around one rewritten list.
+struct ListRole {
+    /// Markers applied before the list (and after it: the call's last list).
+    pre: Vec<Mark>,
+    post: Vec<Mark>,
+    /// The list holds hoisted work: encoded with Sync::isolated, without a carried pass.
+    isolated: bool,
+}
+
+enum Mark {
+    /// Hoisted work of move k follows: save the barrier state.
+    Begin(usize),
+    /// It ended: what it left is kept for Merge; the work it jumped over starts from the saved state.
+    End(usize),
+    /// Where the hoisted work was: add what it left.
+    Merge(usize),
+}
+
+/// M4DX_REORDER applies: queue mode lists handed on with LIST_CARRY and PRODUCER_NARROW (SyncTail).
+fn reorder_ok() -> bool {
+    tail_wanted() && list_carry() && producer_narrow()
 }
 
 thread_local! {
@@ -1035,7 +1141,7 @@ impl Encoder {
         cur: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
         bytes: &[u8],
     ) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
-        self.encode_stream_carry(up, sink, cur, bytes, None, None)
+        self.encode_stream_carry(up, sink, cur, bytes, None, None, false)
     }
 
     /// `encode_stream`; with `carry` (M4DX_ENCODE_ASYNC=queue, consecutive lists of one call in one command
@@ -1050,6 +1156,7 @@ impl Encoder {
         mut bytes: &[u8],
         mut carry: Option<&mut Option<Carry>>,
         mut tail: Option<&mut Option<SyncTail>>,
+        isolated: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
         let mut it = Interp::default();
         it.carry = carry.as_mut().and_then(|c| c.take());
@@ -1059,6 +1166,7 @@ impl Encoder {
         if let Some(t) = tail.as_mut().and_then(|t| t.take()) {
             it.sync.adopt_tail(t);
         }
+        it.sync.isolated = isolated;
         up.cur = None;
         let (mut done, mut retire) = sink.window();
         // Very long command lists (vkd3d's 65536-resolve torture test) can outlast the GPU
@@ -3766,6 +3874,13 @@ struct Sync {
     /// Fence waits of the compute slot of `pending`: (producer encoder, the 'after' stages to wait for
     /// with a queue barrier instead if the fence can't be used). Their stages are not in pending[0].
     fwait: Vec<(FenceRef, MTLStages)>,
+    /// M4DX_REORDER: the list holds work hoisted ahead of independent work (reorder.rs). Its encoders
+    /// take their waits as consumer barriers only and issue no producer barriers (the work encoded
+    /// after it, which it jumped over, must not be ordered after it). Instead every barrier taken is
+    /// kept (`iso`): each later encoder of the list waits for them too, and the tail hands them on.
+    isolated: bool,
+    /// Isolated: (pending, the D3D12 part of it, fence waits, deferred geometry waits) taken so far.
+    iso: ([Option<(MTLStages, MTLStages)>; 2], [Option<(MTLStages, MTLStages)>; 2], Vec<(FenceRef, MTLStages)>, MTLStages),
 }
 
 /// A fence of the queue's FencePool, given to one producer render encoder.
@@ -3846,6 +3961,7 @@ impl FencePool {
 /// the lists are encoded in order (M4DX_ENCODE_ASYNC=queue). The first list of a call starts from an
 /// empty one: the call's leading barrier (Queue::ecl_barrier) made it wait for everything, or the queue
 /// was idle.
+#[derive(Clone)]
 pub(crate) struct SyncTail {
     pending: [Option<(MTLStages, MTLStages)>; 2],
     attachments: Vec<u64>,
@@ -3858,6 +3974,86 @@ pub(crate) struct SyncTail {
     call_era: Option<u64>,
     uav_encs: Option<Vec<FenceRef>>,
     fwait: Vec<(FenceRef, MTLStages)>,
+}
+
+impl SyncTail {
+    /// M4DX_REORDER: adds what hoisted work (`o`, encoded from `base`) left pending to the state of
+    /// the work it jumped over (self, also encoded from `base`), where the hoisted work used to be.
+    /// Obligations (pending barriers, attachments, UAV accesses, fence waits) are unions; what narrows
+    /// them stays only where both agree.
+    pub(crate) fn merge(&mut self, o: SyncTail, base: &SyncTail) {
+        for (s, n) in self.pending.iter_mut().zip(o.pending) {
+            if let Some((na, nb)) = n {
+                *s = Some(s.map_or((na, nb), |(a, b)| (a | na, b | nb)));
+            }
+        }
+        for a in o.attachments {
+            if !self.attachments.contains(&a) {
+                self.attachments.push(a);
+            }
+        }
+        self.geo_wait |= o.geo_wait;
+        self.uav_access |= o.uav_access;
+        // A resource's last state / last attachment writer: the side that changed it since `base`
+        // (both sides changing one can't happen for independent work; then nothing is known).
+        let (states, sc) = merge3(&self.states, &o.states, &base.states);
+        self.states = states;
+        let (writers, conflict) = merge3(&self.writers, &o.writers, &base.writers);
+        self.writers = if conflict || sc { Vec::new() } else { writers };
+        self.writers_all &= o.writers_all && !conflict && !sc;
+        // Era of a resource's last transition: the earlier one (more render encoders count as possible
+        // accessors); a resource without one on either side has none.
+        self.trans.retain_mut(|(h, e)| match o.trans.iter().find(|(b, _)| b == h) {
+            Some((_, oe)) => {
+                *e = (*e).min(*oe);
+                true
+            }
+            None => false,
+        });
+        self.uav_encs = match (self.uav_encs.take(), o.uav_encs) {
+            (Some(mut a), Some(b)) => {
+                for f in b {
+                    if !a.contains(&f) {
+                        a.push(f);
+                    }
+                }
+                (a.len() <= enc_fence_max()).then_some(a)
+            }
+            _ => None,
+        };
+        for (f, st) in o.fwait {
+            match self.fwait.iter_mut().find(|(g, _)| *g == f) {
+                Some(w) => w.1 |= st,
+                None => self.fwait.push((f, st)),
+            }
+        }
+    }
+}
+
+/// Three-way merge of (handle, value) tables changed independently from `base`: per handle the side
+/// that differs from `base` (absent = no entry). True if both sides changed one differently.
+fn merge3<V: Copy + PartialEq>(a: &[(u64, V)], b: &[(u64, V)], base: &[(u64, V)]) -> (Vec<(u64, V)>, bool) {
+    let get = |t: &[(u64, V)], h: u64| t.iter().find(|(k, _)| *k == h).map(|(_, v)| *v);
+    let mut keys: Vec<u64> = a.iter().chain(b).chain(base).map(|(k, _)| *k).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut out = Vec::new();
+    let mut conflict = false;
+    for h in keys {
+        let (x, y, w) = (get(a, h), get(b, h), get(base, h));
+        let v = if x == y || y == w {
+            x
+        } else if x == w {
+            y
+        } else {
+            conflict = true;
+            x
+        };
+        if let Some(v) = v {
+            out.push((h, v));
+        }
+    }
+    (out, conflict)
 }
 
 impl Default for SyncTail {
@@ -3893,7 +4089,7 @@ impl Default for Sync {
         let geo_wait = if narrow_stages() { MTLStages::All } else { MTLStages::empty() };
         let uav_access = if uav_track() { Sync::SHADERS } else { MTLStages::empty() };
         let start = Sync::slots(start.0, start.1);
-        Sync { pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None, fpool: None, fcur: None, writers: Vec::new(), writers_all: false, fcur_att: Vec::new(), trans: Vec::new(), call_era: None, uav_encs: None, fwait: Vec::new() }
+        Sync { pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None, fpool: None, fcur: None, writers: Vec::new(), writers_all: false, fcur_att: Vec::new(), trans: Vec::new(), call_era: None, uav_encs: None, fwait: Vec::new(), isolated: false, iso: ([None, None], [None, None], Vec::new(), MTLStages::empty()) }
     }
 }
 
@@ -4041,6 +4237,21 @@ impl Sync {
 
     /// What the next list of the call starts from (after the list's encoders ended).
     fn take_tail(&mut self) -> SyncTail {
+        if self.isolated {
+            // What the list's encoders took goes on too (the work after the hoisted work needs it).
+            for k in 0..2 {
+                if let Some((na, nb)) = self.iso.1[k].take() {
+                    self.app[k] = Some(self.app[k].map_or((na, nb), |(x, y)| (x | na, y | nb)));
+                }
+            }
+            for (f, st) in std::mem::take(&mut self.iso.2) {
+                match self.fwait.iter_mut().find(|(g, _)| *g == f) {
+                    Some(w) => w.1 |= st,
+                    None => self.fwait.push((f, st)),
+                }
+            }
+            self.geo_wait |= self.iso.3;
+        }
         SyncTail {
             pending: std::mem::take(&mut self.app),
             attachments: std::mem::take(&mut self.attachments),
@@ -4102,6 +4313,22 @@ impl Sync {
     /// `after`: without the split the other slot keeps waiting for the union's 'after' stages (one
     /// barrier, as before). The D3D12 and own parts go too.
     fn taken(&mut self, k: usize, after: MTLStages) {
+        if self.isolated {
+            let (p, a) = (self.pending[k], self.app[k]);
+            for (slot, v) in [(&mut self.iso.0[k], p), (&mut self.iso.1[k], a)] {
+                if let Some((na, nb)) = v {
+                    *slot = Some(slot.map_or((na, nb), |(x, y)| (x | na, y | nb)));
+                }
+            }
+            if k == 0 {
+                for (f, st) in self.fwait.clone() {
+                    match self.iso.2.iter_mut().find(|(g, _)| *g == f) {
+                        Some(w) => w.1 |= st,
+                        None => self.iso.2.push((f, st)),
+                    }
+                }
+            }
+        }
         self.pending[k] = None;
         if k == 0 {
             self.fwait.clear();
@@ -4316,10 +4543,15 @@ impl Sync {
     /// recorded before the pass began (in_pass folds the others back). The encoder's end passes the
     /// wait on to later vertex-side work (`end`, geo_pass).
     fn draw(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, geo_reads: bool) {
-        if !geo_reads || self.geo_wait.is_empty() {
+        // Isolated: the waits earlier draws of the list took as well, once per encoder.
+        let acc = if self.isolated { self.iso.3 } else { MTLStages::empty() };
+        if !geo_reads || (self.geo_wait | acc).is_empty() || (self.isolated && self.geo_pass) {
             return;
         }
-        let after = std::mem::replace(&mut self.geo_wait, MTLStages::empty());
+        let after = std::mem::replace(&mut self.geo_wait, MTLStages::empty()) | acc;
+        if self.isolated {
+            self.iso.3 = after;
+        }
         self.geo_pass = true;
         let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
         crate::passlog::ev(|| format!("v {:x} {:x}", after.0, geometry.0));
@@ -4387,13 +4619,29 @@ impl Sync {
             return;
         }
         let k = Sync::kind(stages);
-        if let Some((mut after, before)) = self.view(k) {
+        // Isolated: the barriers earlier encoders of the list took, again (no producer barrier passed
+        // them on).
+        let view = match (self.view(k), self.isolated.then_some(self.iso.0[k]).flatten()) {
+            (Some((a, b)), Some((x, y))) => Some((a | x, b | y)),
+            (v, w) => v.or(w),
+        };
+        if let Some((mut after, before)) = view {
             let now = before & stages;
             // M4DX_ENC_FENCE: the compute slot's fence waits; the queue barrier covers those that can't.
             let mut waits = Vec::new();
-            if k == 0 && !self.fwait.is_empty() {
+            if k == 0 && (!self.fwait.is_empty() || (self.isolated && !self.iso.2.is_empty())) {
                 let pool = self.fpool.clone().unwrap();
-                for (f, fa) in std::mem::take(&mut self.fwait) {
+                let mut fw = std::mem::take(&mut self.fwait);
+                if self.isolated {
+                    // Kept for `taken`, which adds them to iso.
+                    self.fwait = fw.clone();
+                    for e in &self.iso.2 {
+                        if !fw.iter().any(|(g, _)| *g == e.0) {
+                            fw.push(*e);
+                        }
+                    }
+                }
+                for (f, fa) in fw {
                     match pool.waitable(f) {
                         Some(fence) => waits.push(fence),
                         None => after |= fa,
@@ -4429,6 +4677,10 @@ impl Sync {
         }
         let before = std::mem::replace(&mut self.producer, MTLStages::empty());
         let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
+        if self.isolated {
+            self.geo_pass = false;
+            return;
+        }
         if std::mem::take(&mut self.geo_pass) && !before.contains(geometry) && !Sync::full() && barrier_mode() != 2 {
             // Narrow: this encoder's vertex-side stages took the deferred geometry wait (`draw`); later
             // vertex-side work waits for them only, not for this encoder's fragment work.
