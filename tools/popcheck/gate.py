@@ -23,7 +23,9 @@ last_n = int(os.environ.get("POPCHECK_GATE_WINDOWS", "9"))
 # Metal System Trace (#m4dx 2026-12-06). So runs that submit differently are compared on fps.
 # Since 2026-12-06 queue mode is the default (submit_thread, queue_chunks) and M4DX_ENCODE_ASYNC=0 gives the old
 # encode-at-Close shape (encoded_at_close), so a main build from before that change is compared on fps too.
-SHAPE_KEYS = ("encoded_at_close", "submit_thread", "queue_chunks")
+# Likewise M4DX_QUEUE_THREADS > 1 (the default since 2026-12-06, queue_par_chunks) cuts a call into command
+# buffers differently from QUEUE_THREADS=1 (plan_chunks vs M4DX_QUEUE_CHUNK), so those two are compared on fps.
+SHAPE_KEYS = ("encoded_at_close", "submit_thread", "queue_chunks", "queue_par_chunks")
 
 
 def shape(text):
