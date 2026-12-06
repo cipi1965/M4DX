@@ -19,12 +19,14 @@ pub mod dxil_scan;
 pub mod dxilconv;
 pub mod encode_pool;
 pub mod formats;
+pub mod gpufreq;
 pub mod gsemu;
 pub mod handles;
 pub mod msc;
 pub mod passlog;
 pub mod pipeline;
 pub mod pso_cache;
+pub mod pso_defer;
 pub mod queue;
 pub mod resolve;
 pub mod shader_cache;
@@ -33,6 +35,7 @@ pub mod so;
 pub mod stats;
 pub mod swapchain;
 pub mod timestamps;
+pub mod uavres;
 
 /// Debug switches read once: `env::var_os` takes a lock and copies (~95 ns under Rosetta), too
 /// much for per-draw checks.
@@ -239,6 +242,7 @@ unsafe extern "C" fn texture_create(args: *mut c_void) -> NTSTATUS {
             device::LIVE_TEXTURES.lock().unwrap().push(Arc::downgrade(&t));
         }
         p.texture = handles::into_handle(Object::Texture(t));
+        uavres::add_id(p.resource_id, p.texture);
         STATUS_SUCCESS
     })
 }
@@ -434,7 +438,9 @@ unsafe extern "C" fn buffer_create(args: *mut c_void) -> NTSTATUS {
         let Some(b) = b else { return STATUS_NO_MEMORY };
         p.gpu_va = b.gpu_va;
         p.cpu_ptr = b.cpu_ptr;
+        let size = b.mtl.length() as u64;
         p.buffer = handles::into_handle(Object::Buffer(Arc::new(b)));
+        uavres::add_buffer(p.buffer, p.gpu_va, size, p.cpu_ptr);
         STATUS_SUCCESS
     })
 }
@@ -495,6 +501,7 @@ unsafe extern "C" fn view_create(args: *mut c_void) -> NTSTATUS {
         if whole {
             p.view = 0;
             p.resource_id = t.mtl.gpuResourceID().to_raw();
+            uavres::add_id(p.resource_id, p.texture);
             return STATUS_SUCCESS;
         }
         let fmt = if p.dxgi_format == 0 { t.dxgi_format } else { p.dxgi_format };
@@ -503,6 +510,7 @@ unsafe extern "C" fn view_create(args: *mut c_void) -> NTSTATUS {
         };
         p.resource_id = v.mtl.gpuResourceID().to_raw();
         p.view = handles::into_handle(Object::View(Arc::new(v)));
+        uavres::add_id(p.resource_id, p.texture);
         STATUS_SUCCESS
     })
 }
@@ -576,6 +584,7 @@ unsafe extern "C" fn buffer_view_create(args: *mut c_void) -> NTSTATUS {
         p.pad_elements = pad;
         p.resource_id = v.mtl.gpuResourceID().to_raw();
         p.view = handles::into_handle(Object::BufferView(Arc::new(v)));
+        uavres::add_id(p.resource_id, p.buffer);
         STATUS_SUCCESS
     })
 }

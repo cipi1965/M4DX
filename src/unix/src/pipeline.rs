@@ -53,6 +53,141 @@ impl RootSig {
             .collect()
     }
 
+    /// M4DX_UAV_RESOURCE: where UAV register `reg` of `space` lives in the root arguments, as seen by a
+    /// stage with D3D12_SHADER_VISIBILITY `vis` (None: a compute shader, which sees every parameter).
+    fn uav_slot(&self, space: u32, reg: u32, vis: Option<u32>, srv: bool) -> Option<crate::uavres::UavSlot> {
+        // Root parameter type and descriptor range type: UAV 4 / 1, SRV 3 / 0.
+        let (root_type, range_type) = if srv { (3, 0) } else { (4, 1) };
+        use crate::uavres::UavSlot;
+        let seen = |p: &wire::m4dx_root_param| vis.is_none_or(|v| p.visibility == 0 || p.visibility == v);
+        for (i, p) in self.src.params.iter().enumerate() {
+            if p.type_ == root_type && p.space == space && p.shader_register == reg && seen(p) {
+                return Some(UavSlot::Root(*self.offsets.get(i)?));
+            }
+        }
+        for (i, p) in self.src.params.iter().enumerate() {
+            if p.type_ != 0 || !seen(p) {
+                continue;
+            }
+            // Descriptor offsets from the table start; OFFSET_APPEND (0xffffffff) follows the previous range.
+            let mut next = Some(0u32);
+            for r in self.src.ranges.iter().skip(p.first_range as usize).take(p.range_count as usize) {
+                let start = if r.offset == u32::MAX { next } else { Some(r.offset) };
+                if r.type_ == range_type && r.space == space && reg >= r.base_register && (r.count == u32::MAX || reg - r.base_register < r.count) {
+                    return Some(UavSlot::Table(*self.offsets.get(i)?, start?.checked_add(reg - r.base_register)?));
+                }
+                next = if r.count == u32::MAX { None } else { start.and_then(|s| s.checked_add(r.count)) };
+            }
+        }
+        None
+    }
+
+    /// M4DX_UAV_RESOURCE: the UAVs a group of shader stages `(code, visibility)` may access, resolved
+    /// against this root signature where it can be (crate::uavres). `extra`: the group also writes
+    /// UAVs M4DX adds (stream output): any.
+    pub fn uav_use(rs: Option<&RootSig>, stages: &[(&[u8], Option<u32>)], extra: bool) -> crate::uavres::UavUse {
+        RootSig::binding_use(rs, stages, extra, false)
+    }
+
+    /// `uav_use` for SRVs (M4DX_UAV_RESOURCE's passlog diagnostics only): `writes` stays false.
+    pub fn srv_use(rs: Option<&RootSig>, stages: &[(&[u8], Option<u32>)]) -> crate::uavres::UavUse {
+        RootSig::binding_use(rs, stages, false, true)
+    }
+
+    fn binding_use(rs: Option<&RootSig>, stages: &[(&[u8], Option<u32>)], extra: bool, srv: bool) -> crate::uavres::UavUse {
+        use crate::sig::Class;
+        let class = if srv { Class::Srv } else { Class::Uav };
+        let mut u = crate::uavres::UavUse { access: extra, writes: extra, any: extra, sig_hash: rs.map_or(0, |r| r.ir.1), ..Default::default() };
+        if !crate::uavres::enabled() {
+            // Unused: everything counts as any.
+            u.access = stages.iter().any(|(c, _)| crate::sig::accesses_uavs(c)) || extra;
+            u.any = true;
+            return u;
+        }
+        for &(code, vis) in stages {
+            let accesses = if srv { crate::sig::bindings(code).is_none_or(|b| b.iter().any(|b| b.class == Class::Srv)) && !code.is_empty() } else { crate::sig::accesses_uavs(code) };
+            if !accesses {
+                continue;
+            }
+            u.access = true;
+            u.writes |= !srv && crate::sig::writes_uavs(code);
+            if u.any {
+                continue;
+            }
+            let (Some(rs), Some(bindings)) = (rs, crate::sig::class_bindings(code, class)) else {
+                u.any = true;
+                continue;
+            };
+            for b in bindings {
+                if b.upper == u32::MAX || (b.upper - b.lower) as usize >= crate::uavres::MAX_SLOTS || u.slots.len() > crate::uavres::MAX_SLOTS {
+                    u.any = true;
+                    break;
+                }
+                for reg in b.lower..=b.upper {
+                    match rs.uav_slot(b.space, reg, vis, srv) {
+                        Some(s) if !u.slots.contains(&s) => u.slots.push(s),
+                        Some(_) => {}
+                        None => u.any = true,
+                    }
+                }
+            }
+        }
+        if u.any {
+            u.slots.clear();
+        }
+        u
+    }
+
+    /// M4DX_RR_NARROW: the resources a group of shader stages `(code, visibility)` may read through SRVs
+    /// or UAVs (what Pipeline::geo_reads covers), resolved against this root signature where it can be
+    /// (crate::uavres). SM 4/5 bytecode: its RDEF bindings. Off: unused (any).
+    pub fn srv_uav_use(rs: Option<&RootSig>, stages: &[(&[u8], Option<u32>)]) -> crate::uavres::UavUse {
+        use crate::sig::Class;
+        let mut u = crate::uavres::UavUse { sig_hash: rs.map_or(0, |r| r.ir.1), ..Default::default() };
+        if !crate::uavres::rr_narrow() {
+            u.access = true;
+            u.any = true;
+            return u;
+        }
+        for &(code, vis) in stages {
+            if code.is_empty() {
+                continue;
+            }
+            for (class, srv) in [(Class::Srv, true), (Class::Uav, false)] {
+                // None: the shader indexes the resource heap, or its bindings are unknown (no PSV0 or RDEF).
+                let bindings = crate::sig::class_bindings_rdef(code, class);
+                if bindings.as_ref().is_some_and(|b| b.is_empty()) {
+                    continue;
+                }
+                u.access = true;
+                if u.any {
+                    continue;
+                }
+                let (Some(rs), Some(bindings)) = (rs, bindings) else {
+                    u.any = true;
+                    continue;
+                };
+                for b in bindings {
+                    if b.upper == u32::MAX || (b.upper - b.lower) as usize >= crate::uavres::MAX_SLOTS || u.slots.len() > crate::uavres::MAX_SLOTS {
+                        u.any = true;
+                        break;
+                    }
+                    for reg in b.lower..=b.upper {
+                        match rs.uav_slot(b.space, reg, vis, srv) {
+                            Some(s) if !u.slots.contains(&s) => u.slots.push(s),
+                            Some(_) => {}
+                            None => u.any = true,
+                        }
+                    }
+                }
+            }
+        }
+        if u.any {
+            u.slots.clear();
+        }
+        u
+    }
+
     /// Parameter `i` as (D3D12_ROOT_PARAMETER_TYPE, value count for constants), to tell whether a
     /// root argument can carry over to another root signature.
     pub fn param_kind(&self, i: usize) -> Option<(u32, u32)> {
@@ -349,7 +484,8 @@ fn slice<'a, T>(ptr: u64, n: u32) -> &'a [T] {
 }
 
 pub struct Pipeline {
-    pub state: Mtl<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// Ready at creation, or still compiling with M4DX_PSO_DEFER (pso_defer.rs; `get` waits).
+    pub state: crate::pso_defer::Lazy<ProtocolObject<dyn MTLRenderPipelineState>>,
     /// Depth-stencil state, indexed by the bound DSV's read-only flags (bit 0 depth, bit 1
     /// stencil): a read-only DSV turns the pipeline's writes off.
     pub depth_stencil: [Option<Mtl<ProtocolObject<dyn MTLDepthStencilState>>>; 4],
@@ -392,6 +528,8 @@ pub struct Pipeline {
     /// stages a UAV barrier waits for with M4DX_UAV_TRACK=1 (queue.rs Sync::uav_access).
     pub geo_uav_access: bool,
     pub uav_access: bool,
+    /// M4DX_RR_NARROW: the resources its vertex-side stages may read through SRVs or UAVs.
+    pub rr_geo: crate::uavres::UavUse,
 }
 
 /// The descriptor a pipeline was created from, kept to make variants for other depth formats.
@@ -467,6 +605,46 @@ struct Stage {
     ds: Option<msc::DsInfo>,
 }
 
+// MTLLibrary is thread-safe; the rest is plain data. Shared through the M4DX_PSO_STAGES memo.
+unsafe impl Send for Stage {}
+unsafe impl Sync for Stage {}
+
+/// M4DX_PSO_STAGES=<entries> (`1`: 4096; off by default): converted shaders (MTLLibrary, reflection)
+/// kept in memory under the shader cache's pre-rewrite key, so PSOs sharing a shader (HZD: 48,800
+/// lookups for ~16.5k shaders) skip the cache read, `newLibraryWithData` and the reflection parse, and
+/// concurrent creations of one shader convert it once (the others wait for it). Oldest entries go first.
+fn stage_memo_cap() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| match std::env::var("M4DX_PSO_STAGES").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(1) => 4096,
+        Some(n) => n,
+        None => 0,
+    })
+}
+
+type StageSlot = Arc<std::sync::Mutex<Option<Arc<Stage>>>>;
+struct StageMemo {
+    map: std::collections::HashMap<u128, StageSlot>,
+    order: std::collections::VecDeque<u128>,
+}
+
+/// The memo's slot for `key` (created empty): its lock is held while the shader is converted.
+fn stage_slot(key: u128) -> StageSlot {
+    static M: std::sync::OnceLock<std::sync::Mutex<StageMemo>> = std::sync::OnceLock::new();
+    let mut m = M.get_or_init(|| std::sync::Mutex::new(StageMemo { map: Default::default(), order: Default::default() })).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = m.map.get(&key) {
+        return s.clone();
+    }
+    while m.order.len() >= stage_memo_cap() {
+        let Some(old) = m.order.pop_front() else { break };
+        m.map.remove(&old);
+    }
+    let s: StageSlot = Default::default();
+    m.map.insert(key, s.clone());
+    m.order.push_back(key);
+    s
+}
+
 /// How draws with an emulated (mesh) pipeline are encoded (gsemu.rs).
 #[derive(Clone, Copy, Debug)]
 pub enum Emu {
@@ -488,7 +666,7 @@ fn shader_hash(code: &[u8]) -> u64 {
     code.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
 }
 
-fn convert(device: &Device, code: &[u8], rootsig: Option<&RootSig>, int_rt_mask: u8, dual_source: bool) -> Result<Stage, String> {
+fn convert(device: &Device, code: &[u8], rootsig: Option<&RootSig>, int_rt_mask: u8, dual_source: bool) -> Result<Arc<Stage>, String> {
     convert_with(device, code, rootsig, &msc::Options { int_rt_mask, dual_source, ..Default::default() })
 }
 
@@ -539,7 +717,7 @@ fn convert_rewritten(code: &[u8], rootsig: Option<&RootSig>, opts: &msc::Options
     Ok(c)
 }
 
-fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &msc::Options) -> Result<Stage, String> {
+fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &msc::Options) -> Result<Arc<Stage>, String> {
     // Debugging aids: M4DX_SHADER_DUMP=dir writes every shader as <hash>.bin; M4DX_SHADER_REPLACE=dir
     // uses <hash>.bin from there instead of the application's bytecode when it exists.
     let hash = shader_hash(code);
@@ -579,6 +757,14 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     } else {
         None
     };
+    // M4DX_PSO_STAGES: the converted shader from memory, or convert it holding its slot (concurrent
+    // requests for it wait). Debug replacement and dumps bypass the memo (they're read per call).
+    let memo = pre_key.filter(|_| stage_memo_cap() > 0 && std::env::var_os("M4DX_SHADER_REPLACE").is_none() && std::env::var_os("M4DX_SHADER_DUMP").is_none() && std::env::var_os("M4DX_DUMP_REFLECTION").is_none()).map(stage_slot);
+    let mut held = memo.as_ref().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(s) = held.as_ref().and_then(|g| (**g).clone()) {
+        crate::stats::count(crate::stats::STAGE_MEMO_HIT, 1);
+        return Ok(s);
+    }
     let c = match pre_key.and_then(|k| crate::stats::timed(crate::stats::MSC_CACHE_LOAD, || crate::shader_cache::load(k))) {
         Some(c) => {
             crate::stats::count(crate::stats::MSC_CACHE_HIT, 1);
@@ -610,7 +796,38 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     } else {
         0
     };
-    Ok(Stage { lib, entry: c.entry_point, id, reflection, tg_size: c.tg_size, hash, stage_in, vs_output_size: c.vs_output_size, gs: c.gs, hs: c.hs, ds: c.ds })
+    let s = Arc::new(Stage { lib, entry: c.entry_point, id, reflection, tg_size: c.tg_size, hash, stage_in, vs_output_size: c.vs_output_size, gs: c.gs, hs: c.hs, ds: c.ds });
+    if let Some(g) = held.as_mut() {
+        **g = Some(s.clone());
+    }
+    Ok(s)
+}
+
+/// The render pipeline state for `desc`: created now, or with M4DX_PSO_DEFER queued on the PSO pool
+/// from a copy of the descriptor (the caller keeps `desc` for depth variants).
+fn render_state(device: &Device, desc: &VariantDesc, key: Option<u128>, what: &'static str) -> Result<crate::pso_defer::Lazy<ProtocolObject<dyn MTLRenderPipelineState>>, String> {
+    fn rd(d: &VariantDesc) -> crate::pso_cache::RenderDesc<'_> {
+        match d {
+            VariantDesc::Render(d) => crate::pso_cache::RenderDesc::Render(d),
+            VariantDesc::Mesh(d) => crate::pso_cache::RenderDesc::Mesh(d),
+        }
+    }
+    if !crate::pso_defer::enabled() {
+        return crate::pso_cache::render(&device.mtl, rd(desc), key).map(crate::pso_defer::Lazy::ready).map_err(|e| format!("{what}: {e:?}"));
+    }
+    use objc2_foundation::NSCopying;
+    let copy = crate::pso_defer::SendBox(match desc {
+        VariantDesc::Render(d) => VariantDesc::Render(d.copy()),
+        VariantDesc::Mesh(d) => VariantDesc::Mesh(d.copy()),
+    });
+    let dev = Mtl(device.mtl.0.clone());
+    Ok(crate::pso_defer::Lazy::defer(
+        what,
+        Box::new(move || {
+            let copy = copy;
+            crate::pso_cache::render(&dev, rd(&copy.0), key).map_err(|e| format!("{what}: {e:?}"))
+        }),
+    ))
 }
 
 /// A 32-bit-per-component vertex format read as the shader input's component type (1 uint,
@@ -875,6 +1092,17 @@ impl Pipeline {
         let writes_uavs = geo_writes_uavs || crate::sig::writes_uavs(ps_code);
         let uav_access = geo_uav_access || crate::sig::accesses_uavs(ps_code);
         crate::passlog::line(|| format!("A {} {} {} {}", geo_uav_access as u8, geo_writes_uavs as u8, crate::sig::accesses_uavs(ps_code) as u8, writes_uavs as u8));
+        // D3D12_SHADER_VISIBILITY: vertex 1, hull 2, domain 3, geometry 4. Stream output's own GS and
+        // root UAVs: any (its root signature is a derived one, whose hash differs).
+        let mut rr_geo = RootSig::srv_uav_use(
+            rootsig.as_deref(),
+            &[(vs_code, Some(1)), (slice(p.hs, p.hs_size as u32), Some(2)), (slice(p.ds, p.ds_size as u32), Some(3)), (gs_code, Some(4))],
+        );
+        if p.so_entry_count != 0 {
+            rr_geo.access = true;
+            rr_geo.any = true;
+            rr_geo.slots.clear();
+        }
         let geo_reads = p.so_entry_count != 0
             || [vs_code, slice(p.hs, p.hs_size as u32), slice(p.ds, p.ds_size as u32), gs_code].iter().any(|c| crate::sig::reads_resources(c));
         // Stream output: a generated pass-through GS (so.rs) and a root signature with its UAVs.
@@ -987,7 +1215,7 @@ impl Pipeline {
                 r => Some(r?),
             }
         };
-        let other = |code: &[u8]| -> Result<Option<Stage>, String> {
+        let other = |code: &[u8]| -> Result<Option<Arc<Stage>>, String> {
             if code.is_empty() {
                 Ok(None)
             } else {
@@ -1149,12 +1377,12 @@ impl Pipeline {
                 })
             };
             set_attachments!(&d, p, blend, rts, dual, renderable, depth_fmt, atoc);
-            let state = crate::pso_cache::render(&device.mtl, crate::pso_cache::RenderDesc::Mesh(&d), key)
-                .map_err(|e| format!("mesh pipeline: {e:?}"))?;
+            let d = VariantDesc::Mesh(d);
+            let state = render_state(device, &d, key, "mesh pipeline")?;
             if crate::env_flags::trace() {
                 eprintln!("m4dx: emulated pipeline {emu:?}");
             }
-            (state, Some(emu), want_variants.then(|| VariantDesc::Mesh(d)))
+            (state, Some(emu), want_variants.then_some(d))
         } else {
             let d = MTLRenderPipelineDescriptor::new();
             let vfn = vs.lib.newFunctionWithName(&NSString::from_str(&vs.entry)).ok_or("vertex entry point missing")?;
@@ -1209,8 +1437,9 @@ impl Pipeline {
                     _ => MTLPrimitiveTopologyClass::Unspecified,
                 })
             };
-            let state = crate::pso_cache::render(&device.mtl, crate::pso_cache::RenderDesc::Render(&d), key).map_err(|e| format!("pipeline: {e:?}"))?;
-            (state, None, want_variants.then(|| VariantDesc::Render(d)))
+            let d = VariantDesc::Render(d);
+            let state = render_state(device, &d, key, "pipeline")?;
+            (state, None, want_variants.then_some(d))
         };
 
         let ds_state = |ro: usize| {
@@ -1247,7 +1476,7 @@ impl Pipeline {
         let depth_variants = vdesc.map(|desc| Box::new(DepthVariants { depth_stencil: ds_states(), cache: std::sync::Mutex::new((desc, Vec::new())), key }));
 
         Ok(Pipeline {
-            state: Mtl(state),
+            state,
             depth_stencil,
             cull: match p.cull_mode {
                 2 => MTLCullMode::Front,
@@ -1272,6 +1501,7 @@ impl Pipeline {
             geo_writes_uavs,
             geo_uav_access,
             uav_access,
+            rr_geo,
         })
     }
 }
@@ -1288,11 +1518,15 @@ fn cstr(b: &[core::ffi::c_char]) -> &str {
 
 /// A compute pipeline state (CS through MSC).
 pub struct ComputePipeline {
-    pub state: Mtl<ProtocolObject<dyn MTLComputePipelineState>>,
+    /// Ready at creation, or still compiling with M4DX_PSO_DEFER (pso_defer.rs; `get` waits).
+    pub state: crate::pso_defer::Lazy<ProtocolObject<dyn MTLComputePipelineState>>,
     pub tg_size: MTLSize,
     pub rootsig: Option<Arc<RootSig>>,
     pub hash: u64,
     pub skip: bool,
+    /// M4DX_UAV_RESOURCE / M4DX_DISPATCH_OVERLAP: the UAVs it may access, and the SRVs.
+    pub uav: crate::uavres::UavUse,
+    pub srv: crate::uavres::UavUse,
 }
 
 impl ComputePipeline {
@@ -1306,20 +1540,37 @@ impl ComputePipeline {
         }
         let cs = convert(device, code, rootsig.as_deref(), 0, false)?;
         let f = cs.lib.newFunctionWithName(&NSString::from_str(&cs.entry)).ok_or("compute entry point missing")?;
-        let state = if crate::pso_cache::enabled() {
-            let key = crate::pso_cache::key_start(&device.mtl).field(b"compute").field(&cs.id.to_le_bytes()).field(&cs.hash.to_le_bytes()).finish();
-            crate::pso_cache::compute(&device.mtl, &f, key)
+        let key = crate::pso_cache::enabled().then(|| crate::pso_cache::key_start(&device.mtl).field(b"compute").field(&cs.id.to_le_bytes()).field(&cs.hash.to_le_bytes()).finish());
+        let make = move |dev: &ProtocolObject<dyn MTLDevice>, f: &ProtocolObject<dyn MTLFunction>| {
+            match key {
+                Some(key) => crate::pso_cache::compute(dev, f, key),
+                None => crate::stats::timed(crate::stats::MTL_PIPELINE, || dev.newComputePipelineStateWithFunction_error(f)),
+            }
+            .map_err(|e| format!("compute pipeline: {e:?}"))
+        };
+        let state = if crate::pso_defer::enabled() {
+            let job = crate::pso_defer::SendBox((Mtl(device.mtl.0.clone()), f));
+            crate::pso_defer::Lazy::defer(
+                "compute",
+                Box::new(move || {
+                    let job = job;
+                    make(&job.0.0, &job.0.1)
+                }),
+            )
         } else {
-            crate::stats::timed(crate::stats::MTL_PIPELINE, || device.mtl.newComputePipelineStateWithFunction_error(&f))
-        }
-        .map_err(|e| format!("compute pipeline: {e:?}"))?;
+            crate::pso_defer::Lazy::ready(make(&device.mtl, &f)?)
+        };
         let [x, y, z] = cs.tg_size;
+        let uav = RootSig::uav_use(rootsig.as_deref(), &[(code, None)], false);
+        let srv = if crate::uavres::enabled() { RootSig::srv_use(rootsig.as_deref(), &[(code, None)]) } else { Default::default() };
         Ok(ComputePipeline {
-            state: Mtl(state),
+            state,
             tg_size: MTLSize { width: x.max(1) as _, height: y.max(1) as _, depth: z.max(1) as _ },
             rootsig,
             hash: cs.hash,
             skip: skipped(cs.hash),
+            uav,
+            srv,
         })
     }
 }

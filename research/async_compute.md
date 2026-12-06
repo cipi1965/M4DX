@@ -92,6 +92,8 @@ With saturating compute (1024 threadgroups) nothing overlaps in any case (3–7 
 
 ## 5. M4DX_UAV_TRACK=1 (this branch, off by default)
 
+On by default in queue mode since 2026-12-06 (`M4DX_UAV_TRACK=0` off; off with `M4DX_ENCODE_ASYNC=0` unless `=1`).
+
 Sync tracks which shader stages may have accessed UAVs since the last UAV barrier or full barrier of the list
 (`Sync::uav_access`). It counts dispatches, draws whose pipeline declares UAVs in vertex-side stages or any stage
 (`Pipeline::geo_uav_access` / `uav_access`, `sig::declares_uavs`, reads included because UAV barriers also order
