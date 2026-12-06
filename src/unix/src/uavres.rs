@@ -1,49 +1,62 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-//! Which resources a draw's shader stages may access: a registry from GPU addresses and resource IDs
-//! back to the unix handles barriers name, and the lookup of a pipeline's bindings in the bound root
-//! arguments and descriptor tables.
+//! M4DX_UAV_RESOURCE=1 (with M4DX_UAV_TRACK=1): per-resource UAV barriers. Also used by
+//! M4DX_DISPATCH_OVERLAP=1 (queue.rs `DispatchDeps`): which resources a dispatch may access, and by
+//! M4DX_RR_NARROW=1 (queue.rs `Sync::geo_res`): which resources a draw's vertex-side stages may read.
 //!
-//! Ported from #219 (M4DX_UAV_RESOURCE, branch uav-per-resource) and #221 (M4DX_RENDER_DEPS), which
-//! build their per-resource rules on the same registry; here it serves M4DX_RR_NARROW=1 (queue.rs
-//! `Sync::draw`): a render->render transition's deferred vertex-side wait is taken only by draws whose
-//! vertex-side stages may read the transitioned resource. Anything that can't be resolved cheaply
-//! (heap indexing, unbounded or large ranges, a root signature that isn't the pipeline's, descriptors
-//! this registry doesn't know, ambiguous addresses) counts as "may access any resource" (ANY).
+//! A D3D12 UAV barrier names a resource (`pResource`; NULL means every UAV). With this flag a UAV barrier
+//! on R waits only for the shader stages that may have accessed R since the last UAV barrier on it,
+//! instead of every stage that accessed any UAV (queue.rs `Sync::uav_barrier_on`). For that each
+//! draw and dispatch notes which UAV resources its stages may access: the pipeline's UAV bindings
+//! (`UavUse`, from the DXIL resource bindings and #209's per-stage write scan) are looked up in the
+//! bound root arguments, and descriptor tables in the shader-visible heap. Anything that can't be
+//! resolved cheaply (heap indexing, unbounded or large ranges, a root signature that isn't the
+//! pipeline's, descriptors this registry doesn't know) counts as "may access any UAV".
 //!
-//! The registry is only filled while the flag is on.
+//! Resources are named by their unix handles, as the barriers name them. The registry maps the GPU
+//! addresses of buffers and the resource IDs of textures and views back to those handles. It is only
+//! filled while the flag is on.
 use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
 
+/// M4DX_UAV_RESOURCE=1 and M4DX_UAV_TRACK=1, or M4DX_DISPATCH_OVERLAP=1.
+pub fn enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
+        (on("M4DX_UAV_RESOURCE") && on("M4DX_UAV_TRACK")) || on("M4DX_DISPATCH_OVERLAP")
+    })
+}
+
 /// M4DX_RR_NARROW=1 (queue mode with M4DX_LIST_CARRY): deferred vertex-side waits of render->render
-/// transitions go only to draws whose vertex-side stages may read the resource. Off by default.
+/// transitions go only to draws whose vertex-side stages may read the resource (queue.rs `Sync::draw`,
+/// research/rr_narrow.md). Off by default.
 pub fn rr_narrow() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_RR_NARROW").is_ok_and(|v| v == "1"))
 }
 
-/// The registry is kept (some per-resource rule is on).
-pub fn enabled() -> bool {
-    rr_narrow()
+/// The registry is kept: `enabled()`, or M4DX_RR_NARROW.
+pub fn registry_on() -> bool {
+    enabled() || rr_narrow()
 }
 
-/// Where a pipeline stage's binding lives in the root arguments.
+/// Where a pipeline stage's UAV binding lives in the root arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UavSlot {
-    /// A root descriptor: the GPU address at this byte offset of the top-level argument buffer.
+    /// A root UAV descriptor: the GPU address at this byte offset of the top-level argument buffer.
     Root(u32),
     /// A descriptor table at this byte offset; the descriptor at this index from the table's start.
     Table(u32, u32),
 }
 
-/// The resources one group of shader stages (vertex-side, pixel or compute) of a pipeline may access
-/// through some register classes.
+/// The UAVs one group of shader stages (vertex-side, pixel or compute) of a pipeline may access.
 #[derive(Clone, Debug, Default)]
 pub struct UavUse {
-    /// It accesses such resources at all.
+    /// It accesses UAVs at all.
     pub access: bool,
-    /// It may write them (unused for reads).
+    /// It may write them (sig::writes_uavs, per stage).
     pub writes: bool,
-    /// Which can't be told: every resource.
+    /// Which UAVs can't be told: every UAV.
     pub any: bool,
     /// The bindings, resolved against the pipeline's root signature (`any` when that failed).
     pub slots: Vec<UavSlot>,
@@ -74,7 +87,7 @@ fn reg() -> &'static RwLock<Registry> {
 
 /// A buffer was created: [va, va + size) with CPU pointer `cpu` (0 for private memory).
 pub fn add_buffer(handle: u64, va: u64, size: u64, cpu: u64) {
-    if !enabled() || va == 0 || size == 0 {
+    if !registry_on() || va == 0 || size == 0 {
         return;
     }
     let end = va.saturating_add(size);
@@ -90,7 +103,7 @@ pub fn add_buffer(handle: u64, va: u64, size: u64, cpu: u64) {
 
 /// A resource ID (texture, view, buffer view) the PE side may put in descriptors, owned by `handle`.
 pub fn add_id(id: u64, handle: u64) {
-    if !enabled() || id == 0 {
+    if !registry_on() || id == 0 {
         return;
     }
     reg().write().unwrap().ids.insert(id, handle);
@@ -98,7 +111,7 @@ pub fn add_id(id: u64, handle: u64) {
 
 /// A handle was released (its object is about to go away).
 pub fn remove_buffer(handle: u64, va: u64) {
-    if !enabled() {
+    if !registry_on() {
         return;
     }
     let mut r = reg().write().unwrap();
@@ -111,7 +124,7 @@ pub fn remove_buffer(handle: u64, va: u64) {
 /// A texture, view or buffer view was released: its resource ID can't be in valid descriptors any more
 /// (the Metal object, and so the ID, lives on until the GPU is done with it).
 pub fn remove_id(id: u64) {
-    if !enabled() || id == 0 {
+    if !registry_on() || id == 0 {
         return;
     }
     reg().write().unwrap().ids.remove(&id);
@@ -133,7 +146,7 @@ impl Registry {
     }
 }
 
-/// Resolves a pipeline stage group's slots against the root arguments `data` (top-level argument
+/// Resolves a pipeline stage group's UAV slots against the root arguments `data` (top-level argument
 /// buffer of the bound root signature with hash `sig_hash`): the resources it may access, ANY in
 /// `out` for anything unknown. Duplicates are skipped.
 pub fn resolve(u: &UavUse, sig_hash: u64, data: &[u8], out: &mut Vec<u64>) {

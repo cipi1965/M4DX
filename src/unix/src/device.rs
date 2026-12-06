@@ -192,6 +192,14 @@ impl Device {
 
     pub fn create() -> Option<Device> {
         let mtl = MTLCreateSystemDefaultDevice()?;
+        // M4DX_PSO_MAXCONC=1 (off by default): let Metal run more pipeline compiles at once (more
+        // compiler service processes; research/pso_stutter.md).
+        if std::env::var("M4DX_PSO_MAXCONC").is_ok_and(|v| !v.is_empty() && v != "0") {
+            mtl.setShouldMaximizeConcurrentCompilation(true);
+            if crate::env_flags::trace() || crate::stats::enabled() {
+                eprintln!("m4dx: Metal concurrent compilation tasks: {}", mtl.maximumConcurrentCompilationTaskCount());
+            }
+        }
         let desc = MTLResidencySetDescriptor::new();
         unsafe { desc.setInitialCapacity(1024) };
         let residency = mtl.newResidencySetWithDescriptor_error(&desc).ok()?;

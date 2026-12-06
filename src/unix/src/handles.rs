@@ -74,8 +74,8 @@ pub unsafe fn release(h: u64) {
 /// Same as `release`.
 pub(crate) unsafe fn release_now(h: u64) {
     let obj = *unsafe { Box::from_raw(h as *mut Object) };
-    // M4DX_RR_NARROW: the handle no longer names a resource.
-    if crate::uavres::enabled() {
+    // M4DX_UAV_RESOURCE: the handle no longer names a resource.
+    if crate::uavres::registry_on() {
         match &obj {
             Object::Buffer(b) => crate::uavres::remove_buffer(h, b.gpu_va),
             Object::Texture(t) => crate::uavres::remove_id(t.mtl.gpuResourceID().to_raw()),

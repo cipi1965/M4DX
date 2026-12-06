@@ -2,7 +2,8 @@
 //! M4DX_STATS=1: CPU time spent in the layer's entry points, printed every 2 s to stderr
 //! (`m4dx stats: <slot> n=<calls> ms=<total> max=<longest call>` per slot with calls in the window),
 //! plus `gpu busy_ms=<GPU busy time> ms_per_frame=<busy / presents>` from commit feedback, and the
-//! render passes ended by kind (`pass_end`).
+//! render passes ended by kind (`pass_end`). With M4DX_STATS_GPUFREQ=1 also the GPU clock over the window
+//! (`gpu_clock mhz=.. active=..% at_max=..% ctrl=..`, gpufreq.rs; research/gpu_perfstate.md).
 //! M4DX_STATS=2 (or M4DX_STATS=1 with M4DX_STATS_OPS=1) also times every encoded opcode (`op_ms`). That
 //! is an `Instant::now` pair around every record and draw (~2.6 ms CPU per frame on HZD), so it is
 //! opt-in: speed runs (popcheck, gate.py) use M4DX_STATS=1 and must not pay it.
@@ -66,12 +67,29 @@ pub const QUEUE_SPEC_MISS: usize = 37;
 // ResolveQueryData copies deferred to the command buffer's end (count only).
 pub const TS_RESOLVES: usize = 38;
 pub const TS_DEFERRED_COPIES: usize = 39;
-const N_SLOTS: usize = 40;
+// ID3D12CommandQueue::Wait on the caller's thread (timed, the queue drain included); waits skipped because
+// the value was already reached (count only, M4DX_WAIT_SKIP_REACHED).
+pub const QUEUE_WAIT: usize = 40;
+pub const WAIT_SKIPPED: usize = 41;
+// M4DX_PSO_DEFER: Metal pipeline compiles queued (count only) / time first uses waited for one
+// (pso_defer.rs); M4DX_PSO_STAGES: converted shaders reused from memory (count only, pipeline.rs).
+pub const PSO_DEFERRED: usize = 42;
+pub const PSO_DEFER_WAIT: usize = 43;
+pub const STAGE_MEMO_HIT: usize = 44;
+// Present (swapchain.rs): the synchronous Present waiting for the queue thread (part of queue_drain),
+// CAMetalLayer nextDrawable (on whichever thread encodes the present), the present encode+commit when
+// M4DX_PRESENT_ASYNC=1 runs it on the queue thread (part of submit_thread), and presents queued (count).
+pub const PRESENT_DRAIN: usize = 45;
+pub const DRAWABLE_WAIT: usize = 46;
+pub const PRESENT_THREAD: usize = 47;
+const N_SLOTS: usize = 48;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
     "pso_variant", "pso_dedupe", "pso_archive", "pso_archive_miss", "pso_archive_store", "encode_close", "encode_async", "ecl_wait", "submit_thread", "queue_drain", "pass_carried", "queue_chunks",
-    "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss", "ts_resolves", "ts_deferred_copies"];
+    "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss", "ts_resolves", "ts_deferred_copies", "queue_wait", "wait_skipped",
+    "pso_deferred", "pso_defer_wait", "stage_memo_hit",
+    "present_drain", "drawable_wait", "present_thread"];
 
 struct Slot {
     n: AtomicU64,
@@ -85,7 +103,13 @@ static LAST: AtomicU64 = AtomicU64::new(0);
 
 fn start() -> Option<&'static Instant> {
     static T0: OnceLock<Option<Instant>> = OnceLock::new();
-    T0.get_or_init(|| std::env::var_os("M4DX_STATS").map(|_| Instant::now())).as_ref()
+    T0.get_or_init(|| {
+        std::env::var_os("M4DX_STATS").map(|_| {
+            crate::gpufreq::enabled(); // M4DX_STATS_GPUFREQ: first sample (baseline of the first window)
+            Instant::now()
+        })
+    })
+    .as_ref()
 }
 
 pub fn enabled() -> bool {
@@ -207,6 +231,8 @@ fn write_report(now: u64, last: u64) {
             line += &format!(" ms_per_frame={:.2}", gpu_ns as f64 / 1e6 / presents as f64);
         }
     }
+    // M4DX_STATS_GPUFREQ: the GPU clock (DVFS state) over the window (gpufreq.rs).
+    line += &crate::gpufreq::report();
     // Render passes ended, by the command that ended them (most frequent first).
     let mut ends: Vec<(u64, usize)> = PASS_ENDS.iter().enumerate().map(|(i, c)| (c.swap(0, Relaxed), i)).filter(|e| e.0 > 0).collect();
     if !ends.is_empty() {

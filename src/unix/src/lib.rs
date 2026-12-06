@@ -19,12 +19,14 @@ pub mod dxil_scan;
 pub mod dxilconv;
 pub mod encode_pool;
 pub mod formats;
+pub mod gpufreq;
 pub mod gsemu;
 pub mod handles;
 pub mod msc;
 pub mod passlog;
 pub mod pipeline;
 pub mod pso_cache;
+pub mod pso_defer;
 pub mod queue;
 pub mod resolve;
 pub mod shader_cache;
@@ -341,10 +343,28 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
         // deadlocked vkd3d's test_fence_ping_pong_deadlock_stress (two queues ping-ponging one fence
         // through 4096 waits and signals; Metal's submission threads ended up both blocked in the
         // kernel). Waits are rare (HZD: about 1 per frame).
-        let _st = q.lock();
-        q.mtl.waitForEvent_value(objc2::runtime::ProtocolObject::from_ref(&*f.event()), p.value);
+        // M4DX_WAIT_SKIP_REACHED=1: a value the fence has already reached needs no GPU wait (event values only
+        // go up; a rewind swaps the event and is decided at its Signal call, before this one), so the
+        // caller doesn't wait for the queue's thread to drain either. HZD calls ~6 Waits per frame on the
+        // app's submitting thread, most of them on values already reached.
+        if wait_skip_reached() && f.event().signaledValue() >= p.value {
+            stats::count(stats::WAIT_SKIPPED, 1);
+            passlog::line(|| format!("W- {:x} {:x} {}", p.queue, p.fence, p.value));
+            return STATUS_SUCCESS;
+        }
+        stats::timed(stats::QUEUE_WAIT, || {
+            let _st = q.lock();
+            q.mtl.waitForEvent_value(objc2::runtime::ProtocolObject::from_ref(&*f.event()), p.value);
+        });
         STATUS_SUCCESS
     })
+}
+
+/// `M4DX_WAIT_SKIP_REACHED=1` (default off): ID3D12CommandQueue::Wait returns at once when the fence already
+/// has the value, without draining the queue's submit thread or encoding a GPU wait. Read once.
+fn wait_skip_reached() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_WAIT_SKIP_REACHED").is_ok_and(|v| !v.is_empty() && v != "0"))
 }
 
 unsafe extern "C" fn fence_get(args: *mut c_void) -> NTSTATUS {

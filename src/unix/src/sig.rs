@@ -296,9 +296,13 @@ pub fn accesses_uavs(container: &[u8]) -> bool {
     }
 }
 
-/// The bindings of `class` of a shader that accesses its resources only through declared bindings
-/// (M4DX_RR_NARROW; the same as #219's M4DX_UAV_RESOURCE uses); None when it indexes the resource
-/// descriptor heap or its bindings are unknown (DXBC).
+/// The UAV bindings of a shader that accesses UAVs only through declared bindings (M4DX_UAV_RESOURCE);
+/// None when it indexes the resource descriptor heap or its bindings are unknown (DXBC).
+pub fn uav_bindings(container: &[u8]) -> Option<Vec<Binding>> {
+    class_bindings(container, Class::Uav)
+}
+
+/// `uav_bindings` for another register class.
 pub fn class_bindings(container: &[u8], class: Class) -> Option<Vec<Binding>> {
     let rd = |o: usize| -> Option<u32> { container.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())) };
     let parts = rd(28)? as usize;
@@ -308,13 +312,15 @@ pub fn class_bindings(container: &[u8], class: Class) -> Option<Vec<Binding>> {
             return None;
         }
     }
-    let all = match bindings(container) {
-        Some(b) => b,
-        // SM 4/5 (FXC) bytecode has no PSV0: its RDEF part.
-        None if crate::dxilconv::find_part(container, b"DXIL").is_none() => rdef_bindings(container)?,
-        None => return None,
-    };
-    Some(all.into_iter().filter(|b| b.class == class).collect())
+    Some(bindings(container)?.into_iter().filter(|b| b.class == class).collect())
+}
+
+/// M4DX_RR_NARROW: `class_bindings`, and for SM 4/5 (FXC) bytecode, which has no PSV0, its RDEF part.
+pub fn class_bindings_rdef(container: &[u8], class: Class) -> Option<Vec<Binding>> {
+    if bindings(container).is_none() && crate::dxilconv::find_part(container, b"DXIL").is_none() {
+        return Some(rdef_bindings(container)?.into_iter().filter(|b| b.class == class).collect());
+    }
+    class_bindings(container, class)
 }
 
 /// The resource bindings of SM 4/5 bytecode, from its RDEF part (D3D12_SHADER_INPUT_BIND_DESC entries:
@@ -414,9 +420,9 @@ mod tests {
         c.extend_from_slice(b"RDEF");
         c.extend_from_slice(&(part.len() as u32).to_le_bytes());
         c.extend_from_slice(&part);
-        let srv = class_bindings(&c, Class::Srv).unwrap();
+        let srv = class_bindings_rdef(&c, Class::Srv).unwrap();
         assert_eq!(srv.iter().map(|b| (b.space, b.lower, b.upper)).collect::<Vec<_>>(), vec![(0, 3, 3), (0, 4, 5)]);
-        let uav = class_bindings(&c, Class::Uav).unwrap();
+        let uav = class_bindings_rdef(&c, Class::Uav).unwrap();
         assert_eq!(uav.iter().map(|b| (b.lower, b.upper)).collect::<Vec<_>>(), vec![(1, 1)]);
     }
 

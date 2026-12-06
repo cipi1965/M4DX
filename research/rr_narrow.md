@@ -68,8 +68,8 @@ pixel shaders wrote UAVs (`v 800001b` / `v 1b`).
   bindings of VS/HS/DS/GS (DXIL PSV0; for SM 4/5 bytecode, which HZD uses for 17 of its vertex shaders, the RDEF
   part: `sig::rdef_bindings`) mapped through the root signature to root descriptors or descriptor-table slots, and
   at draw time to resources (`uavres::resolve`: buffer GPU address ranges and texture/view resource IDs back to the
-  unix handles barriers name). This is #219/#221's registry and slot resolution, ported (same code, `uavres.rs`);
-  the registry is filled only while the flag is on. Heap indexing, unbounded or large ranges, a root signature
+  unix handles barriers name). This is the registry and slot resolution in `uavres.rs` (#219/#239), filled
+  while the flag is on (`uavres::registry_on`); the RDEF fallback is `sig::class_bindings_rdef`, used only here. Heap indexing, unbounded or large ranges, a root signature
   other than the pipeline's, unknown descriptors, aliased addresses, stream output and ExecuteIndirect with
   per-command root arguments count as "any resource".
 - **Per-resource deferred geometry waits** (`Sync::geo_res`): a transition (resource != 0) whose vertex-side part
@@ -104,6 +104,10 @@ where the waits were avoidable.
 | hzd3 | 8 | base | 5.003 [4.984-5.028] | | 8.524 | 8.661 |
 | | | RR_NARROW | 4.775 [4.747-4.806] | **-4.6 %** | 8.416 (-1.3 %) | 8.577 (-1.0 %) |
 
+After merging origin/main 108102f (B2 flags on by default, QUEUE_THREADS=2, #239): hzd4, 10 rounds, base 5.257
+[5.094-5.814], RR_NARROW 4.866 [4.828-5.187], **-7.4 %** (one vkd3d run of this branch was active throughout).
+The flag-off census of the merged build equals main's (59 encoders etc.).
+
 (The first hzd4 A/B had one vkd3d process running for its second half and one base outlier; the other two had
 none, and their ranges don't overlap.) CPU cost: within noise (the resolution runs only for draws that would have
 waited, ~790 per frame).
@@ -123,8 +127,9 @@ and the share of channel time hidden by overlap goes from 10.6 % to 17 %. Comput
 
 ## 5. Images
 
-hzd4, one image run each, `tools/replay/compare.py` base -> RR_NARROW: worst frame 0.0007 % of pixels changed (the
-replay's own nondeterminism is 0.0026-0.0044 % base vs base on hzd3, research/overlap2.md).
+hzd4, one image run each, `tools/replay/compare.py`: before the merge, base -> RR_NARROW worst frame 0.0007 % of
+pixels changed. After the merge: main -> RR_NARROW 0.0018 %, main -> flag off 0.0078 % (base vs base; the replay's
+own nondeterminism, also 0.0026-0.0044 % on hzd3 in research/overlap2.md).
 
 ## 6. Tests
 
@@ -138,11 +143,13 @@ vertex-shader read waits) and 35 `V miss` (pixel-shader-only and unrelated draws
 flag on (4 runs) and off. Not shown: a failure with a build that skips the waits (such builds aren't run here
 without asking). `cargo test`: `sig::tests::rdef_bindings_sm50`.
 
-- tools/run-tests.sh: 30/30 with the flag on (with the B2 flags) and off.
+- tools/run-tests.sh: 30/30 with the flag on (with the B2 flags) and off; after merging origin/main 108102f 41/41
+  on and off.
 - vkd3d-proton (Mac, flag on with the B2 flags, -j 6): **561/599**, same as pm/m166-off.csv (561); differences
   only the known sdk_configuration flakes. An earlier run under heavy machine load (load average 40+) failed
   fence/queue timing tests; reruns of that subset showed the same kind of failures with the flag off too, and
   none specific to the flag.
+  After the merge (B2 flags on by default): **563/599** with the flag (pm/m166-off.csv 561; +2 sdk_configuration flakes).
 
 ## Reproducing
 
