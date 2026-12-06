@@ -885,7 +885,7 @@ mod tests {
         let h = size_of::<wire::m4dx_cmd_header>();
         let a = [rec(wire::M4DX_OP_DRAW, h + 16), rec(wire::M4DX_OP_DISPATCH, h + 8)].concat();
         let s = Scan::build(&[&a]);
-        assert!(s.is_empty() && s.touch.is_empty());
+        assert!(s.discards.is_empty() && s.touch.is_empty());
         // With a discard: positions of the discard and of the texture-touching commands around it.
         let b = [rec(wire::M4DX_OP_DRAW, h + 16), discard(7), rec(wire::M4DX_OP_DISPATCH, h + 8)].concat();
         let s = Scan::build(&[&a, &b]);
