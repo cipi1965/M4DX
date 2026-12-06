@@ -1490,6 +1490,8 @@ impl Encoder {
         if let Some(t) = tail.as_mut().and_then(|t| t.take()) {
             it.sync.adopt_tail(t);
         }
+        // M4DX_RR_NARROW: lists encoded in order on the queue thread, with the carried barrier state.
+        it.sync.rr = tail.is_some() && crate::uavres::rr_narrow() && list_carry() && narrow_stages() && barrier_mode() == 0 && !Sync::full() && !list_sync_full();
         let base = match ecl.as_deref_mut() {
             Some(e) => {
                 it.undef = std::mem::take(&mut e.undef);
@@ -2134,7 +2136,12 @@ impl Encoder {
                             enc.endEncoding();
                             emu_indirect = Some((cpu as *const u32, n, stride, c.kind));
                         }
-                    } else if self.prepare_draw(cb, &mut it, up, done, retire) {
+                    } else if {
+                        it.rr_any_args = tlabs.is_some();
+                        let ok = self.prepare_draw(cb, &mut it, up, done, retire);
+                        it.rr_any_args = false;
+                        ok
+                    } {
                         let enc = it.enc.as_ref().unwrap();
                         let ib = it.ib;
                         for i in 0..c.max_count as u64 {
@@ -2641,9 +2648,10 @@ impl Encoder {
                     if it.hold_uav {
                         it.sync.geo_wait |= state_stages(0x8);
                     }
-                    let mut k = Sync { pending: [None, None], geo_wait: MTLStages::empty(), uav_access: MTLStages::empty(), ..Sync::default() };
+                    let mut k = Sync { pending: [None, None], geo_wait: MTLStages::empty(), uav_access: MTLStages::empty(), rr: it.sync.rr, ..Sync::default() };
                     k.producer = std::mem::replace(&mut it.sync.producer, MTLStages::empty());
                     k.geo_pass = std::mem::take(&mut it.sync.geo_pass);
+                    k.geo_drawn = std::mem::take(&mut it.sync.geo_drawn);
                     k
                 } else {
                     std::mem::take(&mut it.sync)
@@ -3706,7 +3714,7 @@ impl Encoder {
         // A pass continued from the previous list whose fragment work may have written UAVs: vertex-side
         // work waiting for a barrier recorded since can't wait inside it (Fragment->Vertex isn't honoured
         // within a render encoder).
-        if it.enc.is_some() && it.carried_frag_uav && p.geo_reads && !it.sync.geo_wait.is_empty() {
+        if it.enc.is_some() && it.carried_frag_uav && p.geo_reads && it.sync.geo_pending() {
             it.op = wire::M4DX_OP_BARRIER;
             it.end_render();
         }
@@ -3735,7 +3743,18 @@ impl Encoder {
         it.pass_geo_access |= p.geo_uav_access;
         let t_state = crate::stats::ops_enabled().then(std::time::Instant::now);
         let enc = it.enc.as_ref().unwrap();
-        it.sync.draw(ProtocolObject::from_ref(&**enc), p.geo_reads);
+        let any_args = it.rr_any_args;
+        let root = &it.root[0];
+        it.sync.draw(ProtocolObject::from_ref(&**enc), p.geo_reads, || {
+            // ExecuteIndirect with per-command root arguments: unknown.
+            if any_args {
+                return vec![crate::uavres::ANY];
+            }
+            let (hash, data) = root.sig.as_ref().map_or((0, &[][..]), |s| (s.ir.1, &root.data[..]));
+            let mut k = Vec::new();
+            crate::uavres::resolve(&p.rr_geo, hash, data, &mut k);
+            k
+        });
         // m4dx_cmd_set_render_targets.has_depth bits 1-2: the DSV's read-only depth/stencil flags.
         let ro = it.rts.as_ref().map_or(0, |r| (r.has_depth >> 1) & 3) as usize;
         // A pipeline created with DSVFormat UNKNOWN takes the bound DSV's format (a variant).
@@ -3830,6 +3849,7 @@ impl Encoder {
         let enc = it.enc.as_ref().unwrap();
         enc.setArgumentTable_atStages(&self.table, stages);
         crate::stats::lap(t_bind, crate::stats::OP_DRAW_BIND);
+        it.sync.geo_drawn = true;
         true
     }
 
@@ -4012,6 +4032,9 @@ struct Interp {
     root: [RootState; 2],
     /// SetPredication's condition holds: predicated commands are skipped.
     predicate_skip: bool,
+    /// The draw being prepared is an ExecuteIndirect one with per-command root arguments
+    /// (M4DX_RR_NARROW: its resources are unknown).
+    rr_any_args: bool,
     /// SOSetTargets.
     so: [wire::m4dx_so_view; 4],
     /// CPU and GPU addresses of the current SO draw's info buffer (so_bind), for per-draw flags.
@@ -4339,6 +4362,16 @@ struct Sync {
     /// work of the pass before. It stays until a draw takes it (that encoder's end then carries it on
     /// to later vertex-side work) or a full barrier covers it.
     geo_wait: MTLStages,
+    /// M4DX_RR_NARROW (queue mode with M4DX_LIST_CARRY; `rr`): deferred geometry waits of transitions,
+    /// by resource: (resource handle, 'after' stages). Only draws whose vertex-side stages may read
+    /// the resource (uavres, `Sync::draw`) take them; `geo_wait` keeps the rest (UAV barriers, the
+    /// list start, held UAV barriers). At most RR_MAX entries; more go into `geo_wait`.
+    geo_res: Vec<(u64, MTLStages)>,
+    /// M4DX_RR_NARROW applies to this list (set by encode_stream_carry).
+    rr: bool,
+    /// M4DX_RR_NARROW: a draw was encoded in the open render encoder after its last queue barrier
+    /// that made vertex-side stages wait (so those stages did wait: `end`).
+    geo_drawn: bool,
     /// Deferred geometry waits recorded since the open render pass began (in_pass folds them back).
     geo_recent: MTLStages,
     /// Some of geo_recent came from a barrier other than a UAV barrier.
@@ -4478,13 +4511,14 @@ pub(crate) struct SyncTail {
     pending: [Option<(MTLStages, MTLStages)>; 2],
     attachments: Vec<u64>,
     geo_wait: MTLStages,
+    geo_res: Vec<(u64, MTLStages)>,
     uav_access: MTLStages,
     states: Vec<(u64, u32)>,
 }
 
 impl Default for SyncTail {
     fn default() -> SyncTail {
-        SyncTail { pending: [None, None], attachments: Vec::new(), geo_wait: MTLStages::empty(), uav_access: MTLStages::empty(), states: Vec::new() }
+        SyncTail { pending: [None, None], attachments: Vec::new(), geo_wait: MTLStages::empty(), geo_res: Vec::new(), uav_access: MTLStages::empty(), states: Vec::new() }
     }
 }
 
@@ -4501,7 +4535,7 @@ impl Default for Sync {
         let geo_wait = if narrow_stages() { MTLStages::All } else { MTLStages::empty() };
         let uav_access = if uav_track() { Sync::SHADERS } else { MTLStages::empty() };
         let start = Sync::slots(start.0, start.1);
-        Sync { pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None, dov: DispatchDeps::default() }
+        Sync { pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_res: Vec::new(), rr: false, geo_drawn: false, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None, dov: DispatchDeps::default() }
     }
 }
 
@@ -4522,6 +4556,7 @@ impl Sync {
             self.app = t.pending;
             self.attachments = t.attachments;
             self.geo_wait = t.geo_wait;
+            self.geo_res = t.geo_res;
             if uav_track() {
                 self.uav_access = t.uav_access;
             }
@@ -4543,6 +4578,7 @@ impl Sync {
             pending: std::mem::take(&mut self.app),
             attachments: std::mem::take(&mut self.attachments),
             geo_wait: self.geo_wait,
+            geo_res: std::mem::take(&mut self.geo_res),
             uav_access: self.uav_access,
             states: std::mem::take(&mut self.states),
         }
@@ -4790,7 +4826,16 @@ impl Sync {
         let strict = if other == 0 { MTLStages::empty() } else { state_stages(other) };
         let defer = b & geometry & !strict;
         if !defer.is_empty() {
-            self.geo_wait |= a;
+            if self.rr && resource != 0 && !Sync::uav_barrier(resource, before, after) && (self.geo_res.len() < RR_MAX || self.geo_res.iter().any(|e| e.0 == resource)) {
+                // M4DX_RR_NARROW: only draws whose vertex-side stages may read `resource` wait.
+                match self.geo_res.iter_mut().find(|e| e.0 == resource) {
+                    Some(e) => e.1 |= a,
+                    None => self.geo_res.push((resource, a)),
+                }
+                crate::passlog::ev(|| format!("gr {resource:x} {:x}", a.0));
+            } else {
+                self.geo_wait |= a;
+            }
             self.geo_recent |= a;
             self.recent_other |= !Sync::uav_barrier(resource, before, after);
         }
@@ -4802,21 +4847,55 @@ impl Sync {
     /// (bench/ovbarrier.m: Fragment -> Vertex this way is honoured); the waits deferred here were all
     /// recorded before the pass began (in_pass folds the others back). The encoder's end passes the
     /// wait on to later vertex-side work (`end`, geo_pass).
-    fn draw(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, geo_reads: bool) {
-        if !geo_reads || self.geo_wait.is_empty() {
+    ///
+    /// M4DX_RR_NARROW: the per-resource waits (`geo_res`) only when `reads` (the resources the draw's
+    /// vertex-side stages may read, uavres::ANY for unknown) names one of them; the queue barrier then
+    /// also covers every entry whose 'after' stages it waits for.
+    fn draw(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, geo_reads: bool, reads: impl FnOnce() -> Vec<u64>) {
+        if !geo_reads || (self.geo_wait.is_empty() && self.geo_res.is_empty()) {
             return;
         }
-        let after = std::mem::replace(&mut self.geo_wait, MTLStages::empty());
+        let mut after = std::mem::replace(&mut self.geo_wait, MTLStages::empty());
+        if !self.geo_res.is_empty() {
+            let keys = reads();
+            let any = keys.contains(&crate::uavres::ANY);
+            let mut hit = 0usize;
+            for e in &self.geo_res {
+                if any || keys.contains(&e.0) {
+                    after |= e.1;
+                    hit += 1;
+                }
+            }
+            // Census: per draw that the base rule would have made wait, whether its vertex-side
+            // stages read a transitioned resource (hit), may read any (any) or none of them (miss).
+            crate::passlog::ev(|| {
+                let all = self.geo_res.iter().fold(MTLStages::empty(), |a, e| a | e.1);
+                let kind = if any { "any" } else if hit > 0 { "hit" } else { "miss" };
+                format!("V {kind} {:x} {:x} {} {}", (after | all).0, after.0, hit, self.geo_res.len())
+            });
+            if !after.is_empty() {
+                self.geo_res.retain(|e| !after.contains(e.1));
+            }
+        }
+        if after.is_empty() {
+            return;
+        }
         self.geo_pass = true;
         let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
         crate::passlog::ev(|| format!("v {:x} {:x}", after.0, geometry.0));
         barrier("geo_draw", enc, after, geometry);
     }
 
+    /// A deferred geometry wait is pending (for some draw).
+    fn geo_pending(&self) -> bool {
+        !self.geo_wait.is_empty() || !self.geo_res.is_empty()
+    }
+
     /// A full barrier on the next encoder covers every deferred geometry wait: that encoder waits for
     /// everything and its producer barrier orders all later work.
     fn geo_clear(&mut self) {
         self.geo_wait = MTLStages::empty();
+        self.geo_res.clear();
         self.geo_recent = MTLStages::empty();
         self.recent_other = false;
         // A full barrier: everything later waits for all earlier UAV accesses too.
@@ -4869,6 +4948,9 @@ impl Sync {
                 crate::passlog::ev(|| format!("Q {:x} {:x}", after.0, now.0));
                 barrier("emit", enc, after, now);
             }
+            if now.intersects(MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh) {
+                self.geo_drawn = false;
+            }
             self.producer |= self.producer_for(before, stages);
             // The rest (the other kind's stages) stays pending for the next encoder of that kind.
             self.taken(k, after);
@@ -4877,8 +4959,20 @@ impl Sync {
 
     /// The open app encoder (running `stages`) ends: the producer barrier, if it waited for one.
     fn end(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, stages: MTLStages) {
-        let before = std::mem::replace(&mut self.producer, MTLStages::empty());
+        let mut before = std::mem::replace(&mut self.producer, MTLStages::empty());
         let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
+        if self.rr && stages == Sync::RENDER && before.intersects(geometry) && std::mem::take(&mut self.geo_drawn) && !Sync::full() && barrier_mode() == 0 {
+            // M4DX_RR_NARROW: this render encoder's vertex-side stages waited for the barrier it took
+            // (its queue barrier was before them), so later vertex-side work waits for those stages only,
+            // not for this encoder's fragment work as well: the next passes' vertex work may overlap it.
+            // Later fragment (and other) work still waits for all of this encoder's stages.
+            let geo = (before & geometry) | if std::mem::take(&mut self.geo_pass) { geometry } else { MTLStages::empty() };
+            crate::stats::count(crate::stats::BARRIERS, 1);
+            crate::stats::barrier_kind("end_geo", geometry.bits() as u64, geo.bits() as u64);
+            crate::passlog::ev(|| format!("p {:x} r", geo.0));
+            enc.barrierAfterStages_beforeQueueStages_visibilityOptions(geometry, geo, MTL4VisibilityOptions::Device);
+            before &= !geometry;
+        }
         if std::mem::take(&mut self.geo_pass) && !before.contains(geometry) && !Sync::full() && barrier_mode() != 2 {
             // Narrow: this encoder's vertex-side stages took the deferred geometry wait (`draw`); later
             // vertex-side work waits for them only, not for this encoder's fragment work.
@@ -4904,6 +4998,13 @@ impl Sync {
     /// inside one render encoder (bench/fvbarrier.m). Returns false when the pass has to end (the
     /// pending barrier then goes on the next encoder).
     fn in_pass(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) -> bool {
+        // M4DX_RR_NARROW: such waits on fragment work end the pass anyway (below); they stay deferred
+        // instead, for the draws of the next encoders that need them (a queue barrier there orders
+        // them against this one).
+        if self.rr && self.geo_recent.intersects(MTLStages::Fragment) {
+            crate::passlog::ev(|| format!("ge {:x}", self.geo_recent.0));
+            return false;
+        }
         // Narrow: waits deferred while this pass is open may be on its own earlier draws, which a
         // queue barrier doesn't order: they go back to the pending barrier, as without narrowing.
         if !self.geo_recent.is_empty() {
@@ -4927,6 +5028,9 @@ impl Sync {
             crate::passlog::ev(|| format!("q {:x} {:x}", after.0, (before & render).0));
             barrier("in_pass", enc, after, before & render);
         }
+        if before.intersects(geometry) {
+            self.geo_drawn = false;
+        }
         if after.intersects(MTLStages::Fragment) && before.intersects(MTLStages::Fragment) && barrier_mode() != 2 {
             let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
             crate::stats::barrier_kind("enc_in_pass", MTLStages::Fragment.bits() as u64, MTLStages::Fragment.bits() as u64);
@@ -4945,6 +5049,9 @@ impl Sync {
             if !render.is_empty() {
                 crate::passlog::ev(|| format!("q {:x} {:x}", after.0, render.0));
                 barrier("carry", enc, after, render);
+            }
+            if render.intersects(MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh) {
+                self.geo_drawn = false;
             }
             self.producer |= self.producer_for(before, Sync::RENDER);
             // Compute stages stay pending.
@@ -5214,6 +5321,9 @@ fn producer_narrow() -> bool {
 pub(crate) fn tail_wanted() -> bool {
     (list_carry() || copy_narrow() || producer_narrow()) && barrier_mode() == 0 && !list_sync_full()
 }
+
+/// M4DX_RR_NARROW: per-resource deferred geometry waits kept at most (Sync::geo_res).
+const RR_MAX: usize = 64;
 
 /// M4DX_UAV_FULL=1: UAV barriers are full barriers (the old behaviour).
 fn uav_full() -> bool {

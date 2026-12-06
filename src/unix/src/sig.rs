@@ -315,6 +315,45 @@ pub fn class_bindings(container: &[u8], class: Class) -> Option<Vec<Binding>> {
     Some(bindings(container)?.into_iter().filter(|b| b.class == class).collect())
 }
 
+/// M4DX_RR_NARROW: `class_bindings`, and for SM 4/5 (FXC) bytecode, which has no PSV0, its RDEF part.
+pub fn class_bindings_rdef(container: &[u8], class: Class) -> Option<Vec<Binding>> {
+    if bindings(container).is_none() && crate::dxilconv::find_part(container, b"DXIL").is_none() {
+        return Some(rdef_bindings(container)?.into_iter().filter(|b| b.class == class).collect());
+    }
+    class_bindings(container, class)
+}
+
+/// The resource bindings of SM 4/5 bytecode, from its RDEF part (D3D12_SHADER_INPUT_BIND_DESC entries:
+/// 32 bytes, 40 with the register space for SM 5.1). None without one.
+fn rdef_bindings(container: &[u8]) -> Option<Vec<Binding>> {
+    let part = crate::dxilconv::find_part(container, b"RDEF")?;
+    let rd = |o: usize| -> Option<u32> { part.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())) };
+    let count = rd(8)? as usize;
+    let offset = rd(12)? as usize;
+    let version = rd(16)?;
+    let (minor, major) = (version & 0xff, (version >> 8) & 0xff);
+    let sm51 = major > 5 || (major == 5 && minor >= 1);
+    let size = if sm51 { 40 } else { 32 };
+    let mut v = Vec::with_capacity(count);
+    for i in 0..count {
+        let e = offset.checked_add(i.checked_mul(size)?)?;
+        // D3D_SHADER_INPUT_TYPE
+        let class = match rd(e + 4)? {
+            0 => Class::Cbv,
+            3 => Class::Sampler,
+            1 | 2 | 5 | 7 | 12 => Class::Srv,
+            4 | 6 | 8..=11 | 13 => Class::Uav,
+            _ => return None,
+        };
+        let (lower, n) = (rd(e + 20)?, rd(e + 24)?);
+        let space = if sm51 { rd(e + 32)? } else { 0 };
+        // BindCount 0 (SM 5.1 unbounded arrays): unsized.
+        let upper = if n == 0 { u32::MAX } else { lower.checked_add(n - 1)? };
+        v.push(Binding { class, space, lower, upper });
+    }
+    Some(v)
+}
+
 /// The resource bindings of a DXIL container, from its PSV0 part (pipeline state validation
 /// data); None without one (DXBC).
 pub fn bindings(container: &[u8]) -> Option<Vec<Binding>> {
@@ -361,6 +400,31 @@ pub fn bindings(container: &[u8]) -> Option<Vec<Binding>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rdef_bindings_sm50() {
+        // A DXBC container with one RDEF part: a cbuffer b0, a texture t3, a structured buffer t4-t5 and a
+        // RWByteAddressBuffer u1 (SM 5.0: 32-byte entries, space 0).
+        let mut rdef = vec![0u32; 7];
+        rdef[2] = 4; // bindings
+        rdef[3] = 28; // their offset
+        rdef[4] = 0x0005_0000 | 0x0500; // vs_5_0
+        for (ty, reg, n) in [(0u32, 0u32, 1u32), (2, 3, 1), (5, 4, 2), (8, 1, 1)] {
+            rdef.extend_from_slice(&[0, ty, 0, 0, 0, reg, n, 0]);
+        }
+        let part: Vec<u8> = rdef.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut c = b"DXBC".to_vec();
+        c.extend_from_slice(&[0u8; 24]);
+        c.extend_from_slice(&1u32.to_le_bytes());
+        c.extend_from_slice(&36u32.to_le_bytes());
+        c.extend_from_slice(b"RDEF");
+        c.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        c.extend_from_slice(&part);
+        let srv = class_bindings_rdef(&c, Class::Srv).unwrap();
+        assert_eq!(srv.iter().map(|b| (b.space, b.lower, b.upper)).collect::<Vec<_>>(), vec![(0, 3, 3), (0, 4, 5)]);
+        let uav = class_bindings_rdef(&c, Class::Uav).unwrap();
+        assert_eq!(uav.iter().map(|b| (b.lower, b.upper)).collect::<Vec<_>>(), vec![(1, 1)]);
+    }
 
     fn e(name: &str, reg: u32, mask: u8, sysval: u32) -> Element {
         Element { name: name.into(), index: 0, sysval, component_type: 3, register: reg, mask, stream: 0, min_precision: 0 }

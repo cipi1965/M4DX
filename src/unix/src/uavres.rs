@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! M4DX_UAV_RESOURCE=1 (with M4DX_UAV_TRACK=1): per-resource UAV barriers. Also used by
-//! M4DX_DISPATCH_OVERLAP=1 (queue.rs `DispatchDeps`): which resources a dispatch may access.
+//! M4DX_DISPATCH_OVERLAP=1 (queue.rs `DispatchDeps`): which resources a dispatch may access, and by
+//! M4DX_RR_NARROW=1 (queue.rs `Sync::geo_res`): which resources a draw's vertex-side stages may read.
 //!
 //! A D3D12 UAV barrier names a resource (`pResource`; NULL means every UAV). With this flag a UAV barrier
 //! on R waits only for the shader stages that may have accessed R since the last UAV barrier on it,
@@ -24,6 +25,19 @@ pub fn enabled() -> bool {
         let on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
         (on("M4DX_UAV_RESOURCE") && on("M4DX_UAV_TRACK")) || on("M4DX_DISPATCH_OVERLAP")
     })
+}
+
+/// M4DX_RR_NARROW=1 (queue mode with M4DX_LIST_CARRY): deferred vertex-side waits of render->render
+/// transitions go only to draws whose vertex-side stages may read the resource (queue.rs `Sync::draw`,
+/// research/rr_narrow.md). Off by default.
+pub fn rr_narrow() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_RR_NARROW").is_ok_and(|v| v == "1"))
+}
+
+/// The registry is kept: `enabled()`, or M4DX_RR_NARROW.
+pub fn registry_on() -> bool {
+    enabled() || rr_narrow()
 }
 
 /// Where a pipeline stage's UAV binding lives in the root arguments.
@@ -73,7 +87,7 @@ fn reg() -> &'static RwLock<Registry> {
 
 /// A buffer was created: [va, va + size) with CPU pointer `cpu` (0 for private memory).
 pub fn add_buffer(handle: u64, va: u64, size: u64, cpu: u64) {
-    if !enabled() || va == 0 || size == 0 {
+    if !registry_on() || va == 0 || size == 0 {
         return;
     }
     let end = va.saturating_add(size);
@@ -89,7 +103,7 @@ pub fn add_buffer(handle: u64, va: u64, size: u64, cpu: u64) {
 
 /// A resource ID (texture, view, buffer view) the PE side may put in descriptors, owned by `handle`.
 pub fn add_id(id: u64, handle: u64) {
-    if !enabled() || id == 0 {
+    if !registry_on() || id == 0 {
         return;
     }
     reg().write().unwrap().ids.insert(id, handle);
@@ -97,7 +111,7 @@ pub fn add_id(id: u64, handle: u64) {
 
 /// A handle was released (its object is about to go away).
 pub fn remove_buffer(handle: u64, va: u64) {
-    if !enabled() {
+    if !registry_on() {
         return;
     }
     let mut r = reg().write().unwrap();
@@ -110,7 +124,7 @@ pub fn remove_buffer(handle: u64, va: u64) {
 /// A texture, view or buffer view was released: its resource ID can't be in valid descriptors any more
 /// (the Metal object, and so the ID, lives on until the GPU is done with it).
 pub fn remove_id(id: u64) {
-    if !enabled() || id == 0 {
+    if !registry_on() || id == 0 {
         return;
     }
     reg().write().unwrap().ids.remove(&id);
