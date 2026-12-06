@@ -26,6 +26,7 @@ pub mod passlog;
 pub mod pipeline;
 pub mod pso_cache;
 pub mod queue;
+pub mod sideq;
 pub mod resolve;
 pub mod shader_cache;
 pub mod sig;
@@ -351,6 +352,7 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
         stats::timed(stats::QUEUE_WAIT, || {
             let _st = q.lock();
             q.mtl.waitForEvent_value(objc2::runtime::ProtocolObject::from_ref(&*f.event()), p.value);
+            q.side_wait(&f.event(), p.value);
         });
         STATUS_SUCCESS
     })

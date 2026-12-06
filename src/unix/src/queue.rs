@@ -25,6 +25,8 @@ pub struct Queue {
     state: Mutex<QueueState>,
     /// M4DX_ENCODE_ASYNC=queue: operations waiting for this queue's submit thread.
     deferred: Arc<Deferred>,
+    /// M4DX_COMPUTE_SIDEQ=1: the internal queue this queue's dispatches run on (created on first use).
+    side: std::sync::OnceLock<Option<Arc<crate::sideq::SideQ>>>,
 }
 
 /// M4DX_ENCODE_ASYNC=queue: ExecuteCommandLists and Signal of one queue, run in order on the queue's own
@@ -220,6 +222,7 @@ impl Queue {
             mtl: Mtl(mtl),
             enc: Encoder::create(device)?,
             deferred: Arc::new(Deferred::default()),
+            side: std::sync::OnceLock::new(),
             state: Mutex::new(QueueState { timeline: Mtl(timeline), next_value: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new() }),
         })
     }
@@ -425,25 +428,12 @@ impl Queue {
         // Encoding may have created resources (upload-ring chunks); they must be resident too.
         self.device.commit_residency();
         let mut ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(*c)).collect();
-        // GPU-side failures (faults, invalid resources) are otherwise silent: log the first ones.
-        let opts = MTL4CommitOptions::new();
-        // Frame replay: GPU start/end of every commit, tagged with the frame it was committed in.
-        let timing = COMMIT_TIMING.get().map(|_| (COMMIT_TAG.load(std::sync::atomic::Ordering::Relaxed), ptrs.len()));
-        let handler = block2::RcBlock::new(move |fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
-            static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let fb = unsafe { fb.as_ref() };
-            crate::stats::gpu_span(fb.GPUStartTime(), fb.GPUEndTime());
-            if let Some(e) = fb.error() {
-                if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
-                    eprintln!("m4dx: GPU error {}: {}", e.code(), e.localizedDescription());
-                }
-            }
-            if let (Some((tag, n)), Some(hook)) = (timing, COMMIT_TIMING.get()) {
-                hook(tag, fb.GPUStartTime(), fb.GPUEndTime(), n);
-            }
-        });
+        let opts = commit_options(ptrs.len());
+        // M4DX_COMPUTE_SIDEQ: a wait for the side queue's work that this commit's encoders depend on.
+        if let Some(Some(side)) = self.side.get() {
+            side.before_main_commit();
+        }
         unsafe {
-            opts.addFeedbackHandler(block2::RcBlock::as_ptr(&handler));
             self.mtl.commit_count_options(NonNull::new(ptrs.as_mut_ptr()).unwrap(), ptrs.len(), &opts);
         }
         crate::stats::count(crate::stats::COMMITS, 1);
@@ -451,6 +441,18 @@ impl Queue {
         self.mtl.signalEvent_value(ProtocolObject::from_ref(&*st.timeline.0), st.next_value);
         st.submitted.store(st.next_value, std::sync::atomic::Ordering::Release);
         self.device.reap_released();
+    }
+
+    /// M4DX_COMPUTE_SIDEQ: the side queue, created on first use.
+    fn side(&self, st: &QueueState) -> Option<&Arc<crate::sideq::SideQ>> {
+        self.side.get_or_init(|| crate::sideq::SideQ::create(&self.device, &self.mtl, &st.timeline).map(Arc::new)).as_ref()
+    }
+
+    /// ID3D12CommandQueue::Wait for the side queue (if it exists): its later work comes after the Wait too.
+    pub fn side_wait(&self, ev: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+        if let Some(Some(side)) = self.side.get() {
+            side.wait_event(ev, value);
+        }
     }
 
     /// Encodes the lists of one submission in parallel, each in its own encode context, then commits
@@ -720,7 +722,7 @@ impl Queue {
             return self.submit_parallel(&streams);
         }
         // M4DX_QUEUE_THREADS > 1: the call's chunks are encoded in parallel and committed in order.
-        if one_cb && streams.len() >= 2 && crate::encode_pool::queue_threads() > 1 {
+        if one_cb && streams.len() >= 2 && crate::encode_pool::queue_threads() > 1 && !crate::sideq::on() {
             if let Some(starts) = plan_chunks(&streams) {
                 return self.submit_chunks(&streams, &starts);
             }
@@ -739,6 +741,21 @@ impl Queue {
         let mut st = self.lock_now();
         let done = st.timeline.signaledValue();
         st.inflight.retain(|(_, v)| *v > done);
+        // M4DX_COMPUTE_SIDEQ: this call's dispatches go to the side queue (lists encoded here, in order).
+        struct Leave;
+        impl Drop for Leave {
+            fn drop(&mut self) {
+                crate::sideq::leave();
+            }
+        }
+        let _side = if one_cb && crate::sideq::on() && barrier_mode() == 0 && !list_sync_full() && lists.iter().all(|l| l.enc == 0) {
+            self.side(&st).map(|s| {
+                crate::sideq::enter(s);
+                Leave
+            })
+        } else {
+            None
+        };
         let mut cb: Option<Retained<ProtocolObject<dyn MTL4CommandBuffer>>> = None;
         // Command buffers of consecutive lists encoded at Close, committed together with one commit.
         let mut pending: Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>> = Vec::new();
@@ -847,6 +864,12 @@ impl Queue {
         if let Some(c) = cb {
             self.end_and_commit(&mut st, &c);
         }
+        // M4DX_COMPUTE_SIDEQ: the call's last main commit waits for all its side work (sideq::finish).
+        if _side.is_some() && crate::sideq::finish() {
+            crate::passlog::line(|| "Xs e".to_string());
+            let c = self.begin(&mut st).ok_or("no command buffer")?;
+            self.end_and_commit(&mut st, &c);
+        }
         let verify = crate::env_flags::verify_copies();
         if verify || crate::env_flags::sync() {
             self.wait_idle(&st);
@@ -861,6 +884,29 @@ impl Queue {
         Ok(())
     }
 
+}
+
+/// Commit options of every commit: GPU errors logged, and the replay's per-commit GPU timing.
+pub(crate) fn commit_options(n: usize) -> Retained<MTL4CommitOptions> {
+    // GPU-side failures (faults, invalid resources) are otherwise silent: log the first ones.
+    let opts = MTL4CommitOptions::new();
+    // Frame replay: GPU start/end of every commit, tagged with the frame it was committed in.
+    let timing = COMMIT_TIMING.get().map(|_| (COMMIT_TAG.load(std::sync::atomic::Ordering::Relaxed), n));
+    let handler = block2::RcBlock::new(move |fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let fb = unsafe { fb.as_ref() };
+        crate::stats::gpu_span(fb.GPUStartTime(), fb.GPUEndTime());
+        if let Some(e) = fb.error() {
+            if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                eprintln!("m4dx: GPU error {}: {}", e.code(), e.localizedDescription());
+            }
+        }
+        if let (Some((tag, n)), Some(hook)) = (timing, COMMIT_TIMING.get()) {
+            hook(tag, fb.GPUStartTime(), fb.GPUEndTime(), n);
+        }
+    });
+    unsafe { opts.addFeedbackHandler(block2::RcBlock::as_ptr(&handler)) };
+    opts
 }
 
 thread_local! {
@@ -1045,7 +1091,9 @@ fn encode_tail_barrier(cb: &ProtocolObject<dyn MTL4CommandBuffer>, after: MTLSta
     let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
     let here = MTLStages::Dispatch | MTLStages::Blit;
     crate::passlog::ev(|| format!("E {:x} {:x}", after.0, before.0));
+    crate::sideq::main_encoder(here);
     barrier("tail", e, after, here);
+    crate::sideq::producer(before);
     crate::stats::count(crate::stats::BARRIERS, 1);
     crate::stats::barrier_kind("tail_end", here.bits() as u64, before.bits() as u64);
     e.barrierAfterStages_beforeQueueStages_visibilityOptions(here, before, vis);
@@ -1060,6 +1108,10 @@ pub(crate) trait Sink {
     /// must have completed on the GPU first (SetPredication, emulated ExecuteIndirect); a sink that
     /// can't wait (encoding at Close) returns Err(DEFERRED).
     fn split(&mut self, cur: &ProtocolObject<dyn MTL4CommandBuffer>, wait: bool) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str>;
+    /// The timeline value of the last commit (M4DX_COMPUTE_SIDEQ: what the side queue waits for).
+    fn committed(&self) -> u64 {
+        0
+    }
 }
 
 pub(crate) const DEFERRED: &str = "deferred: the list waits for the GPU mid-stream";
@@ -1414,7 +1466,16 @@ struct QueueSink<'a> {
 
 impl Sink for QueueSink<'_> {
     fn window(&self) -> (u64, u64) {
-        (self.st.timeline.signaledValue(), self.st.next_value + 1)
+        let done = self.st.timeline.signaledValue();
+        // M4DX_COMPUTE_SIDEQ: upload memory side work may still read isn't reused.
+        let done = match self.q.side.get() {
+            Some(Some(side)) => done.min(side.done_cap()),
+            _ => done,
+        };
+        (done, self.st.next_value + 1)
+    }
+    fn committed(&self) -> u64 {
+        self.st.next_value
     }
     fn split(&mut self, cur: &ProtocolObject<dyn MTL4CommandBuffer>, wait: bool) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
         self.q.end_and_commit(self.st, cur);
@@ -1492,6 +1553,8 @@ impl Encoder {
         // watchdog in one command buffer (MTL4CommandQueueError timeout): split them between encoders.
         const RECORDS_PER_CB: u32 = 8192;
         let mut records = 0u32;
+        // M4DX_COMPUTE_SIDEQ (sideq.rs): routing on for this list.
+        let side_on = crate::sideq::active();
         // M4DX_STATS=2 (or M4DX_STATS_OPS=1): CPU time per opcode, from one record's start to the next.
         let timing = crate::stats::ops_enabled();
         let mut op_start: Option<(u32, std::time::Instant)> = None;
@@ -1552,6 +1615,49 @@ impl Encoder {
                     self.flush_clears(cb, &mut it);
                 }
             }
+            // M4DX_COMPUTE_SIDEQ: a dispatch goes to the side queue; anything else that encodes GPU work ends
+            // the open side encoder first (copies would share it). A side encoder that has to wait for main
+            // work waits for all of it: the main command buffer is committed here (sideq.rs).
+            let mut side_cb = None;
+            if side_on {
+                let op = h.op as u32;
+                if op == wire::M4DX_OP_DISPATCH && it.compute.as_ref().is_some_and(|p| !p.skip) && crate::sideq::routing() {
+                    let after = it.sync.view(0).map_or(MTLStages::empty(), |v| v.0);
+                    let stay = crate::sideq::free_only() && crate::sideq::needs_main(after) && crate::sideq::main_new();
+                    if !stay && it.cenc.is_some() && !it.cenc_side {
+                        it.end_compute();
+                    }
+                    if stay {
+                        if it.cenc_side {
+                            it.end_compute();
+                        }
+                    } else if crate::sideq::needs_main(after) {
+                        // A wait for main work: committed first if there is new main work; the open side
+                        // encoder goes on if the side queue already waited for everything committed.
+                        if crate::sideq::main_new() {
+                            it.end_encoder();
+                            self.flush_clears(&cur, &mut it);
+                            cur = sink.split(&cur, false)?;
+                            (done, retire) = sink.window();
+                        } else if crate::sideq::wait_needed(sink.committed()) {
+                            it.end_compute();
+                        }
+                        crate::sideq::side_waits_main(sink.committed());
+                    }
+                    if !stay {
+                        side_cb = crate::sideq::side_cb(retire);
+                    }
+                } else if it.cenc_side && op != wire::M4DX_OP_BARRIER && !clear_neutral(op) {
+                    it.end_compute();
+                }
+                if op == wire::M4DX_OP_WRITE_QUERY {
+                    let q = read::<wire::m4dx_cmd_write_query>(rec)?;
+                    if !matches!(q.kind, wire::M4DX_QUERY_OCCLUSION_BEGIN | wire::M4DX_QUERY_OCCLUSION_END | wire::M4DX_QUERY_BINARY_END) {
+                        crate::sideq::order_point();
+                    }
+                }
+            }
+            let cb: &ProtocolObject<dyn MTL4CommandBuffer> = &cur;
             match h.op as u32 {
                 wire::M4DX_OP_SET_PREDICATION => {
                     let c = read::<wire::m4dx_cmd_set_predication>(rec)?;
@@ -2345,7 +2451,18 @@ impl Encoder {
                 wire::M4DX_OP_DISPATCH => {
                     let c = read::<wire::m4dx_cmd_dispatch>(rec)?;
                     it.end_render();
-                    self.encode_dispatch(cb, &mut it, up, done, retire, &c)?;
+                    match &side_cb {
+                        Some(scb) => {
+                            crate::sideq::set_side_enc(true);
+                            let r = self.encode_dispatch(scb, &mut it, up, done, retire, &c);
+                            crate::sideq::set_side_enc(false);
+                            if it.cenc.is_some() {
+                                it.cenc_side = true;
+                            }
+                            r?;
+                        }
+                        None => self.encode_dispatch(cb, &mut it, up, done, retire, &c)?,
+                    }
                 }
                 wire::M4DX_OP_CLEAR_DSV => {
                     let c = read::<wire::m4dx_cmd_clear_dsv>(rec)?;
@@ -2571,6 +2688,7 @@ impl Encoder {
                 _ => return Err("unknown command"),
             }
             if let Some((ptr, n, stride, kind)) = emu_indirect {
+                crate::sideq::sync_main();
                 cur = sink.split(&cur, true)?;
                 (done, retire) = sink.window();
                 let emu = it.pipeline.as_ref().and_then(|p| p.emu);
@@ -2593,6 +2711,7 @@ impl Encoder {
                 // Slow path: one GPU round trip per SetPredication (logged once).
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| eprintln!("m4dx: SetPredication waits for the GPU (slow path)"));
+                crate::sideq::sync_main();
                 let next = sink.split(&cur, true)?;
                 let v = unsafe { std::ptr::read_volatile(ptr) };
                 // D3D12_PREDICATION_OP_EQUAL_ZERO (0) skips when the value is 0; NOT_EQUAL_ZERO (1) when it isn't.
@@ -3938,6 +4057,8 @@ fn clear_neutral(op: u32) -> bool {
 /// Per-command-list state of the reference interpreter.
 #[derive(Default)]
 struct Interp {
+    /// M4DX_COMPUTE_SIDEQ: `cenc` is an encoder of the side queue's command buffer.
+    cenc_side: bool,
     rts: Option<wire::m4dx_cmd_set_render_targets>,
     pipeline: Option<Arc<Pipeline>>,
     compute: Option<Arc<ComputePipeline>>,
@@ -4201,7 +4322,14 @@ impl Interp {
         if let Some(e) = self.cenc.take() {
             crate::passlog::ev(|| format!("c {} {}", self.pl_cops, crate::stats::pass_end_name(self.op)));
             let t = crate::stats::ops_enabled().then(std::time::Instant::now);
+            let side = std::mem::take(&mut self.cenc_side);
+            if side {
+                crate::sideq::set_side_enc(true);
+            }
             self.sync.end(ProtocolObject::from_ref(&*e), Sync::COMPUTE);
+            if side {
+                crate::sideq::set_side_enc(false);
+            }
             e.endEncoding();
             if let Some(t) = t {
                 crate::stats::op_time(crate::stats::OP_ENCODER_END, t.elapsed().as_nanos() as u64);
@@ -4560,6 +4688,7 @@ impl Sync {
         } else {
             crate::stats::count(crate::stats::ENCODERS, 1);
             note_encoder();
+            crate::sideq::main_encoder(Sync::COMPUTE);
         }
         self.need(MTLStages::Blit, MTLStages::Blit);
         self.emit(enc, Sync::COMPUTE);
@@ -4754,6 +4883,7 @@ impl Sync {
         if before.is_empty() || Sync::full() || barrier_mode() == 2 {
             return;
         }
+        crate::sideq::producer(before);
         let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
         crate::stats::count(crate::stats::BARRIERS, 1);
         crate::stats::barrier_kind("end", stages.bits() as u64, before.bits() as u64);
@@ -4819,6 +4949,7 @@ impl Sync {
     fn app(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
         crate::stats::count(crate::stats::ENCODERS, 1);
         note_encoder();
+        crate::sideq::main_encoder(Sync::COMPUTE);
         self.emit(enc, Sync::COMPUTE);
         if uav_track() {
             self.uav_access |= MTLStages::Dispatch;
@@ -4879,6 +5010,7 @@ impl Sync {
         }
         crate::stats::count(crate::stats::ENCODERS, 1);
         note_encoder();
+        crate::sideq::main_encoder(Sync::RENDER);
         self.emit(enc, Sync::RENDER);
         self.geo_recent = MTLStages::empty();
         self.recent_other = false;
@@ -4966,7 +5098,9 @@ fn state_stages(state: u32) -> MTLStages {
 pub fn full_barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
     crate::stats::count(crate::stats::ENCODERS, 1);
     note_encoder();
+    crate::sideq::main_encoder(MTLStages::All);
     barrier("full_barrier", enc, MTLStages::All, MTLStages::All);
+    crate::sideq::producer(MTLStages::All);
 }
 
 /// M4DX_CONT_ANY=1: an encoder barrier before the next dispatch whenever any barrier is pending.
@@ -5063,6 +5197,8 @@ fn barrier(kind: &'static str, enc: &ProtocolObject<dyn MTL4CommandEncoder>, aft
     if barrier_mode() != 2 {
         crate::stats::barrier_kind(kind, after.bits() as u64, before.bits() as u64);
     }
+    // M4DX_COMPUTE_SIDEQ: a main encoder waiting for Dispatch waits for the side queue's work.
+    crate::sideq::consumer(after);
     match barrier_mode() {
         2 => {}
         1 => {
