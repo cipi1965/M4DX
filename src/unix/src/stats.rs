@@ -53,15 +53,17 @@ pub const SUBMIT_THREAD: usize = 28;
 pub const QUEUE_DRAIN: usize = 29;
 pub const PASS_CARRIED: usize = 30; // count only: render passes continued across a list boundary
 pub const QUEUE_CHUNKS: usize = 31; // count only: M4DX_QUEUE_CHUNK commits at a list boundary inside a call
+pub const DONTCARE_LOAD: usize = 32; // count only: attachments (colour, depth, stencil) loaded with DontCare after a discard
+pub const DONTCARE_STORE: usize = 33; // count only: attachments stored with DontCare before a discard
 // M4DX_QUEUE_THREADS: chunks a helper thread encoded (count); the queue thread waiting for one (timed).
-pub const QUEUE_PAR_CHUNKS: usize = 32;
-pub const QUEUE_PAR_WAIT: usize = 33;
-const N_SLOTS: usize = 34;
+pub const QUEUE_PAR_CHUNKS: usize = 34;
+pub const QUEUE_PAR_WAIT: usize = 35;
+const N_SLOTS: usize = 36;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
     "pso_variant", "pso_dedupe", "pso_archive", "pso_archive_miss", "pso_archive_store", "encode_close", "encode_async", "ecl_wait", "submit_thread", "queue_drain", "pass_carried", "queue_chunks",
-    "queue_par_chunks", "queue_par_wait"];
+    "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait"];
 
 struct Slot {
     n: AtomicU64,

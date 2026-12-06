@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 29u
+#define M4DX_WIRE_VERSION 30u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -504,6 +504,24 @@ enum m4dx_cmd_op {
     M4DX_OP_SO_SET_TARGETS,     /* struct m4dx_cmd_so_targets */
     M4DX_OP_SET_DEPTH_BIAS,     /* struct m4dx_cmd_depth_bias */
     M4DX_OP_SET_STENCIL_REFS,   /* struct m4dx_cmd_stencil_refs */
+    M4DX_OP_DISCARD,            /* struct m4dx_cmd_discard (wire v30) */
+};
+/* Subresources whose contents became undefined: DiscardResource (whole subresources; regions with
+ * rects aren't recorded), or the resources named by an aliasing barrier (recorded right after its
+ * M4DX_OP_BARRIER). Textures only. The unix side may then skip loading (or storing) them in a
+ * render pass; it never changes ordering. */
+#define M4DX_DISCARD_RESOURCE    0u  /* DiscardResource */
+#define M4DX_DISCARD_ALIAS_AFTER 1u  /* aliasing barrier: pResourceAfter becomes active */
+#define M4DX_DISCARD_ALIAS_BEFORE 2u /* aliasing barrier: pResourceBefore stops being active */
+#define M4DX_DISCARD_ALL 0xffffffffu /* mip: every subresource of the texture */
+#define M4DX_DISCARD_SIMULTANEOUS 0x100u /* kind flag: D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS (may be
+                                          * promoted to UNORDERED_ACCESS without a barrier) */
+struct m4dx_cmd_discard {
+    struct m4dx_cmd_header h;
+    uint64_t texture;           /* unix texture handle */
+    uint32_t kind;              /* M4DX_DISCARD_* | M4DX_DISCARD_SIMULTANEOUS */
+    uint32_t mip, slice;        /* mip == M4DX_DISCARD_ALL: the whole texture (slice, planes ignored) */
+    uint32_t planes;            /* bit 0: colour or depth, bit 1: stencil */
 };
 /* RSSetDepthBias (ID3D12GraphicsCommandList9): the bias of pipelines created with
  * D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS. */
@@ -754,5 +772,6 @@ M4DX_STATIC_ASSERT(sizeof(struct m4dx_static_sampler) == 52, "m4dx_static_sample
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_input_element) == 56, "m4dx_input_element layout");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_set_render_targets) == 8 + 8 + 24 * 9, "m4dx_cmd_set_render_targets layout");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_draw) == 24, "m4dx_cmd_draw layout");
+M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_discard) == 32, "m4dx_cmd_discard layout");
 
 #endif /* M4DX_UNIXCALLS_H */

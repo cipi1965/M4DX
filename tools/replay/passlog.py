@@ -4,7 +4,8 @@
 
 Usage: passlog.py LOG [--frames A-B] [--gpu OUT/gpu.csv] [--dump FRAME]
 Per frame: render encoders (and their load/store), clear passes, compute encoders, queue and
-producer barriers, ECL barriers, fence waits/signals; consecutive render encoders with identical
+producer barriers, ECL barriers, fence waits/signals, carried passes (K), UAV barriers kept inside a
+pass (h), pipelines created (A lines, with how many only read UAVs from vertex-side stages); consecutive render encoders with identical
 attachments and what separated them; clears whose target is the next pass's attachment.
 """
 import argparse
@@ -74,6 +75,14 @@ def analyse(ev):
             st['draws'] += int(t[1])
             if seq and seq[-1][0] == 'R':
                 seq[-1] = seq[-1] + (t[2], int(t[1]))
+        elif k == 'K' and len(t) == 1:
+            st['carried'] += 1
+        elif k == 'h':
+            st['uav_barriers_kept_in_pass'] += 1
+        elif k == 'A':
+            # A <geo access> <geo writes> <ps access> <writes>: a pipeline created in this frame.
+            st['pipelines_created'] += 1
+            st['pipelines_geo_uav_read_only'] += t[1] == '1' and t[2] == '0'
         elif k == 'K':
             st['clear_' + t[1]] += 1
             if t[1] in 'cd':
@@ -102,6 +111,12 @@ def analyse(ev):
             between.add('wait')
         elif k == 'G':
             st['signals'] += 1
+        elif k == 'Z':
+            st['discard_op_kind' + t[2]] += 1
+        elif k == 'N':
+            st['dontcare_load_src' + t[3]] += 1
+        elif k == 'O':
+            st['dontcare_store_why' + t[3]] += 1
     # same-attachment consecutive render encoders
     same = collections.Counter()
     prevR = None
