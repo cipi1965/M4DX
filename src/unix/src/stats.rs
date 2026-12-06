@@ -203,12 +203,28 @@ pub fn timed_cpu<R>(slot: usize, cpu_slot: usize, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// The calling thread's user + system CPU time in ns (THREAD_EXTENDED_INFO). Not
+/// clock_gettime(CLOCK_THREAD_CPUTIME_ID): under Rosetta that returns 24 MHz ticks as nanoseconds.
 fn thread_cpu_ns() -> u64 {
-    unsafe extern "C" {
-        fn clock_gettime_nsec_np(clock: u32) -> u64;
+    #[repr(C)]
+    struct ThreadExtendedInfo {
+        user_ns: u64,
+        system_ns: u64,
+        rest: [i32; 8],
+        name: [u8; 64],
     }
-    const CLOCK_THREAD_CPUTIME_ID: u32 = 16; // <time.h>
-    unsafe { clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) }
+    unsafe extern "C" {
+        fn pthread_self() -> usize;
+        fn pthread_mach_thread_np(t: usize) -> u32;
+        fn thread_info(thread: u32, flavor: i32, info: *mut ThreadExtendedInfo, count: *mut u32) -> i32;
+    }
+    const THREAD_EXTENDED_INFO: i32 = 5;
+    let mut i = ThreadExtendedInfo { user_ns: 0, system_ns: 0, rest: [0; 8], name: [0; 64] };
+    let mut n = (size_of::<ThreadExtendedInfo>() / 4) as u32;
+    if unsafe { thread_info(pthread_mach_thread_np(pthread_self()), THREAD_EXTENDED_INFO, &mut i, &mut n) } != 0 {
+        return 0;
+    }
+    i.user_ns + i.system_ns
 }
 
 fn report(t0: &Instant) {
