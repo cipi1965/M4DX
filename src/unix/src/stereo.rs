@@ -237,6 +237,18 @@ fn list(t: &mut Trace, mut bytes: &[u8]) {
                 let s = t.tex(c.texture);
                 let _ = writeln!(t.out, "  clear_rtv {s}");
             }
+            // Textures made shader-readable: the inputs of the passes that follow (descriptor tables
+            // hold GPU resource IDs, which can't be mapped back to textures cheaply; the transitions can).
+            wire::M4DX_OP_BARRIER => {
+                let Some(c) = read::<wire::m4dx_cmd_barrier>(rec) else { continue };
+                const SRV: u32 = 0x40 | 0x80; // NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE
+                if c.texture != 0 && c.state_after & SRV != 0 && c.state_before & SRV == 0 {
+                    flush_pass(t, &mut p);
+                    note_dispatches(t, &mut dispatches);
+                    let s = t.tex(c.texture);
+                    let _ = writeln!(t.out, "  srv {s} (from {:#x})", c.state_before);
+                }
+            }
             wire::M4DX_OP_CLEAR_DSV => {
                 let Some(c) = read::<wire::m4dx_cmd_clear_dsv>(rec) else { continue };
                 flush_pass(t, &mut p);
