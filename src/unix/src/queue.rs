@@ -2839,7 +2839,7 @@ impl Encoder {
                 let src = it.undef.undefined(v.texture, v.mip, v.slice, v.slices, 1);
                 if src != 0 {
                     att.setLoadAction(MTLLoadAction::DontCare);
-                    crate::passlog::ev(|| format!("N c{i} {:x} {}", v.texture, src));
+                    crate::passlog::ev(|| format!("N c{i} {:x} {} {} {}x{} {}/{}", v.texture, src, tex.mtl.pixelFormat().0, (tex.width >> v.mip).max(1), (tex.height >> v.mip).max(1), v.mip, v.slice));
                 }
                 it.undef.written(v.texture, v.mip, v.slice, v.slices, 1);
             }
@@ -2893,7 +2893,7 @@ impl Encoder {
                         let src = it.undef.undefined(d.texture, 0, d.slice, d.slices, bit);
                         if src != 0 {
                             if bit == 1 { da.setLoadAction(MTLLoadAction::DontCare) } else { rp.stencilAttachment().setLoadAction(MTLLoadAction::DontCare) }
-                            crate::passlog::ev(|| format!("N {plane} {:x} {}", d.texture, src));
+                            crate::passlog::ev(|| format!("N {plane} {:x} {} {} {}x{} 0/{}", d.texture, src, tex.mtl.pixelFormat().0, tex.width, tex.height, d.slice));
                         }
                     }
                     it.undef.written(d.texture, 0, d.slice, d.slices, planes);

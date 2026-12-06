@@ -26,14 +26,15 @@
 use crate::wire;
 use objc2_metal::{MTLPixelFormat, MTLTexture, MTLTextureType, MTLTextureUsage};
 
-/// `M4DX_DISCARD`: 0 = off (Load everywhere, as before), 1 (default) = DiscardResource,
-/// 2 = also aliasing barriers.
+/// `M4DX_DISCARD`: unset or 0 = off (Load/Store everywhere, as before), 1 = DiscardResource,
+/// 2 = also aliasing barriers. Off by default: on the M2 Pro the DontCare loads cost GPU time on
+/// HZD (-4.4 % GPU ms with `=queue`), on the M5 Max they are neutral.
 pub fn mode() -> u8 {
     static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *V.get_or_init(|| match std::env::var("M4DX_DISCARD").as_deref() {
-        Ok("0") => 0,
+        Ok("1") => 1,
         Ok("2") => 2,
-        _ => 1,
+        _ => 0,
     })
 }
 
