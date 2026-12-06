@@ -263,7 +263,7 @@ impl Scan {
     /// `streams`: the unit's command lists in submission order.
     pub fn build(streams: &[&[u8]]) -> Scan {
         let mut s = Scan::default();
-        if mode() == 0 || no_defer() {
+        if mode() == 0 || no_defer() || !Scan::any_discard(streams) {
             return s;
         }
         let mut pos = 0u32;
@@ -305,6 +305,29 @@ impl Scan {
 
     pub fn is_empty(&self) -> bool {
         self.discards.is_empty()
+    }
+
+    /// Some stream has a DISCARD record and none a SET_PREDICATION (build returns an empty Scan
+    /// otherwise): most calls have no discard, and finding that needs no touch list.
+    fn any_discard(streams: &[&[u8]]) -> bool {
+        let mut any = false;
+        for bytes in streams {
+            let mut b = *bytes;
+            while b.len() >= size_of::<wire::m4dx_cmd_header>() {
+                let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(b.as_ptr() as *const _) };
+                let size = h.size as usize;
+                if size < size_of::<wire::m4dx_cmd_header>() || size > b.len() {
+                    return false;
+                }
+                match h.op as u32 {
+                    wire::M4DX_OP_SET_PREDICATION => return false,
+                    wire::M4DX_OP_DISCARD => any = true,
+                    _ => {}
+                }
+                b = &b[size..];
+            }
+        }
+        any
     }
 
     /// Some discard of `tex` comes after `pos`: a pass beginning there defers its store action.
