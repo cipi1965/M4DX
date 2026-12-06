@@ -232,6 +232,23 @@ short gaps (gpu_busy 60–70 %). Lower clocks then come from contention (PWR_ZON
   compare.py then reported a +37.6 % GPU regression between two image runs of identical GPU code (main vs this
   branch). That is DVFS, not code; gate timing on `--no-images` and record the clock.
 
+### Validation of this branch (flag off), and how noisy replay timing gets under contention
+
+- Setup: hzd3 `--no-images`, ABBA, 8 rounds, main f6372c6 (A) vs this branch (B), with `bench/gpufreq` alongside.
+  4 vkd3d processes from other agents were running at the start and 11 at the end.
+- GPU busy over frames 1–59:
+  - A: median 585.6 ms (509.7–987.7).
+  - B: median 637.2 ms (472.9–969.1).
+  - Median clock over each run: 852 vs 948 MHz, per-run range 489–1187 MHz.
+- A clean run of this capture is ~380 ms, so these runs were contended and DVFS-bound. The +8.8 % between the
+  medians is noise: with `M4DX_STATS` unset the branch doesn't run any new code.
+- Images were identical within the usual nondeterminism (worst 0.0025 % of pixels).
+- `run-tests.sh`: 31/31 PASS.
+- vkd3d-proton: 561/599, the same as the m166-off baseline. Only the known flaky
+  `test_sdk_configuration*`/`test_device_factory_creation`/`test_root_signature_embedded` timeouts moved.
+- With `M4DX_STATS=1 M4DX_STATS_GPUFREQ=1` the window line read `gpu busy_ms=568.9 | gpu_clock mhz=860 active=79%
+  at_max=6% ctrl=PERF:96%,PWR_ZONE:4%`. That is the information a GPU-time comparison needs next to it.
+
 ## Why no flag
 
 The brief asked for a flag if a submission pattern measurably avoided low clocks. None did on the M5 Max:
