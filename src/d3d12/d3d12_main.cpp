@@ -599,6 +599,7 @@ public:
         return M4DX_HEAP_DEFAULT;
     }
     D3D12_HEAP_DESC *STDMETHODCALLTYPE GetDesc(D3D12_HEAP_DESC *ret) override { *ret = desc_; return ret; }
+    D3D12_HEAP_TYPE type() const { return desc_.Properties.Type; }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override;
 
 protected:
@@ -646,6 +647,9 @@ public:
         heap_props_ = p;
         heap_flags_ = f;
     }
+    /* In a D3D12 READBACK heap (committed or placed): only copies write it and only the CPU reads it.
+     * Not CUSTOM write-back heaps, host heaps (OpenExistingHeap*, write-watch buffers) or upload heaps. */
+    bool readback_heap() const { return heap_ ? heap_->type() == D3D12_HEAP_TYPE_READBACK : heap_props_.Type == D3D12_HEAP_TYPE_READBACK; }
     HRESULT STDMETHODCALLTYPE GetHeapProperties(D3D12_HEAP_PROPERTIES *p, D3D12_HEAP_FLAGS *f) override
     {
         if (!p && !f)
@@ -1928,7 +1932,8 @@ public:
         c.src_offset = (uint64_t)start * stride;
         c.dst_offset = offset;
         c.size = (uint64_t)count * stride;
-        append(M4DX_OP_COPY_BUFFER, &c, sizeof(c), M4DX_CMD_UNPREDICATED); /* queries aren't predicated */
+        /* queries aren't predicated; a READBACK destination lets the unix side defer the copy (timestamps.rs) */
+        append(M4DX_OP_COPY_BUFFER, &c, sizeof(c), (uint16_t)(M4DX_CMD_UNPREDICATED | (static_cast<Resource *>(dst)->readback_heap() ? M4DX_CMD_READBACK_DST : 0u)));
     }
     void STDMETHODCALLTYPE ExecuteIndirect(ID3D12CommandSignature *sig, UINT max_count, ID3D12Resource *args, UINT64 args_offset,
                                            ID3D12Resource *count_buffer, UINT64 count_offset) override

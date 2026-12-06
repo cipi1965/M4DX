@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 30u
+#define M4DX_WIRE_VERSION 31u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -469,6 +469,9 @@ struct m4dx_cmd_header {
 };
 /* Header flag: SetPredication doesn't apply (copies the layer records for ResolveQueryData). */
 #define M4DX_CMD_UNPREDICATED 1u
+/* Header flag (ResolveQueryData's copy): the destination is in a D3D12 READBACK heap, so no GPU work
+ * reads it; the copy may run later in the command buffer (timestamps.rs). */
+#define M4DX_CMD_READBACK_DST 2u
 enum m4dx_cmd_op {
     M4DX_OP_NOP = 0,
     M4DX_OP_BARRIER,            /* struct m4dx_cmd_barrier (recorded; hazards are tracked later) */

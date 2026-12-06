@@ -358,6 +358,7 @@ impl Queue {
         alloc.reset();
         let cb = self.device.mtl.newCommandBuffer()?;
         cb.beginCommandBufferWithAllocator(alloc);
+        crate::timestamps::begin(&cb);
         st.allocators[idx].1 = st.next_value + 1;
         Some(cb)
     }
@@ -399,7 +400,7 @@ impl Queue {
         let cb = self.begin(st)?;
         crate::passlog::line(|| "X".to_string());
         encode_ecl_barrier(&cb)?;
-        cb.endCommandBuffer();
+        crate::timestamps::end(&cb);
         Some(Mtl(cb))
     }
 
@@ -412,7 +413,7 @@ impl Queue {
 
     /// Ends and commits a command buffer started with `begin`, then advances the timeline.
     pub fn end_and_commit(&self, st: &mut QueueState, cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
-        cb.endCommandBuffer();
+        crate::timestamps::end(&cb);
         self.commit_ended(st, &[cb]);
     }
 
@@ -1187,12 +1188,13 @@ impl Allocator {
         let begin = || -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
             let cb = enc.device.mtl.newCommandBuffer().ok_or("no command buffer")?;
             cb.beginCommandBufferWithAllocator(alloc);
+            crate::timestamps::begin(&cb);
             Ok(cb)
         };
         let mut sink = CollectSink { begin: &begin, window, out: Vec::new() };
         match enc.encode_stream(up, &mut sink, begin()?, bytes) {
             Ok(last) => {
-                last.endCommandBuffer();
+                crate::timestamps::end(&last);
                 sink.out.push(Mtl(last));
                 crate::stats::count(crate::stats::ENCODED_AT_CLOSE, 1);
                 Ok(Some((sink.out, crate::passlog::take())))
@@ -1303,11 +1305,12 @@ impl EncodeContext {
         let begin = || -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
             let cb = enc.device.mtl.newCommandBuffer().ok_or("no command buffer")?;
             cb.beginCommandBufferWithAllocator(alloc);
+            crate::timestamps::begin(&cb);
             Ok(cb)
         };
         let mut sink = CollectSink { begin: &begin, window, out: Vec::new() };
         let last = enc.encode_stream(up, &mut sink, begin()?, bytes)?;
-        last.endCommandBuffer();
+        crate::timestamps::end(&last);
         sink.out.push(Mtl(last));
         Ok(sink.out)
     }
@@ -1331,6 +1334,7 @@ impl EncodeContext {
         let begin = || -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
             let cb = enc.device.mtl.newCommandBuffer().ok_or("no command buffer")?;
             cb.beginCommandBufferWithAllocator(alloc);
+            crate::timestamps::begin(&cb);
             Ok(cb)
         };
         let mut sink = CollectSink { begin: &begin, window, out: Vec::new() };
@@ -1355,7 +1359,7 @@ impl EncodeContext {
             }
             // As on the queue thread (M4DX_QUEUE_CHUNK): a commit of its own at a list boundary.
             if carry.is_none() && i + 1 < lists.len() && chunk_due(group_start) {
-                cur.endCommandBuffer();
+                crate::timestamps::end(&cur);
                 sink.out.push(Mtl(cur));
                 groups.push(std::mem::take(&mut sink.out));
                 cur = begin()?;
@@ -1373,7 +1377,7 @@ impl EncodeContext {
         if crate::passlog::on() {
             log.push("U p".to_string());
         }
-        cur.endCommandBuffer();
+        crate::timestamps::end(&cur);
         sink.out.push(Mtl(cur));
         groups.push(sink.out);
         Ok((groups, log, ChunkOut { tail, undef: ecl.map(|e| e.undef).unwrap_or_default(), carried }))
@@ -1395,7 +1399,7 @@ impl Sink for CollectSink<'_> {
         if wait {
             return Err(DEFERRED);
         }
-        cur.endCommandBuffer();
+        crate::timestamps::end(&cur);
         let r = unsafe { Retained::retain(cur as *const _ as *mut ProtocolObject<dyn MTL4CommandBuffer>) }.ok_or("retain")?;
         self.out.push(Mtl(r));
         (self.begin)()
@@ -1709,6 +1713,7 @@ impl Encoder {
                         bytes = &bytes[size..];
                         continue;
                     }
+                    flush_deferred_overlap(cb, &mut it, b.gpu_va, b.mtl.length() as u64)?;
                     // The texture (c.dst here) is the source, the buffer (c.src) the destination.
                     let enc = self.copy_encoder(cb, &mut it, c.dst, c.src)?;
                     unsafe {
@@ -1952,8 +1957,9 @@ impl Encoder {
                             match ts {
                                 Ok(ts) => {
                                     it.end_encoder();
-                                    ts.write(cb, dst.gpu_va + c.offset)?;
-                                    it.sync.need_int(MTLStages::Blit, MTLStages::All);
+                                    if ts.write(cb, &dst, c.offset)? {
+                                        it.sync.need_int(MTLStages::Blit, MTLStages::All);
+                                    }
                                     bytes = &bytes[size..];
                                     continue;
                                 }
@@ -2140,6 +2146,7 @@ impl Encoder {
                 }
                 wire::M4DX_OP_WRITE_IMMEDIATE => {
                     let c = read::<wire::m4dx_cmd_write_immediate>(rec)?;
+                    flush_deferred_overlap(cb, &mut it, c.gpu_va, 4)?;
                     it.end_encoder();
                     let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
                     let Ok(k) = k else { return Err("write kernel") };
@@ -2411,9 +2418,29 @@ impl Encoder {
                     it.end_render();
                     let (Some(d), Some(s)) = (unsafe { handles::buffer(c.dst) }, unsafe { handles::buffer(c.src) }) else { return Err("bad copy buffer") };
                     // ResolveQueryData (unpredicated): the query heap's buffer is written by M4DX's own
-                    // passes, which no D3D12 barrier orders: the full rule.
-                    let enc = if h.flags as u32 & wire::M4DX_CMD_UNPREDICATED != 0 { self.transfer_encoder(cb, &mut it)? } else { self.copy_encoder(cb, &mut it, c.src, c.dst)? };
-                    unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&s.mtl, c.src_offset as _, &d.mtl, c.dst_offset as _, c.size as _) };
+                    // passes, which no D3D12 barrier orders: the full rule. Timestamps written
+                    // earlier in this command buffer are resolved into it first.
+                    // When the copy reads timestamps still waiting for this command buffer's end and
+                    // goes to a D3D12 READBACK heap (M4DX_CMD_READBACK_DST), it waits there with them
+                    // (timestamps::defer_copy).
+                    let unpredicated = h.flags as u32 & wire::M4DX_CMD_UNPREDICATED != 0;
+                    let mut deferred = false;
+                    if unpredicated && crate::timestamps::pending(cb) {
+                        if h.flags as u32 & wire::M4DX_CMD_READBACK_DST != 0 {
+                            deferred = crate::timestamps::defer_copy(cb, &s, c.src_offset, &d, c.dst_offset, c.size);
+                        }
+                        if !deferred {
+                            it.end_encoder();
+                            crate::timestamps::flush(cb)?;
+                            it.sync.need_int(MTLStages::Blit, MTLStages::All);
+                        }
+                    }
+                    if !deferred {
+                        // A CopyBufferRegion into the range of a deferred ResolveQueryData copy.
+                        flush_deferred_overlap(cb, &mut it, d.gpu_va + c.dst_offset, c.size)?;
+                        let enc = if unpredicated { self.transfer_encoder(cb, &mut it)? } else { self.copy_encoder(cb, &mut it, c.src, c.dst)? };
+                        unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&s.mtl, c.src_offset as _, &d.mtl, c.dst_offset as _, c.size as _) };
+                    }
                 }
                 wire::M4DX_OP_COPY_BUFFER_TO_TEXTURE => {
                     let c = read::<wire::m4dx_cmd_copy_buffer_to_texture>(rec)?;
@@ -4188,6 +4215,18 @@ fn read<T: Copy>(rec: &[u8]) -> Result<T, &'static str> {
         return Err("short command record");
     }
     Ok(unsafe { std::ptr::read_unaligned(rec.as_ptr() as *const T) })
+}
+
+/// Before GPU work that writes bytes [va, va + len) in `cb`: if a ResolveQueryData copy deferred to
+/// `cb`'s end (timestamps.rs) targets that range, run it (and the pending resolves) now, so the
+/// later write lands last, as recorded.
+fn flush_deferred_overlap(cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, va: u64, len: u64) -> Result<(), &'static str> {
+    if crate::timestamps::deferred_copy_overlaps(cb, va, len) {
+        it.end_encoder();
+        crate::timestamps::flush(cb)?;
+        it.sync.need_int(MTLStages::Blit, MTLStages::All);
+    }
+    Ok(())
 }
 
 /// Query timestamps: nanoseconds on a monotonic clock (encode time; GPU timestamps come later).

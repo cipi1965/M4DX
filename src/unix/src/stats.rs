@@ -62,12 +62,16 @@ pub const QUEUE_PAR_WAIT: usize = 35;
 // one) / encoded again on the queue thread (count only).
 pub const QUEUE_SPEC_HIT: usize = 36;
 pub const QUEUE_SPEC_MISS: usize = 37;
-const N_SLOTS: usize = 38;
+// Timestamp queries: resolveCounterHeap calls (each stalls the GPU ~30-40 us, timestamps.rs) and
+// ResolveQueryData copies deferred to the command buffer's end (count only).
+pub const TS_RESOLVES: usize = 38;
+pub const TS_DEFERRED_COPIES: usize = 39;
+const N_SLOTS: usize = 40;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
     "pso_variant", "pso_dedupe", "pso_archive", "pso_archive_miss", "pso_archive_store", "encode_close", "encode_async", "ecl_wait", "submit_thread", "queue_drain", "pass_carried", "queue_chunks",
-    "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss"];
+    "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss", "ts_resolves", "ts_deferred_copies"];
 
 struct Slot {
     n: AtomicU64,

@@ -92,6 +92,8 @@ struct Stats {
 }
 
 struct Replay {
+    /// Wire version the capture was made with.
+    wire: u32,
     /// Live handle map, old -> new.
     cur: HashMap<u64, u64>,
     /// Pipelines created before the window, made on first use: old handle -> params.
@@ -368,6 +370,18 @@ impl Replay {
                 M4DX_OP_COPY_BUFFER => {
                     hf!(offset_of!(m4dx_cmd_copy_buffer, dst));
                     hf!(offset_of!(m4dx_cmd_copy_buffer, src));
+                    // Before v31 the PE side didn't mark ResolveQueryData copies into READBACK heaps
+                    // (M4DX_CMD_READBACK_DST). Approximation for those captures: a CPU-visible
+                    // destination that isn't a host heap (CUSTOM write-back heaps look the same).
+                    if self.wire < 31 && hdr.flags as u32 & M4DX_CMD_UNPREDICATED != 0 {
+                        let dst = u64_at(rec, offset_of!(m4dx_cmd_copy_buffer, dst));
+                        if let Some(b) = unsafe { handles::buffer(dst) } {
+                            if b.mtl.storageMode() == objc2_metal::MTLStorageMode::Shared && !b.host {
+                                let f = (hdr.flags as u32 | M4DX_CMD_READBACK_DST) as u16;
+                                rec[2..4].copy_from_slice(&f.to_le_bytes());
+                            }
+                        }
+                    }
                 }
                 M4DX_OP_COPY_BUFFER_TO_TEXTURE | M4DX_OP_COPY_TEXTURE_TO_BUFFER => {
                     hf!(offset_of!(m4dx_cmd_copy_buffer_to_texture, src));
@@ -885,12 +899,14 @@ fn run(cap: &Path, out: &Path, images: bool) -> std::io::Result<()> {
     // Wire v28 changed only the probe params, which captures do not record: v27 captures replay as is.
     // v29 added only unix calls captures do not record. v30 added a stream op (M4DX_OP_DISCARD), with the
     // same number as in the #193 test build that made v29 captures carrying it (hzd4); older captures
-    // just have none.
+    // just have none. v31 added a stream header flag (M4DX_CMD_READBACK_DST), approximated for older
+    // captures in patch_stream.
     const SAME_CAPTURE_FORMAT_SINCE: u32 = 27;
     if !(SAME_CAPTURE_FORMAT_SINCE..=M4DX_WIRE_VERSION).contains(&wire) {
         eprintln!("m4dx-replay: capture wire version {wire}, this build {M4DX_WIRE_VERSION}: trying anyway");
     }
     let mut r = Replay {
+        wire,
         cur: HashMap::new(),
         pend: HashMap::new(),
         by_seq: HashMap::new(),
