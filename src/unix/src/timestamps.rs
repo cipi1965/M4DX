@@ -1,70 +1,128 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! GPU timestamps for D3D12 timestamp queries: a device-wide Metal 4 counter heap used as a ring.
+//!
 //! EndQuery(TIMESTAMP) writes a slot at command-buffer level (Metal captures it after all earlier
-//! work in the command buffer completes, as D3D12 does). The slot is resolved into the query heap's
-//! buffer later, once per command buffer: at its end (`end`), or earlier where the stream copies
-//! query data (`flush`, before ResolveQueryData's buffer copy). A resolve in the middle of a command
-//! buffer stalls the GPU: about 32 us each on the M5 Max (bench/kickbench.m), and HZD makes 14
-//! timestamp queries per frame. `M4DX_TS_RESOLVE=now`: resolve right after each write, as before.
+//! work in the command buffer completes, as D3D12 does). Getting the value out costs a
+//! `resolveCounterHeap` call, and each call stalls the GPU for about 30-40 us wherever it sits
+//! (bench/kickbench.m, #222); HZD makes 14 timestamp queries per frame. So the values of a command
+//! buffer are resolved together, at its end (`end`), with one resolve call per run of consecutive
+//! slots into a scratch buffer, and then copied to their query heap entries by one encoder.
+//!
+//! ResolveQueryData copies query heap entries to a buffer. When the copy reads entries still
+//! waiting here and its destination is CPU-visible (a READBACK buffer: only copies write it and
+//! only the CPU reads it), the copy is deferred too and runs after the resolves (`defer_copy`).
+//! Otherwise the pending values are resolved right there (`flush`).
+//!
+//! `M4DX_TS_RESOLVE=now` (or `=0`): resolve each timestamp right after writing it, as before.
 //! Values are GPU ticks at `MTLDevice.queryTimestampFrequency`, which GetTimestampFrequency reports.
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 
-use crate::device::{Device, Mtl};
+use crate::device::{Buffer, Device, Mtl};
 
 /// Slots in the ring. A slot is resolved in the command buffer that writes it, so it is free again
 /// once that command buffer has run; 4096 timestamps in flight is plenty.
 const SLOTS: usize = 4096;
-/// Fences ordering a slot's resolve after its write (reused round-robin).
+/// Fences ordering a resolve after its writes and the copies after the resolve (reused round-robin).
 const FENCES: usize = 256;
 
 pub struct Timestamps {
     pub heap: Mtl<ProtocolObject<dyn MTL4CounterHeap>>,
+    /// Resolve target: slot n's value lands at byte 8n.
+    scratch: Mtl<ProtocolObject<dyn MTLBuffer>>,
     fences: Vec<Mtl<ProtocolObject<dyn MTLFence>>>,
     next: AtomicUsize,
+    next_fence: AtomicUsize,
+}
+unsafe impl Send for Timestamps {}
+unsafe impl Sync for Timestamps {}
+
+/// Work waiting for a command buffer's end: a written timestamp, or a ResolveQueryData copy that
+/// reads one. Kept in recording order.
+enum Item {
+    Stamp { slot: usize, dst: Arc<Buffer>, offset: u64 },
+    Copy { src: Arc<Buffer>, src_offset: u64, dst: Arc<Buffer>, dst_offset: u64, size: u64 },
 }
 
-/// Written but not yet resolved timestamps: (command buffer, timestamps, slot, destination address).
-/// A command buffer is encoded by one thread from begin to end, but different command buffers are
-/// encoded on different threads (queue thread, M4DX_QUEUE_THREADS helpers), hence the lock. Entries
-/// are few (HZD: 14 per frame).
+/// Pending work per command buffer (by address). A command buffer is encoded by one thread from
+/// begin to end, but different ones are encoded on different threads (queue thread,
+/// M4DX_QUEUE_THREADS helpers), hence the lock. A command buffer dropped without `end` (an encode
+/// attempt retried later) leaves its entries behind: `begin` clears them when the address is
+/// reused, and past PENDING_MAX the oldest go.
 struct Pending {
     cb: usize,
     ts: *const Timestamps,
-    slot: usize,
-    dst: u64,
+    item: Item,
 }
 unsafe impl Send for Pending {}
 static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
-/// Entries of command buffers that were dropped without ending (an encode attempt that is retried
-/// later) are never taken; past this many, the oldest go.
-const PENDING_MAX: usize = 1024;
+const PENDING_MAX: usize = SLOTS / 2;
 
-/// M4DX_TS_RESOLVE=now: resolve each timestamp right after writing it (the old behaviour).
+/// M4DX_TS_RESOLVE=now or =0: resolve each timestamp right after writing it (the old behaviour).
 fn resolve_now() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_TS_RESOLVE").is_ok_and(|v| v == "now"))
+    *V.get_or_init(|| std::env::var("M4DX_TS_RESOLVE").is_ok_and(|v| v == "now" || v == "0"))
 }
 
 fn key(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> usize {
     cb as *const _ as *const u8 as usize
 }
 
+fn pending_lock() -> std::sync::MutexGuard<'static, Vec<Pending>> {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn push(p: Pending) {
+    let mut v = pending_lock();
+    if v.len() >= PENDING_MAX {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| eprintln!("m4dx: too many unresolved timestamps; dropping the oldest"));
+        v.remove(0);
+    }
+    v.push(p);
+}
+
+/// A new command buffer: entries left at its address by a dropped one are stale.
+pub fn begin(cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
+    let k = key(cb);
+    let mut v = pending_lock();
+    if v.iter().any(|p| p.cb == k) {
+        v.retain(|p| p.cb != k);
+    }
+}
+
 /// Whether `cb` has timestamps waiting to be resolved.
 pub fn pending(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> bool {
     let k = key(cb);
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.cb == k)
+    pending_lock().iter().any(|p| p.cb == k)
 }
 
-/// Resolves `cb`'s pending timestamps into their query heaps now. No encoder may be open on `cb`.
-/// Later readers of the destinations have to wait on the blit stage.
+/// ResolveQueryData: when `cb` has timestamps waiting and the destination is CPU-visible, records
+/// the copy to run after them at the command buffer's end and returns true. False: the caller
+/// copies now (after `flush` if `pending`).
+pub fn defer_copy(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &Arc<Buffer>, src_offset: u64, dst: &Arc<Buffer>, dst_offset: u64, size: u64) -> bool {
+    if resolve_now() || dst.mtl.storageMode() != MTLStorageMode::Shared {
+        return false;
+    }
+    let k = key(cb);
+    let ts = {
+        let v = pending_lock();
+        let Some(p) = v.iter().find(|p| p.cb == k) else { return false };
+        p.ts
+    };
+    push(Pending { cb: k, ts, item: Item::Copy { src: src.clone(), src_offset, dst: dst.clone(), dst_offset, size } });
+    true
+}
+
+/// Resolves `cb`'s pending timestamps (and runs its deferred copies) now. No encoder may be open on
+/// `cb`. Later readers of the destinations have to wait on the blit stage.
 pub fn flush(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> Result<(), &'static str> {
     let k = key(cb);
     let mine: Vec<Pending> = {
-        let mut v = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut v = pending_lock();
         if !v.iter().any(|p| p.cb == k) {
             return Ok(());
         }
@@ -77,7 +135,7 @@ pub fn flush(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> Result<(), &'static 
     while i < mine.len() {
         let ts = unsafe { &*mine[i].ts };
         let j = mine[i..].iter().position(|p| p.ts != mine[i].ts).map_or(mine.len(), |n| i + n);
-        ts.resolve(cb, mine[i..j].iter().map(|p| (p.slot, p.dst)))?;
+        ts.run(cb, mine[i..j].iter().map(|p| &p.item))?;
         i = j;
     }
     Ok(())
@@ -91,8 +149,6 @@ pub fn end(cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
     }
     cb.endCommandBuffer();
 }
-unsafe impl Send for Timestamps {}
-unsafe impl Sync for Timestamps {}
 
 impl Timestamps {
     pub fn new(device: &Device) -> Result<Timestamps, String> {
@@ -104,66 +160,94 @@ impl Timestamps {
         if entry != 8 {
             return Err(format!("timestamp heap entries are {entry} bytes, not 8"));
         }
+        let scratch = device.mtl.newBufferWithLength_options(SLOTS * 8, MTLResourceOptions::StorageModePrivate).ok_or("timestamp scratch")?;
+        device.add_resident(ProtocolObject::from_ref(&*scratch));
         let fences = (0..FENCES).map(|_| device.mtl.newFence().map(Mtl)).collect::<Option<Vec<_>>>().ok_or("fences")?;
-        Ok(Timestamps { heap: Mtl(heap), fences, next: AtomicUsize::new(0) })
+        Ok(Timestamps { heap: Mtl(heap), scratch: Mtl(scratch), fences, next: AtomicUsize::new(0), next_fence: AtomicUsize::new(0) })
     }
 
-    /// The next slot and the fence that orders its resolve.
-    pub fn slot(&self) -> (usize, &ProtocolObject<dyn MTLFence>) {
-        let n = self.next.fetch_add(1, Ordering::Relaxed);
-        (n % SLOTS, &self.fences[n % FENCES])
+    fn fence(&self) -> &ProtocolObject<dyn MTLFence> {
+        &self.fences[self.next_fence.fetch_add(1, Ordering::Relaxed) % FENCES]
     }
 
-    /// Writes a GPU timestamp into `cb` once all earlier work in it is done; its 8 bytes reach `dst`
-    /// when `cb` ends or is flushed (`flush`, `end`). No encoder may be open on `cb`. Returns whether
-    /// it was resolved already (M4DX_TS_RESOLVE=now): then later readers of `dst` have to wait on the
-    /// blit stage.
-    pub fn write(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, dst: u64) -> Result<bool, &'static str> {
-        let (slot, _) = self.slot();
+    /// Writes a GPU timestamp into `cb` once all earlier work in it is done; its 8 bytes reach the
+    /// query heap entry when `cb` ends or is flushed (`flush`, `end`). No encoder may be open on
+    /// `cb`. Returns whether it was resolved already (M4DX_TS_RESOLVE=now): then later readers of
+    /// the entry have to wait on the blit stage.
+    pub fn write(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, dst: &Arc<Buffer>, offset: u64) -> Result<bool, &'static str> {
+        let slot = self.next.fetch_add(1, Ordering::Relaxed) % SLOTS;
         unsafe { cb.writeTimestampIntoHeap_atIndex(&self.heap, slot) };
+        let item = Item::Stamp { slot, dst: dst.clone(), offset };
         if resolve_now() {
-            self.resolve(cb, std::iter::once((slot, dst)))?;
+            self.run(cb, std::iter::once(&item))?;
             return Ok(true);
         }
-        let mut v = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        if v.len() >= PENDING_MAX {
-            v.remove(0);
-        }
-        v.push(Pending { cb: key(cb), ts: self, slot, dst });
+        push(Pending { cb: key(cb), ts: self, item });
         Ok(false)
     }
 
-    /// Resolves written slots into their destinations, in `cb` at its current position. Runs of
-    /// consecutive slots with consecutive destinations are resolved with one call.
-    fn resolve(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, slots: impl Iterator<Item = (usize, u64)>) -> Result<(), &'static str> {
-        let mut runs: Vec<(usize, u64, usize)> = Vec::new();
-        for (slot, dst) in slots {
+    /// In `cb` at its current position: resolves the timestamps of `items` into the scratch buffer
+    /// (one call per run of consecutive slots), then, in one encoder and in order, copies them to
+    /// their query heap entries and runs the deferred copies.
+    fn run<'a>(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, items: impl Iterator<Item = &'a Item>) -> Result<(), &'static str> {
+        let items: Vec<&Item> = items.collect();
+        let mut slots: Vec<usize> = items.iter().filter_map(|i| if let Item::Stamp { slot, .. } = i { Some(*slot) } else { None }).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for s in slots {
             match runs.last_mut() {
-                Some((s, d, n)) if *s + *n == slot && *d + 8 * *n as u64 == dst => *n += 1,
-                _ => runs.push((slot, dst, 1)),
+                Some((a, n)) if *a + *n == s => *n += 1,
+                _ => runs.push((s, 1)),
             }
         }
-        if runs.is_empty() {
-            return Ok(());
+        let (written, resolved) = (self.fence(), self.fence());
+        if !runs.is_empty() {
+            // The resolves have to see the writes: an encoder that waits for all earlier work on
+            // the queue and then updates the fence the resolves wait for.
+            let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+            enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Dispatch, MTL4VisibilityOptions::Device);
+            enc.updateFence_afterEncoderStages(written, MTLStages::Dispatch);
+            enc.endEncoding();
+            let base = self.scratch.gpuAddress();
+            let last = runs.len() - 1;
+            for (i, (slot, n)) in runs.iter().enumerate() {
+                unsafe {
+                    cb.resolveCounterHeap_withRange_intoBuffer_waitFence_updateFence(
+                        &self.heap,
+                        objc2_foundation::NSRange { location: *slot, length: *n },
+                        MTL4BufferRange { bufferAddress: base + 8 * *slot as u64, length: 8 * *n as u64 },
+                        Some(written),
+                        if i == last { Some(resolved) } else { None },
+                    )
+                };
+            }
         }
-        // The resolves have to see the writes: an encoder that waits for all earlier work on the
-        // queue and then updates the fence the resolves wait for.
-        let (_, fence) = self.slot();
         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
-        enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Dispatch, MTL4VisibilityOptions::Device);
-        enc.updateFence_afterEncoderStages(fence, MTLStages::Dispatch);
-        enc.endEncoding();
-        for (slot, dst, n) in runs {
-            unsafe {
-                cb.resolveCounterHeap_withRange_intoBuffer_waitFence_updateFence(
-                    &self.heap,
-                    objc2_foundation::NSRange { location: slot, length: n },
-                    MTL4BufferRange { bufferAddress: dst, length: 8 * n as u64 },
-                    Some(fence),
-                    None,
-                )
-            };
+        if runs.is_empty() {
+            enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Blit, MTL4VisibilityOptions::Device);
+        } else {
+            enc.waitForFence_beforeEncoderStages(resolved, MTLStages::Blit);
         }
+        // Copies inside one encoder aren't ordered: a deferred ResolveQueryData copy waits for the
+        // query heap entries copied before it.
+        let mut unordered = false;
+        for it in &items {
+            match it {
+                Item::Stamp { slot, dst, offset } => {
+                    unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&self.scratch, 8 * *slot, &dst.mtl, *offset as _, 8) };
+                    unordered = true;
+                }
+                Item::Copy { src, src_offset, dst, dst_offset, size } => {
+                    if unordered {
+                        enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Blit, MTLStages::Blit, MTL4VisibilityOptions::Device);
+                        unordered = false;
+                    }
+                    unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&src.mtl, *src_offset as _, &dst.mtl, *dst_offset as _, *size as _) };
+                }
+            }
+        }
+        enc.endEncoding();
         Ok(())
     }
 }

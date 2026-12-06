@@ -354,6 +354,7 @@ impl Queue {
         alloc.reset();
         let cb = self.device.mtl.newCommandBuffer()?;
         cb.beginCommandBufferWithAllocator(alloc);
+        crate::timestamps::begin(&cb);
         st.allocators[idx].1 = st.next_value + 1;
         Some(cb)
     }
@@ -1103,6 +1104,7 @@ impl Allocator {
         let begin = || -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
             let cb = enc.device.mtl.newCommandBuffer().ok_or("no command buffer")?;
             cb.beginCommandBufferWithAllocator(alloc);
+            crate::timestamps::begin(&cb);
             Ok(cb)
         };
         let mut sink = CollectSink { begin: &begin, window, out: Vec::new() };
@@ -1219,6 +1221,7 @@ impl EncodeContext {
         let begin = || -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
             let cb = enc.device.mtl.newCommandBuffer().ok_or("no command buffer")?;
             cb.beginCommandBufferWithAllocator(alloc);
+            crate::timestamps::begin(&cb);
             Ok(cb)
         };
         let mut sink = CollectSink { begin: &begin, window, out: Vec::new() };
@@ -1240,6 +1243,7 @@ impl EncodeContext {
         let begin = || -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
             let cb = enc.device.mtl.newCommandBuffer().ok_or("no command buffer")?;
             cb.beginCommandBufferWithAllocator(alloc);
+            crate::timestamps::begin(&cb);
             Ok(cb)
         };
         let mut sink = CollectSink { begin: &begin, window, out: Vec::new() };
@@ -1857,7 +1861,7 @@ impl Encoder {
                             match ts {
                                 Ok(ts) => {
                                     it.end_encoder();
-                                    if ts.write(cb, dst.gpu_va + c.offset)? {
+                                    if ts.write(cb, &dst, c.offset)? {
                                         it.sync.need_int(MTLStages::Blit, MTLStages::All);
                                     }
                                     bytes = &bytes[size..];
@@ -2319,13 +2323,22 @@ impl Encoder {
                     // ResolveQueryData (unpredicated): the query heap's buffer is written by M4DX's own
                     // passes, which no D3D12 barrier orders: the full rule. Timestamps written
                     // earlier in this command buffer are resolved into it first.
-                    if h.flags as u32 & wire::M4DX_CMD_UNPREDICATED != 0 && crate::timestamps::pending(cb) {
-                        it.end_encoder();
-                        crate::timestamps::flush(cb)?;
-                        it.sync.need_int(MTLStages::Blit, MTLStages::All);
+                    // When the copy reads timestamps still waiting for this command buffer's end and
+                    // goes to a READBACK buffer, it waits there with them (timestamps::defer_copy).
+                    let unpredicated = h.flags as u32 & wire::M4DX_CMD_UNPREDICATED != 0;
+                    let mut deferred = false;
+                    if unpredicated && crate::timestamps::pending(cb) {
+                        deferred = crate::timestamps::defer_copy(cb, &s, c.src_offset, &d, c.dst_offset, c.size);
+                        if !deferred {
+                            it.end_encoder();
+                            crate::timestamps::flush(cb)?;
+                            it.sync.need_int(MTLStages::Blit, MTLStages::All);
+                        }
                     }
-                    let enc = if h.flags as u32 & wire::M4DX_CMD_UNPREDICATED != 0 { self.transfer_encoder(cb, &mut it)? } else { self.copy_encoder(cb, &mut it, c.src, c.dst)? };
-                    unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&s.mtl, c.src_offset as _, &d.mtl, c.dst_offset as _, c.size as _) };
+                    if !deferred {
+                        let enc = if unpredicated { self.transfer_encoder(cb, &mut it)? } else { self.copy_encoder(cb, &mut it, c.src, c.dst)? };
+                        unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&s.mtl, c.src_offset as _, &d.mtl, c.dst_offset as _, c.size as _) };
+                    }
                 }
                 wire::M4DX_OP_COPY_BUFFER_TO_TEXTURE => {
                     let c = read::<wire::m4dx_cmd_copy_buffer_to_texture>(rec)?;
