@@ -4322,7 +4322,7 @@ struct Sync {
     /// The open render encoder took deferred geometry waits: it ends with a producer barrier from its
     /// vertex-side stages to later vertex-side stages, which then carries them.
     geo_pass: bool,
-    /// M4DX_UAV_TRACK=1: shader stages that may have accessed UAVs (read or write) since the last UAV
+    /// M4DX_UAV_TRACK: shader stages that may have accessed UAVs (read or write) since the last UAV
     /// barrier or full barrier of this list; all shader stages at the list start (earlier lists of the
     /// call are unknown). A UAV barrier, and a transition out of UNORDERED_ACCESS to a shader-read
     /// state, wait only for these stages: a dispatch after render passes that bind no UAVs no longer
@@ -4689,7 +4689,7 @@ impl Sync {
     /// Every shader stage (UNORDERED_ACCESS's stages).
     const SHADERS: MTLStages = MTLStages::Vertex.union(MTLStages::Object).union(MTLStages::Mesh).union(MTLStages::Fragment).union(MTLStages::Dispatch);
 
-    /// M4DX_UAV_TRACK=1 with the default barrier mode.
+    /// M4DX_UAV_TRACK (default on in queue mode) with the default barrier mode.
     fn uav_tracked(&self) -> bool {
         uav_track() && !Sync::full() && barrier_mode() == 0 && !list_sync_full()
     }
@@ -4990,11 +4990,13 @@ fn uav_in_pass() -> bool {
     *V.get_or_init(|| !std::env::var("M4DX_UAV_IN_PASS").is_ok_and(|v| v == "0"))
 }
 
-/// M4DX_LIST_CARRY=1 (queue mode): a list starts from the barrier state the previous list of the same
-/// ExecuteCommandLists call ended with (Sync::adopt_tail) instead of assuming every stage was touched.
+/// M4DX_LIST_CARRY (queue mode, on by default since 2026-12-06; `=0` turns it off): a list starts from the
+/// barrier state the previous list of the same ExecuteCommandLists call ended with (Sync::adopt_tail)
+/// instead of assuming every stage was touched. Only lists encoded together in queue mode hand a state on
+/// (`submit_now`'s `one_cb`), so it changes nothing with M4DX_ENCODE_ASYNC=0.
 fn list_carry() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_LIST_CARRY").is_ok_and(|v| v == "1"))
+    *V.get_or_init(|| !std::env::var("M4DX_LIST_CARRY").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// M4DX_COPY_NARROW=1 (queue mode): a copy whose source and destination are in copy states by the
@@ -5005,13 +5007,13 @@ fn copy_narrow() -> bool {
     *V.get_or_init(|| std::env::var("M4DX_COPY_NARROW").is_ok_and(|v| v == "1"))
 }
 
-/// M4DX_PRODUCER_NARROW=1 (queue mode): an encoder that took part of a pending barrier passes it on
+/// M4DX_PRODUCER_NARROW (queue mode, on by default since 2026-12-06; `=0` turns it off): an encoder that took part of a pending barrier passes it on
 /// only to later encoders of its own kind; the other kind's part stays pending for the next encoder
 /// of that kind (Sync::emit), so a dispatch after a render pass that waited for a barrier no longer
 /// waits for that pass (and the reverse) unless the barrier's own 'after' stages say so.
 fn producer_narrow() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_PRODUCER_NARROW").is_ok_and(|v| v == "1"))
+    *V.get_or_init(|| !std::env::var("M4DX_PRODUCER_NARROW").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// Any of the queue-mode carries is on, with the default barrier modes: the lists of one call are
@@ -5026,11 +5028,16 @@ fn uav_full() -> bool {
     *V.get_or_init(|| std::env::var("M4DX_UAV_FULL").is_ok_and(|v| v == "1"))
 }
 
-/// M4DX_UAV_TRACK=1: UAV barriers wait only for the shader stages that bound UAVs since the last one
-/// (Sync::uav_access). Off by default (needs an M2 Pro A/B and an HZD popcheck).
+/// M4DX_UAV_TRACK: UAV barriers wait only for the shader stages that bound UAVs since the last one
+/// (Sync::uav_access). `=1` on, `=0` off; unset (or anything else): on in queue mode (the default since
+/// 2026-12-06), off in the other M4DX_ENCODE_ASYNC modes, so M4DX_ENCODE_ASYNC=0 keeps the old path.
 fn uav_track() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_UAV_TRACK").is_ok_and(|v| v == "1"))
+    *V.get_or_init(|| match std::env::var("M4DX_UAV_TRACK").as_deref().map(str::trim) {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => crate::encode_pool::deferred_submit(),
+    })
 }
 
 /// M4DX_LIST_SYNC=1: every command list waits for all earlier work (no per-call barrier).
