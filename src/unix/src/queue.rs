@@ -2097,12 +2097,12 @@ impl Encoder {
                             let enc = match &it.cenc {
                                 Some(e) => {
                                     let e = e.clone();
-                                    it.sync.app_continue(ProtocolObject::from_ref(&*e));
+                                    it.sync.app_continue(ProtocolObject::from_ref(&*e), None);
                                     e
                                 }
                                 None => {
                                     let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
-                                    it.sync.app(ProtocolObject::from_ref(&*e));
+                                    it.sync.app(ProtocolObject::from_ref(&*e), None);
                                     it.cenc = Some(e.clone());
                                     e
                                 }
@@ -2936,10 +2936,11 @@ impl Encoder {
         // Consecutive dispatches share one compute encoder (MTL4 runs them concurrently unless a
         // barrier says otherwise; D3D12 orders them only through barriers too). A queue barrier
         // inside the encoder also orders the dispatches before it in this encoder.
+        let access = dispatch_overlap().then(|| dispatch_access(&p, &it.root[1]));
         let enc = match &it.cenc {
             Some(e) => {
                 let e = e.clone();
-                it.sync.app_continue(ProtocolObject::from_ref(&*e));
+                it.sync.app_continue(ProtocolObject::from_ref(&*e), access.as_ref());
                 it.pl_cops += 1;
                 e
             }
@@ -2947,11 +2948,12 @@ impl Encoder {
                 let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                 crate::passlog::ev(|| "C d".to_string());
                 it.pl_cops = 1;
-                it.sync.app(ProtocolObject::from_ref(&*e));
+                it.sync.app(ProtocolObject::from_ref(&*e), access.as_ref());
                 it.cenc = Some(e.clone());
                 e
             }
         };
+        crate::passlog::ev(|| format!("D {:x} {}", p.hash, c.x as u64 * c.y as u64 * c.z as u64));
         enc.setComputePipelineState(state);
         self.bind_root(it, 1, up, done, retire)?;
         enc.setArgumentTable(Some(&self.table));
@@ -4368,6 +4370,103 @@ struct Sync {
     /// lists: the end of encode_stream_carry issues it (encode_tail_barrier), or a carried render pass
     /// hands it to the next list.
     recorded: Option<(MTLStages, MTLStages)>,
+    /// M4DX_DISPATCH_OVERLAP=1: what the dispatches of the open compute encoder access.
+    dov: DispatchDeps,
+}
+
+/// The resources one dispatch may access and write (crate::uavres keys: unix handles, ANY = unknown).
+pub(crate) struct DispatchAccess {
+    acc: Vec<u64>,
+    wr: Vec<u64>,
+}
+
+impl DispatchAccess {
+    fn any() -> DispatchAccess {
+        DispatchAccess { acc: vec![crate::uavres::ANY], wr: vec![crate::uavres::ANY] }
+    }
+}
+
+/// M4DX_DISPATCH_OVERLAP=1: dispatch-level ordering inside one compute encoder. D3D12 orders
+/// dispatches only through barriers; a barrier between dispatches of one Metal encoder becomes an
+/// encoder barrier (Dispatch|Blit -> Dispatch) that waits for *every* earlier dispatch of the encoder,
+/// so a chain of small dispatches with a UAV barrier between each pair runs one at a time
+/// (bench/dispatchbench.m). HZD records a NULL UAV barrier between most consecutive dispatches, and
+/// many of those order dispatches that share no resource (research/dispatch_overlap.md).
+/// With the flag, the encoder barrier for a D3D12 barrier recorded between dispatches is issued lazily:
+/// only before the first later dispatch that may touch a resource an earlier dispatch of the encoder
+/// (since the last encoder barrier) wrote, or write one they accessed, or when anything is unknown
+/// (heap indexing, DXBC, ExecuteIndirect, copies, M4DX's own waits, aliasing/COMMON barriers, a
+/// transition of a resource those dispatches accessed). The queue barrier part (Sync::emit) is
+/// unchanged, so work in other encoders is ordered as before; the encoder's producer barrier covers
+/// all its dispatches.
+#[derive(Default)]
+struct DispatchDeps {
+    /// Accessed / written by the dispatches since the encoder's last encoder barrier (its start).
+    seg_acc: Vec<u64>,
+    seg_wr: Vec<u64>,
+    /// A D3D12 barrier between dispatches of the open encoder was deferred: the dispatches before it
+    /// (accessed / written) still need ordering against later dispatches that touch the same resources.
+    pre: bool,
+    pre_acc: Vec<u64>,
+    pre_wr: Vec<u64>,
+    /// Resources transitioned by the deferred barriers: a later dispatch that accesses one waits.
+    pre_trans: Vec<u64>,
+    /// Barriers recorded since the last dispatch: resources transitioned between UAV/SRV states (which
+    /// a dispatch can access only through the bindings DispatchAccess tracks), and any other barrier
+    /// (aliasing, a transition from or to another state).
+    trans: Vec<u64>,
+    other: bool,
+}
+
+impl DispatchDeps {
+    /// Nothing before in the encoder needs ordering (a new encoder, or an encoder barrier was issued).
+    fn reset(&mut self) {
+        self.seg_acc.clear();
+        self.seg_wr.clear();
+        self.pre = false;
+        self.pre_acc.clear();
+        self.pre_wr.clear();
+        self.pre_trans.clear();
+        self.trans.clear();
+        self.other = false;
+    }
+
+    /// Work whose accesses aren't tracked (a copy, M4DX's own pass) is in the encoder: any later
+    /// deferral sees an unknown access.
+    fn unknown(&mut self) {
+        self.reset();
+        self.seg_acc.push(crate::uavres::ANY);
+        self.seg_wr.push(crate::uavres::ANY);
+    }
+
+    fn add(&mut self, a: &DispatchAccess) {
+        for k in &a.acc {
+            if !self.seg_acc.contains(k) {
+                self.seg_acc.push(*k);
+            }
+        }
+        for k in &a.wr {
+            if !self.seg_wr.contains(k) {
+                self.seg_wr.push(*k);
+            }
+        }
+    }
+
+    /// The dispatch `a` may conflict with the dispatches before the deferred barrier.
+    fn conflict(&self, a: &DispatchAccess) -> bool {
+        use crate::uavres::ANY;
+        self.pre_acc.contains(&ANY)
+            || a.acc.contains(&ANY)
+            || a.wr.iter().any(|k| self.pre_acc.contains(k))
+            || a.acc.iter().any(|k| self.pre_wr.contains(k) || self.pre_trans.contains(k))
+    }
+
+    /// The barriers recorded since the last dispatch can wait for the dispatches that may conflict:
+    /// UAV barriers, and transitions between UAV and SRV states (a later dispatch that accesses the
+    /// resource waits, `pre_trans`).
+    fn deferrable(&self) -> bool {
+        !self.other
+    }
 }
 
 /// The barrier state a list ends with, for the next list of the same ExecuteCommandLists call when
@@ -4402,7 +4501,7 @@ impl Default for Sync {
         let geo_wait = if narrow_stages() { MTLStages::All } else { MTLStages::empty() };
         let uav_access = if uav_track() { Sync::SHADERS } else { MTLStages::empty() };
         let start = Sync::slots(start.0, start.1);
-        Sync { pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None }
+        Sync { pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None, dov: DispatchDeps::default() }
     }
 }
 
@@ -4574,7 +4673,8 @@ impl Sync {
         crate::passlog::ev(|| "Y".to_string());
         if cont {
             if barrier_mode() != 2 {
-                let compute_pending = self.pending[0].is_some();
+                // M4DX_DISPATCH_OVERLAP: a deferred barrier may still order earlier dispatches.
+                let compute_pending = self.pending[0].is_some() || self.dov.pre;
                 let after = if compute_pending { MTLStages::Dispatch | MTLStages::Blit } else { MTLStages::Blit };
                 crate::stats::barrier_kind("enc_copy", after.bits() as u64, MTLStages::Blit.bits() as u64);
                 enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(after, MTLStages::Blit, MTL4VisibilityOptions::Device);
@@ -4586,6 +4686,9 @@ impl Sync {
         self.need(MTLStages::Blit, MTLStages::Blit);
         self.emit(enc, Sync::COMPUTE);
         self.need_int(MTLStages::Blit, Sync::COMPUTE | Sync::RENDER);
+        if dispatch_overlap() {
+            self.dov.unknown();
+        }
     }
 
     /// A UAV barrier (no resource, both states UNORDERED_ACCESS), unless M4DX_UAV_FULL=1.
@@ -4626,6 +4729,18 @@ impl Sync {
 
     /// A recorded D3D12 barrier: a transition of `resource` (0 for UAV/aliasing barriers).
     fn barrier(&mut self, resource: u64, before: u32, after: u32) {
+        if dispatch_overlap() {
+            let tracked = |st: u32| st != 0 && st & !(0x8 | 0x40 | 0x80) == 0;
+            if resource != 0 && tracked(before) && tracked(after) {
+                self.dov.trans.push(resource);
+            } else if resource != 0 {
+                // From or to a state whose accesses aren't tracked (constant/vertex/index buffer,
+                // indirect arguments, copies, COMMON...): a dispatch may use it unseen.
+                self.dov.other = true;
+            } else if !Sync::uav_barrier(resource, before, after) {
+                self.dov.other = true;
+            }
+        }
         if resource != 0 && self.tailed && copy_narrow() {
             match self.states.iter_mut().find(|(h, _)| *h == resource) {
                 Some(e) => e.1 = after,
@@ -4837,10 +4952,15 @@ impl Sync {
         }
     }
 
-    /// A new encoder of application work: dispatches.
-    fn app(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
+    /// A new encoder of application work: dispatches. `access`: what the dispatch may access
+    /// (M4DX_DISPATCH_OVERLAP; None: unknown).
+    fn app(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, access: Option<&DispatchAccess>) {
         crate::stats::count(crate::stats::ENCODERS, 1);
         note_encoder();
+        if dispatch_overlap() {
+            self.dov.reset();
+            self.dov.add(access.unwrap_or(&DispatchAccess::any()));
+        }
         self.emit(enc, Sync::COMPUTE);
         if uav_track() {
             self.uav_access |= MTLStages::Dispatch;
@@ -4849,15 +4969,42 @@ impl Sync {
 
     /// More application work in an open encoder (the next dispatch of a compute encoder). A queue
     /// barrier doesn't order work earlier in the same encoder, so an encoder barrier goes with it.
-    fn app_continue(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
+    fn app_continue(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, access: Option<&DispatchAccess>) {
         // Only when the pending barrier concerns compute work: render stages left pending for the
         // next render encoder don't order the dispatches of this one (emit leaves them pending).
         // M4DX_CONT_ANY=1: the old rule, an encoder barrier whenever any barrier is pending.
         let compute_pending = self.pending[0].is_some();
-        if Sync::full() || compute_pending || (cont_any() && self.union().is_some()) {
+        let mut need = Sync::full() || compute_pending || (cont_any() && self.union().is_some());
+        if dispatch_overlap() && !Sync::full() && barrier_mode() == 0 && !cont_any() {
+            let any = DispatchAccess::any();
+            let a = access.unwrap_or(&any);
+            let d = &mut self.dov;
+            if compute_pending && !self.int_before.intersects(Sync::COMPUTE) && d.deferrable() {
+                // Only D3D12 barriers since the last dispatch: they order the dispatches so far
+                // against later ones that touch the same resources.
+                d.pre = true;
+                d.pre_acc = d.seg_acc.clone();
+                d.pre_wr = d.seg_wr.clone();
+                let t = std::mem::take(&mut d.trans);
+                d.pre_trans.extend(t);
+                need = false;
+            }
+            if !need && d.pre && d.conflict(a) {
+                need = true;
+            }
+            crate::passlog::ev(|| format!("o {} {}", need as u8, d.pre as u8));
+            if need {
+                d.reset();
+            }
+            d.trans.clear();
+            d.other = false;
+            d.add(a);
+        }
+        if need {
             let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
             if barrier_mode() != 2 {
                 // Blit too: copies share the encoder (transfer_encoder).
+                crate::passlog::ev(|| format!("e {:x}", self.view(0).map_or(0, |p| p.0 .0)));
                 crate::stats::barrier_kind("enc_continue", 0, 0);
                 enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Dispatch | MTLStages::Blit, MTLStages::Dispatch, vis);
             }
@@ -4877,6 +5024,9 @@ impl Sync {
 
     /// `transfer` for a copy following other work in the same compute encoder.
     fn transfer_continue(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
+        if dispatch_overlap() {
+            self.dov.unknown();
+        }
         if barrier_mode() != 2 {
             let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
             let stages = MTLStages::Dispatch | MTLStages::Blit;
@@ -4914,6 +5064,9 @@ impl Sync {
     /// M4DX's own work: waits for everything before it; everything after it waits for it.
     fn internal(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
         crate::passlog::ev(|| "I".to_string());
+        if dispatch_overlap() {
+            self.dov.unknown();
+        }
         full_barrier(enc);
         self.attachments.clear();
         self.geo_clear();
@@ -4989,6 +5142,24 @@ pub fn full_barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
     crate::stats::count(crate::stats::ENCODERS, 1);
     note_encoder();
     barrier("full_barrier", enc, MTLStages::All, MTLStages::All);
+}
+
+/// M4DX_DISPATCH_OVERLAP=1: encoder barriers between dispatches only where they may conflict
+/// (DispatchDeps). Off by default.
+pub(crate) fn dispatch_overlap() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_DISPATCH_OVERLAP").is_ok_and(|v| v == "1"))
+}
+
+/// What a dispatch with pipeline `p` may access through the bound compute root arguments
+/// (M4DX_DISPATCH_OVERLAP): its UAVs (all written if the shader writes any UAV) and SRVs.
+fn dispatch_access(p: &crate::pipeline::ComputePipeline, root: &RootState) -> DispatchAccess {
+    let (hash, data) = root.sig.as_ref().map_or((0, &[][..]), |s| (s.ir.1, &root.data[..]));
+    let mut acc = Vec::new();
+    crate::uavres::resolve(&p.uav, hash, data, &mut acc);
+    let wr = if p.uav.writes { acc.clone() } else { Vec::new() };
+    crate::uavres::resolve(&p.srv, hash, data, &mut acc);
+    DispatchAccess { acc, wr }
 }
 
 /// M4DX_CONT_ANY=1: an encoder barrier before the next dispatch whenever any barrier is pending.
