@@ -2242,28 +2242,25 @@ public:
     }
     void STDMETHODCALLTYPE IASetVertexBuffers(UINT start, UINT count, const D3D12_VERTEX_BUFFER_VIEW *views) override
     {
-        m4dx_cmd_set_vertex_buffers c = {};
-        c.start = start;
-        c.count = count > 32 ? 32 : count;
-        for (UINT i = 0; views && i < c.count; i++)
-            c.vb[i] = { views[i].BufferLocation, views[i].SizeInBytes, views[i].StrideInBytes };
-        append(M4DX_OP_SET_VERTEX_BUFFERS, &c, sizeof(c));
+        auto *c = emplace<m4dx_cmd_set_vertex_buffers>(M4DX_OP_SET_VERTEX_BUFFERS);
+        c->start = start;
+        c->count = count > 32 ? 32 : count;
+        for (UINT i = 0; views && i < c->count; i++)
+            c->vb[i] = { views[i].BufferLocation, views[i].SizeInBytes, views[i].StrideInBytes };
     }
     void STDMETHODCALLTYPE RSSetViewports(UINT count, const D3D12_VIEWPORT *vp) override
     {
-        m4dx_cmd_set_viewports c = {};
-        c.count = count > 16 ? 16 : count;
-        for (UINT i = 0; i < c.count; i++)
-            c.vp[i] = { vp[i].TopLeftX, vp[i].TopLeftY, vp[i].Width, vp[i].Height, vp[i].MinDepth, vp[i].MaxDepth };
-        append(M4DX_OP_SET_VIEWPORTS, &c, sizeof(c));
+        auto *c = emplace<m4dx_cmd_set_viewports>(M4DX_OP_SET_VIEWPORTS);
+        c->count = count > 16 ? 16 : count;
+        for (UINT i = 0; i < c->count; i++)
+            c->vp[i] = { vp[i].TopLeftX, vp[i].TopLeftY, vp[i].Width, vp[i].Height, vp[i].MinDepth, vp[i].MaxDepth };
     }
     void STDMETHODCALLTYPE RSSetScissorRects(UINT count, const D3D12_RECT *r) override
     {
-        m4dx_cmd_set_scissors c = {};
-        c.count = count > 16 ? 16 : count;
-        for (UINT i = 0; i < c.count; i++)
-            c.rect[i] = { r[i].left, r[i].top, r[i].right, r[i].bottom };
-        append(M4DX_OP_SET_SCISSORS, &c, sizeof(c));
+        auto *c = emplace<m4dx_cmd_set_scissors>(M4DX_OP_SET_SCISSORS);
+        c->count = count > 16 ? 16 : count;
+        for (UINT i = 0; i < c->count; i++)
+            c->rect[i] = { r[i].left, r[i].top, r[i].right, r[i].bottom };
     }
     void STDMETHODCALLTYPE DrawInstanced(UINT vertices, UINT instances, UINT start_vertex, UINT start_instance) override
     {
@@ -2444,6 +2441,20 @@ private:
         size_t at = stream_.size();
         stream_.resize(at + padded, 0);
         std::memcpy(stream_.data() + at, rec, size);
+    }
+    /* A zeroed record of type T built in place at the end of the stream (header filled in), for the big
+     * fixed-size records (vertex buffers, viewports, scissors, render targets): no copy of the whole
+     * struct. The pointer is valid until the next append. Same bytes as append() of a zeroed T. */
+    template <class T> T *emplace(uint16_t op)
+    {
+        static_assert(sizeof(T) % 8 == 0, "records are 8-byte multiples");
+        size_t at = stream_.size();
+        stream_.resize(at + sizeof(T), 0);
+        auto *c = reinterpret_cast<T *>(stream_.data() + at);
+        c->h.op = op;
+        c->h.flags = 0;
+        c->h.size = sizeof(T);
+        return c;
     }
 
     DeviceRef device_;
