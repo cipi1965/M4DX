@@ -755,7 +755,14 @@ impl Queue {
         // aliasing barriers make undefined carries from one list to the next (load and store actions).
         let mut ecl = (one_cb && crate::discard::mode() != 0 && lists.iter().all(|l| l.enc == 0))
             .then(|| crate::discard::Ecl { scan: crate::discard::Scan::build(&streams), ..Default::default() });
-        if one_cb {
+        if one_cb && tailed && ecl_fold() && lists.iter().all(|l| l.enc == 0) {
+            // M4DX_ECL_FOLD: no barrier encoder of its own; the first encoder of each kind takes it as its
+            // consumer barrier (an All -> all-stages wait pending from the first list's start on).
+            if self.ecl_barrier_wanted(&st) {
+                crate::passlog::line(|| "X f".to_string());
+                tail = Some(SyncTail { pending: Sync::slots(MTLStages::All, MTLStages::All), ..SyncTail::default() });
+            }
+        } else if one_cb {
             ecl_in_cb = Some(self.ecl_barrier_wanted(&st));
         } else {
             pending.extend(self.ecl_barrier(&mut st));
@@ -764,7 +771,7 @@ impl Queue {
         let mut held: Vec<Arc<Encoded>> = Vec::new();
         // one_cb with M4DX_QUEUE_CHUNK / _US: (encoders, time) when the current command buffer began.
         let (chunk_enc, chunk_us) = if one_cb { crate::encode_pool::queue_chunk() } else { (0, 0) };
-        let chunked = chunk_enc != 0 || chunk_us != 0;
+        let chunked = chunk_enc != 0 || chunk_us != 0 || (one_cb && chunk_adapt().is_some());
         let mut chunk_start = (encoders_here(), std::time::Instant::now());
         let last_list = lists.iter().rposition(|l| l.data != 0 && l.size != 0);
         let flush = |q: &Queue, st: &mut QueueState, pending: &mut Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>>, held: &mut Vec<Arc<Encoded>>| {
@@ -827,7 +834,13 @@ impl Queue {
             // into the next list) commit what this command buffer holds so the GPU can start on it.
             if chunked && carry.is_none() && last_list.is_some_and(|l| l > i) {
                 let n = encoders_here().wrapping_sub(chunk_start.0);
-                if (chunk_enc != 0 && n >= chunk_enc) || (chunk_us != 0 && chunk_start.1.elapsed().as_micros() as u64 >= chunk_us) {
+                let due = match chunk_adapt() {
+                    // M4DX_QUEUE_CHUNK_ADAPT: commit early when the GPU has (almost) run out of work, late when
+                    // it is still busy with earlier command buffers.
+                    Some((min, max)) => n >= max || (n >= min && st.timeline.signaledValue() + 1 >= st.next_value),
+                    None => (chunk_enc != 0 && n >= chunk_enc) || (chunk_us != 0 && chunk_start.1.elapsed().as_micros() as u64 >= chunk_us),
+                };
+                if due {
                     crate::passlog::line(|| format!("U {n}"));
                     crate::stats::count(crate::stats::QUEUE_CHUNKS, 1);
                     self.end_and_commit(&mut st, &c);
@@ -1028,6 +1041,7 @@ impl ChunkJob {
 /// The ExecuteCommandLists barrier encoder (see `Queue::ecl_barrier`), at the start of `cb`.
 fn encode_ecl_barrier(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> Option<()> {
     let enc = cb.computeCommandEncoder()?;
+    crate::passlog::label(ProtocolObject::from_ref(&*enc), "c1030");
     enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Dispatch | MTLStages::Blit, MTL4VisibilityOptions::Device);
     enc.barrierAfterStages_beforeQueueStages_visibilityOptions(MTLStages::Dispatch | MTLStages::Blit, MTLStages::All, MTL4VisibilityOptions::Device);
     enc.endEncoding();
@@ -1041,6 +1055,7 @@ fn encode_tail_barrier(cb: &ProtocolObject<dyn MTL4CommandBuffer>, after: MTLSta
         return;
     }
     let Some(enc) = cb.computeCommandEncoder() else { return };
+    crate::passlog::label(ProtocolObject::from_ref(&*enc), "c1043");
     let e: &ProtocolObject<dyn MTL4CommandEncoder> = ProtocolObject::from_ref(&*enc);
     let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
     let here = MTLStages::Dispatch | MTLStages::Blit;
@@ -1563,6 +1578,7 @@ impl Encoder {
                         let (cpu, _) = up.alloc(&self.device, 8, done, retire).ok_or("upload ring")?;
                         let (chunk, off) = up.last();
                         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        crate::passlog::label(ProtocolObject::from_ref(&*enc), "c1565");
                         it.sync.internal(ProtocolObject::from_ref(&*enc));
                         unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&b.mtl, c.offset as _, &chunk, off as _, 8) };
                         enc.endEncoding();
@@ -1782,6 +1798,7 @@ impl Encoder {
                         let image = pitch * h as usize;
                         let (buf, off) = up.scratch(&self.device, (image * dd as usize) as u64, done, retire).ok_or("scratch")?;
                         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        crate::passlog::label(ProtocolObject::from_ref(&*enc), "c1784");
                         it.sync.transfer(ProtocolObject::from_ref(&*enc));
                         unsafe {
                             enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
@@ -1791,6 +1808,7 @@ impl Encoder {
                         }
                         enc.endEncoding();
                         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        crate::passlog::label(ProtocolObject::from_ref(&*enc), "c1793");
                         full_barrier(ProtocolObject::from_ref(&*enc));
                         unsafe {
                             enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
@@ -1830,6 +1848,7 @@ impl Encoder {
                         let image = pitch * eh as usize;
                         let (buf, off) = up.scratch(&self.device, (image * dd as usize) as u64, done, retire).ok_or("scratch")?;
                         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        crate::passlog::label(ProtocolObject::from_ref(&*enc), "c1832");
                         it.sync.transfer(ProtocolObject::from_ref(&*enc));
                         unsafe {
                             enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
@@ -1839,6 +1858,7 @@ impl Encoder {
                         }
                         enc.endEncoding();
                         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        crate::passlog::label(ProtocolObject::from_ref(&*enc), "c1841");
                         full_barrier(ProtocolObject::from_ref(&*enc));
                         unsafe {
                             enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
@@ -1851,6 +1871,7 @@ impl Encoder {
                         continue;
                     }
                     let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                    crate::passlog::label(ProtocolObject::from_ref(&*enc), "c1853");
                     if it.sync.copy_known(c.src, c.dst) {
                         crate::passlog::ev(|| "C t copy_texture n".to_string());
                         it.sync.copy(ProtocolObject::from_ref(&*enc), false);
@@ -1898,6 +1919,7 @@ impl Encoder {
                         let Ok(k) = k else { return Err("SO kernels") };
                         let slot = dst.gpu_va + c.offset;
                         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        crate::passlog::label(ProtocolObject::from_ref(&*enc), "c1900");
                         it.sync.internal(ProtocolObject::from_ref(&*enc));
                         if c.kind == wire::M4DX_QUERY_SO_BEGIN {
                             let Some((b, off)) = &it.so_stats else { return Err("SO stats buffer") };
@@ -1933,6 +1955,7 @@ impl Encoder {
                                     let (cpu, gpu) = up.alloc(&self.device, 8, done, retire).ok_or("upload ring")?;
                                     unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, 8) };
                                     let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                                    crate::passlog::label(ProtocolObject::from_ref(&*enc), "c1935");
                                     it.sync.internal(ProtocolObject::from_ref(&*enc));
                                     enc.setComputePipelineState(&p);
                                     unsafe { self.table.setAddress_atIndex(gpu, 0) };
@@ -1957,6 +1980,7 @@ impl Encoder {
                             match ts {
                                 Ok(ts) => {
                                     it.end_encoder();
+                                    crate::passlog::ev(|| "w ts".to_string());
                                     if ts.write(cb, &dst, c.offset)? {
                                         it.sync.need_int(MTLStages::Blit, MTLStages::All);
                                     }
@@ -1982,6 +2006,7 @@ impl Encoder {
                     }
                     unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), cpu, size) };
                     let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                    crate::passlog::label(ProtocolObject::from_ref(&*enc), "c1984");
                     it.sync.internal(ProtocolObject::from_ref(&*enc));
                     unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&chunk, off as _, &dst.mtl, c.offset as _, size) };
                     enc.endEncoding();
@@ -2061,6 +2086,7 @@ impl Encoder {
                         let (cpu, gpu) = up.alloc(&self.device, a.len() as u64, done, retire).ok_or("upload ring")?;
                         unsafe { std::ptr::copy_nonoverlapping(a.as_ptr(), cpu, a.len()) };
                         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        crate::passlog::label(ProtocolObject::from_ref(&*enc), "c2063");
                         it.sync.internal(ProtocolObject::from_ref(&*enc));
                         enc.setComputePipelineState(&p);
                         unsafe { self.table.setAddress_atIndex(gpu, 0) };
@@ -2085,6 +2111,7 @@ impl Encoder {
                                 }
                                 None => {
                                     let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                                    crate::passlog::label(ProtocolObject::from_ref(&*e), "c2087");
                                     it.sync.app(ProtocolObject::from_ref(&*e));
                                     it.cenc = Some(e.clone());
                                     e
@@ -2112,6 +2139,7 @@ impl Encoder {
                             let (cpu, _) = up.alloc(&self.device, bytes_n, done, retire).ok_or("upload ring")?;
                             let (chunk, off) = up.last();
                             let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                            crate::passlog::label(ProtocolObject::from_ref(&*enc), "c2114");
                             it.sync.internal(ProtocolObject::from_ref(&*enc));
                             unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&src.0, src.1 as _, &chunk, off as _, bytes_n as _) };
                             enc.endEncoding();
@@ -2157,6 +2185,7 @@ impl Encoder {
                     let (cpu, gpu) = up.alloc(&self.device, a.len() as u64, done, retire).ok_or("upload ring")?;
                     unsafe { std::ptr::copy_nonoverlapping(a.as_ptr(), cpu, a.len()) };
                     let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                    crate::passlog::label(ProtocolObject::from_ref(&*enc), "c2159");
                     it.sync.internal(ProtocolObject::from_ref(&*enc));
                     enc.setComputePipelineState(&p);
                     unsafe { self.table.setAddress_atIndex(gpu, 0) };
@@ -2206,6 +2235,7 @@ impl Encoder {
                             let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
                             unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
                             let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                            crate::passlog::label(ProtocolObject::from_ref(&*enc), "c2208");
                             it.sync.transfer(ProtocolObject::from_ref(&*enc));
                             enc.setComputePipelineState(&p);
                             unsafe { self.table.setAddress_atIndex(gpu, 0) };
@@ -2320,6 +2350,7 @@ impl Encoder {
                         }
                     }
                     let enc = cb.renderCommandEncoderWithDescriptor(&rp).ok_or("no resolve encoder")?;
+                    crate::passlog::label(ProtocolObject::from_ref(&*enc), "r2322");
                     crate::passlog::ev(|| "K m".to_string());
                     it.sync.transfer(ProtocolObject::from_ref(&*enc));
                     enc.endEncoding();
@@ -2331,6 +2362,7 @@ impl Encoder {
                         let (w, h) = ((r - l).min(dw - c.dst_x as i64), (b - top).min(dh - c.dst_y as i64));
                         if w > 0 && h > 0 {
                             let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                            crate::passlog::label(ProtocolObject::from_ref(&*enc), "c2333");
                             it.sync.transfer(ProtocolObject::from_ref(&*enc));
                             unsafe {
                                 enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
@@ -2701,6 +2733,7 @@ impl Encoder {
         let v = crate::formats::clear_color(att.texture().map_or(MTLPixelFormat::Invalid, |t| t.pixelFormat()), c.rgba);
         att.setClearColor(MTLClearColor { red: v[0], green: v[1], blue: v[2], alpha: v[3] });
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
+        crate::passlog::label(ProtocolObject::from_ref(&*enc), "r2703");
         crate::passlog::ev(|| format!("K c {:x}:{}:{}:{} {}x{}", c.texture, c.mip, c.slice, att.texture().map_or(0, |t| t.pixelFormat().0), tex.width >> c.mip, tex.height >> c.mip));
         sync.pass(ProtocolObject::from_ref(&*enc), &[c.texture]);
         sync.end(ProtocolObject::from_ref(&*enc), Sync::RENDER);
@@ -2773,6 +2806,7 @@ impl Encoder {
         let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return Ok(()) };
+        crate::passlog::label(ProtocolObject::from_ref(&*enc), "r2775");
         crate::passlog::ev(|| "K x".to_string());
         sync.pass(ProtocolObject::from_ref(&*enc), &[handle]);
         enc.setRenderPipelineState(&pipeline);
@@ -2859,6 +2893,7 @@ impl Encoder {
         let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return Ok(()) };
+        crate::passlog::label(ProtocolObject::from_ref(&*enc), "r2861");
         crate::passlog::ev(|| "K x".to_string());
         sync.transfer(ProtocolObject::from_ref(&*enc));
         enc.setRenderPipelineState(&pipeline);
@@ -2898,6 +2933,7 @@ impl Encoder {
             sa.setClearStencil(c.stencil);
         }
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
+        crate::passlog::label(ProtocolObject::from_ref(&*enc), "r2900");
         crate::passlog::ev(|| format!("K d {:x}:{}:{}:{} {}x{} f{}", c.texture, c.mip, c.slice, tex.mtl.pixelFormat().0, tex.width >> c.mip, tex.height >> c.mip, c.flags));
         sync.pass(ProtocolObject::from_ref(&*enc), &[c.texture]);
         sync.end(ProtocolObject::from_ref(&*enc), Sync::RENDER);
@@ -2926,6 +2962,7 @@ impl Encoder {
             }
             None => {
                 let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                crate::passlog::label(ProtocolObject::from_ref(&*e), "c2928");
                 crate::passlog::ev(|| "C d".to_string());
                 it.pl_cops = 1;
                 it.sync.app(ProtocolObject::from_ref(&*e));
@@ -3038,6 +3075,7 @@ impl Encoder {
         let Ok(k) = k else { return Err("query kernels") };
         let p = k.pipeline(&self.device, "query_add").ok_or("query kernel")?;
         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+        crate::passlog::label(ProtocolObject::from_ref(&*enc), "c3040");
         it.sync.internal(ProtocolObject::from_ref(&*enc));
         enc.setComputePipelineState(&p);
         for &q in &it.occlusion {
@@ -3212,6 +3250,7 @@ impl Encoder {
                 return Ok(e);
             }
             let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+            crate::passlog::label(ProtocolObject::from_ref(&*e), "c3214");
             crate::passlog::ev(|| format!("C t {} n", crate::stats::pass_end_name(it.op)));
             it.pl_cops = 1;
             it.sync.copy(ProtocolObject::from_ref(&*e), false);
@@ -3226,6 +3265,7 @@ impl Encoder {
             return Ok(e);
         }
         let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+        crate::passlog::label(ProtocolObject::from_ref(&*e), "c3228");
         crate::passlog::ev(|| format!("C t {}", crate::stats::pass_end_name(it.op)));
         it.pl_cops = 1;
         it.sync.transfer(ProtocolObject::from_ref(&*e));
@@ -3291,6 +3331,7 @@ impl Encoder {
         let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+        crate::passlog::label(ProtocolObject::from_ref(&*enc), "c3293");
         it.sync.internal(ProtocolObject::from_ref(&*enc));
         enc.setComputePipelineState(k.update());
         unsafe { self.table.setAddress_atIndex(gpu, 0) };
@@ -3536,6 +3577,7 @@ impl Encoder {
         self.flush_clears(cb, it);
         let t = crate::stats::ops_enabled().then(std::time::Instant::now);
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return false };
+        crate::passlog::label(ProtocolObject::from_ref(&*enc), "r3538");
         if let Some(t) = t {
             crate::stats::op_time(crate::stats::OP_RENDER_OPEN, t.elapsed().as_nanos() as u64);
         }
@@ -4992,6 +5034,30 @@ fn uav_in_pass() -> bool {
 
 /// M4DX_LIST_CARRY=1 (queue mode): a list starts from the barrier state the previous list of the same
 /// ExecuteCommandLists call ended with (Sync::adopt_tail) instead of assuming every stage was touched.
+/// M4DX_ECL_FOLD=1 (queue mode with a SyncTail, tail_wanted): the ExecuteCommandLists barrier becomes a
+/// pending All -> All wait that the call's first encoder of each kind takes, instead of an empty compute
+/// encoder of its own at the start of the call. Off by default.
+fn ecl_fold() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_ECL_FOLD").is_ok_and(|v| v == "1"))
+}
+
+/// M4DX_QUEUE_CHUNK_ADAPT=<min>[:<max>] (queue mode): a chunk is committed at a list boundary once it has
+/// `min` encoders and at most one earlier commit of the queue is still running on the GPU, or once it has
+/// `max` (default 4 * M4DX_QUEUE_CHUNK) whatever the GPU does; replaces the fixed M4DX_QUEUE_CHUNK rule.
+/// `=1` means min 2. Off by default.
+fn chunk_adapt() -> Option<(u32, u32)> {
+    static V: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let v = std::env::var("M4DX_QUEUE_CHUNK_ADAPT").ok()?;
+        let mut it = v.trim().split(':');
+        let min = it.next()?.parse::<u32>().ok().filter(|&m| m > 0)?;
+        let min = if min == 1 { 2 } else { min };
+        let max = it.next().and_then(|m| m.parse::<u32>().ok()).unwrap_or(crate::encode_pool::queue_chunk().0.max(1) * 4);
+        Some((min, max.max(min)))
+    })
+}
+
 fn list_carry() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_LIST_CARRY").is_ok_and(|v| v == "1"))

@@ -207,3 +207,11 @@ gives 0.27 vs 0.19 for M4DX and 1.89 vs 1.97 for D3DMetal.
 "≥ 2 encoders at once" on the replay is higher than #204's 0.06 / 0.19: 0.099 for main and 0.415 for narrow.
 `ovl.py` put every n/a interval into one encoder (`0x0`), so it under-counted. The tool attributes n/a work to
 its real encoder.
+
+## boundary_attr.py: what each idle gap between encoders is (replays)
+
+Record the replay with `M4DX_PASSLOG=pl.log M4DX_PASSLOG_LABELS=1` (every encoder is labelled `m4dx#<n>`, the
+passlog gets `# <n> <site>` lines), then `boundary_attr.py <trace> A:B <frames> pl.log`. It lists the queued gaps
+by metal_trace class, by cause (ExecuteCommandLists call, chunk commit, list boundary, barrier encoders, queue
+barrier with All or narrower 'after' stages, deferred geometry wait, M4DX's full-barrier encoders, timestamps)
+and by encoder kinds and the previous pass's end reason. See NOTES.md "Boundary idle attribution".

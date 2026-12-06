@@ -61,3 +61,19 @@ pub fn line(s: impl FnOnce() -> String) {
         write(&[s()]);
     }
 }
+
+/// M4DX_PASSLOG_LABELS=1 (with M4DX_PASSLOG): every encoder gets the label `m4dx#<n>` (a process-wide
+/// counter) and the log a `# <n> <kind>` line where it begins, so an Instruments Metal trace's encoders
+/// (their `event-label`) map to the log's events: which barrier, list or chunk boundary, timestamp or
+/// pass end lies between two encoders. Debug only (one NSString per encoder).
+pub fn label(enc: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTL4CommandEncoder>, kind: &str) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| on() && std::env::var("M4DX_PASSLOG_LABELS").is_ok_and(|v| v == "1")) {
+        return;
+    }
+    use objc2_metal::MTL4CommandEncoder;
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    enc.setLabel(Some(&objc2_foundation::NSString::from_str(&format!("m4dx#{n}"))));
+    ev(|| format!("# {n} {kind}"));
+}
