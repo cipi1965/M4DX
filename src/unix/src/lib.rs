@@ -315,7 +315,7 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
         }
         let Some(q) = (unsafe { handles::queue(p.queue) }) else { return STATUS_INVALID_HANDLE };
         stats::count(stats::QUEUE_SIGNAL, 1);
-        passlog::line(|| format!("G {:x} {:x} {}", p.queue, p.fence, p.value));
+        passlog::line(|| format!("G {:x} {:x} {} {:x}", p.queue, p.fence, p.value, Arc::as_ptr(&q) as usize));
         // M4DX_ENCODE_ASYNC=queue: after the queue's queued submissions, on its thread.
         // A value below the fence's current one is a rewind, decided now as without the thread; it runs
         // here once the queue's earlier operations have.
@@ -333,13 +333,14 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_queue_fence_params| {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
         let Some(q) = (unsafe { handles::queue(p.queue) }) else { return STATUS_INVALID_HANDLE };
-        passlog::line(|| format!("W {:x} {:x} {}", p.queue, p.fence, p.value));
         // M4DX_ENCODE_ASYNC=queue: not queued. The queue's thread first runs what was queued before
         // (q.lock drains it), then the wait is scheduled here, on the caller's thread. Queued waits
         // deadlocked vkd3d's test_fence_ping_pong_deadlock_stress (two queues ping-ponging one fence
         // through 4096 waits and signals; Metal's submission threads ended up both blocked in the
-        // kernel). Waits are rare (HZD: about 1 per frame).
-        let _st = q.lock();
+        // kernel). Waits are rare (HZD: about 6 per frame; tools/replay/queuewaits.py).
+        let st = q.lock();
+        // W <queue handle> <fence> <value> <fence value now> <queue> <queue idle>
+        passlog::line(|| format!("W {:x} {:x} {} {} {:x} {}", p.queue, p.fence, p.value, f.event().signaledValue(), Arc::as_ptr(&q) as usize, q.idle(&st) as u8));
         q.mtl.waitForEvent_value(objc2::runtime::ProtocolObject::from_ref(&*f.event()), p.value);
         STATUS_SUCCESS
     })

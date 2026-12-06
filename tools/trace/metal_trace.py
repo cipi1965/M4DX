@@ -583,8 +583,10 @@ def classify(T, gs, ge, k, prev, nxt, ahead, oth, os_, eps):
     elif nsub is None and not all(x['unattr'] for x in nxt):
         c = 'unknown: no submit time'
     elif prev['unattr'] or any(x['unattr'] for x in nxt):
-        # Metal 4 work with no submission record: on M4DX one ~2.5 us compute kick per commit, most likely the
-        # queue's MTLEvent signal/wait (not confirmed; Instruments exposes no event table)
+        # Metal 4 work with no submission record. On M4DX + HZD these are the D3D12 timestamp queries: one per
+        # EndQuery(TIMESTAMP), the command-buffer-level resolveCounterHeap in timestamps.rs, behind a
+        # "DriverCmdBufLevelTimestamp" encoder (14 + 14 per frame on hzd4; gone with GPU timestamps off). Queue
+        # signalEvent/waitForEvent produce none (bench/kickbench.m traces). research/xqueue_kick.md.
         c = 'queued: unattributed kick (event/commit?)'
     elif prev['cb'] != nx['cb']:
         c = 'queued: command-buffer boundary'

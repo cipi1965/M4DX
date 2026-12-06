@@ -6,8 +6,9 @@
 //! leading barrier), `R ...` (render encoder opened: attachments with load/store), `r <draws> <end
 //! reason>` (it ended), `C`/`c <n> <end reason>` (compute encoder: dispatches and copies), `K ...`
 //! (a clear pass), `k rts` (SetRenderTargets of the same views kept the pass open), `k` (the pass stays open for the next list, Carry), `B <tex> <before> <after>` (a D3D12 barrier), `Q <after> <before>` (a queue
-//! barrier taken by an encoder), `P <stages>` (a producer barrier), `W`/`G` (fence wait / signal
-//! on a queue), `U <encoders>` (M4DX_QUEUE_CHUNK: the call's command buffer committed here), `F <frame>`
+//! barrier taken by an encoder), `P <stages>` (a producer barrier), `W <queue handle> <fence> <value>
+//! <fence value at the call> <queue> <queue idle 0/1>` / `G <queue handle> <fence> <value> <queue>` (fence wait /
+//! signal on a queue; `<queue>` is the id in `S` lines), `U <encoders>` (M4DX_QUEUE_CHUNK: the call's command buffer committed here), `F <frame>`
 //! (Present), `h` (a UAV barrier applied inside the open pass, Interp::hold_uav), `A <geo access>
 //! <geo writes> <ps access> <writes>` (a graphics pipeline's UAV use, at creation), `Z <tex> <kind>
 //! <all|mip/slice/planes>` (a discard op), `N <attachment> <tex> <src> <MTLPixelFormat> <w>x<h> <mip>/<slice>`
