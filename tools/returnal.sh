@@ -9,7 +9,8 @@
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BOTTLE="${M4DX_RET_BOTTLE:-m4dx-returnal}"
-PFX="$HOME/Library/Application Support/CrossOver/Bottles/$BOTTLE"
+. "$ROOT/tools/cx-env.sh"   # CX_APP / CX_ROOT / CX_BOTTLE_PATH: another CrossOver (default CrossOver 26)
+PFX="$CX_BOTTLE_PATH/$BOTTLE"
 WIN64="$PFX/drive_c/Program Files (x86)/Steam/steamapps/common/Returnal/Returnal/Binaries/Win64"
 EXE='C:\Program Files (x86)\Steam\steamapps\common\Returnal\Returnal\Binaries\Win64\Returnal-Win64-Shipping.exe'
 LOG="${M4DX_RET_LOG:-$ROOT/out/returnal.log}"
@@ -45,7 +46,7 @@ launch)
     echo "launched, log $LOG, auto-kill in ${t}s" ;;
 kill)
     pkill -9 -f 'Returnal.*Shipping.exe' || true
-    WINEPREFIX="$PFX" /Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wineserver -k || true
+    WINEPREFIX="$PFX" "$CX_ROOT/bin/wineserver" -k || true
     bottle_pids() { for p in $(pgrep -f '(\.exe|wine)' || true); do lsof -p "$p" 2>/dev/null | grep -qF "$PFX/" && echo "$p"; done; }
     for sig in TERM KILL; do
         pids="$(bottle_pids)"; [ -n "$pids" ] || break

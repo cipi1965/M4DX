@@ -3,6 +3,7 @@
 # CrossOver's `wine` script overwrites WINEDLLPATH, so this calls CrossOver's wineloader directly
 # with the same environment it would set, plus our directory. Nothing inside CrossOver.app changes.
 # Usage: tools/run-in-bottle.sh [--bottle NAME] program.exe [args...]
+# Another CrossOver (and its bottles): CX_APP=/Applications/<name>.app or CX_ROOT, CX_BOTTLE_PATH (tools/cx-env.sh).
 #
 # Like CrossOver's bin/wine (CXBottle::set_environment), it exports the [EnvironmentVariables] of
 # $CX_ROOT/etc/CrossOver.conf, ~/Library/Application Support/CrossOver/CrossOver.conf and the bottle's
@@ -24,13 +25,24 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BOTTLE="${M4DX_BOTTLE:-m4dx-test}"
 if [ "${1:-}" = "--bottle" ]; then BOTTLE="$2"; shift 2; fi
-CX_ROOT="${CX_ROOT:-/Applications/CrossOver.app/Contents/SharedSupport/CrossOver}"
-CXW="$CX_ROOT/lib/wine"
-export CX_ROOT
-export WINEPREFIX="$HOME/Library/Application Support/CrossOver/Bottles/$BOTTLE"
+# CrossOver install and bottle directory: CrossOver 26 by default; CX_APP / CX_ROOT / CX_BOTTLE_PATH pick
+# another one (tools/cx-env.sh), e.g. CX_APP="/Applications/CrossOver Preview.app".
+. "$ROOT/tools/cx-env.sh"
+[ -x "$CX_ROOT/bin/wineloader" ] || { echo "run-in-bottle: no CrossOver at $CX_ROOT (CX_APP / CX_ROOT)" >&2; exit 1; }
+export WINEPREFIX="$CX_BOTTLE_PATH/$BOTTLE"
 export WINELOADER="$CX_ROOT/bin/wineloader"
 export WINESERVER="$CX_ROOT/bin/wineserver"
-export WINEDLLPATH="$ROOT/out:$ROOT/out/x86_64-windows:$CXW/x86_64-windows:$CXW/i386-windows:$CXW"
+# Same order as CrossOver's bin/wine for a win64 bottle: the host's PE directory (x86_64-windows on CrossOver
+# 26, aarch64-windows on an arm64 Wine), i386-windows, then lib/wine. Our PE DLLs are x86_64 either way; Wine
+# takes a builtin's unix library from out/<host>-unix (out/aarch64-unix: tools/build.sh arm64).
+export WINEDLLPATH="$ROOT/out:$ROOT/out/x86_64-windows:$CXW/$M4DX_WINE_HOST-windows:$CXW/i386-windows:$CXW"
+if [ ! -f "$ROOT/out/$M4DX_WINE_HOST-unix/m4dxbridge.so" ]; then
+    case "$M4DX_WINE_HOST" in
+        aarch64) hint="tools/build.sh arm64" ;;
+        *) hint="tools/build.sh" ;;
+    esac
+    echo "run-in-bottle: warning: $CX_ROOT runs $M4DX_WINE_HOST unix code, but $ROOT/out/$M4DX_WINE_HOST-unix/m4dxbridge.so is missing ($hint)" >&2
+fi
 if [ "${M4DX_NO_BOTTLE_ENV:-0}" != 1 ]; then
     # One NAME=VALUE line per variable to export (CXConfig syntax: "Name" = "Value" with \" and \\ escapes,
     # or Name = Value; ';' comments; "<undef>" removes a variable set by an earlier file).

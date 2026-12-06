@@ -82,9 +82,12 @@ DXCOMPILER_OUT=<scratch>/dxcompiler-arm64 tools/dxilconv/build.sh arm64
 
 ## 2. Building and running the unix side and the replay as arm64
 
-`tools/build.sh arm64` (new, opt-in; also `--arm64`/`aarch64`) builds only the unix side and `m4dx-replay` for
-`aarch64-apple-darwin` and stages `out/aarch64-unix/m4dxbridge.so`. It skips the PE side with a message. The default
-(`tools/build.sh`, x86_64) is unchanged. The replay binary is
+`tools/build.sh arm64` (opt-in; also `--arm64`/`aarch64`) builds the unix side and `m4dx-replay` for
+`aarch64-apple-darwin` and stages `out/aarch64-unix/m4dxbridge.so`, plus the usual **x86_64** PE side (the model
+for an arm64 Wine, §3 and §5: x86_64 games and our x86_64 PE DLLs run emulated, the unix side is native).
+`M4DX_ARM64_PE=0` skips the PE side (unix side and replay only, no Wine build tree needed; this was the only
+behaviour before #229's follow-up). Both halves get the same build id, so the build-id handshake accepts the pair.
+The default (`tools/build.sh`, x86_64) is unchanged. The replay binary is
 `src/unix/target/aarch64-apple-darwin/release/m4dx-replay`. Point it at an arm64 dxilconv/dxcompiler with
 `M4DX_DXILCONV_PATH` / `M4DX_DXC_PATH`, or install them as `~/Developer/toolchains/dxilconv-arm64` and
 `dxcompiler-arm64`, where the loaders look by default.
@@ -173,11 +176,72 @@ needs a **native arm64 Wine**, in which Windows x86_64 code is emulated in-proce
    compiles already. Until then, the x86_64 PE DLLs should still work under FEX, with an arm64 unix side: the
    queue thread and all Metal encoding live on the unix side, so most of the CPU gain doesn't depend on ARM64EC.
    (Unverified: it depends on Wine's unix-call thunks from emulated x86_64 code.)
-4. **Window hookup (`swapchain.rs`):** we only look up CrossOver's `macdrv_functions` table. Upstream Wine 11.0's
-   winemac has no such symbol (checked in the reference tree). DXMT falls back to `dlsym` of `get_win_data`,
-   `release_win_data`, `macdrv_view_create_metal_view` and `macdrv_view_get_metal_layer`. Port that fallback behind
-   the existing interface (decisions.md rule 5) before trying upstream Wine.
-5. **Bottle tooling:** `install-bottle.sh` / `run-in-bottle.sh` assume `x86_64-unix` and CrossOver 26's layout.
+4. **Window hookup: done (`src/unix/src/macview.rs`).** See "Window hookup without `macdrv_functions`" below.
+5. **Bottle tooling: done.** See "Targeting another CrossOver" below.
+
+### Window hookup without `macdrv_functions`
+
+Before: `swapchain.rs` only looked up CrossOver's `macdrv_functions` table. Two reasons not to copy DXMT's fallback
+(`dlsym` of `get_win_data`, `release_win_data`, `macdrv_view_create_metal_view`, `macdrv_view_get_metal_layer`):
+- Upstream Wine builds every module with `-fvisibility=hidden` (configure.ac), so those functions aren't exported
+  from an upstream `winemac.so` either. Only `NtUser*`/`NtGdi*` of win32u are (`W32KAPI` = `DECLSPEC_EXPORT`).
+  CrossOver 26.3's `winemac.so` exports `_macdrv_functions` and nothing else of that set (`nm -gU`).
+- Upstream Wine 11.0's `struct macdrv_win_data` is `{hwnd, cocoa_window, client_view, rects, ...}`, CrossOver's is
+  `{hwnd, cocoa_window, cocoa_view, client_cocoa_view}`. Reading `client_cocoa_view` from an upstream `get_win_data`
+  result would read `rects`. And upstream's `client_view` only exists once a GL/Vulkan client surface was made.
+
+What `macview.rs` does instead (`M4DX_MACVIEW=auto|macdrv|appkit`, default auto):
+- **macdrv** (auto, when the table is there): exactly the previous code path. CrossOver 26 behaviour is unchanged.
+- **appkit** (auto without the table): uses nothing private. Every winemac window is a `WineWindow` with an `hwnd`
+  property (upstream and CrossOver). On the main thread, find the `NSApp.windows` entry whose `-hwnd` is the
+  swapchain's HWND (or its root, from win32u's exported `NtUserGetAncestor(GA_ROOT)`, for child windows), add a
+  layer-hosting `NSView` with our own `CAMetalLayer` to its content view, below other subviews (as winemac does),
+  and call `-windowDidDrawContent` (as winemac's Metal view does). The layer is made on the calling thread and the
+  AppKit work is queued with `dispatch_async`, so a Wine thread the main thread waits on can't deadlock.
+- One pitfall found on the way: the layer's properties are set on a Wine thread, which has no run loop, so Core
+  Animation's implicit transaction is never committed. The window then stayed white (blank) although presents
+  ran at the display rate. `layer_configured()` calls `+[CATransaction flush]` after setup; with it the
+  triangle shows.
+- Checked on CrossOver 26.3 with `M4DX_MACVIEW=appkit` (forcing the fallback although the table exists):
+  `tools/run-tests.sh` passes (47/47 including the five HelloWorld samples) and a window screenshot of
+  D3D12HelloTriangle shows the triangle, as the default path does. M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3.
+- `M4DX_TRACE_VIEW=1` also prints the window and content view the AppKit path attached to.
+
+Side observation (not changed here): with the default macdrv path, D3D12HelloTriangle (`Present(1, 0)`) runs at
+~1,800 presents/s in a visible window, with the AppKit path at the display rate (~120/s on this 120 Hz panel)
+(counted from `M4DX_TRACE_VIEW`'s refit every 120 presents, 2 runs each; M5 Max 40-core GPU, macOS 27.2.1,
+CrossOver 26.3). Likely the same uncommitted-transaction effect on `displaySyncEnabled`/`maximumDrawableCount`,
+which the default path also sets from the Wine thread. Worth a separate look for frame pacing; not part of this change.
+
+### Targeting another CrossOver
+
+All bottle tools take the CrossOver install and the bottle from the environment (`tools/cx-env.sh`); with nothing
+set they use `/Applications/CrossOver.app` and `~/Library/Application Support/CrossOver/Bottles` as before:
+- `CX_APP=/Applications/<name>.app` or `CX_ROOT=<app>/Contents/SharedSupport/CrossOver`; `CX_BOTTLE_PATH` if that
+  CrossOver keeps its bottles elsewhere.
+- `M4DX_WINE_HOST=x86_64|aarch64` is detected the way CrossOver's own `bin/wine` does it for a win64 bottle
+  (`aarch64` when `lib/wine/aarch64-unix/ntdll.so` exists). `run-in-bottle.sh` then sets
+  `WINEDLLPATH=out:out/x86_64-windows:$CXW/<host>-windows:$CXW/i386-windows:$CXW` (CrossOver 26: the same string as
+  before) and warns if `out/<host>-unix/m4dxbridge.so` is missing.
+- Bottle names: `install-bottle.sh <bottle>`, `run-in-bottle.sh --bottle <bottle>` / `M4DX_BOTTLE` (also for
+  `run-tests.sh` and `run-vkd3d.py`), `M4DX_HZD_BOTTLE`, `M4DX_RET_BOTTLE`. `hzd.sh kill` / `returnal.sh kill` use
+  that CrossOver's `wineserver` instead of CrossOver 26's.
+- `run-tests.sh` runs the unix-side cargo tests for the host's target and checks the dxilconv of that
+  architecture (`dxilconv-arm64` on aarch64, or `M4DX_DXILCONV_PATH`).
+
+How Wine finds our unix library (Wine 11.0 `dlls/ntdll/unix/loader.c`, `find_builtin_dll`): for each `WINEDLLPATH`
+entry it tries `<entry>/<pe dir of the requested machine>/m4dxbridge.dll` and then takes the unix library from
+`<entry>/<so dir of the host>/m4dxbridge.so`, so x86_64 PE + `out/aarch64-unix` is the layout an arm64 Wine
+expects. If the PE file is found directly in an entry instead (`out/x86_64-windows/m4dxbridge.dll`), the unix
+library is looked up next to it (`out/x86_64-windows/m4dxbridge.so`). Which of the two an ARM64EC process takes for
+an x86_64 builtin is what the Preview test has to show (§5).
+
+Example for the Preview, once it is installed:
+```sh
+tools/build.sh arm64
+CX_APP="/Applications/CrossOver Preview.app" tools/install-bottle.sh m4dx-arm-test
+CX_APP="/Applications/CrossOver Preview.app" M4DX_BOTTLE=m4dx-arm-test tools/run-tests.sh
+```
 
 ## 4. Estimated live gain
 
@@ -215,7 +279,7 @@ Not included, and could go either way:
 Recommendation:
 - Keep the decision as it is: CrossOver 26 first.
 - Make the next step cheap. Keep `tools/build.sh arm64` building in CI or nightly, so the arm64 unix side can't rot.
-- Port the `macdrv` fallback (§3, point 4).
+- ~~Port the `macdrv` fallback (§3, point 4).~~ Done (AppKit hookup, §3).
 - When CrossOver 27 or an ARM64 Preview is installed (with the owner's OK), test an **x86_64 PE + arm64 unix**
   build first. Most of the gain is there, and it needs no ARM64EC Wine tree.
 
@@ -226,6 +290,7 @@ All scratch, nothing in the repo or in `~/Developer/toolchains`:
    `tools/dxilconv/dxilconv-unix.patch`, init the three submodules from the reference tree's.
 2. `tools/dxilconv/build.sh arm64` with the overrides above (and `x86_64` into a second build dir for a same-source
    pair).
-3. `tools/build.sh arm64` (unix side + arm64 replay); `tools/build.sh` for x86_64.
+3. `tools/build.sh arm64` (x86_64 PE + arm64 unix side + arm64 replay; `M4DX_ARM64_PE=0` for the unix side
+   only); `tools/build.sh` for x86_64.
 4. Holding the GPU lock: `M4DX_DXILCONV_PATH=... M4DX_DXC_PATH=... M4DX_SHADER_CACHE=<per-arch dir> M4DX_STATS=1
    timeout 150 m4dx-replay $S/captures/hzd3 <out> [--no-images]`, ABBA, `tools/replay/compare.py` for the images.
