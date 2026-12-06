@@ -2,7 +2,8 @@
 //! M4DX_STATS=1: CPU time spent in the layer's entry points, printed every 2 s to stderr
 //! (`m4dx stats: <slot> n=<calls> ms=<total> max=<longest call>` per slot with calls in the window),
 //! plus `gpu busy_ms=<GPU busy time> ms_per_frame=<busy / presents>` from commit feedback, and the
-//! render passes ended by kind (`pass_end`).
+//! render passes ended by kind (`pass_end`). With M4DX_STATS_GPUFREQ=1 also the GPU clock over the window
+//! (`gpu_clock mhz=.. active=..% at_max=..% ctrl=..`, gpufreq.rs; research/gpu_perfstate.md).
 //! M4DX_STATS=2 (or M4DX_STATS=1 with M4DX_STATS_OPS=1) also times every encoded opcode (`op_ms`). That
 //! is an `Instant::now` pair around every record and draw (~2.6 ms CPU per frame on HZD), so it is
 //! opt-in: speed runs (popcheck, gate.py) use M4DX_STATS=1 and must not pay it.
@@ -89,7 +90,13 @@ static LAST: AtomicU64 = AtomicU64::new(0);
 
 fn start() -> Option<&'static Instant> {
     static T0: OnceLock<Option<Instant>> = OnceLock::new();
-    T0.get_or_init(|| std::env::var_os("M4DX_STATS").map(|_| Instant::now())).as_ref()
+    T0.get_or_init(|| {
+        std::env::var_os("M4DX_STATS").map(|_| {
+            crate::gpufreq::enabled(); // M4DX_STATS_GPUFREQ: first sample (baseline of the first window)
+            Instant::now()
+        })
+    })
+    .as_ref()
 }
 
 pub fn enabled() -> bool {
@@ -211,6 +218,8 @@ fn write_report(now: u64, last: u64) {
             line += &format!(" ms_per_frame={:.2}", gpu_ns as f64 / 1e6 / presents as f64);
         }
     }
+    // M4DX_STATS_GPUFREQ: the GPU clock (DVFS state) over the window (gpufreq.rs).
+    line += &crate::gpufreq::report();
     // Render passes ended, by the command that ended them (most frequent first).
     let mut ends: Vec<(u64, usize)> = PASS_ENDS.iter().enumerate().map(|(i, c)| (c.swap(0, Relaxed), i)).filter(|e| e.0 > 0).collect();
     if !ends.is_empty() {
