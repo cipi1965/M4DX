@@ -1029,6 +1029,7 @@ fn run(cap: &Path, out: &Path, images: bool) -> std::io::Result<()> {
     // same number as in the #193 test build that made v29 captures carrying it (hzd4); older captures
     // just have none. v31 added a stream header flag (M4DX_CMD_READBACK_DST), approximated for older
     // captures in patch_stream. v32 added only a unix call captures do not record (M4DX_CALL_STEREO_OUTPUT).
+    // v33: UAV barriers name their resource in the same record (older captures: 0, every UAV).
     const SAME_CAPTURE_FORMAT_SINCE: u32 = 27;
     if !(SAME_CAPTURE_FORMAT_SINCE..=M4DX_WIRE_VERSION).contains(&wire) {
         eprintln!("m4dx-replay: capture wire version {wire}, this build {M4DX_WIRE_VERSION}: trying anyway");

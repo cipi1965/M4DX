@@ -198,7 +198,11 @@ impl Undef {
             // through a UAV in between. UAV and aliasing barriers (texture 0) change nothing.
             wire::M4DX_OP_BARRIER => {
                 const UNORDERED_ACCESS: u32 = 0x8;
-                match rd::<wire::m4dx_cmd_barrier>(rec) {
+                // A UAV barrier naming its resource (wire v33) is a UAV barrier all the same.
+                match rd::<wire::m4dx_cmd_barrier>(rec).map(|mut b| {
+                    crate::queue::uav_barrier_resource(&mut b);
+                    b
+                }) {
                     Some(b) if b.texture == 0 || (b.state_before | b.state_after) & UNORDERED_ACCESS == 0 => return,
                     b => b.map(|b| b.texture),
                 }

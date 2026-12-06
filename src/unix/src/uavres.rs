@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-//! M4DX_UAV_RESOURCE=1 (with M4DX_UAV_TRACK=1): per-resource UAV barriers. Also used by
+//! M4DX_UAV_RESOURCE=1 (where M4DX_UAV_TRACK is on): per-resource UAV barriers. Also used by
 //! M4DX_DISPATCH_OVERLAP=1 (queue.rs `DispatchDeps`): which resources a dispatch may access, and by
 //! M4DX_RR_NARROW=1 (queue.rs `Sync::geo_res`): which resources a draw's vertex-side stages may read.
 //!
@@ -18,13 +18,18 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
 
-/// M4DX_UAV_RESOURCE=1 and M4DX_UAV_TRACK=1, or M4DX_DISPATCH_OVERLAP=1.
+/// The registry and binding resolution are on: M4DX_UAV_RESOURCE=1 (`uav_resource`) or
+/// M4DX_DISPATCH_OVERLAP=1.
 pub fn enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        let on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
-        (on("M4DX_UAV_RESOURCE") && on("M4DX_UAV_TRACK")) || on("M4DX_DISPATCH_OVERLAP")
-    })
+    *V.get_or_init(|| uav_resource() || std::env::var("M4DX_DISPATCH_OVERLAP").is_ok_and(|v| v == "1"))
+}
+
+/// M4DX_UAV_RESOURCE=1: per-resource UAV barriers (queue.rs `Sync::uav_barrier_on`). Takes effect only
+/// where M4DX_UAV_TRACK is (queue mode, where it is on by default; queue.rs `Sync::uav_res_on`).
+pub fn uav_resource() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_UAV_RESOURCE").is_ok_and(|v| v == "1"))
 }
 
 /// M4DX_RR_NARROW=1 (queue mode with M4DX_LIST_CARRY): deferred vertex-side waits of render->render

@@ -561,6 +561,9 @@ pub struct Pipeline {
     pub shader_hashes: [u64; 2],
     /// M4DX_RR_NARROW: the resources its vertex-side stages may read through SRVs or UAVs.
     pub rr_geo: crate::uavres::UavUse,
+    /// M4DX_UAV_RESOURCE: the UAVs its vertex-side and pixel stages may access.
+    pub uav_geo: crate::uavres::UavUse,
+    pub uav_ps: crate::uavres::UavUse,
 }
 
 /// The descriptor a pipeline was created from, kept to make variants for other depth formats.
@@ -1197,6 +1200,20 @@ impl Pipeline {
             rr_geo.any = true;
             rr_geo.slots.clear();
         }
+        // D3D12_SHADER_VISIBILITY: vertex 1, hull 2, domain 3, geometry 4, pixel 5. Unused (and not
+        // computed) without M4DX_UAV_RESOURCE.
+        let (uav_geo, uav_ps) = if crate::uavres::uav_resource() {
+            (
+                RootSig::uav_use(
+                    rootsig.as_deref(),
+                    &[(vs_code, Some(1)), (slice(p.hs, p.hs_size as u32), Some(2)), (slice(p.ds, p.ds_size as u32), Some(3)), (gs_code, Some(4))],
+                    p.so_entry_count != 0,
+                ),
+                RootSig::uav_use(rootsig.as_deref(), &[(ps_code, Some(5))], false),
+            )
+        } else {
+            Default::default()
+        };
         let geo_reads = p.so_entry_count != 0
             || [vs_code, slice(p.hs, p.hs_size as u32), slice(p.ds, p.ds_size as u32), gs_code].iter().any(|c| crate::sig::reads_resources(c));
         // Stream output: a generated pass-through GS (so.rs) and a root signature with its UAVs.
@@ -1617,6 +1634,8 @@ impl Pipeline {
             uav_access,
             rr_geo,
             shader_hashes: if crate::passlog::on() { [shader_hash(vs_code), shader_hash(ps_code)] } else { [0, 0] },
+            uav_geo,
+            uav_ps,
         })
     }
 }
