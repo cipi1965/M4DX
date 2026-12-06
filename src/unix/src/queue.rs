@@ -1488,6 +1488,14 @@ const TABLE_SLOTS: usize = 31;
 const UNKNOWN: u64 = u64::MAX;
 const NO_STRIDE: u64 = u64::MAX;
 
+/// M4DX_STATE_DIET=1 (opt-in; supersedes #129): render state the open render encoder already has
+/// (pipeline, depth-stencil, raster, depth bias, blend colour, stencil reference, viewports, scissors) is
+/// not set again (research/metal_call_diet.md). Off, prepare_draw makes every call as before.
+pub(crate) fn state_diet() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_STATE_DIET").is_ok_and(|v| v == "1"))
+}
+
 /// M4DX_BIND_DIET=1 (opt-in): argument-table writes of the value a slot already holds, re-binding
 /// the table to an encoder it is bound to, and root-argument uploads of the bytes the previous upload
 /// in the same command buffer had are left out (research/metal_call_diet.md). Metal reads the table's
@@ -2344,6 +2352,7 @@ impl Encoder {
                         crate::calls::n(crate::calls::K::OpState, 1);
                         let b = it.blend_factor;
                         e.setBlendColorRed_green_blue_alpha(b[0], b[1], b[2], b[3]);
+                        it.rshadow.blend = Some(b.map(f32::to_bits));
                     }
                 }
                 wire::M4DX_OP_SET_STENCIL_REF => {
@@ -2352,6 +2361,7 @@ impl Encoder {
                     if let Some(e) = &it.enc {
                         crate::calls::n(crate::calls::K::OpState, 1);
                         e.setStencilFrontReferenceValue_backReferenceValue(v, v);
+                        it.rshadow.stencil = Some((v, v));
                     }
                 }
                 wire::M4DX_OP_SET_STENCIL_REFS => {
@@ -2360,6 +2370,7 @@ impl Encoder {
                     if let Some(e) = &it.enc {
                         crate::calls::n(crate::calls::K::OpState, 1);
                         e.setStencilFrontReferenceValue_backReferenceValue(c.front, c.back);
+                        it.rshadow.stencil = Some((c.front, c.back));
                     }
                 }
                 wire::M4DX_OP_SET_DEPTH_BIAS => {
@@ -2369,6 +2380,7 @@ impl Encoder {
                     if let Some(e) = &it.enc {
                         crate::calls::n(crate::calls::K::OpState, 1);
                         e.setDepthBias_slopeScale_clamp(c.bias, c.slope, c.clamp);
+                        it.rshadow.bias = Some([c.bias.to_bits(), c.slope.to_bits(), c.clamp.to_bits()]);
                     }
                 }
                 wire::M4DX_OP_RESOLVE => {
@@ -3913,7 +3925,12 @@ impl Encoder {
             let f = unsafe { handles::texture(r.depth.texture) }?.mtl.pixelFormat();
             Some((v.state(&self.device, f)?, v.depth_stencil[ro].as_ref()))
         });
-        if crate::calls::on() {
+        // Render state, in the same order as always. M4DX_STATE_DIET=1 leaves out what the open render
+        // encoder has already (`rshadow`, reset when an encoder opens or a pass is continued); off, every
+        // call is made. M4DX_STATS_CALLS counts the sets of what is already set.
+        let sd = state_diet();
+        let track = sd || crate::calls::on();
+        {
             use crate::calls::{set, K};
             let (st, ds): (&ProtocolObject<dyn MTLRenderPipelineState>, Option<&ProtocolObject<dyn MTLDepthStencilState>>) = match &variant {
                 Some((s, d)) => (s, d.map(|d| &**d)),
@@ -3921,47 +3938,61 @@ impl Encoder {
             };
             let sh = &mut it.rshadow;
             let a = st as *const _ as *const () as usize;
-            set(K::RenderPso, sh.pso == a);
-            sh.pso = a;
+            let same = track && sh.pso == a;
+            set(K::RenderPso, same);
+            if !(same && sd) {
+                enc.setRenderPipelineState(st);
+            }
             if let Some(d) = ds {
                 let a = d as *const _ as *const () as usize;
-                set(K::Dss, sh.dss == a);
+                let same = track && sh.dss == a;
+                set(K::Dss, same);
+                if !(same && sd) {
+                    enc.setDepthStencilState(Some(d));
+                }
                 sh.dss = a;
             }
-            let r = Some((p.cull.0, p.front_ccw, p.fill.0, p.depth_clip));
-            for _ in 0..4 {
-                set(K::Raster, sh.raster == r);
+            let raster = Some((p.cull.0, p.front_ccw, p.fill.0));
+            let same_raster = track && sh.raster == raster;
+            for _ in 0..3 {
+                set(K::Raster, same_raster);
             }
-            sh.raster = r;
-            let b = Some([it.depth_bias.0.to_bits(), it.depth_bias.1.to_bits(), it.depth_bias.2.to_bits()]);
-            set(K::Bias, sh.bias == b);
-            sh.bias = b;
-            let b = Some(it.blend_factor.map(f32::to_bits));
-            set(K::Blend, sh.blend == b);
-            sh.blend = b;
-            set(K::Stencil, sh.stencil == Some(it.stencil_ref));
-            sh.stencil = Some(it.stencil_ref);
+            if !(same_raster && sd) {
+                enc.setCullMode(p.cull);
+                enc.setFrontFacingWinding(if p.front_ccw { MTLWinding::CounterClockwise } else { MTLWinding::Clockwise });
+                enc.setTriangleFillMode(p.fill);
+            }
+            let bias = it.depth_bias;
+            let bb = Some([bias.0.to_bits(), bias.1.to_bits(), bias.2.to_bits()]);
+            let same = track && sh.bias == bb;
+            set(K::Bias, same);
+            if !(same && sd) {
+                enc.setDepthBias_slopeScale_clamp(bias.0, bias.1, bias.2);
+            }
+            let clip = Some(p.depth_clip);
+            let same = track && sh.clip == clip;
+            set(K::Raster, same);
+            if !(same && sd) {
+                enc.setDepthClipMode(if p.depth_clip { MTLDepthClipMode::Clip } else { MTLDepthClipMode::Clamp });
+            }
+            let b = it.blend_factor;
+            let bl = Some(b.map(f32::to_bits));
+            let same = track && sh.blend == bl;
+            set(K::Blend, same);
+            if !(same && sd) {
+                enc.setBlendColorRed_green_blue_alpha(b[0], b[1], b[2], b[3]);
+            }
+            let same = track && sh.stencil == Some(it.stencil_ref);
+            set(K::Stencil, same);
+            if !(same && sd) {
+                enc.setStencilFrontReferenceValue_backReferenceValue(it.stencil_ref.0, it.stencil_ref.1);
+            }
+            (sh.pso, sh.raster, sh.bias, sh.clip, sh.blend, sh.stencil) = (a, raster, bb, clip, bl, Some(it.stencil_ref));
+            if sd {
+                // Keeps the pipeline (and its variants) alive, so `pso`/`dss` can't come back as another's.
+                sh.keep = Some(p.clone());
+            }
         }
-        if let Some((state, ds)) = &variant {
-            enc.setRenderPipelineState(state);
-            if let Some(ds) = ds {
-                enc.setDepthStencilState(Some(ds));
-            }
-        } else {
-            enc.setRenderPipelineState(base_state);
-            if let Some(ds) = &p.depth_stencil[ro] {
-                enc.setDepthStencilState(Some(ds));
-            }
-        }
-        enc.setCullMode(p.cull);
-        enc.setFrontFacingWinding(if p.front_ccw { MTLWinding::CounterClockwise } else { MTLWinding::Clockwise });
-        enc.setTriangleFillMode(p.fill);
-        let bias = it.depth_bias;
-        enc.setDepthBias_slopeScale_clamp(bias.0, bias.1, bias.2);
-        enc.setDepthClipMode(if p.depth_clip { MTLDepthClipMode::Clip } else { MTLDepthClipMode::Clamp });
-        let b = it.blend_factor;
-        enc.setBlendColorRed_green_blue_alpha(b[0], b[1], b[2], b[3]);
-        enc.setStencilFrontReferenceValue_backReferenceValue(it.stencil_ref.0, it.stencil_ref.1);
         // Viewports and scissor rects in stack arrays (no allocation per draw).
         if let Some(v) = &it.viewports {
             let n = v.count.clamp(1, 16) as usize;
@@ -3970,10 +4001,11 @@ impl Encoder {
                 let q = &v.vp[i];
                 *d = MTLViewport { originX: q.x as f64, originY: q.y as f64, width: q.w as f64, height: q.h as f64, znear: q.min_depth as f64, zfar: q.max_depth as f64 };
             }
-            if crate::calls::on() {
-                crate::calls::set(crate::calls::K::Viewports, same_bytes(&mut it.rshadow.viewports, &vps[..n]));
+            let same = track && same_bytes(&mut it.rshadow.viewports, &vps[..n]);
+            crate::calls::set(crate::calls::K::Viewports, same);
+            if !(same && sd) {
+                unsafe { enc.setViewports_count(std::ptr::NonNull::new(vps.as_mut_ptr()).unwrap(), n) };
             }
-            unsafe { enc.setViewports_count(std::ptr::NonNull::new(vps.as_mut_ptr()).unwrap(), n) };
         }
         // D3D12 always scissors; Metal rects must lie inside the render target.
         let (w, h) = (it.rt_size.0 as i64, it.rt_size.1 as i64);
@@ -4001,10 +4033,11 @@ impl Encoder {
             }
             None => 1,
         };
-        if crate::calls::on() {
-            crate::calls::set(crate::calls::K::Scissors, same_bytes(&mut it.rshadow.scissors, &rects[..n_rects]));
+        let same = track && same_bytes(&mut it.rshadow.scissors, &rects[..n_rects]);
+        crate::calls::set(crate::calls::K::Scissors, same);
+        if !(same && sd) {
+            unsafe { enc.setScissorRects_count(std::ptr::NonNull::new(rects.as_mut_ptr()).unwrap(), n_rects) };
         }
-        unsafe { enc.setScissorRects_count(std::ptr::NonNull::new(rects.as_mut_ptr()).unwrap(), n_rects) };
         crate::stats::lap(t_state, crate::stats::OP_DRAW_STATE);
         let t_bind = crate::stats::ops_enabled().then(std::time::Instant::now);
         let stages = if p.emu.is_some() {
@@ -4297,12 +4330,15 @@ struct RootUpload {
     retire: u64,
 }
 
-/// Render state set on the open render encoder (M4DX_STATS_CALLS census only; nothing is skipped).
+/// Render state set on the open render encoder (M4DX_STATE_DIET, M4DX_STATS_CALLS).
 #[derive(Default)]
 struct RenderShadow {
+    /// M4DX_STATE_DIET: the last pipeline drawn with, held so `pso`/`dss` (addresses) stay its own.
+    keep: Option<Arc<Pipeline>>,
     pso: usize,
     dss: usize,
-    raster: Option<(usize, bool, usize, bool)>,
+    raster: Option<(usize, bool, usize)>,
+    clip: Option<bool>,
     bias: Option<[u32; 3]>,
     blend: Option<[u32; 4]>,
     stencil: Option<(u32, u32)>,
