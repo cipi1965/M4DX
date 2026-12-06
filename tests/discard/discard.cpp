@@ -10,7 +10,7 @@
  * after its last draw, or later in the same ExecuteCommandLists call): cases 6-9 check that it still
  * stores when a draw follows the discard, when only another subresource is discarded, and when the
  * contents are read before a discard in a later list of the call. Run it with M4DX_ENCODE_ASYNC=queue
- * too (the state carries across the lists of one call there).
+ * too (the state carries across the lists of one call there), and with M4DX_STORE_ELIDE=1 (cases 11-14).
  * No window: offscreen target read back through a buffer.
  * Usage: discardtest.exe <dir with triangle_vs.dxil / triangle_ps.dxil>
  */
@@ -293,6 +293,57 @@ int main(int argc, char **argv)
     list->ClearRenderTargetView(rtv, blue, 0, nullptr);
     draw(0, 6);
     ok &= check("discard after the last draw, then clear and draw", GREEN, BLUE);
+
+    /* M4DX_STORE_ELIDE=1: a pass needn't store an attachment that is overwritten (a clear without
+     * rects, a discard) later in the same ExecuteCommandLists call before anything may read it.
+     * 11-13 read the contents before the overwrite (a copy in the next list of the call, a copy in
+     * the next call, another pass that loads them): the pass must store. 14 is the elided case
+     * (overwritten by a clear, then drawn): fully defined. */
+
+    /* 11. Drawn in one list; the next list of the call reads it back, then clears it. */
+    list->ClearRenderTargetView(rtv, red, 0, nullptr);
+    draw(0, 6);
+    {
+        ID3D12GraphicsCommandList *l = list;
+        list = list2;
+        readback();
+        list->ClearRenderTargetView(rtv, blue, 0, nullptr);
+        list = l;
+    }
+    if (!run2()) { std::printf("FAIL: submit\n"); return 1; }
+    ok &= compare("read in the next list, then a clear", GREEN, RED);
+
+    /* 12. Drawn in one call, read back and cleared in the next call. */
+    list->ClearRenderTargetView(rtv, red, 0, nullptr);
+    draw(0, 6);
+    if (!run()) { std::printf("FAIL: submit\n"); return 1; }
+    readback();
+    list->ClearRenderTargetView(rtv, blue, 0, nullptr);
+    if (!run()) { std::printf("FAIL: submit\n"); return 1; }
+    ok &= compare("read in the next call, then a clear", GREEN, RED);
+
+    /* 13. Drawn, then a second pass on it (it loads the first pass's result) after a clear of another
+     *     texture ended the first, read back, then cleared: both passes must store. */
+    list->ClearRenderTargetView(rtv, red, 0, nullptr);
+    if (!run()) { std::printf("FAIL: submit\n"); return 1; }
+    draw(0, 6);
+    list->ClearRenderTargetView(src_rtv, red, 0, nullptr);
+    list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    list->DrawInstanced(6, 1, 0, 0);
+    readback();
+    list->ClearRenderTargetView(rtv, blue, 0, nullptr);
+    if (!run()) { std::printf("FAIL: submit\n"); return 1; }
+    ok &= compare("second pass, read, then a clear", GREEN, RED);
+
+    /* 14. Drawn, then cleared before anything reads it (the store may be skipped), then drawn again:
+     *     the result is the clear plus the second draw. */
+    list->ClearRenderTargetView(rtv, red, 0, nullptr);
+    if (!run()) { std::printf("FAIL: submit\n"); return 1; }
+    draw(6, 3);
+    list->ClearRenderTargetView(src_rtv, red, 0, nullptr);
+    list->ClearRenderTargetView(rtv, blue, 0, nullptr);
+    draw(0, 6);
+    ok &= check("pass, then a clear before any read", GREEN, BLUE);
 
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

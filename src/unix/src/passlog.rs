@@ -13,7 +13,8 @@
 //! <all|mip/slice/planes>` (a discard op), `N <attachment> <tex> <src> <MTLPixelFormat> <w>x<h> <mip>/<slice>`
 //! (a load became DontCare, before the pass's `R` line, where its load shows as `D`: src 1 DiscardResource,
 //! 2 aliasing), `O <attachment> <tex> <why>` (a store became DontCare: why 1 discarded
-//! later in the pass, 2 discarded after the pass with nothing in between).
+//! later in the pass, 2 discarded after the pass with nothing in between, 3 M4DX_STORE_ELIDE: overwritten
+//! or discarded later in the call before anything may read it, 4 M4DX_STORE_ELIDE=2: a read-only DSV plane).
 use std::cell::RefCell;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};

@@ -529,7 +529,7 @@ impl Queue {
         let tailed = tail_wanted();
         // The discard state's scan covers the whole call, as in submit_now; each chunk starts at its
         // first list's position.
-        let scan = (crate::discard::mode() != 0).then(|| crate::discard::Scan::build(streams));
+        let scan = (crate::discard::mode() != 0 || crate::discard::store_elide()).then(|| crate::discard::Scan::build(streams));
         let bases = match &scan {
             Some(s) if !s.is_empty() => crate::discard::list_bases(streams),
             _ => vec![0; streams.len()],
@@ -753,7 +753,7 @@ impl Queue {
         let mut tail: Option<SyncTail> = tailed.then(SyncTail::default);
         // one_cb: the call's lists are encoded here, together and in order, so what DiscardResource and
         // aliasing barriers make undefined carries from one list to the next (load and store actions).
-        let mut ecl = (one_cb && crate::discard::mode() != 0 && lists.iter().all(|l| l.enc == 0))
+        let mut ecl = (one_cb && (crate::discard::mode() != 0 || crate::discard::store_elide()) && lists.iter().all(|l| l.enc == 0))
             .then(|| crate::discard::Ecl { scan: crate::discard::Scan::build(&streams), ..Default::default() });
         if one_cb {
             ecl_in_cb = Some(self.ecl_barrier_wanted(&st));
@@ -2601,6 +2601,11 @@ impl Encoder {
                 (done, retire) = sink.window();
             }
             it.undef.after_op(h.op as u32, rec);
+            // The open pass's last draw so far (M4DX_STORE_ELIDE looks for reads after it).
+            if !it.dstore.is_empty() && it.enc.is_some() && matches!(h.op as u32, wire::M4DX_OP_DRAW | wire::M4DX_OP_DRAW_INDEXED | wire::M4DX_OP_EXECUTE_INDIRECT) {
+                let pos = it.pos;
+                it.dstore.iter_mut().for_each(|p| p.last = pos);
+            }
             // A draw after a discard of an attachment of its pass: the pass must store it again.
             if !it.dstore.is_empty() && !crate::discard::no_texture_access(h.op as u32) {
                 it.dstore.iter_mut().for_each(|p| p.discarded = false);
@@ -3369,9 +3374,9 @@ impl Encoder {
                 it.undef.written(v.texture, v.mip, v.slice, v.slices, 1);
             }
             // Discarded later in this unit: the store action is decided when the pass ends.
-            if !it.scan.is_empty() && !crate::discard::no_defer() && it.scan.later(v.texture, it.pos) {
+            if !it.scan.is_empty() && !crate::discard::no_defer() && it.scan.defer(v.texture, it.pos) {
                 att.setStoreAction(MTLStoreAction::Unknown);
-                dstore.push(crate::discard::PendingStore { slot: i as u8, tex: v.texture, mip: v.mip, slice: v.slice, slices: v.slices, plane: 1, discarded: false, kind: 0 });
+                dstore.push(crate::discard::PendingStore { slot: i as u8, tex: v.texture, mip: v.mip, slice: v.slice, slices: v.slices, plane: 1, discarded: false, kind: 0, last: it.pos, live: true });
             }
             // A folded clear (below) wins over DontCare: it replaces the load action again.
             // A pending clear of exactly this view becomes the pass's load action.
@@ -3428,12 +3433,26 @@ impl Encoder {
                         it.undef.written(d.texture, d.mip, d.slice, d.slices, planes);
                     }
                 }
-                if d.mip == 0 && !it.scan.is_empty() && !crate::discard::no_defer() && it.scan.later(d.texture, it.pos) {
+                if d.mip == 0 && !it.scan.is_empty() && !crate::discard::no_defer() && it.scan.defer(d.texture, it.pos) {
+                    // Read-only planes (DEPTH_READ: shaders may sample them) aren't M4DX_STORE_ELIDE candidates.
+                    let ro = rts.has_depth;
                     da.setStoreAction(MTLStoreAction::Unknown);
-                    dstore.push(crate::discard::PendingStore { slot: crate::discard::SLOT_DEPTH, tex: d.texture, mip: 0, slice: d.slice, slices: d.slices, plane: 1, discarded: false, kind: 0 });
+                    dstore.push(crate::discard::PendingStore { slot: crate::discard::SLOT_DEPTH, tex: d.texture, mip: 0, slice: d.slice, slices: d.slices, plane: 1, discarded: false, kind: 0, last: it.pos, live: ro & 2 == 0 });
                     if has_stencil {
                         rp.stencilAttachment().setStoreAction(MTLStoreAction::Unknown);
-                        dstore.push(crate::discard::PendingStore { slot: crate::discard::SLOT_STENCIL, plane: 2, ..dstore[dstore.len() - 1] });
+                        dstore.push(crate::discard::PendingStore { slot: crate::discard::SLOT_STENCIL, plane: 2, live: ro & 4 == 0, ..dstore[dstore.len() - 1] });
+                    }
+                }
+                // M4DX_STORE_ELIDE=2: read-only planes need no store (the pass doesn't change them).
+                if rts.has_depth & 6 != 0 && crate::discard::store_elide_ro() {
+                    for (bit, slot) in [(2u32, crate::discard::SLOT_DEPTH), (4, crate::discard::SLOT_STENCIL)] {
+                        if rts.has_depth & bit == 0 || (bit == 4 && !has_stencil) {
+                            continue;
+                        }
+                        if bit == 2 { da.setStoreAction(MTLStoreAction::DontCare) } else { rp.stencilAttachment().setStoreAction(MTLStoreAction::DontCare) }
+                        dstore.retain(|p| p.slot != slot);
+                        crate::stats::count(crate::stats::DONTCARE_STORE, 1);
+                        crate::passlog::ev(|| format!("O {} {:x} 4", if bit == 2 { "d" } else { "s" }, d.texture));
                     }
                 }
                 // A folded clear (below) wins over DontCare.

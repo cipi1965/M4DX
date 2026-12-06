@@ -51,6 +51,29 @@ pub fn no_defer() -> bool {
     *V.get_or_init(|| std::env::var("M4DX_DISCARD_NO_DEFER").is_ok_and(|v| v == "1"))
 }
 
+/// `M4DX_STORE_ELIDE=1` (default off): a render pass doesn't store an attachment whose next access in
+/// the unit is a full overwrite (a clear without rects, a DiscardResource, an aliasing barrier) with
+/// nothing that may read it in between (`Live`).
+pub fn store_elide() -> bool {
+    store_elide_mode() != 0
+}
+
+/// `M4DX_STORE_ELIDE=2` (experimental): also DontCare for the planes of a read-only DSV (the pass can't
+/// change them). Metal leaves an attachment stored with DontCare undefined; Apple GPUs keep the memory
+/// as it was (nothing is written back), which this relies on.
+pub fn store_elide_ro() -> bool {
+    store_elide_mode() == 2
+}
+
+fn store_elide_mode() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("M4DX_STORE_ELIDE").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
 /// Why a subresource is undefined.
 pub const SRC_DISCARD: u8 = 1;
 pub const SRC_ALIAS: u8 = 2;
@@ -257,11 +280,21 @@ pub struct Scan {
     discards: Vec<(u32, Mark)>,
     /// Positions of commands that may read textures, in order.
     touch: Vec<u32>,
+    /// M4DX_STORE_ELIDE: per-texture accesses of the unit (shared by the chunks of a call).
+    live: Option<std::sync::Arc<Live>>,
 }
 
 impl Scan {
     /// `streams`: the unit's command lists in submission order.
     pub fn build(streams: &[&[u8]]) -> Scan {
+        let mut s = Scan::build_discards(streams);
+        if store_elide() && !no_defer() {
+            s.live = Live::build(streams).map(std::sync::Arc::new);
+        }
+        s
+    }
+
+    fn build_discards(streams: &[&[u8]]) -> Scan {
         let mut s = Scan::default();
         if mode() == 0 || no_defer() || !Scan::any_discard(streams) {
             return s;
@@ -304,7 +337,19 @@ impl Scan {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.discards.is_empty()
+        self.discards.is_empty() && self.live.is_none()
+    }
+
+    /// A pass attaching `tex` that begins at `pos` defers its store action (MTLStoreActionUnknown):
+    /// a discard of the texture comes later in the unit, or (M4DX_STORE_ELIDE) a full overwrite.
+    pub fn defer(&self, tex: u64, pos: u32) -> bool {
+        (!self.discards.is_empty() && self.later(tex, pos)) || self.live.as_ref().is_some_and(|l| l.kill_later(tex, pos))
+    }
+
+    /// M4DX_STORE_ELIDE: the pass whose last draw is at `last` needn't store these subresources
+    /// (`Live::dead`).
+    pub fn dead(&self, tex: u64, mip: u32, slice: u32, slices: u32, planes: u8, last: u32) -> bool {
+        self.live.as_ref().is_some_and(|l| l.dead(tex, mip, slice, slices, planes, last))
     }
 
     /// Some stream has a DISCARD record and none a SET_PREDICATION (build returns an empty Scan
@@ -339,6 +384,9 @@ impl Scan {
     /// A pass that ends at `pos` (the command at `pos` comes after it) needn't store these
     /// subresources: discards cover all of them before the next command that may read a texture.
     pub fn killed(&self, tex: u64, mip: u32, slice: u32, slices: u32, planes: u8, pos: u32) -> bool {
+        if self.discards.is_empty() {
+            return false;
+        }
         let end = self.touch[self.touch.partition_point(|&t| t < pos)..].first().copied().unwrap_or(u32::MAX);
         let i = self.discards.partition_point(|d| d.0 < pos);
         let window: Vec<&Mark> = self.discards[i..].iter().take_while(|d| d.0 < end).map(|d| &d.1).filter(|m| m.tex == tex).collect();
@@ -354,6 +402,199 @@ impl Scan {
             got & planes == planes
         })
     }
+}
+
+/// An access to a texture in a unit's streams (`Live`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Access {
+    /// Anything that may read the texture: a barrier on it (D3D12 needs one before any read of a
+    /// render target or a writable depth-stencil), a copy, resolve or UAV clear naming it, or the
+    /// last draw of a run with it bound as a render target or depth-stencil (a later render pass
+    /// loads it).
+    Read,
+    /// The whole subresource (`mip` M4DX_DISCARD_ALL: the texture) is overwritten or undefined from
+    /// here: a clear without rects (or with one covering the subresource), a DiscardResource, an
+    /// aliasing barrier naming it.
+    Kill { mip: u32, slice: u32, planes: u8 },
+}
+
+/// M4DX_STORE_ELIDE: the accesses to each texture in one unit (an ExecuteCommandLists call in
+/// M4DX_ENCODE_ASYNC=queue, a list otherwise), from a scan of its streams before encoding.
+///
+/// A render pass writing a render target or a writable depth-stencil plane needn't store it when the
+/// texture's next access after the pass's last draw is a Kill covering the attached subresources, with
+/// no Read of the texture (and no unknown command) in between. This relies on D3D12's state rules: a
+/// texture written as a render target (RENDER_TARGET) or writable DSV (DEPTH_WRITE) can't be read by a
+/// shader, a copy or a resolve until a transition barrier names it, and a render pass reads it only by
+/// loading it (a draw with it bound). Read-only DSV planes (DEPTH_READ, which shaders may sample) are
+/// not candidates. Within one ExecuteCommandLists call no other queue or the CPU may observe the
+/// contents (that needs a fence signal, i.e. the end of the call), and nothing carries over to the next
+/// call: whatever is still live there is stored. Predication anywhere in the unit (a predicated clear
+/// or discard may not happen) turns the analysis off for the unit.
+#[derive(Default)]
+pub struct Live {
+    /// Per texture, in position order.
+    tex: std::collections::HashMap<u64, Vec<(u32, Access)>>,
+    /// Positions of commands we don't know (they may read anything), in order.
+    any: Vec<u32>,
+}
+
+impl Live {
+    pub fn build(streams: &[&[u8]]) -> Option<Live> {
+        fn rd<T: Copy>(b: &[u8]) -> Option<T> {
+            (b.len() >= size_of::<T>()).then(|| unsafe { std::ptr::read_unaligned(b.as_ptr() as *const T) })
+        }
+        let mut l = Live::default();
+        // Textures bound as render targets / depth-stencil, with the position of the last draw since
+        // they were bound (u32::MAX: none yet).
+        let mut bound: Vec<(u64, u32)> = Vec::new();
+        fn flush(l: &mut Live, bound: &mut [(u64, u32)], only: Option<u64>) {
+            for b in bound.iter_mut() {
+                if b.1 != u32::MAX && only.is_none_or(|t| t == b.0) {
+                    l.tex.entry(b.0).or_default().push((b.1, Access::Read));
+                    b.1 = u32::MAX;
+                }
+            }
+        }
+        fn push(l: &mut Live, bound: &mut [(u64, u32)], tex: u64, pos: u32, a: Access) {
+            if tex == 0 {
+                return;
+            }
+            flush(l, bound, Some(tex));
+            l.tex.entry(tex).or_default().push((pos, a));
+        }
+        let mut pos = 0u32;
+        for bytes in streams {
+            let mut b = *bytes;
+            // Command lists start with nothing bound.
+            flush(&mut l, &mut bound, None);
+            bound.clear();
+            while b.len() >= size_of::<wire::m4dx_cmd_header>() {
+                let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(b.as_ptr() as *const _) };
+                let size = h.size as usize;
+                if size < size_of::<wire::m4dx_cmd_header>() || size > b.len() {
+                    return None;
+                }
+                let rec = &b[..size];
+                match h.op as u32 {
+                    wire::M4DX_OP_SET_PREDICATION => return None,
+                    wire::M4DX_OP_DRAW | wire::M4DX_OP_DRAW_INDEXED | wire::M4DX_OP_EXECUTE_INDIRECT => {
+                        bound.iter_mut().for_each(|b| b.1 = pos);
+                    }
+                    wire::M4DX_OP_SET_RENDER_TARGETS => {
+                        let c: wire::m4dx_cmd_set_render_targets = rd(rec)?;
+                        flush(&mut l, &mut bound, None);
+                        bound.clear();
+                        for v in &c.rt[..c.count.min(8) as usize] {
+                            if v.texture != 0 {
+                                bound.push((v.texture, u32::MAX));
+                            }
+                        }
+                        if c.has_depth & 1 != 0 && c.depth.texture != 0 {
+                            bound.push((c.depth.texture, u32::MAX));
+                        }
+                    }
+                    wire::M4DX_OP_BARRIER => {
+                        let c: wire::m4dx_cmd_barrier = rd(rec)?;
+                        push(&mut l, &mut bound, c.texture, pos, Access::Read);
+                    }
+                    wire::M4DX_OP_CLEAR_RTV => {
+                        let c: wire::m4dx_cmd_clear_rtv = rd(rec)?;
+                        if c.has_rect == 0 || covers(c.texture, c.mip, &c.rect) {
+                            push(&mut l, &mut bound, c.texture, pos, Access::Kill { mip: c.mip, slice: c.slice, planes: 1 });
+                        }
+                    }
+                    wire::M4DX_OP_CLEAR_DSV => {
+                        let c: wire::m4dx_cmd_clear_dsv = rd(rec)?;
+                        let planes = (c.flags & 3) as u8;
+                        if planes != 0 && (c.has_rect == 0 || covers(c.texture, c.mip, &c.rect)) {
+                            push(&mut l, &mut bound, c.texture, pos, Access::Kill { mip: c.mip, slice: c.slice, planes });
+                        }
+                    }
+                    wire::M4DX_OP_DISCARD => {
+                        let c: wire::m4dx_cmd_discard = rd(rec)?;
+                        let k = match c.kind & 0xff {
+                            wire::M4DX_DISCARD_RESOURCE if c.mip != wire::M4DX_DISCARD_ALL => Access::Kill { mip: c.mip, slice: c.slice, planes: (c.planes & 3) as u8 },
+                            wire::M4DX_DISCARD_RESOURCE | wire::M4DX_DISCARD_ALIAS_AFTER | wire::M4DX_DISCARD_ALIAS_BEFORE => {
+                                Access::Kill { mip: wire::M4DX_DISCARD_ALL, slice: 0, planes: 3 }
+                            }
+                            _ => Access::Read,
+                        };
+                        push(&mut l, &mut bound, c.texture, pos, k);
+                    }
+                    wire::M4DX_OP_COPY_TEXTURE => {
+                        let c: wire::m4dx_cmd_copy_texture = rd(rec)?;
+                        push(&mut l, &mut bound, c.src, pos, Access::Read);
+                        push(&mut l, &mut bound, c.dst, pos, Access::Read);
+                    }
+                    wire::M4DX_OP_COPY_BUFFER_TO_TEXTURE | wire::M4DX_OP_COPY_TEXTURE_TO_BUFFER => {
+                        let c: wire::m4dx_cmd_copy_buffer_to_texture = rd(rec)?;
+                        push(&mut l, &mut bound, c.src, pos, Access::Read);
+                        push(&mut l, &mut bound, c.dst, pos, Access::Read);
+                    }
+                    wire::M4DX_OP_RESOLVE => {
+                        let c: wire::m4dx_cmd_resolve = rd(rec)?;
+                        push(&mut l, &mut bound, c.src, pos, Access::Read);
+                        push(&mut l, &mut bound, c.dst, pos, Access::Read);
+                    }
+                    wire::M4DX_OP_CLEAR_UAV => {
+                        let c: wire::m4dx_cmd_clear_uav = rd(rec)?;
+                        push(&mut l, &mut bound, c.texture, pos, Access::Read);
+                    }
+                    // Shaders read textures through descriptors, which needs them out of RENDER_TARGET
+                    // / DEPTH_WRITE (a barrier, above).
+                    wire::M4DX_OP_DISPATCH => {}
+                    op if no_texture_access(op) => {}
+                    _ => l.any.push(pos),
+                }
+                pos += 1;
+                b = &b[size..];
+            }
+        }
+        flush(&mut l, &mut bound, None);
+        // Only textures that are killed somewhere can be candidates.
+        l.tex.retain(|_, v| v.iter().any(|a| matches!(a.1, Access::Kill { .. })));
+        Some(l)
+    }
+
+    /// A Kill of `tex` comes after `pos`.
+    pub fn kill_later(&self, tex: u64, pos: u32) -> bool {
+        self.tex.get(&tex).is_some_and(|v| v.iter().any(|a| a.0 > pos && matches!(a.1, Access::Kill { .. })))
+    }
+
+    /// After `last` (a pass's last draw), Kills of `tex` cover every plane in `planes` of slices
+    /// [slice, slice + slices) of `mip` before any Read of the texture or unknown command.
+    pub fn dead(&self, tex: u64, mip: u32, slice: u32, slices: u32, planes: u8, last: u32) -> bool {
+        let Some(v) = self.tex.get(&tex) else { return false };
+        let any = self.any.get(self.any.partition_point(|&p| p <= last)).copied().unwrap_or(u32::MAX);
+        let n = slices.max(1) as usize;
+        let mut got = vec![0u8; n];
+        for &(p, a) in &v[v.partition_point(|a| a.0 <= last)..] {
+            if p >= any {
+                return false;
+            }
+            match a {
+                Access::Read => return false,
+                Access::Kill { mip: wire::M4DX_DISCARD_ALL, .. } => return true,
+                Access::Kill { mip: m, slice: s, planes: k } => {
+                    if m == mip && s >= slice && ((s - slice) as usize) < n {
+                        got[(s - slice) as usize] |= k;
+                        if got.iter().all(|g| g & planes == planes) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// A clear rect covers the whole of `mip` of the texture.
+fn covers(tex: u64, mip: u32, r: &wire::m4dx_rect) -> bool {
+    let Some(t) = (unsafe { crate::handles::texture(tex) }) else { return false };
+    let (w, h) = ((t.width >> mip).max(1) as i32, (t.height >> mip).max(1) as i32);
+    r.left <= 0 && r.top <= 0 && r.right >= w && r.bottom >= h
 }
 
 /// The position (Scan) of each stream's first record when `streams` are one unit, as `Scan::build`
@@ -426,6 +667,10 @@ pub struct PendingStore {
     pub discarded: bool,
     /// That record's kind (M4DX_DISCARD_SIMULTANEOUS).
     pub kind: u32,
+    /// Position of the pass's last draw so far (M4DX_STORE_ELIDE, `Scan::dead`).
+    pub last: u32,
+    /// The plane is written by the pass (not a read-only DSV plane): `Scan::dead` applies.
+    pub live: bool,
 }
 
 impl PendingStore {
@@ -443,12 +688,15 @@ impl PendingStore {
     }
 
     /// Why the store can be skipped when the pass ends at `pos` (1: discarded later in the pass, 2:
-    /// discarded after it, `Scan::killed`), or 0 (store).
+    /// discarded after it, `Scan::killed`; 3: overwritten or discarded before anything may read it,
+    /// M4DX_STORE_ELIDE, `Scan::dead`), or 0 (store).
     pub fn decide(&self, scan: &Scan, pos: u32) -> u8 {
         if self.discarded {
             1
         } else if scan.killed(self.tex, self.mip, self.slice, self.slices, self.plane, pos) {
             2
+        } else if self.live && scan.dead(self.tex, self.mip, self.slice, self.slices, self.plane, self.last) {
+            3
         } else {
             0
         }
@@ -506,6 +754,121 @@ mod tests {
         let mut v = vec![0u8; size_of::<wire::m4dx_cmd_discard>()];
         unsafe { std::ptr::write_unaligned(v.as_mut_ptr() as *mut wire::m4dx_cmd_discard, c) };
         v
+    }
+
+    fn put<T>(op: u32, c: T) -> Vec<u8> {
+        let mut v = vec![0u8; size_of::<T>()];
+        unsafe { std::ptr::write_unaligned(v.as_mut_ptr() as *mut T, c) };
+        let h = wire::m4dx_cmd_header { op: op as _, flags: 0, size: size_of::<T>() as _ };
+        unsafe { std::ptr::write_unaligned(v.as_mut_ptr() as *mut wire::m4dx_cmd_header, h) };
+        v
+    }
+
+    fn rts(tex: u64, depth: u64) -> Vec<u8> {
+        let mut c: wire::m4dx_cmd_set_render_targets = unsafe { std::mem::zeroed() };
+        if tex != 0 {
+            c.count = 1;
+            c.rt[0].texture = tex;
+        }
+        if depth != 0 {
+            c.has_depth = 1;
+            c.depth.texture = depth;
+        }
+        put(wire::M4DX_OP_SET_RENDER_TARGETS, c)
+    }
+
+    fn clear(tex: u64) -> Vec<u8> {
+        let mut c: wire::m4dx_cmd_clear_rtv = unsafe { std::mem::zeroed() };
+        c.texture = tex;
+        put(wire::M4DX_OP_CLEAR_RTV, c)
+    }
+
+    fn clear_ds(tex: u64, flags: u32) -> Vec<u8> {
+        let mut c: wire::m4dx_cmd_clear_dsv = unsafe { std::mem::zeroed() };
+        c.texture = tex;
+        c.flags = flags;
+        put(wire::M4DX_OP_CLEAR_DSV, c)
+    }
+
+    fn barrier(tex: u64) -> Vec<u8> {
+        let mut c: wire::m4dx_cmd_barrier = unsafe { std::mem::zeroed() };
+        c.texture = tex;
+        c.state_before = 4;
+        c.state_after = 0x80;
+        put(wire::M4DX_OP_BARRIER, c)
+    }
+
+    fn draw() -> Vec<u8> {
+        put(wire::M4DX_OP_DRAW, unsafe { std::mem::zeroed::<wire::m4dx_cmd_draw>() })
+    }
+
+    #[test]
+    fn live_kill_and_reads() {
+        // 0 rts(7) 1 draw | 2 clear(7): dead after the draw at 1.
+        let a = [rts(7, 0), draw(), clear(7)].concat();
+        let l = Live::build(&[&a]).unwrap();
+        assert!(l.kill_later(7, 0) && !l.kill_later(7, 2));
+        assert!(l.dead(7, 0, 0, 1, 1, 1));
+        // A barrier on it in between: read.
+        let a = [rts(7, 0), draw(), barrier(7), clear(7)].concat();
+        assert!(!Live::build(&[&a]).unwrap().dead(7, 0, 0, 1, 1, 1));
+        // Another pass with it bound draws before the clear (a load): read. Rebinding the same views
+        // and drawing again, after a dispatch that ended the pass, too.
+        let d = put(wire::M4DX_OP_DISPATCH, unsafe { std::mem::zeroed::<wire::m4dx_cmd_dispatch>() });
+        let a = [rts(7, 0), draw(), d.clone(), draw(), rts(8, 0), draw(), clear(7)].concat();
+        let l = Live::build(&[&a]).unwrap();
+        assert!(!l.dead(7, 0, 0, 1, 1, 1));
+        // ... but not for the pass whose last draw was at 3.
+        assert!(l.dead(7, 0, 0, 1, 1, 3));
+        // Bound in a later list of the call: read.
+        let b = [rts(7, 0), draw()].concat();
+        let c = clear(7);
+        assert!(!Live::build(&[&[rts(7, 0), draw()].concat(), &b, &c]).unwrap().dead(7, 0, 0, 1, 1, 1));
+        // Copies naming it, unknown commands: read.
+        let mut cp: wire::m4dx_cmd_copy_texture = unsafe { std::mem::zeroed() };
+        cp.src = 7;
+        let a = [rts(7, 0), draw(), put(wire::M4DX_OP_COPY_TEXTURE, cp), clear(7)].concat();
+        assert!(!Live::build(&[&a]).unwrap().dead(7, 0, 0, 1, 1, 1));
+        let a = [rts(7, 0), draw(), rec(999, size_of::<wire::m4dx_cmd_header>()), clear(7)].concat();
+        assert!(!Live::build(&[&a]).unwrap().dead(7, 0, 0, 1, 1, 1));
+        // Draws and dispatches without it bound don't read it (it is in RENDER_TARGET).
+        let a = [rts(7, 0), draw(), rts(8, 0), draw(), d, clear(7)].concat();
+        assert!(Live::build(&[&a]).unwrap().dead(7, 0, 0, 1, 1, 1));
+        // Never killed in the unit: stored (the next call may read it).
+        let a = [rts(7, 0), draw()].concat();
+        assert!(!Live::build(&[&a]).unwrap().dead(7, 0, 0, 1, 1, 1));
+        // Discards of any kind kill it.
+        let a = [rts(7, 0), draw(), rts(0, 0), discard(7)].concat();
+        assert!(Live::build(&[&a]).unwrap().dead(7, 0, 0, 1, 1, 1));
+        // Predication: off for the unit.
+        let p = put(wire::M4DX_OP_SET_PREDICATION, unsafe { std::mem::zeroed::<wire::m4dx_cmd_set_predication>() });
+        assert!(Live::build(&[&[p, rts(7, 0), draw(), clear(7)].concat()]).is_none());
+    }
+
+    #[test]
+    fn live_planes_and_subresources() {
+        // Depth cleared, stencil not: the depth plane is dead, the stencil plane isn't.
+        let a = [rts(0, 9), draw(), rts(0, 0), clear_ds(9, 1)].concat();
+        let l = Live::build(&[&a]).unwrap();
+        assert!(l.dead(9, 0, 0, 1, 1, 1) && !l.dead(9, 0, 0, 1, 2, 1) && !l.dead(9, 0, 0, 1, 3, 1));
+        // Both planes from two clears.
+        let a = [rts(0, 9), draw(), clear_ds(9, 2), clear_ds(9, 1)].concat();
+        assert!(Live::build(&[&a]).unwrap().dead(9, 0, 0, 1, 3, 1));
+        // A clear of another mip or slice doesn't cover it.
+        let mut c: wire::m4dx_cmd_clear_rtv = unsafe { std::mem::zeroed() };
+        c.texture = 7;
+        c.mip = 1;
+        let a = [rts(7, 0), draw(), put(wire::M4DX_OP_CLEAR_RTV, c), clear(7)].concat();
+        let l = Live::build(&[&a]).unwrap();
+        assert!(l.dead(7, 0, 0, 1, 1, 1) && !l.dead(7, 0, 1, 1, 1, 1));
+        // Layered: every slice must be covered.
+        c.mip = 0;
+        c.slice = 1;
+        let s1 = put(wire::M4DX_OP_CLEAR_RTV, c);
+        let a = [rts(7, 0), draw(), clear(7)].concat();
+        assert!(!Live::build(&[&a]).unwrap().dead(7, 0, 0, 2, 1, 1));
+        let a = [rts(7, 0), draw(), clear(7), s1].concat();
+        assert!(Live::build(&[&a]).unwrap().dead(7, 0, 0, 2, 1, 1));
     }
 
     #[test]
