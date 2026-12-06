@@ -50,6 +50,23 @@ pub fn buffer_range(va: u64) -> Option<(u64, u64, u64, u64)> {
     reg().read().unwrap().buffer_at(va)
 }
 
+/// M4DX_RENDER_DEPS=1 (with M4DX_UAV_RESOURCE=1; queue mode with M4DX_LIST_CARRY and
+/// M4DX_PRODUCER_NARROW): render work waits for earlier dispatches only where its draws may access what
+/// they accessed (queue.rs `Sync::rd_*`).
+pub fn render_deps() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| uav_resource() && std::env::var("M4DX_RENDER_DEPS").is_ok_and(|v| v == "1"))
+}
+
+/// The buffer containing GPU address `va` (vertex, index or constant buffers): its handle, ANY when
+/// unknown or ambiguous, None for address 0.
+pub fn buffer_key(va: u64) -> Option<u64> {
+    if va == 0 {
+        return None;
+    }
+    Some(reg().read().unwrap().buffer_at(va).map_or(ANY, |b| b.0))
+}
+
 /// Where a pipeline stage's UAV binding lives in the root arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UavSlot {
