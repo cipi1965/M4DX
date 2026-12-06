@@ -66,12 +66,18 @@ pub const QUEUE_SPEC_MISS: usize = 37;
 // ResolveQueryData copies deferred to the command buffer's end (count only).
 pub const TS_RESOLVES: usize = 38;
 pub const TS_DEFERRED_COPIES: usize = 39;
-const N_SLOTS: usize = 40;
+// M4DX_PSO_DEFER: Metal pipeline compiles queued (count only) / time first uses waited for one
+// (pso_defer.rs); M4DX_PSO_STAGES: converted shaders reused from memory (count only, pipeline.rs).
+pub const PSO_DEFERRED: usize = 40;
+pub const PSO_DEFER_WAIT: usize = 41;
+pub const STAGE_MEMO_HIT: usize = 42;
+const N_SLOTS: usize = 43;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
     "pso_variant", "pso_dedupe", "pso_archive", "pso_archive_miss", "pso_archive_store", "encode_close", "encode_async", "ecl_wait", "submit_thread", "queue_drain", "pass_carried", "queue_chunks",
-    "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss", "ts_resolves", "ts_deferred_copies"];
+    "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss", "ts_resolves", "ts_deferred_copies",
+    "pso_deferred", "pso_defer_wait", "stage_memo_hit"];
 
 struct Slot {
     n: AtomicU64,
