@@ -240,6 +240,7 @@ impl Timestamps {
     /// `cb`. Returns whether it was resolved already (M4DX_TS_RESOLVE=now): then later readers of
     /// the entry have to wait on the blit stage.
     pub fn write(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, dst: &Arc<Buffer>, offset: u64) -> Result<bool, &'static str> {
+        crate::calls::n(crate::calls::K::TimestampWrite, 1);
         let slot = self.next.fetch_add(1, Ordering::Relaxed) % SLOTS;
         unsafe { cb.writeTimestampIntoHeap_atIndex(&self.heap, slot) };
         if cpu_mode() {

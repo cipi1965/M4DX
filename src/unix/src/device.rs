@@ -213,18 +213,21 @@ impl Device {
         let _g = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.residency.addAllocation(alloc);
         self.residency_dirty.store(true, Ordering::Relaxed);
+        crate::calls::n(crate::calls::K::ResidencyAdd, 1);
     }
 
     pub fn remove_resident(&self, alloc: &ProtocolObject<dyn MTLAllocation>) {
         let _g = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.residency.removeAllocation(alloc);
         self.residency_dirty.store(true, Ordering::Relaxed);
+        crate::calls::n(crate::calls::K::ResidencyRemove, 1);
     }
 
     /// Called before every submission: makes newly created resources resident.
     pub fn commit_residency(&self) {
         let _g = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.residency_dirty.swap(false, Ordering::Relaxed) {
+            crate::calls::n(crate::calls::K::ResidencyCommit, 1);
             crate::stats::timed(crate::stats::RESIDENCY, || self.residency.commit());
         }
     }

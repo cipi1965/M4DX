@@ -5,6 +5,7 @@
 //! operation, with a full queue barrier in front of each encoder. Correct but slow on
 //! purpose; the planner (P5/P6) replaces this.
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use objc2::Message;
@@ -153,6 +154,7 @@ impl UploadRing {
             let idx = match self.chunks.iter().position(|(_, r)| *r <= done) {
                 Some(i) => i,
                 None => {
+                    crate::calls::n(crate::calls::K::UploadChunkNew, 1);
                     self.chunks.push((Buffer::create(device, UPLOAD_CHUNK, wire::M4DX_HEAP_UPLOAD)?, 0));
                     self.chunks.len() - 1
                 }
@@ -183,6 +185,7 @@ impl UploadRing {
             }
             keep
         });
+        crate::calls::n(crate::calls::K::TempTextureNew, 1);
         device.add_resident(ProtocolObject::from_ref(&*t));
         self.temps.push((t, retire));
     }
@@ -194,6 +197,7 @@ impl UploadRing {
             return Some(self.last());
         }
         self.big.retain(|(_, r)| *r > done);
+        crate::calls::n(crate::calls::K::ScratchBufferNew, 1);
         let b = Buffer::create(device, size.next_multiple_of(4096), wire::M4DX_HEAP_DEFAULT)?;
         let m = b.mtl.0.clone();
         self.big.push((b, retire));
@@ -308,7 +312,7 @@ impl Queue {
                 }
             };
             if let Some(q) = q.upgrade() {
-                objc2::rc::autoreleasepool(|_| crate::stats::timed(crate::stats::SUBMIT_THREAD, || q.run_deferred(op)));
+                objc2::rc::autoreleasepool(|_| crate::stats::timed_cpu(crate::stats::SUBMIT_THREAD, crate::stats::SUBMIT_THREAD_CPU, || q.run_deferred(op)));
             }
             crate::encode_pool::finished(ticket);
         }
@@ -1061,7 +1065,7 @@ impl ChunkJob {
             }
         };
         let lists: Vec<&[u8]> = self.lists.iter().map(|&(p, n)| unsafe { std::slice::from_raw_parts(p as *const u8, n) }).collect();
-        let r = crate::stats::timed(crate::stats::QUEUE_PAR_CHUNKS, || ctx.encode_lists(&lists, self.window, self.input.tail.clone(), self.ecl.clone(), self.last));
+        let r = crate::stats::timed_cpu(crate::stats::QUEUE_PAR_CHUNKS, crate::stats::QUEUE_PAR_CPU, || ctx.encode_lists(&lists, self.window, self.input.tail.clone(), self.ecl.clone(), self.last));
         *self.st.lock().unwrap_or_else(|e| e.into_inner()) = ChunkState::Done(ctx, r);
         self.cv.notify_all();
     }
@@ -1472,6 +1476,25 @@ impl Sink for QueueSink<'_> {
 pub struct Encoder {
     pub device: Arc<Device>,
     table: Mtl<ProtocolObject<dyn MTL4ArgumentTable>>,
+    /// What `table` holds per slot (address, attribute stride or NO_STRIDE; UNKNOWN when not known):
+    /// every write to it goes through `tset`/`tset_stride`, so M4DX_BIND_DIET can leave out rewrites
+    /// of the value a slot already holds. Atomics only to keep `Encoder` Sync; one thread uses it.
+    tab: [AtomicU64; TABLE_SLOTS],
+    tab_stride: [AtomicU64; TABLE_SLOTS],
+}
+
+/// Buffer slots of the argument table (MTL4ArgumentTableDescriptor maxBufferBindCount).
+const TABLE_SLOTS: usize = 31;
+const UNKNOWN: u64 = u64::MAX;
+const NO_STRIDE: u64 = u64::MAX;
+
+/// M4DX_BIND_DIET=1 (opt-in): argument-table writes of the value a slot already holds, re-binding
+/// the table to an encoder it is bound to, and root-argument uploads of the bytes the previous upload
+/// in the same command buffer had are left out (research/metal_call_diet.md). Metal reads the table's
+/// contents at each draw and dispatch, so a table bound once per encoder sees every later write.
+pub(crate) fn bind_diet() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_BIND_DIET").is_ok_and(|v| v == "1"))
 }
 
 impl Encoder {
@@ -1480,7 +1503,44 @@ impl Encoder {
         td.setMaxBufferBindCount(31);
         td.setSupportAttributeStrides(true);
         let table = device.mtl.newArgumentTableWithDescriptor_error(&td).ok()?;
-        Some(Encoder { device: device.clone(), table: Mtl(table) })
+        Some(Encoder {
+            device: device.clone(),
+            table: Mtl(table),
+            tab: [const { AtomicU64::new(UNKNOWN) }; TABLE_SLOTS],
+            tab_stride: [const { AtomicU64::new(NO_STRIDE) }; TABLE_SLOTS],
+        })
+    }
+
+    /// Writes argument-table slot `i` (and its mirror, `tab`).
+    fn tset(&self, addr: u64, i: usize) {
+        self.tab[i].store(addr, Relaxed);
+        self.tab_stride[i].store(NO_STRIDE, Relaxed);
+        unsafe { self.table.setAddress_atIndex(addr, i) };
+    }
+
+    /// `tset` that leaves out a write of the value the slot holds (M4DX_BIND_DIET). True if it held it.
+    fn tset_diet(&self, addr: u64, i: usize) -> bool {
+        let same = self.tab[i].load(Relaxed) == addr && self.tab_stride[i].load(Relaxed) == NO_STRIDE;
+        if !(same && bind_diet()) {
+            self.tset(addr, i);
+        }
+        same
+    }
+
+    /// A vertex-buffer slot with its attribute stride; leaves out a write of what it holds (M4DX_BIND_DIET).
+    fn tset_stride_diet(&self, addr: u64, stride: u64, i: usize) -> bool {
+        let same = self.tab[i].load(Relaxed) == addr && self.tab_stride[i].load(Relaxed) == stride;
+        if !(same && bind_diet()) {
+            self.tab[i].store(addr, Relaxed);
+            self.tab_stride[i].store(stride, Relaxed);
+            unsafe { self.table.setAddress_attributeStride_atIndex(addr, stride as _, i) };
+        }
+        same
+    }
+
+    /// Slot `i` was written behind `tset`'s back (QueryOps holds the same table).
+    fn tab_forget(&self, i: usize) {
+        self.tab[i].store(UNKNOWN, Relaxed);
     }
 
     /// Encodes one command list into `cur`. Returns the command buffer to continue in: SetPredication
@@ -1692,9 +1752,10 @@ impl Encoder {
                             bytes = &bytes[size..];
                             continue;
                         }
-                        self.bind_draw_params(&it, up, done, retire, [c.vertex_count, c.instance_count, c.start_vertex, c.start_instance, 0], 0);
+                        self.bind_draw_params(&mut it, up, done, retire, [c.vertex_count, c.instance_count, c.start_vertex, c.start_instance, 0], 0);
                         let enc = it.enc.as_ref().unwrap();
                         let t = crate::stats::ops_enabled().then(std::time::Instant::now);
+                        crate::calls::n(crate::calls::K::Draw, 1);
                         unsafe {
                             enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                                 it.prim(), c.start_vertex as _, c.vertex_count as _, c.instance_count as _, c.start_instance as _,
@@ -1733,7 +1794,7 @@ impl Encoder {
                         }
                         let (ty, isz) = if !index_is_32(ib.format) { (MTLIndexType::UInt16, 2u64) } else { (MTLIndexType::UInt32, 4u64) };
                         self.bind_draw_params(
-                            &it, up, done, retire,
+                            &mut it, up, done, retire,
                             [c.index_count, c.instance_count, c.start_index, c.base_vertex as u32, c.start_instance],
                             if isz == 2 { 1 } else { 2 },
                         );
@@ -1741,6 +1802,7 @@ impl Encoder {
                         let len = (ib.size as u64).saturating_sub(start);
                         let enc = it.enc.as_ref().unwrap();
                         let t = crate::stats::ops_enabled().then(std::time::Instant::now);
+                        crate::calls::n(crate::calls::K::DrawIndexed, 1);
                         unsafe {
                             enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferLength_instanceCount_baseVertex_baseInstance(
                                 it.prim(), c.index_count as _, ty, ib.gpu_va + start, len as _, c.instance_count as _, c.base_vertex as _, c.start_instance as _,
@@ -1788,7 +1850,7 @@ impl Encoder {
                             unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
                             let enc = self.transfer_encoder(cb, &mut it)?;
                             enc.setComputePipelineState(&p);
-                            unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                            self.tset(gpu, 0);
                             enc.setArgumentTable(Some(&self.table));
                             enc.dispatchThreads_threadsPerThreadgroup(
                                 MTLSize { width: c.w as _, height: c.hgt.max(1) as _, depth: c.d.max(1) as _ },
@@ -1953,7 +2015,7 @@ impl Encoder {
                             let (cpu, gpu) = up.alloc(&self.device, 16, done, retire).ok_or("upload ring")?;
                             unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, 16) };
                             enc.setComputePipelineState(k.query_end());
-                            unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                            self.tset(gpu, 0);
                             enc.setArgumentTable(Some(&self.table));
                             enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
                         }
@@ -1979,7 +2041,7 @@ impl Encoder {
                                     let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                                     it.sync.internal(ProtocolObject::from_ref(&*enc));
                                     enc.setComputePipelineState(&p);
-                                    unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                                    self.tset(gpu, 0);
                                     enc.setArgumentTable(Some(&self.table));
                                     enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
                                     enc.endEncoding();
@@ -2107,7 +2169,7 @@ impl Encoder {
                         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                         it.sync.internal(ProtocolObject::from_ref(&*enc));
                         enc.setComputePipelineState(&p);
-                        unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                        self.tset(gpu, 0);
                         enc.setArgumentTable(Some(&self.table));
                         enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: c.max_count as _, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
                         enc.endEncoding();
@@ -2132,16 +2194,20 @@ impl Encoder {
                                     let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                                     it.sync.app(ProtocolObject::from_ref(&*e), None);
                                     it.cenc = Some(e.clone());
+                                    it.ctab_bound = false;
+                                    it.cpso = None;
                                     e
                                 }
                             };
                             enc.setComputePipelineState(p.state.get().unwrap());
-                            self.bind_root(&it, 1, up, done, retire)?;
+                            it.cpso = None;
+                            self.bind_root(&mut it, 1, up, done, retire)?;
+                            crate::calls::n(crate::calls::K::DispatchIndirect, c.max_count as u64);
                             for i in 0..c.max_count as u64 {
                                 if let Some((t, ts)) = tlabs {
-                                    unsafe { self.table.setAddress_atIndex(t + i * ts, 2) };
+                                    self.tset(t + i * ts, 2);
                                 }
-                                enc.setArgumentTable(Some(&self.table));
+                                self.bind_compute_table(&mut it, &enc);
                                 unsafe { enc.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(base + i * stride, p.tg_size) };
                             }
                         }
@@ -2168,11 +2234,12 @@ impl Encoder {
                         it.rr_any_args = false;
                         ok
                     } {
+                        crate::calls::n(crate::calls::K::DrawIndirect, c.max_count as u64);
                         let enc = it.enc.as_ref().unwrap();
                         let ib = it.ib;
                         for i in 0..c.max_count as u64 {
                             if let Some((t, ts)) = tlabs {
-                                unsafe { self.table.setAddress_atIndex(t + i * ts, 2) };
+                                self.tset(t + i * ts, 2);
                                 enc.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
                             }
                             let at = base + i * stride;
@@ -2209,7 +2276,7 @@ impl Encoder {
                     let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                     it.sync.internal(ProtocolObject::from_ref(&*enc));
                     enc.setComputePipelineState(&p);
-                    unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                    self.tset(gpu, 0);
                     enc.setArgumentTable(Some(&self.table));
                     enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
                     enc.endEncoding();
@@ -2258,7 +2325,7 @@ impl Encoder {
                             let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
                             it.sync.transfer(ProtocolObject::from_ref(&*enc));
                             enc.setComputePipelineState(&p);
-                            unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                            self.tset(gpu, 0);
                             enc.setArgumentTable(Some(&self.table));
                             let tg = MTLSize { width: if grid.height > 1 { 8 } else { 64 }, height: if grid.height > 1 { 8 } else { 1 }, depth: 1 };
                             enc.dispatchThreads_threadsPerThreadgroup(grid, tg);
@@ -2274,6 +2341,7 @@ impl Encoder {
                 wire::M4DX_OP_SET_BLEND_FACTOR => {
                     it.blend_factor = read::<wire::m4dx_cmd_blend_factor>(rec)?.rgba;
                     if let Some(e) = &it.enc {
+                        crate::calls::n(crate::calls::K::OpState, 1);
                         let b = it.blend_factor;
                         e.setBlendColorRed_green_blue_alpha(b[0], b[1], b[2], b[3]);
                     }
@@ -2282,6 +2350,7 @@ impl Encoder {
                     let v = read::<wire::m4dx_cmd_set_u32>(rec)?.value;
                     it.stencil_ref = (v, v);
                     if let Some(e) = &it.enc {
+                        crate::calls::n(crate::calls::K::OpState, 1);
                         e.setStencilFrontReferenceValue_backReferenceValue(v, v);
                     }
                 }
@@ -2289,6 +2358,7 @@ impl Encoder {
                     let c = read::<wire::m4dx_cmd_stencil_refs>(rec)?;
                     it.stencil_ref = (c.front, c.back);
                     if let Some(e) = &it.enc {
+                        crate::calls::n(crate::calls::K::OpState, 1);
                         e.setStencilFrontReferenceValue_backReferenceValue(c.front, c.back);
                     }
                 }
@@ -2297,6 +2367,7 @@ impl Encoder {
                     // Applies whatever the bound pipeline's flags say (as native drivers do).
                     it.depth_bias = (c.bias, c.slope, c.clamp);
                     if let Some(e) = &it.enc {
+                        crate::calls::n(crate::calls::K::OpState, 1);
                         e.setDepthBias_slopeScale_clamp(c.bias, c.slope, c.clamp);
                     }
                 }
@@ -2552,7 +2623,7 @@ impl Encoder {
                         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
                         let enc = self.transfer_encoder(cb, &mut it)?;
                         enc.setComputePipelineState(&p);
-                        unsafe { self.table.setAddress_atIndex(gpu, 0) };
+                        self.tset(gpu, 0);
                         enc.setArgumentTable(Some(&self.table));
                         enc.dispatchThreads_threadsPerThreadgroup(
                             MTLSize { width: c.w as _, height: c.hgt.max(1) as _, depth: c.d.max(1) as _ },
@@ -2854,7 +2925,7 @@ impl Encoder {
         }
         enc.setViewport(MTLViewport { originX: 0.0, originY: 0.0, width: w as f64, height: h as f64, znear: 0.0, zfar: 1.0 });
         enc.setScissorRect(MTLScissorRect { x: x0 as _, y: y0 as _, width: (x1 - x0) as _, height: (y1 - y0) as _ });
-        unsafe { self.table.setAddress_atIndex(gpu, 0) };
+        self.tset(gpu, 0);
         enc.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
         unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
         sync.end(ProtocolObject::from_ref(&*enc), Sync::RENDER);
@@ -2939,7 +3010,7 @@ impl Encoder {
         }
         enc.setViewport(MTLViewport { originX: 0.0, originY: 0.0, width: dw as f64, height: dh as f64, znear: 0.0, zfar: 1.0 });
         enc.setScissorRect(MTLScissorRect { x: dx as _, y: dy as _, width: w as _, height: h as _ });
-        unsafe { self.table.setAddress_atIndex(gpu, 0) };
+        self.tset(gpu, 0);
         enc.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
         unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
         enc.endEncoding();
@@ -3005,13 +3076,23 @@ impl Encoder {
                 it.pl_cops = 1;
                 it.sync.app(ProtocolObject::from_ref(&*e), access.as_ref());
                 it.cenc = Some(e.clone());
+                it.ctab_bound = false;
+                it.cpso = None;
                 e
             }
         };
         crate::passlog::ev(|| format!("D {:x} {}", p.hash, c.x as u64 * c.y as u64 * c.z as u64));
-        enc.setComputePipelineState(state);
+        // M4DX_BIND_DIET: not again for the pipeline the encoder has (`cpso` holds it, so its address
+        // can't come back as another pipeline's).
+        let same = it.cpso.as_ref().is_some_and(|c| Arc::ptr_eq(c, &p));
+        crate::calls::set(crate::calls::K::ComputePso, same);
+        if !(same && bind_diet()) {
+            enc.setComputePipelineState(state);
+            it.cpso = Some(p.clone());
+        }
         self.bind_root(it, 1, up, done, retire)?;
-        enc.setArgumentTable(Some(&self.table));
+        self.bind_compute_table(it, &enc);
+        crate::calls::n(crate::calls::K::Dispatch, 1);
         enc.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize { width: c.x as _, height: c.y as _, depth: c.z as _ },
             p.tg_size,
@@ -3044,13 +3125,11 @@ impl Encoder {
         let Some((cpu, gpu)) = up.alloc(&self.device, gsemu::SCRATCH_SIZE, done, retire) else { return };
         gsemu::write_scratch(&d, cpu);
         let enc = it.enc.as_ref().unwrap();
-        unsafe {
-            self.table.setAddress_atIndex(gpu, 4);
-            self.table.setAddress_atIndex(gpu + gsemu::SCRATCH_INFO_OFFSET, 5);
-        }
+        self.tset(gpu, 4);
+        self.tset(gpu + gsemu::SCRATCH_INFO_OFFSET, 5);
         if let crate::pipeline::Emu::Tessellation(_) = emu {
             match self.device.tessellator_tables() {
-                Some(va) => unsafe { self.table.setAddress_atIndex(va, 7) }, // kIRRuntimeTessellatorTablesBindPoint
+                Some(va) => self.tset(va, 7), // kIRRuntimeTessellatorTablesBindPoint
                 None => return,
             }
         }
@@ -3098,7 +3177,7 @@ impl Encoder {
         it.end_render();
         let enc = self.transfer_encoder(cb, it)?;
         enc.setComputePipelineState(&p);
-        unsafe { self.table.setAddress_atIndex(gpu, 0) };
+        self.tset(gpu, 0);
         enc.setArgumentTable(Some(&self.table));
         enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: count as _, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
         Ok(Some(wire::m4dx_cmd_set_index_buffer { gpu_va: dst, size: n as _, format: 42, ..*ib }))
@@ -3122,7 +3201,7 @@ impl Encoder {
             args[8..].copy_from_slice(&q.to_le_bytes());
             let (cpu, gpu) = up.alloc(&self.device, 16, done, retire).ok_or("upload ring")?;
             unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, 16) };
-            unsafe { self.table.setAddress_atIndex(gpu, 0) };
+            self.tset(gpu, 0);
             enc.setArgumentTable(Some(&self.table));
             enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
         }
@@ -3262,9 +3341,9 @@ impl Encoder {
         let (cpu, gpu) = up.alloc(&self.device, data.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), cpu, data.len());
-            self.table.setAddress_atIndex(gpu, 2);
-            self.table.setAddress_atIndex(gpu, 3);
         }
+        self.tset(gpu, 2);
+        self.tset(gpu, 3);
         Ok(())
     }
 
@@ -3285,6 +3364,7 @@ impl Encoder {
                 crate::passlog::ev(|| format!("T {} n", crate::stats::pass_end_name(it.op)));
                 it.sync.copy(ProtocolObject::from_ref(&*e), true);
                 it.pl_cops += 1;
+                it.cpso = None;
                 return Ok(e);
             }
             let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
@@ -3292,6 +3372,8 @@ impl Encoder {
             it.pl_cops = 1;
             it.sync.copy(ProtocolObject::from_ref(&*e), false);
             it.cenc = Some(e.clone());
+            it.ctab_bound = false;
+            it.cpso = None;
             return Ok(e);
         }
         if let Some(e) = &it.cenc {
@@ -3299,6 +3381,7 @@ impl Encoder {
             crate::passlog::ev(|| format!("T {}", crate::stats::pass_end_name(it.op)));
             it.sync.transfer_continue(ProtocolObject::from_ref(&*e));
             it.pl_cops += 1;
+            it.cpso = None;
             return Ok(e);
         }
         let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
@@ -3306,6 +3389,8 @@ impl Encoder {
         it.pl_cops = 1;
         it.sync.transfer(ProtocolObject::from_ref(&*e));
         it.cenc = Some(e.clone());
+        it.ctab_bound = false;
+        it.cpso = None;
         Ok(e)
     }
 
@@ -3369,7 +3454,7 @@ impl Encoder {
         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
         it.sync.internal(ProtocolObject::from_ref(&*enc));
         enc.setComputePipelineState(k.update());
-        unsafe { self.table.setAddress_atIndex(gpu, 0) };
+        self.tset(gpu, 0);
         enc.setArgumentTable(Some(&self.table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
         enc.endEncoding();
@@ -3377,28 +3462,43 @@ impl Encoder {
     }
 
     /// Binds descriptor heaps and a fresh copy of the root arguments (`which`: 0 graphics, 1 compute).
-    fn bind_root(&self, it: &Interp, which: usize, up: &mut UploadRing, done: u64, retire: u64) -> Result<(), &'static str> {
+    /// M4DX_BIND_DIET: slots that hold these values already aren't written again, and root arguments
+    /// with the bytes of the previous upload in the same command buffer reuse that upload.
+    fn bind_root(&self, it: &mut Interp, which: usize, up: &mut UploadRing, done: u64, retire: u64) -> Result<(), &'static str> {
+        use crate::calls::{set, K};
+        if std::mem::take(&mut it.tab0_clobbered) {
+            self.tab_forget(0);
+        }
         let (heap, sheap) = it.heaps;
-        unsafe {
-            if heap != 0 {
-                self.table.setAddress_atIndex(heap, 0); // kIRDescriptorHeapBindPoint
-            }
-            if sheap != 0 {
-                self.table.setAddress_atIndex(sheap, 1); // kIRSamplerHeapBindPoint
-            }
+        if heap != 0 {
+            set(K::TableHeap, self.tset_diet(heap, 0)); // kIRDescriptorHeapBindPoint
+        }
+        if sheap != 0 {
+            set(K::TableHeap, self.tset_diet(sheap, 1)); // kIRSamplerHeapBindPoint
         }
         let root = &it.root[which];
         if !root.data.is_empty() {
-            let (cpu, gpu) = up.alloc(&self.device, root.data.len() as u64, done, retire).ok_or("upload ring")?;
-            unsafe {
-                std::ptr::copy_nonoverlapping(root.data.as_ptr(), cpu, root.data.len());
-                self.table.setAddress_atIndex(gpu, 2); // kIRArgumentBufferBindPoint
-                // Hull and domain shaders under emulation read the same root arguments from
-                // kIRArgumentBufferHullDomainBindPoint (undocumented; found by vkd3d's
-                // test_nop_tessellation_shaders reading tessellation factors from root constants).
-                if which == 0 {
-                    self.table.setAddress_atIndex(gpu, 3);
+            let last = &mut it.root_up[which];
+            let same = last.gpu != 0 && last.retire == retire && last.bytes == root.data;
+            set(K::RootUpload, same);
+            let gpu = if same && bind_diet() {
+                last.gpu
+            } else {
+                let (cpu, gpu) = up.alloc(&self.device, root.data.len() as u64, done, retire).ok_or("upload ring")?;
+                unsafe { std::ptr::copy_nonoverlapping(root.data.as_ptr(), cpu, root.data.len()) };
+                if bind_diet() || crate::calls::on() {
+                    last.bytes.clear();
+                    last.bytes.extend_from_slice(&root.data);
+                    (last.gpu, last.retire) = (gpu, retire);
                 }
+                gpu
+            };
+            set(K::TableRoot, self.tset_diet(gpu, 2)); // kIRArgumentBufferBindPoint
+            // Hull and domain shaders under emulation read the same root arguments from
+            // kIRArgumentBufferHullDomainBindPoint (undocumented; found by vkd3d's
+            // test_nop_tessellation_shaders reading tessellation factors from root constants).
+            if which == 0 {
+                set(K::TableRoot, self.tset_diet(gpu, 3));
             }
         }
         Ok(())
@@ -3658,6 +3758,8 @@ impl Encoder {
         it.dstore = dstore;
         it.hold_uav = false;
         it.enc = Some(enc);
+        it.tab_bound = 0;
+        it.rshadow = RenderShadow::default();
         true
     }
 
@@ -3715,6 +3817,8 @@ impl Encoder {
             enc.setViewport(MTLViewport { originX: 0.0, originY: 0.0, width: k.rt_size.0 as f64, height: k.rt_size.1 as f64, znear: 0.0, zfar: 1.0 });
         }
         it.enc = Some(k.enc);
+        it.tab_bound = 0;
+        it.rshadow = RenderShadow::default();
         it.rt_size = k.rt_size;
         it.pass_mask = k.pass_mask;
         it.pass_vis = false;
@@ -3792,15 +3896,14 @@ impl Encoder {
         let enc = it.enc.as_ref().unwrap();
         let any_args = it.rr_any_args;
         let root = &it.root[0];
-        it.sync.draw(ProtocolObject::from_ref(&**enc), p.geo_reads, || {
+        it.sync.draw(ProtocolObject::from_ref(&**enc), p.geo_reads, |k| {
             // ExecuteIndirect with per-command root arguments: unknown.
             if any_args {
-                return vec![crate::uavres::ANY];
+                k.push(crate::uavres::ANY);
+                return;
             }
             let (hash, data) = root.sig.as_ref().map_or((0, &[][..]), |s| (s.ir.1, &root.data[..]));
-            let mut k = Vec::new();
-            crate::uavres::resolve(&p.rr_geo, hash, data, &mut k);
-            k
+            crate::uavres::resolve(&p.rr_geo, hash, data, k);
         });
         // m4dx_cmd_set_render_targets.has_depth bits 1-2: the DSV's read-only depth/stencil flags.
         let ro = it.rts.as_ref().map_or(0, |r| (r.has_depth >> 1) & 3) as usize;
@@ -3810,6 +3913,35 @@ impl Encoder {
             let f = unsafe { handles::texture(r.depth.texture) }?.mtl.pixelFormat();
             Some((v.state(&self.device, f)?, v.depth_stencil[ro].as_ref()))
         });
+        if crate::calls::on() {
+            use crate::calls::{set, K};
+            let (st, ds): (&ProtocolObject<dyn MTLRenderPipelineState>, Option<&ProtocolObject<dyn MTLDepthStencilState>>) = match &variant {
+                Some((s, d)) => (s, d.map(|d| &**d)),
+                None => (base_state, p.depth_stencil[ro].as_deref()),
+            };
+            let sh = &mut it.rshadow;
+            let a = st as *const _ as *const () as usize;
+            set(K::RenderPso, sh.pso == a);
+            sh.pso = a;
+            if let Some(d) = ds {
+                let a = d as *const _ as *const () as usize;
+                set(K::Dss, sh.dss == a);
+                sh.dss = a;
+            }
+            let r = Some((p.cull.0, p.front_ccw, p.fill.0, p.depth_clip));
+            for _ in 0..4 {
+                set(K::Raster, sh.raster == r);
+            }
+            sh.raster = r;
+            let b = Some([it.depth_bias.0.to_bits(), it.depth_bias.1.to_bits(), it.depth_bias.2.to_bits()]);
+            set(K::Bias, sh.bias == b);
+            sh.bias = b;
+            let b = Some(it.blend_factor.map(f32::to_bits));
+            set(K::Blend, sh.blend == b);
+            sh.blend = b;
+            set(K::Stencil, sh.stencil == Some(it.stencil_ref));
+            sh.stencil = Some(it.stencil_ref);
+        }
         if let Some((state, ds)) = &variant {
             enc.setRenderPipelineState(state);
             if let Some(ds) = ds {
@@ -3837,6 +3969,9 @@ impl Encoder {
             for (i, d) in vps.iter_mut().enumerate().take(n) {
                 let q = &v.vp[i];
                 *d = MTLViewport { originX: q.x as f64, originY: q.y as f64, width: q.w as f64, height: q.h as f64, znear: q.min_depth as f64, zfar: q.max_depth as f64 };
+            }
+            if crate::calls::on() {
+                crate::calls::set(crate::calls::K::Viewports, same_bytes(&mut it.rshadow.viewports, &vps[..n]));
             }
             unsafe { enc.setViewports_count(std::ptr::NonNull::new(vps.as_mut_ptr()).unwrap(), n) };
         }
@@ -3866,6 +4001,9 @@ impl Encoder {
             }
             None => 1,
         };
+        if crate::calls::on() {
+            crate::calls::set(crate::calls::K::Scissors, same_bytes(&mut it.rshadow.scissors, &rects[..n_rects]));
+        }
         unsafe { enc.setScissorRects_count(std::ptr::NonNull::new(rects.as_mut_ptr()).unwrap(), n_rects) };
         crate::stats::lap(t_state, crate::stats::OP_DRAW_STATE);
         let t_bind = crate::stats::ops_enabled().then(std::time::Instant::now);
@@ -3877,12 +4015,12 @@ impl Encoder {
                 let e: [u64; 2] = [vb.gpu_va, vb.size as u64 | (vb.stride as u64) << 32];
                 unsafe { std::ptr::write_unaligned((cpu as *mut [u64; 2]).add(i), e) };
             }
-            unsafe { self.table.setAddress_atIndex(gpu, VERTEX_BUFFER_BASE) };
+            self.tset(gpu, VERTEX_BUFFER_BASE);
             MTLRenderStages::Object | MTLRenderStages::Mesh | MTLRenderStages::Fragment
         } else {
             for (i, vb) in it.vbs.iter().enumerate().take(MAX_VERTEX_BUFFERS) {
                 if vb.gpu_va != 0 {
-                    unsafe { self.table.setAddress_attributeStride_atIndex(vb.gpu_va, vb.stride as _, VERTEX_BUFFER_BASE + i) };
+                    crate::calls::set(crate::calls::K::TableVb, self.tset_stride_diet(vb.gpu_va, vb.stride as u64, VERTEX_BUFFER_BASE + i));
                 }
             }
             MTLRenderStages::Vertex | MTLRenderStages::Fragment
@@ -3893,8 +4031,7 @@ impl Encoder {
         if p.so.is_some() && self.so_bind(it, &p, up, done, retire).is_err() {
             return false;
         }
-        let enc = it.enc.as_ref().unwrap();
-        enc.setArgumentTable_atStages(&self.table, stages);
+        self.bind_render_table(it, stages);
         crate::stats::lap(t_bind, crate::stats::OP_DRAW_BIND);
         it.sync.geo_drawn = true;
         true
@@ -3904,7 +4041,7 @@ impl Encoder {
     /// arguments at kIRArgumentBufferDrawArgumentsBindPoint (4) and the index type (0 = not
     /// indexed, MTLIndexType + 1) at kIRArgumentBufferUniformsBindPoint (5), as the runtime
     /// header's IRRuntimeDraw(Indexed)Primitives do.
-    fn bind_draw_params(&self, it: &Interp, up: &mut UploadRing, done: u64, retire: u64, args: [u32; 5], index_type: u16) {
+    fn bind_draw_params(&self, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64, args: [u32; 5], index_type: u16) {
         if !it.pipeline.as_ref().is_some_and(|p| p.needs_draw_params) {
             return;
         }
@@ -3913,10 +4050,30 @@ impl Encoder {
             std::ptr::write_bytes(cpu, 0, 32);
             std::ptr::copy_nonoverlapping(args.as_ptr() as *const u8, cpu, 20);
             std::ptr::write_unaligned(cpu.add(24) as *mut u16, index_type);
-            self.table.setAddress_atIndex(gpu, 4);
-            self.table.setAddress_atIndex(gpu + 24, 5);
         }
-        it.enc.as_ref().unwrap().setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
+        self.tset(gpu, 4);
+        self.tset(gpu + 24, 5);
+        self.bind_render_table(it, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
+    }
+
+    /// Binds `table` to the open render encoder at `stages`; M4DX_BIND_DIET leaves out a bind the
+    /// encoder has already (Metal reads the table's contents at each draw).
+    fn bind_render_table(&self, it: &mut Interp, stages: MTLRenderStages) {
+        let same = it.tab_bound & stages.0 == stages.0;
+        crate::calls::set(crate::calls::K::BindRender, same);
+        if !(same && bind_diet()) {
+            it.enc.as_ref().unwrap().setArgumentTable_atStages(&self.table, stages);
+            it.tab_bound |= stages.0;
+        }
+    }
+
+    /// Binds `table` to the open compute encoder (`it.cenc`), unless it is bound already (M4DX_BIND_DIET).
+    fn bind_compute_table(&self, it: &mut Interp, enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>) {
+        crate::calls::set(crate::calls::K::BindCompute, it.ctab_bound);
+        if !(it.ctab_bound && bind_diet()) {
+            enc.setArgumentTable(Some(&self.table));
+            it.ctab_bound = true;
+        }
     }
 }
 
@@ -4117,6 +4274,51 @@ struct Interp {
     hold_uav: bool,
     /// The pending barrier of a kept UAV barrier (hold_uav) goes into the open pass at its next draw.
     in_pass_due: bool,
+    /// Render stages (MTLRenderStages bits) the open render encoder has `Encoder::table` bound at, and
+    /// whether the open compute encoder has it (M4DX_BIND_DIET; reset when an encoder opens).
+    tab_bound: usize,
+    ctab_bound: bool,
+    /// QueryOps wrote slot 0 of the same table behind `Encoder::tset`'s back.
+    tab0_clobbered: bool,
+    /// The last root-argument upload per kind (M4DX_BIND_DIET reuses it for the same bytes in the
+    /// same command buffer; M4DX_STATS_CALLS counts such uploads).
+    root_up: [RootUpload; 2],
+    /// M4DX_STATS_CALLS: render state set on the open render encoder, to count redundant sets.
+    rshadow: RenderShadow,
+    /// The pipeline whose state the open compute encoder has set by encode_dispatch (None after any
+    /// other compute pipeline state was set on it).
+    cpso: Option<Arc<ComputePipeline>>,
+}
+
+#[derive(Default)]
+struct RootUpload {
+    bytes: Vec<u8>,
+    gpu: u64,
+    retire: u64,
+}
+
+/// Render state set on the open render encoder (M4DX_STATS_CALLS census only; nothing is skipped).
+#[derive(Default)]
+struct RenderShadow {
+    pso: usize,
+    dss: usize,
+    raster: Option<(usize, bool, usize, bool)>,
+    bias: Option<[u32; 3]>,
+    blend: Option<[u32; 4]>,
+    stencil: Option<(u32, u32)>,
+    viewports: Vec<u8>,
+    scissors: Vec<u8>,
+}
+
+/// Records `v` in `last`; true if it was there already.
+fn same_bytes<T: Copy>(last: &mut Vec<u8>, v: &[T]) -> bool {
+    let b = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) };
+    if last.as_slice() == b {
+        return true;
+    }
+    last.clear();
+    last.extend_from_slice(b);
+    false
 }
 
 /// A render pass left open at the end of a list for the next list of the same ExecuteCommandLists call
@@ -4265,6 +4467,7 @@ impl Interp {
                     self.sync.internal(ProtocolObject::from_ref(&*enc));
                     enc.setComputePipelineState(&q.pso);
                     unsafe { q.table.setAddress_atIndex(q.gpu, 0) };
+                    self.tab0_clobbered = true;
                     enc.setArgumentTable(Some(&q.table));
                     enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
                     enc.endEncoding();
@@ -4454,6 +4657,8 @@ struct Sync {
     recorded: Option<(MTLStages, MTLStages)>,
     /// M4DX_DISPATCH_OVERLAP=1: what the dispatches of the open compute encoder access.
     dov: DispatchDeps,
+    /// M4DX_RR_NARROW: `draw`'s buffer for a draw's resources, kept so draws don't allocate.
+    rr_keys: Vec<u64>,
 }
 
 /// The resources one dispatch may access and write (crate::uavres keys: unix handles, ANY = unknown).
@@ -4584,7 +4789,7 @@ impl Default for Sync {
         let geo_wait = if narrow_stages() { MTLStages::All } else { MTLStages::empty() };
         let uav_access = if uav_track() { Sync::SHADERS } else { MTLStages::empty() };
         let start = Sync::slots(start.0, start.1);
-        Sync { pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_res: Vec::new(), rr: false, geo_drawn: false, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None, dov: DispatchDeps::default() }
+        Sync { pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_res: Vec::new(), rr: false, geo_drawn: false, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None, dov: DispatchDeps::default(), rr_keys: Vec::new() }
     }
 }
 
@@ -4900,13 +5105,16 @@ impl Sync {
     /// M4DX_RR_NARROW: the per-resource waits (`geo_res`) only when `reads` (the resources the draw's
     /// vertex-side stages may read, uavres::ANY for unknown) names one of them; the queue barrier then
     /// also covers every entry whose 'after' stages it waits for.
-    fn draw(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, geo_reads: bool, reads: impl FnOnce() -> Vec<u64>) {
+    fn draw(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, geo_reads: bool, reads: impl FnOnce(&mut Vec<u64>)) {
         if !geo_reads || (self.geo_wait.is_empty() && self.geo_res.is_empty()) {
             return;
         }
         let mut after = std::mem::replace(&mut self.geo_wait, MTLStages::empty());
         if !self.geo_res.is_empty() {
-            let keys = reads();
+            // The resources the draw's vertex-side stages may read, into a buffer kept across draws.
+            let mut keys = std::mem::take(&mut self.rr_keys);
+            keys.clear();
+            reads(&mut keys);
             let any = keys.contains(&crate::uavres::ANY);
             let mut hit = 0usize;
             for e in &self.geo_res {
@@ -4925,6 +5133,7 @@ impl Sync {
             if !after.is_empty() {
                 self.geo_res.retain(|e| !after.contains(e.1));
             }
+            self.rr_keys = keys;
         }
         if after.is_empty() {
             return;
