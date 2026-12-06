@@ -86,6 +86,7 @@ pub const QT_ENCODE: u8 = 81;
 pub const QT_SIGNAL: u8 = 82;
 pub const QT_PAR_WAIT: u8 = 83; // waiting for a helper's chunk (M4DX_QUEUE_THREADS)
 pub const QT_ECL_WAIT: u8 = 84; // waiting for encodes done elsewhere
+pub const QT_PRESENT: u8 = 85; // M4DX_PRESENT_ASYNC: the queued Present (drawable and blit)
 const UNKNOWN: u8 = 255; // before the thread's ring reaches back (overrun) or never stamped
 
 const CALLS: [&str; 32] = [
@@ -113,6 +114,7 @@ fn state_name(s: u8) -> String {
         QT_SIGNAL => "signal".into(),
         QT_PAR_WAIT => "par_wait".into(),
         QT_ECL_WAIT => "ecl_wait".into(),
+        QT_PRESENT => "present".into(),
         UNKNOWN => "unknown".into(),
         _ => format!("s{s}"),
     }
@@ -324,7 +326,8 @@ impl QueueIds {
         }
         let me = slot();
         // Present's own command buffer (the blit to the drawable) is committed inside the present call.
-        let present = TL.with(|c| c.get().cur) == IN_CALL + C_PRESENT;
+        // With M4DX_PRESENT_ASYNC it is committed on the queue's thread, in its Present op.
+        let present = matches!(TL.with(|c| c.get().cur), s if s == IN_CALL + C_PRESENT || s == QT_PRESENT);
         let qt = self.qt.load(Relaxed);
         // On the queue's submit thread the work came from the queue's last submitter; anywhere else
         // (Present, or no submit thread) the committing thread is the app thread.
