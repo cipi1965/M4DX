@@ -100,10 +100,11 @@ pub fn queue_chunk() -> (u32, u64) {
 
 /// `M4DX_QUEUE_THREADS=<n>` (with `M4DX_ENCODE_ASYNC=queue`): threads that encode the chunks of one
 /// ExecuteCommandLists call: the queue's thread plus `n - 1` helpers shared by all queues (`helper`).
-/// Default 1: the queue's thread encodes every chunk itself (#210). Read once.
+/// Default 2 since 2026-12-06 (unset or unparsable); `=1` (or 0): the queue's thread encodes every chunk itself
+/// (#210, the default before). At most 16. Read once.
 pub fn queue_threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("M4DX_QUEUE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 16))
+    *N.get_or_init(|| std::env::var("M4DX_QUEUE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(2).clamp(1, 16))
 }
 
 /// `M4DX_QUEUE_PAR_CHUNKS=<k>`: a call encoded on `queue_threads` threads is cut into about k chunks per

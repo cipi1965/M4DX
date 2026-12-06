@@ -66,18 +66,22 @@ pub const QUEUE_SPEC_MISS: usize = 37;
 // ResolveQueryData copies deferred to the command buffer's end (count only).
 pub const TS_RESOLVES: usize = 38;
 pub const TS_DEFERRED_COPIES: usize = 39;
+// ID3D12CommandQueue::Wait on the caller's thread (timed, the queue drain included); waits skipped because
+// the value was already reached (count only, M4DX_WAIT_SKIP_REACHED).
+pub const QUEUE_WAIT: usize = 40;
+pub const WAIT_SKIPPED: usize = 41;
 // Present (swapchain.rs): the synchronous Present waiting for the queue thread (part of queue_drain),
 // CAMetalLayer nextDrawable (on whichever thread encodes the present), the present encode+commit when
 // M4DX_PRESENT_ASYNC=1 runs it on the queue thread (part of submit_thread), and presents queued (count).
-pub const PRESENT_DRAIN: usize = 40;
-pub const DRAWABLE_WAIT: usize = 41;
-pub const PRESENT_THREAD: usize = 42;
-const N_SLOTS: usize = 43;
+pub const PRESENT_DRAIN: usize = 42;
+pub const DRAWABLE_WAIT: usize = 43;
+pub const PRESENT_THREAD: usize = 44;
+const N_SLOTS: usize = 45;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
     "pso_variant", "pso_dedupe", "pso_archive", "pso_archive_miss", "pso_archive_store", "encode_close", "encode_async", "ecl_wait", "submit_thread", "queue_drain", "pass_carried", "queue_chunks",
-    "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss", "ts_resolves", "ts_deferred_copies",
+    "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss", "ts_resolves", "ts_deferred_copies", "queue_wait", "wait_skipped",
     "present_drain", "drawable_wait", "present_thread"];
 
 struct Slot {
