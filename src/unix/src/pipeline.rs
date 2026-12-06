@@ -597,6 +597,8 @@ struct Stage {
     reflection: serde_json::Value,
     tg_size: [u32; 3],
     hash: u64,
+    /// M4DX_MSC_DUMP: the conversion variant (msc_dump::variant), 0 when off.
+    variant: u64,
     /// Emulation: the synthesized stage-in function's library (vertex shaders).
     stage_in: Option<Retained<ProtocolObject<dyn MTLLibrary>>>,
     vs_output_size: u32,
@@ -778,6 +780,23 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
             c
         }
     };
+    // M4DX_MSC_DUMP: everything this conversion depends on except the converter itself.
+    let variant = if crate::msc_dump::on() {
+        let o = |v: Option<u32>| v.map_or(u64::MAX, |t| t as u64).to_le_bytes();
+        let v = crate::msc_dump::variant(&[
+            &rootsig.map_or(0, |r| r.ir.1).to_le_bytes(),
+            &flags.to_le_bytes(),
+            &roots.iter().flatten().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+            &[opts.int_rt_mask, opts.dual_source as u8, opts.cull_to_clip as u8, opts.stage_in.is_some() as u8],
+            &o(opts.emulation),
+            &o(opts.sample_mask),
+            &o(opts.rt_samples),
+        ]);
+        crate::msc_dump::shader(hash, v, code.len(), &c);
+        v
+    } else {
+        0
+    };
     let new_lib = |bytes: &[u8]| {
         let data = dispatch2::DispatchData::from_bytes(bytes);
         crate::stats::timed(crate::stats::MTL_LIBRARY, || device.mtl.newLibraryWithData_error(&data)).map_err(|e| format!("newLibraryWithData: {e:?}"))
@@ -796,7 +815,7 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     } else {
         0
     };
-    let s = Arc::new(Stage { lib, entry: c.entry_point, id, reflection, tg_size: c.tg_size, hash, stage_in, vs_output_size: c.vs_output_size, gs: c.gs, hs: c.hs, ds: c.ds });
+    let s = Arc::new(Stage { lib, entry: c.entry_point, id, reflection, tg_size: c.tg_size, hash, variant, stage_in, vs_output_size: c.vs_output_size, gs: c.gs, hs: c.hs, ds: c.ds });
     if let Some(g) = held.as_mut() {
         **g = Some(s.clone());
     }
@@ -1288,11 +1307,16 @@ impl Pipeline {
 
         // M4DX_PSO_CACHE: everything the Metal descriptor below is built from (not the state Metal
         // sets per draw: rasterizer, depth-stencil, bias, sample mask (in the PS), strip cut).
-        let key = crate::pso_cache::enabled().then(|| {
+        // `ids` false (M4DX_MSC_DUMP only): each shader's conversion variant instead of its converted code,
+        // so the same pipeline gets the same value under another MSC.
+        let pso_key = |ids: bool| {
             let mut h = crate::pso_cache::key_start(&device.mtl);
             for s in [Some(&vs), ps.as_ref(), gs.as_ref(), hs.as_ref(), ds.as_ref()] {
                 match s {
-                    Some(s) => h.field(&s.id.to_le_bytes()).field(&s.hash.to_le_bytes()),
+                    Some(s) => {
+                        let id: u128 = if ids { s.id } else { s.variant as u128 };
+                        h.field(&id.to_le_bytes()).field(&s.hash.to_le_bytes())
+                    }
                     None => h.field(&[]),
                 };
             }
@@ -1300,7 +1324,14 @@ impl Pipeline {
             h.field(&p.rt_formats.map(u32::to_le_bytes).concat()).field(raw(&blend)).field(&(depth_fmt.map_or(u64::MAX, |f| f.0 as u64)).to_le_bytes());
             h.field(raw(inputs));
             h.finish()
-        });
+        };
+        let key = crate::pso_cache::enabled().then(|| pso_key(true));
+        let dump = |kind: &str| {
+            if crate::msc_dump::on() {
+                let st: Vec<(u64, u64)> = [Some(&vs), ps.as_ref(), gs.as_ref(), hs.as_ref(), ds.as_ref()].iter().flatten().map(|s| (s.hash, s.variant)).collect();
+                crate::msc_dump::render(kind, key, pso_key(false), &crate::msc_dump::stages(&st));
+            }
+        };
         let state = &vs.reflection["state"];
         let needs_draw_params = state["needs_draw_params"].as_bool().unwrap_or(false);
         let (state, emu, vdesc) = if emulated {
@@ -1379,6 +1410,7 @@ impl Pipeline {
             set_attachments!(&d, p, blend, rts, dual, renderable, depth_fmt, atoc);
             let d = VariantDesc::Mesh(d);
             let state = render_state(device, &d, key, "mesh pipeline")?;
+            dump("mesh");
             if crate::env_flags::trace() {
                 eprintln!("m4dx: emulated pipeline {emu:?}");
             }
@@ -1439,6 +1471,7 @@ impl Pipeline {
             };
             let d = VariantDesc::Render(d);
             let state = render_state(device, &d, key, "pipeline")?;
+            dump("render");
             (state, None, want_variants.then_some(d))
         };
 
@@ -1541,12 +1574,21 @@ impl ComputePipeline {
         let cs = convert(device, code, rootsig.as_deref(), 0, false)?;
         let f = cs.lib.newFunctionWithName(&NSString::from_str(&cs.entry)).ok_or("compute entry point missing")?;
         let key = crate::pso_cache::enabled().then(|| crate::pso_cache::key_start(&device.mtl).field(b"compute").field(&cs.id.to_le_bytes()).field(&cs.hash.to_le_bytes()).finish());
+        // M4DX_MSC_DUMP: the same key with the conversion variant for the converted code (msc_dump.rs).
+        let dump = crate::msc_dump::on().then(|| {
+            let ident = crate::pso_cache::key_start(&device.mtl).field(b"compute").field(&(cs.variant as u128).to_le_bytes()).field(&cs.hash.to_le_bytes()).finish();
+            (ident, crate::msc_dump::stages(&[(cs.hash, cs.variant)]))
+        });
         let make = move |dev: &ProtocolObject<dyn MTLDevice>, f: &ProtocolObject<dyn MTLFunction>| {
-            match key {
+            let r = match key {
                 Some(key) => crate::pso_cache::compute(dev, f, key),
                 None => crate::stats::timed(crate::stats::MTL_PIPELINE, || dev.newComputePipelineStateWithFunction_error(f)),
             }
-            .map_err(|e| format!("compute pipeline: {e:?}"))
+            .map_err(|e| format!("compute pipeline: {e:?}"));
+            if let (Some((ident, st)), Ok(p)) = (&dump, &r) {
+                crate::msc_dump::compute(key, *ident, st, p);
+            }
+            r
         };
         let state = if crate::pso_defer::enabled() {
             let job = crate::pso_defer::SendBox((Mtl(device.mtl.0.clone()), f));
