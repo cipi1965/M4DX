@@ -296,6 +296,25 @@ pub fn accesses_uavs(container: &[u8]) -> bool {
     }
 }
 
+/// The UAV bindings of a shader that accesses UAVs only through declared bindings (M4DX_UAV_RESOURCE);
+/// None when it indexes the resource descriptor heap or its bindings are unknown (DXBC).
+pub fn uav_bindings(container: &[u8]) -> Option<Vec<Binding>> {
+    class_bindings(container, Class::Uav)
+}
+
+/// `uav_bindings` for another register class.
+pub fn class_bindings(container: &[u8], class: Class) -> Option<Vec<Binding>> {
+    let rd = |o: usize| -> Option<u32> { container.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())) };
+    let parts = rd(28)? as usize;
+    for i in 0..parts {
+        let off = rd(32 + 4 * i)? as usize;
+        if container.get(off..off + 4)? == b"SFI0" && rd(off + 8)? & 0x0200_0000 != 0 {
+            return None;
+        }
+    }
+    Some(bindings(container)?.into_iter().filter(|b| b.class == class).collect())
+}
+
 /// The resource bindings of a DXIL container, from its PSV0 part (pipeline state validation
 /// data); None without one (DXBC).
 pub fn bindings(container: &[u8]) -> Option<Vec<Binding>> {

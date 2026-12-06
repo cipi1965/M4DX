@@ -877,6 +877,7 @@ fn run(cap: &Path, out: &Path, images: bool) -> std::io::Result<()> {
     let wire = rd_.u32()?;
     let _ = rd_.u32()?;
     // Wire v28 changed only the probe params, which captures do not record: v27 captures replay as is.
+    // v31: UAV barriers name their resource in the same record (older captures: 0, every UAV).
     const SAME_CAPTURE_FORMAT_SINCE: u32 = 27;
     if !(SAME_CAPTURE_FORMAT_SINCE..=M4DX_WIRE_VERSION).contains(&wire) {
         eprintln!("m4dx-replay: capture wire version {wire}, this build {M4DX_WIRE_VERSION}: trying anyway");
