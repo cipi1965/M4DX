@@ -5,6 +5,12 @@
 # compare.py on the images, then ABBA timing rounds (--no-images, M4DX_STATS=1 M4DX_STATS_GPUFREQ=1) and
 # tools/msccompare/agg.py: GPU busy ms, GPU MHz and Mcycles/frame per arm.
 #
+# MSC 3.0 rejects some shaders that 4.0b3 converts (HZD: SRVs declared in a space the root signature doesn't cover),
+# so their pipelines don't exist in the msc3 arm and its draws are lost. The image runs dump both arms' conversions
+# (M4DX_MSC_DUMP); the shaders only msc4 converted go to skip.txt, and every timing run of both arms drops the
+# draws and dispatches using them (M4DX_SKIP_SHADERS), so both arms do the same work. A third arm, msc4full
+# (msc4 without the skip), shows how much GPU time the skipped draws are.
+#
 # Usage: tools/msccompare/replay_ab.sh <capture dir> <out dir> [rounds (default 6)]
 # Run it from the worktree whose build you test (it uses that worktree's m4dx-replay unless BIN is set).
 # Environment:
@@ -69,12 +75,14 @@ trap unlock EXIT INT TERM
 # run <arm> <run name> [VAR=val...] <command...>: one replay, alone on the GPU.
 run() {
     local arm="$1" name="$2"; shift 2
-    local msc; [ "$arm" = msc3 ] && msc="$MSC3" || msc="$MSC4"
+    local conv; case "$arm" in msc3*) conv=msc3 ;; *) conv=msc4 ;; esac
+    local msc; [ "$conv" = msc3 ] && msc="$MSC3" || msc="$MSC4"
     local o="$OUT/$name"
     rm -rf "$o"
     if [ "$(replays)" != 0 ]; then echo "$name: another replay is running, abort" >&2; unlock; exit 3; fi
+    # One shader cache per converter.
     # shellcheck disable=SC2086
-    env M4DX_MSC_PATH="$msc" M4DX_SHADER_CACHE="$OUT/cache-$arm" $EXTRA_ENV "$@" > "$o.log" 2>&1
+    env M4DX_MSC_PATH="$msc" M4DX_SHADER_CACHE="$OUT/cache-$conv" $EXTRA_ENV "$@" > "$o.log" 2>&1
     local rc=$?
     while [ "$(replays)" != 0 ]; do sleep 1; done
     # The arm must have loaded the converter it names (msc.rs logs M4DX_MSC_PATH loads once).
@@ -86,25 +94,54 @@ run() {
     return $rc
 }
 
-# 1. Fresh caches; image runs (cold: every shader converted by this arm's MSC), then a compare.
-rm -rf "$OUT/cache-msc4" "$OUT/cache-msc3"
+# 1. Fresh caches; image runs (cold: every shader converted by this arm's MSC) with conversion dumps.
+rm -rf "$OUT/cache-msc4" "$OUT/cache-msc3" "$OUT"/*-img.dump
 for arm in msc4 msc3; do
     wait_ok; lock
-    run "$arm" "$arm-img" timeout -s KILL "$TIMEOUT_IMG" "$BIN" "$CAP" "$OUT/$arm-img" --uav-barriers
+    run "$arm" "$arm-img" M4DX_MSC_DUMP="$OUT/$arm-img.dump" timeout -s KILL "$TIMEOUT_IMG" "$BIN" "$CAP" "$OUT/$arm-img" --uav-barriers
     rc=$?
     unlock
     [ $rc = 0 ] || die "$arm image run failed (rc=$rc), see $OUT/$arm-img.log"
 done
-python3 "$ROOT/tools/replay/compare.py" "$OUT/msc4-img" "$OUT/msc3-img" > "$OUT/compare.txt" 2>&1
-echo "compare.py msc4-img msc3-img: exit $? (see $OUT/compare.txt; GPU times of image runs are not timing)"
+# Shaders of which MSC 3 didn't convert some variant (hash,variant) that msc4 did: skipped in both arms' timing runs.
+keys() { tail -n +2 "$1/shaders.csv" | cut -d, -f1,2 | sort -u; }
+comm -23 <(keys "$OUT/msc4-img.dump") <(keys "$OUT/msc3-img.dump") | cut -d, -f1 | sort -u > "$OUT/skip.txt"
+comm -13 <(keys "$OUT/msc4-img.dump") <(keys "$OUT/msc3-img.dump") | cut -d, -f1 | sort -u > "$OUT/only-msc3.txt"
+SKIP="$(paste -sd, "$OUT/skip.txt")"
+echo "shaders converted by msc4 only (skipped in timing runs): $(wc -l < "$OUT/skip.txt" | tr -d ' '); by msc3 only: $(wc -l < "$OUT/only-msc3.txt" | tr -d ' ')"
+grep -h "MSC error" "$OUT/msc3-img.log" | sed -E 's/[0-9a-f]{16}/H/g' | sort | uniq -c | sort -rn | head -5
+ARMS="msc4 msc3"
+if [ -n "$SKIP" ]; then
+    ARMS="msc4 msc3 msc4full"
+    # The images to compare: msc4 with the same draws dropped as msc3 lost.
+    wait_ok; lock
+    run msc4 msc4skip-img M4DX_SKIP_SHADERS="$SKIP" timeout -s KILL "$TIMEOUT_IMG" "$BIN" "$CAP" "$OUT/msc4skip-img" --uav-barriers
+    rc=$?
+    unlock
+    [ $rc = 0 ] || die "msc4skip image run failed (rc=$rc)"
+    BASEIMG="$OUT/msc4skip-img"
+else
+    BASEIMG="$OUT/msc4-img"
+fi
+python3 "$ROOT/tools/replay/compare.py" "$BASEIMG" "$OUT/msc3-img" > "$OUT/compare.txt" 2>&1
+echo "compare.py $(basename "$BASEIMG") msc3-img: exit $? (see $OUT/compare.txt; GPU times of image runs are not timing)"
 tail -5 "$OUT/compare.txt"
 
-# 2. ABBA timing rounds, both arms of a round under one lock hold.
+# 2. Rotated timing rounds (order reversed every other round), all arms of a round under one lock hold.
 for r in $(seq 0 $((ROUNDS - 1))); do
-    if [ $((r % 2)) = 0 ]; then order="msc4 msc3"; else order="msc3 msc4"; fi
+    set -- $ARMS
+    n=$#
+    order=""
+    for i in $(seq 0 $((n - 1))); do
+        idx=$(( (i + r / 2) % n + 1 ))
+        order="$order ${!idx}"
+    done
+    if [ $((r % 2)) = 1 ]; then order="$(echo $order | tr ' ' '\n' | tail -r | tr '\n' ' ')"; fi
     wait_ok; lock
     for arm in $order; do
-        run "$arm" "$arm-r$r" M4DX_STATS=1 M4DX_STATS_GPUFREQ=1 \
+        skipenv="M4DX_SKIP_SHADERS=$SKIP"
+        [ "$arm" = msc4full ] && skipenv="M4DX_SKIP_SHADERS="
+        run "$arm" "$arm-r$r" "$skipenv" M4DX_STATS=1 M4DX_STATS_GPUFREQ=1 \
             timeout -s KILL "$TIMEOUT_RUN" "$BIN" "$CAP" "$OUT/$arm-r$r" --uav-barriers --no-images
     done
     unlock
