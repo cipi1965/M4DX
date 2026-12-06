@@ -1,0 +1,155 @@
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
+/*
+ * Ordering of timestamp resolves that M4DX defers to the end of a command buffer (timestamps.rs),
+ * all in one command list:
+ *  A. ResolveQueryData into a CUSTOM write-back buffer, then a GPU copy that reads it: the copy must
+ *     see the timestamp (CUSTOM heaps may be read by the GPU, so that resolve can't wait for the end).
+ *  B. ResolveQueryData into a READBACK buffer, then CopyBufferRegion into the same bytes: the copy's
+ *     value must win.
+ *  C. ResolveQueryData into a READBACK buffer, then WriteBufferImmediate into its low dword: the
+ *     immediate value must win.
+ *  D. ResolveQueryData of two timestamps around a dispatch into READBACK (deferred): t0 < t1, both
+ *     inside the calibration window.
+ * Usage: tsordertest.exe <dir with sync_write_cs.dxil>
+ */
+#include <windows.h>
+#include <d3d12.h>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#define CHECK(x) do { HRESULT hr_ = (x); if (FAILED(hr_)) { std::printf("FAIL: %s = 0x%08lx\n", #x, (unsigned long)hr_); return 1; } } while (0)
+
+static std::vector<char> read_file(const std::string &p)
+{
+    std::vector<char> v;
+    if (FILE *f = std::fopen(p.c_str(), "rb")) {
+        char b[4096]; size_t n;
+        while ((n = std::fread(b, 1, sizeof(b), f)) > 0) v.insert(v.end(), b, b + n);
+        std::fclose(f);
+    }
+    return v;
+}
+
+static ID3D12Resource *make_buffer(ID3D12Device *dev, const D3D12_HEAP_PROPERTIES &hp, UINT64 size, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state)
+{
+    D3D12_RESOURCE_DESC bd = {}; bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = size; bd.Height = 1;
+    bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR; bd.Flags = flags;
+    ID3D12Resource *r = nullptr;
+    dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, state, nullptr, __uuidof(ID3D12Resource), (void **)&r);
+    return r;
+}
+
+static D3D12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE t)
+{
+    D3D12_HEAP_PROPERTIES hp = {}; hp.Type = t;
+    return hp;
+}
+
+int main(int argc, char **argv)
+{
+    std::string dir = argc > 1 ? argv[1] : ".";
+    auto cs = read_file(dir + "/sync_write_cs.dxil");
+    if (cs.empty()) { std::printf("FAIL: cannot read %s/sync_write_cs.dxil\n", dir.c_str()); return 1; }
+
+    ID3D12Device *dev; CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void **)&dev));
+    D3D12_COMMAND_QUEUE_DESC qd = {}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ID3D12CommandQueue *queue; CHECK(dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void **)&queue));
+
+    D3D12_ROOT_PARAMETER1 params[2] = {};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants = { 0, 0, 1 };
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC rsd = {};
+    rsd.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    rsd.Desc_1_1 = { 2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+    ID3DBlob *sig = nullptr, *err = nullptr;
+    CHECK(D3D12SerializeVersionedRootSignature(&rsd, &sig, &err));
+    ID3D12RootSignature *rs; CHECK(dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), __uuidof(ID3D12RootSignature), (void **)&rs));
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cd = {};
+    cd.pRootSignature = rs;
+    cd.CS = { cs.data(), cs.size() };
+    ID3D12PipelineState *pso; CHECK(dev->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), (void **)&pso));
+
+    D3D12_QUERY_HEAP_DESC qhd = {}; qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qhd.Count = 8;
+    ID3D12QueryHeap *qh; CHECK(dev->CreateQueryHeap(&qhd, __uuidof(ID3D12QueryHeap), (void **)&qh));
+    D3D12_HEAP_PROPERTIES custom = heap(D3D12_HEAP_TYPE_CUSTOM);
+    custom.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+    custom.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    ID3D12Resource *uav = make_buffer(dev, heap(D3D12_HEAP_TYPE_DEFAULT), 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12Resource *cbuf = make_buffer(dev, custom, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12Resource *upload = make_buffer(dev, heap(D3D12_HEAP_TYPE_UPLOAD), 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+    ID3D12Resource *readback = make_buffer(dev, heap(D3D12_HEAP_TYPE_READBACK), 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (!uav || !cbuf || !upload || !readback) { std::printf("FAIL: buffer creation\n"); return 1; }
+    const UINT64 magic = 0x1122334455667788ull;
+    const UINT32 imm = 0xcafef00du;
+    UINT64 *u; CHECK(upload->Map(0, nullptr, (void **)&u)); u[0] = magic; upload->Unmap(0, nullptr);
+    UINT64 *z; CHECK(cbuf->Map(0, nullptr, (void **)&z)); z[0] = 0; cbuf->Unmap(0, nullptr);
+    CHECK(readback->Map(0, nullptr, (void **)&z)); for (int i = 0; i < 32; i++) z[i] = 0; readback->Unmap(0, nullptr);
+
+    ID3D12CommandAllocator *alloc; CHECK(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void **)&alloc));
+    ID3D12GraphicsCommandList2 *list;
+    CHECK(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, __uuidof(ID3D12GraphicsCommandList2), (void **)&list));
+    // D: readback[0..1] = t0, t1 around a slow dispatch.
+    list->EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+    list->SetComputeRootSignature(rs);
+    list->SetPipelineState(pso);
+    list->SetComputeRoot32BitConstant(0, 1, 0);
+    list->SetComputeRootUnorderedAccessView(1, uav->GetGPUVirtualAddress());
+    list->Dispatch(1, 1, 1);
+    list->EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+    list->ResolveQueryData(qh, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, readback, 0);
+    // A: custom[0] = t2, then readback[4] = custom[0] on the GPU.
+    list->EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, 2);
+    list->ResolveQueryData(qh, D3D12_QUERY_TYPE_TIMESTAMP, 2, 1, cbuf, 0);
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = cbuf;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    list->ResourceBarrier(1, &b);
+    list->CopyBufferRegion(readback, 32, cbuf, 0, 8);
+    // B: readback[8] = t3, then overwritten with magic by a copy.
+    list->EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, 3);
+    list->ResolveQueryData(qh, D3D12_QUERY_TYPE_TIMESTAMP, 3, 1, readback, 64);
+    list->CopyBufferRegion(readback, 64, upload, 0, 8);
+    // C: readback[12] = t4, then its low dword overwritten by WriteBufferImmediate.
+    list->EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, 4);
+    list->ResolveQueryData(qh, D3D12_QUERY_TYPE_TIMESTAMP, 4, 1, readback, 96);
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER wp = { readback->GetGPUVirtualAddress() + 96, imm };
+    list->WriteBufferImmediate(1, &wp, nullptr);
+    CHECK(list->Close());
+
+    UINT64 freq = 0, cal_gpu0, cal_cpu0, cal_gpu1, cal_cpu1;
+    CHECK(queue->GetTimestampFrequency(&freq));
+    CHECK(queue->GetClockCalibration(&cal_gpu0, &cal_cpu0));
+    ID3D12CommandList *lists[] = { list };
+    queue->ExecuteCommandLists(1, lists);
+    ID3D12Fence *fence; CHECK(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&fence));
+    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    CHECK(queue->Signal(fence, 1));
+    CHECK(fence->SetEventOnCompletion(1, ev));
+    if (WaitForSingleObject(ev, 10000) != WAIT_OBJECT_0) { std::printf("FAIL: GPU timeout\n"); return 1; }
+    CHECK(queue->GetClockCalibration(&cal_gpu1, &cal_cpu1));
+
+    UINT64 *r; CHECK(readback->Map(0, nullptr, (void **)&r));
+    UINT64 t0 = r[0], t1 = r[1], a_copy = r[4], b_val = r[8], c_val = r[12];
+    readback->Unmap(0, nullptr);
+    UINT64 *c; CHECK(cbuf->Map(0, nullptr, (void **)&c));
+    UINT64 a_custom = c[0];
+    cbuf->Unmap(0, nullptr);
+    std::printf("D: t0 %llu t1 %llu (calibration %llu..%llu)\n", (unsigned long long)t0, (unsigned long long)t1,
+                (unsigned long long)cal_gpu0, (unsigned long long)cal_gpu1);
+    std::printf("A: custom %llu, GPU copy of it %llu\n", (unsigned long long)a_custom, (unsigned long long)a_copy);
+    std::printf("B: %016llx (want %016llx)\n", (unsigned long long)b_val, (unsigned long long)magic);
+    std::printf("C: low dword %08x (want %08x)\n", (unsigned)(c_val & 0xffffffffu), imm);
+    int bad = 0;
+    if (!(t0 && t0 < t1 && t0 >= cal_gpu0 && t1 <= cal_gpu1)) { std::printf("  D: timestamps out of order or outside calibration\n"); bad++; }
+    if (!a_custom || a_copy != a_custom || a_custom < t1 || a_custom > cal_gpu1) { std::printf("  A: the GPU read of the CUSTOM buffer missed the timestamp\n"); bad++; }
+    if (b_val != magic) { std::printf("  B: the deferred resolve overwrote the later copy\n"); bad++; }
+    if ((UINT32)(c_val & 0xffffffffu) != imm) { std::printf("  C: the deferred resolve overwrote the later immediate write\n"); bad++; }
+    if (bad) { std::printf("FAIL\n"); return 1; }
+    std::printf("PASS\n");
+    return 0;
+}

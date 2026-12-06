@@ -1713,6 +1713,7 @@ impl Encoder {
                         bytes = &bytes[size..];
                         continue;
                     }
+                    flush_deferred_overlap(cb, &mut it, b.gpu_va, b.mtl.length() as u64)?;
                     // The texture (c.dst here) is the source, the buffer (c.src) the destination.
                     let enc = self.copy_encoder(cb, &mut it, c.dst, c.src)?;
                     unsafe {
@@ -2145,6 +2146,7 @@ impl Encoder {
                 }
                 wire::M4DX_OP_WRITE_IMMEDIATE => {
                     let c = read::<wire::m4dx_cmd_write_immediate>(rec)?;
+                    flush_deferred_overlap(cb, &mut it, c.gpu_va, 4)?;
                     it.end_encoder();
                     let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
                     let Ok(k) = k else { return Err("write kernel") };
@@ -2419,11 +2421,14 @@ impl Encoder {
                     // passes, which no D3D12 barrier orders: the full rule. Timestamps written
                     // earlier in this command buffer are resolved into it first.
                     // When the copy reads timestamps still waiting for this command buffer's end and
-                    // goes to a READBACK buffer, it waits there with them (timestamps::defer_copy).
+                    // goes to a D3D12 READBACK heap (M4DX_CMD_READBACK_DST), it waits there with them
+                    // (timestamps::defer_copy).
                     let unpredicated = h.flags as u32 & wire::M4DX_CMD_UNPREDICATED != 0;
                     let mut deferred = false;
                     if unpredicated && crate::timestamps::pending(cb) {
-                        deferred = crate::timestamps::defer_copy(cb, &s, c.src_offset, &d, c.dst_offset, c.size);
+                        if h.flags as u32 & wire::M4DX_CMD_READBACK_DST != 0 {
+                            deferred = crate::timestamps::defer_copy(cb, &s, c.src_offset, &d, c.dst_offset, c.size);
+                        }
                         if !deferred {
                             it.end_encoder();
                             crate::timestamps::flush(cb)?;
@@ -2431,6 +2436,8 @@ impl Encoder {
                         }
                     }
                     if !deferred {
+                        // A CopyBufferRegion into the range of a deferred ResolveQueryData copy.
+                        flush_deferred_overlap(cb, &mut it, d.gpu_va + c.dst_offset, c.size)?;
                         let enc = if unpredicated { self.transfer_encoder(cb, &mut it)? } else { self.copy_encoder(cb, &mut it, c.src, c.dst)? };
                         unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&s.mtl, c.src_offset as _, &d.mtl, c.dst_offset as _, c.size as _) };
                     }
@@ -4208,6 +4215,18 @@ fn read<T: Copy>(rec: &[u8]) -> Result<T, &'static str> {
         return Err("short command record");
     }
     Ok(unsafe { std::ptr::read_unaligned(rec.as_ptr() as *const T) })
+}
+
+/// Before GPU work that writes bytes [va, va + len) in `cb`: if a ResolveQueryData copy deferred to
+/// `cb`'s end (timestamps.rs) targets that range, run it (and the pending resolves) now, so the
+/// later write lands last, as recorded.
+fn flush_deferred_overlap(cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, va: u64, len: u64) -> Result<(), &'static str> {
+    if crate::timestamps::deferred_copy_overlaps(cb, va, len) {
+        it.end_encoder();
+        crate::timestamps::flush(cb)?;
+        it.sync.need_int(MTLStages::Blit, MTLStages::All);
+    }
+    Ok(())
 }
 
 /// Query timestamps: nanoseconds on a monotonic clock (encode time; GPU timestamps come later).

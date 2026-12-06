@@ -9,9 +9,12 @@
 //! slots into a scratch buffer, and then copied to their query heap entries by one encoder.
 //!
 //! ResolveQueryData copies query heap entries to a buffer. When the copy reads entries still
-//! waiting here and its destination is CPU-visible (a READBACK buffer: only copies write it and
-//! only the CPU reads it), the copy is deferred too and runs after the resolves (`defer_copy`).
-//! Otherwise the pending values are resolved right there (`flush`).
+//! waiting here and its destination is in a D3D12 READBACK heap (M4DX_CMD_READBACK_DST from the PE
+//! side: only copies write it and only the CPU reads it), the copy is deferred too and runs after
+//! the resolves (`defer_copy`). Otherwise (CUSTOM write-back, host and upload heaps, which the GPU
+//! may read later in the command buffer) the pending values are resolved right there (`flush`). A
+//! later copy or immediate write into the range of a deferred copy flushes first
+//! (`deferred_copy_overlaps`), so the two writes keep their order.
 //!
 //! `M4DX_TS_RESOLVE=now` (or `=0`): resolve each timestamp right after writing it, as before.
 //! Values are GPU ticks at `MTLDevice.queryTimestampFrequency`, which GetTimestampFrequency reports.
@@ -104,7 +107,7 @@ pub fn pending(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> bool {
 /// the copy to run after them at the command buffer's end and returns true. False: the caller
 /// copies now (after `flush` if `pending`).
 pub fn defer_copy(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &Arc<Buffer>, src_offset: u64, dst: &Arc<Buffer>, dst_offset: u64, size: u64) -> bool {
-    if resolve_now() || dst.mtl.storageMode() != MTLStorageMode::Shared {
+    if resolve_now() {
         return false;
     }
     let k = key(cb);
@@ -114,7 +117,20 @@ pub fn defer_copy(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &Arc<Buffer>,
         p.ts
     };
     push(Pending { cb: k, ts, item: Item::Copy { src: src.clone(), src_offset, dst: dst.clone(), dst_offset, size } });
+    crate::stats::count(crate::stats::TS_DEFERRED_COPIES, 1);
     true
+}
+
+/// Whether GPU work about to write bytes [va, va + len) in `cb` would overlap the destination of a
+/// ResolveQueryData copy deferred to `cb`'s end. The caller then flushes first, so the writes keep
+/// their recorded order (the later write wins, as in D3D12).
+pub fn deferred_copy_overlaps(cb: &ProtocolObject<dyn MTL4CommandBuffer>, va: u64, len: u64) -> bool {
+    let k = key(cb);
+    pending_lock().iter().any(|p| {
+        p.cb == k
+            && matches!(&p.item, Item::Copy { dst, dst_offset, size, .. }
+                if va < dst.gpu_va + dst_offset + size && dst.gpu_va + dst_offset < va.saturating_add(len))
+    })
 }
 
 /// Resolves `cb`'s pending timestamps (and runs its deferred copies) now. No encoder may be open on
@@ -211,6 +227,7 @@ impl Timestamps {
             enc.endEncoding();
             let base = self.scratch.gpuAddress();
             let last = runs.len() - 1;
+            crate::stats::count(crate::stats::TS_RESOLVES, runs.len() as u64);
             for (i, (slot, n)) in runs.iter().enumerate() {
                 unsafe {
                     cb.resolveCounterHeap_withRange_intoBuffer_waitFence_updateFence(
