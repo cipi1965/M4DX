@@ -12,8 +12,12 @@
   u_*                        UAV-barrier waits by the stages they wait for (M4DX_UAV_TRACK); u_list_start_all:
                              a list's first one waiting for every shader stage
   v_geo / v_geo_all          deferred geometry waits taken by draws / those waiting for every stage
-and, per frame, compute encoders whose first wait includes render stages (first_wait_compute_on_render) and
-render encoders whose first wait includes Dispatch (first_wait_render_on_compute).
+  f_barrier_fenced           barriers whose compute part waits for producer encoders' fences (M4DX_ENC_FENCE)
+  F_fence_waits / F_encoders fences waited for by encoders / encoders that waited for any
+  g_fence_updates            fences updated by render encoders
+and, per frame, compute encoders whose first wait includes render stages (first_wait_compute_on_render),
+compute encoders whose first wait is fences only (first_wait_compute_fence_only) and render encoders whose
+first wait includes Dispatch (first_wait_render_on_compute).
 usage: barrier_census.py LOG [A-B]"""
 import sys, collections, statistics
 V, F, OBJ, MESH, DISP = 1, 2, 8, 0x10, 0x8000000
@@ -75,6 +79,14 @@ for line in open(log):
         if int(t[1], 16) == ALL: c['v_geo_all'] += 1
     elif k == 'X':
         c['X_ecl'] += 1
+    elif k == 'f':
+        c['f_barrier_fenced'] += 1
+    elif k == 'F':
+        c['F_fence_waits'] += int(t[1]); c['F_encoders'] += 1
+        if first_wait and enc == 'C': c['first_wait_compute_fence_only'] += 1
+        first_wait = False
+    elif k == 'g':
+        c['g_fence_updates'] += 1
     if k in ('R', 'C'):
         first_in_list = False
 keys = sorted({k for c in frames.values() for k in c})
