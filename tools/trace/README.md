@@ -36,7 +36,8 @@ xcrun xctrace record --template 'Metal System Trace' --no-prompt --output main.t
 - **Size.** A deferred trace grows by about 25 MB/s with HZD-like load (97 MB for the 3.9 s replay). Exporting
   takes 5–20 s per trace. 3–5 s, which is 100–300 frames, is plenty. Pass `--cache DIR` to keep the exported
   tables for later runs.
-- **GPU performance state.** Instruments induces and records a GPU performance state (Minimum, Medium or Maximum).
+- **GPU performance state.** Instruments records a coarse GPU performance state (Minimum, Medium or Maximum);
+  `perfstate` shows it over time and research/gpu_perfstate.md explains how it relates to the real clock.
   The `GPU perf state:` line reports `gpu-performance-state-intervals` over the analysed frames.
   - In #195, M4DX ran at Medium and D3DMetal at Minimum. Every D3DMetal pass looked 1.4–2× slower because of that.
   - The #204 replay trace changed state during the run: Maximum 47 %, Medium 29 %, Minimum 24 %.
@@ -62,7 +63,15 @@ tools/trace/metal_trace.py compare  <traceA> <traceB>
 tools/trace/metal_trace.py passes   <traceA> <traceB>  [--anchor-us LO:HI] [--thr-us 60] [--all]
 tools/trace/metal_trace.py timeline <trace>  [--bucket-ms 100]      # GPU busy per bucket, to choose --window
 tools/trace/metal_trace.py concurrency <trace>                       # where "compute alongside V/F" comes from
+tools/trace/metal_trace.py perfstate <trace> [--window A:B --frames N] [--bucket-ms 100]   # GPU perf state over time
 ```
+
+`perfstate` lists the `gpu-performance-state-intervals` track over time next to the target's GPU busy fraction
+and idle-gap pattern: time per state, the state segments in order, a per-bucket timeline, and every drop to a
+lower state (segments >= 5 ms) with the bucket before it. The track has only three levels, rows only while the
+GPU is active, and every row says `is-induced = Yes` ("... due to active device conditions") even when nothing
+was pinned. For real clocks use IOReport (`bench/gpufreq.c`, `M4DX_STATS_GPUFREQ=1`); see
+research/gpu_perfstate.md.
 
 `concurrency` splits "compute alongside V/F" by the compute work's command buffer: the same one as the render work
 it ran with (overlap inside one queue), one with no render work (a compute or copy queue, or compute-only command
