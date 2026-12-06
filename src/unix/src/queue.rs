@@ -1419,7 +1419,7 @@ impl Sink for QueueSink<'_> {
     fn split(&mut self, cur: &ProtocolObject<dyn MTL4CommandBuffer>, wait: bool) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
         self.q.end_and_commit(self.st, cur);
         if wait {
-            self.q.wait_idle(self.st);
+            crate::stats::timed(crate::stats::MID_GPU_WAIT, || self.q.wait_idle(self.st));
         }
         self.q.begin(self.st).ok_or("no command buffer")
     }
@@ -1559,6 +1559,7 @@ impl Encoder {
                     it.predicate_skip = false;
                     if c.buffer != 0 {
                         let Some(b) = (unsafe { handles::buffer(c.buffer) }) else { return Err("bad predication buffer") };
+                        crate::stats::count(crate::stats::PREDICATION_SET, 1);
                         // The predicate is GPU data: copy it out, run everything so far, then read it.
                         let (cpu, _) = up.alloc(&self.device, 8, done, retire).ok_or("upload ring")?;
                         let (chunk, off) = up.last();
@@ -1992,6 +1993,17 @@ impl Encoder {
                     records = records.saturating_add(c.max_count / 16);
                     let Some(args) = (unsafe { handles::buffer(c.args) }) else { return Err("bad indirect args") };
                     let which = (c.kind == wire::M4DX_INDIRECT_DISPATCH) as usize;
+                    if crate::stats::enabled() {
+                        use crate::stats::*;
+                        count(match c.kind { wire::M4DX_INDIRECT_DRAW => INDIRECT_DRAW, wire::M4DX_INDIRECT_DRAW_INDEXED => INDIRECT_DRAW_INDEXED, _ => INDIRECT_DISPATCH }, 1);
+                        count(INDIRECT_RECORDS, c.max_count as u64);
+                        if c.count_buffer != 0 {
+                            count(INDIRECT_COUNTED, 1);
+                        }
+                        if c.npatch != 0 {
+                            count(INDIRECT_PATCHED, 1);
+                        }
+                    }
                     // Words per record, and the word that makes a record a no-op (instance or group count).
                     let (rec_w, zero) = match c.kind {
                         wire::M4DX_INDIRECT_DRAW => (4u32, 1u32),
@@ -2105,6 +2117,7 @@ impl Encoder {
                         // draw them directly (slow path; GS/tessellation/SO with ExecuteIndirect).
                         static ONCE: std::sync::Once = std::sync::Once::new();
                         ONCE.call_once(|| eprintln!("m4dx: ExecuteIndirect with a GS/tessellation pipeline waits for the GPU (slow path)"));
+                        crate::stats::count(crate::stats::INDIRECT_EMU, 1);
                         it.end_encoder();
                         let n = c.max_count.min(4096);
                         let bytes_n = (n as u64 * stride).max(4);

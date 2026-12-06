@@ -66,12 +66,26 @@ pub const QUEUE_SPEC_MISS: usize = 37;
 // ResolveQueryData copies deferred to the command buffer's end (count only).
 pub const TS_RESOLVES: usize = 38;
 pub const TS_DEFERRED_COPIES: usize = 39;
-const N_SLOTS: usize = 40;
+// ExecuteIndirect calls by signature kind and path (count only; `indirect_records` sums MaxCommandCount),
+// SetPredication calls with a buffer, and encodes that waited for the GPU mid-stream (timed; submit-time
+// encoding only: predication, ExecuteIndirect with an emulated pipeline).
+pub const INDIRECT_DRAW: usize = 40;
+pub const INDIRECT_DRAW_INDEXED: usize = 41;
+pub const INDIRECT_DISPATCH: usize = 42;
+pub const INDIRECT_COUNTED: usize = 43;
+pub const INDIRECT_PATCHED: usize = 44;
+pub const INDIRECT_EMU: usize = 45;
+pub const INDIRECT_RECORDS: usize = 46;
+pub const PREDICATION_SET: usize = 47;
+pub const MID_GPU_WAIT: usize = 48;
+const N_SLOTS: usize = 49;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
     "pso_variant", "pso_dedupe", "pso_archive", "pso_archive_miss", "pso_archive_store", "encode_close", "encode_async", "ecl_wait", "submit_thread", "queue_drain", "pass_carried", "queue_chunks",
-    "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss", "ts_resolves", "ts_deferred_copies"];
+    "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss", "ts_resolves", "ts_deferred_copies",
+    "indirect_draw", "indirect_draw_indexed", "indirect_dispatch", "indirect_counted", "indirect_patched", "indirect_emu", "indirect_records",
+    "predication_set", "mid_gpu_wait"];
 
 struct Slot {
     n: AtomicU64,
