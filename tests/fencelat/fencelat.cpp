@@ -2,8 +2,9 @@
 /*
  * Fence completion -> app wake-up latency microbench.
  *
- * Each iteration submits a slow one-thread dispatch (tests/sync CSWrite, ~1 ms) bracketed by two
- * timestamp queries, then Signal(fence, n), and waits for n in one of these modes:
+ * Each iteration submits a short GPU job (a buffer copy of <MB> MB on a compute queue, ~0.1 ms for 32 MB on
+ * an M5 Max, like HZD's async compute submits) bracketed by two timestamp queries, then Signal(fence, n),
+ * and waits for n in one of these modes:
  *   poll     GetCompletedValue() in a tight loop
  *   hzd      HZD's pattern (research/async_compute.md): up to 100 GetCompletedValue polls, then
  *            SetEventOnCompletion(n, event) + WaitForSingleObject
@@ -12,11 +13,11 @@
  * The latency is the time from the end timestamp (converted to the QueryPerformanceCounter clock with
  * GetClockCalibration, taken right after each wait) to the moment the app saw the value. It includes
  * the end of the command buffer after the timestamp (the deferred ResolveQueryData copy) and the
- * shared-event signal; bench/fencelat.m measures the same span natively in Metal for reference.
+ * shared-event signal; bench/fencelat.m measures the same job natively in Metal for reference.
  * Also prints the CPU cost of one GetCompletedValue (fence already reached).
  * FENCELAT_DUMP=1 prints each iteration's QPC "seen" time, to join with M4DX_FENCE_TRACE=1's log lines.
  * Modes are interleaved round-robin so drift and clock changes hit all of them alike.
- * Usage: fencelat.exe <dir with sync_write_cs.dxil> [iterations per mode (default 200)] [modes, e.g. poll,event]
+ * Usage: fencelat.exe [MB (default 32)] [iterations per mode (default 200)] [modes, e.g. poll,event]
  * Exit code 0 and "PASS" if every wait completed (it is a benchmark: no latency threshold).
  */
 #include <windows.h>
@@ -29,17 +30,6 @@
 #include <vector>
 
 #define CHECK(x) do { HRESULT hr_ = (x); if (FAILED(hr_)) { std::printf("FAIL: %s = 0x%08lx\n", #x, (unsigned long)hr_); return 1; } } while (0)
-
-static std::vector<char> read_file(const std::string &p)
-{
-    std::vector<char> v;
-    if (FILE *f = std::fopen(p.c_str(), "rb")) {
-        char b[4096]; size_t n;
-        while ((n = std::fread(b, 1, sizeof(b), f)) > 0) v.insert(v.end(), b, b + n);
-        std::fclose(f);
-    }
-    return v;
-}
 
 static ID3D12Resource *make_buffer(ID3D12Device *dev, D3D12_HEAP_TYPE type, UINT64 size, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state)
 {
@@ -79,50 +69,30 @@ struct Stats {
 
 int main(int argc, char **argv)
 {
-    std::string dir = argc > 1 ? argv[1] : ".";
+    UINT64 bytes = (UINT64)(argc > 1 ? std::atoi(argv[1]) : 32) << 20;
     int iters = argc > 2 ? std::atoi(argv[2]) : 200;
     bool on[MODES] = { true, true, true, true };
     if (argc > 3) {
         for (int m = 0; m < MODES; m++)
             on[m] = std::strstr(argv[3], NAMES[m]) != nullptr;
     }
-    auto cs = read_file(dir + "/sync_write_cs.dxil");
-    if (cs.empty()) { std::printf("FAIL: cannot read %s/sync_write_cs.dxil\n", dir.c_str()); return 1; }
 
     ID3D12Device *dev; CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void **)&dev));
     D3D12_COMMAND_QUEUE_DESC qd = {}; qd.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
     ID3D12CommandQueue *queue; CHECK(dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void **)&queue));
 
-    D3D12_ROOT_PARAMETER1 params[2] = {};
-    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[0].Constants = { 0, 0, 1 };
-    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-    D3D12_VERSIONED_ROOT_SIGNATURE_DESC rsd = {};
-    rsd.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-    rsd.Desc_1_1 = { 2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
-    ID3DBlob *sig = nullptr, *err = nullptr;
-    CHECK(D3D12SerializeVersionedRootSignature(&rsd, &sig, &err));
-    ID3D12RootSignature *rs; CHECK(dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), __uuidof(ID3D12RootSignature), (void **)&rs));
-    D3D12_COMPUTE_PIPELINE_STATE_DESC cd = {};
-    cd.pRootSignature = rs;
-    cd.CS = { cs.data(), cs.size() };
-    ID3D12PipelineState *pso; CHECK(dev->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), (void **)&pso));
-
     D3D12_QUERY_HEAP_DESC qhd = {}; qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qhd.Count = 2;
     ID3D12QueryHeap *qh; CHECK(dev->CreateQueryHeap(&qhd, __uuidof(ID3D12QueryHeap), (void **)&qh));
-    ID3D12Resource *uav = make_buffer(dev, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12Resource *src = make_buffer(dev, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource *dst = make_buffer(dev, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
     ID3D12Resource *readback = make_buffer(dev, D3D12_HEAP_TYPE_READBACK, 16, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
-    if (!uav || !readback) { std::printf("FAIL: buffer creation\n"); return 1; }
+    if (!src || !dst || !readback) { std::printf("FAIL: buffer creation\n"); return 1; }
     UINT64 *ts; CHECK(readback->Map(0, nullptr, (void **)&ts));
 
     ID3D12CommandAllocator *alloc; CHECK(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, __uuidof(ID3D12CommandAllocator), (void **)&alloc));
     ID3D12GraphicsCommandList *list; CHECK(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, alloc, nullptr, __uuidof(ID3D12GraphicsCommandList), (void **)&list));
     list->EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, 0);
-    list->SetComputeRootSignature(rs);
-    list->SetPipelineState(pso);
-    list->SetComputeRoot32BitConstant(0, 1, 0);
-    list->SetComputeRootUnorderedAccessView(1, uav->GetGPUVirtualAddress());
-    list->Dispatch(1, 1, 1);
+    list->CopyBufferRegion(dst, 0, src, 0, bytes);
     list->EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, 1);
     list->ResolveQueryData(qh, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, readback, 0);
     CHECK(list->Close());

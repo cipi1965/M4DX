@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // fencelat: the native Metal reference for tests/fencelat (fence completion -> app wake-up latency).
-// Each iteration commits a command buffer with a ~1 ms one-thread spin dispatch that signals an
-// MTLSharedEvent at its end, and waits for the value in one of these modes:
+// Each iteration commits a command buffer with a buffer copy of <MB> MB (the same job as tests/fencelat)
+// that signals an MTLSharedEvent at its end, and waits for the value in one of these modes:
 //   spin      while (event.signaledValue < n) {}
 //   wait      [event waitUntilSignaledValue:n timeoutMS:]
 //   listener  notifyListener:atValue:block: (the listener's own dispatch queue) -> pthread condvar ->
@@ -11,22 +11,12 @@
 // time). Also prints the cost of one signaledValue read. Modes interleave round-robin.
 // Build: clang -O2 -fobjc-arc -framework Metal -framework Foundation bench/fencelat.m -o fencelat
 //        (add -arch x86_64 for the Rosetta numbers: M4DX's unix side runs as x86_64 under Rosetta)
-// Usage: fencelat [iterations per mode (default 200)]
+// Usage: fencelat [MB (default 32)] [iterations per mode (default 200)]
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdlib.h>
-
-static NSString *src = @R"MSL(
-#include <metal_stdlib>
-using namespace metal;
-kernel void spin(device uint *out [[buffer(0)]]) {
-    uint x = 1;
-    for (uint i = 0; i < 4000000; i++) x = x * 1664525u + 1013904223u;
-    out[0] = x;
-}
-)MSL";
 
 static double host_s(void)
 {
@@ -63,14 +53,12 @@ static void *waiter(void *arg)
 int main(int argc, char **argv)
 {
     @autoreleasepool {
-        int iters = argc > 1 ? atoi(argv[1]) : 200;
+        NSUInteger bytes = (NSUInteger)(argc > 1 ? atoi(argv[1]) : 32) << 20;
+        int iters = argc > 2 ? atoi(argv[2]) : 200;
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        NSError *err = nil;
-        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
-        if (!lib) { NSLog(@"%@", err); return 1; }
-        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"spin"] error:&err];
         id<MTLCommandQueue> q = [dev newCommandQueue];
-        id<MTLBuffer> buf = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> srcb = [dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> dstb = [dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] init];
         pthread_t t;
@@ -91,10 +79,8 @@ int main(int argc, char **argv)
         for (int it = 0; it < iters + 3; it++) {
             for (int m = 0; m < MODES; m++) {
                 id<MTLCommandBuffer> cb = [q commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:pso];
-                [enc setBuffer:buf offset:0 atIndex:0];
-                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+                [enc copyFromBuffer:srcb sourceOffset:0 toBuffer:dstb destinationOffset:0 size:bytes];
                 [enc endEncoding];
                 [cb encodeSignalEvent:ev value:++n];
                 if (m == HANDLER)

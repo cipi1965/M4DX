@@ -316,6 +316,7 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
         let Some(q) = (unsafe { handles::queue(p.queue) }) else { return STATUS_INVALID_HANDLE };
         stats::count(stats::QUEUE_SIGNAL, 1);
         passlog::line(|| format!("G {:x} {:x} {}", p.queue, p.fence, p.value));
+        f.note_signal_call(p.value);
         // M4DX_ENCODE_ASYNC=queue: after the queue's queued submissions, on its thread.
         // A value below the fence's current one is a rewind, decided now as without the thread; it runs
         // here once the queue's earlier operations have.
@@ -348,12 +349,36 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
             passlog::line(|| format!("W- {:x} {:x} {}", p.queue, p.fence, p.value));
             return STATUS_SUCCESS;
         }
+        // M4DX_WAIT_QUEUED=1 (queue mode): no drain. A reached value needs no GPU wait (as above); a value some
+        // queue's Signal call has already been made for becomes an op on this queue's thread, so it lands on
+        // the MTL4 queue in submission order and the caller goes on at once. Its producer comes earlier in
+        // call order, so the queue threads can't wait on each other in a cycle. Any other value (a CPU Signal
+        // still to come, a wait-before-signal) keeps the draining path below.
+        if wait_queued() && encode_pool::deferred_submit() && !capture::on() {
+            if f.event().signaledValue() >= p.value {
+                stats::count(stats::WAIT_SKIPPED, 1);
+                passlog::line(|| format!("W- {:x} {:x} {}", p.queue, p.fence, p.value));
+                return STATUS_SUCCESS;
+            }
+            if f.signal_called(p.value) {
+                stats::count(stats::WAIT_QUEUED, 1);
+                passlog::line(|| format!("W> {:x} {:x} {}", p.queue, p.fence, p.value));
+                q.enqueue(queue::DeferredOp::Wait(f, p.value));
+                return STATUS_SUCCESS;
+            }
+        }
         stats::timed(stats::QUEUE_WAIT, || {
             let _st = q.lock();
             q.mtl.waitForEvent_value(objc2::runtime::ProtocolObject::from_ref(&*f.event()), p.value);
         });
         STATUS_SUCCESS
     })
+}
+
+/// `M4DX_WAIT_QUEUED=1` (default off): ID3D12CommandQueue::Wait doesn't drain the queue's thread (queue_wait). Read once.
+fn wait_queued() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_WAIT_QUEUED").is_ok_and(|v| !v.is_empty() && v != "0"))
 }
 
 /// `M4DX_WAIT_SKIP_REACHED=1` (default off): ID3D12CommandQueue::Wait returns at once when the fence already
@@ -366,7 +391,7 @@ fn wait_skip_reached() -> bool {
 unsafe extern "C" fn fence_get(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_fence_get_params| {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
-        p.value = f.completed();
+        p.value = f.event().signaledValue();
         STATUS_SUCCESS
     })
 }
@@ -382,9 +407,6 @@ unsafe extern "C" fn fence_wait(args: *mut c_void) -> NTSTATUS {
             let current = f.event();
             if !reached || std::ptr::eq(&*e, &*current) || current.signaledValue() >= p.value {
                 p.reached = (reached && current.signaledValue() >= p.value) as u32;
-                if p.reached != 0 {
-                    f.completed(); // M4DX_FENCE_FAST=shm: the app may read the value next
-                }
                 break;
             }
         });
@@ -406,15 +428,6 @@ unsafe extern "C" fn fence_notify_wait(args: *mut c_void) -> NTSTATUS {
         let (seq, woke) = device::wait_waiter_wake(p.seq, p.timeout_ms);
         p.seq = seq;
         if woke { STATUS_SUCCESS } else { STATUS_TIMEOUT }
-    })
-}
-
-// Wire v32, M4DX_FENCE_FAST=shm: GetCompletedValue reads a value the unix side keeps current.
-unsafe extern "C" fn fence_shared_value(args: *mut c_void) -> NTSTATUS {
-    with(args, |p: &mut wire::m4dx_fence_shared_value_params| {
-        let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
-        p.ptr = if capture::on() { 0 } else { f.shared_value() };
-        STATUS_SUCCESS
     })
 }
 
@@ -621,7 +634,7 @@ pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] =
     entry::<0>, entry::<1>, entry::<2>, entry::<3>, entry::<4>, entry::<5>, entry::<6>, entry::<7>, entry::<8>, entry::<9>,
     entry::<10>, entry::<11>, entry::<12>, entry::<13>, entry::<14>, entry::<15>, entry::<16>, entry::<17>, entry::<18>,
     entry::<19>, entry::<20>, entry::<21>, entry::<22>, entry::<23>, entry::<24>, entry::<25>, entry::<26>, entry::<27>,
-    entry::<28>, entry::<29>, entry::<30>, entry::<31>, entry::<32>,
+    entry::<28>, entry::<29>, entry::<30>, entry::<31>,
 ];
 
 unsafe extern "C" fn entry<const ID: usize>(args: *mut c_void) -> NTSTATUS {
@@ -666,7 +679,6 @@ pub static REAL: [UnixEntry; wire::M4DX_CALL_COUNT as usize] = [
     gpu_timestamp,
     fence_notify,
     fence_notify_wait,
-    fence_shared_value,
 ];
 
 // Wire v20, encode at Close (perf plan item A).

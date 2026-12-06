@@ -48,6 +48,8 @@ pub enum DeferredOp {
     /// The streams of one ExecuteCommandLists call (copied: the app may reset its lists right away).
     Submit(Vec<Vec<u8>>),
     Signal(Arc<crate::device::Fence>, u64),
+    /// M4DX_WAIT_QUEUED: ID3D12CommandQueue::Wait, in submission order (see lib.rs queue_wait).
+    Wait(Arc<crate::device::Fence>, u64),
 }
 
 // SAFETY: fences and streams are only used by the queue's thread once queued.
@@ -316,6 +318,12 @@ impl Queue {
                 // another queue's later signal, and that must not turn this one into a CPU rewind.
                 let mut st = self.lock_now();
                 self.signal_gpu(&mut st, &f, v);
+            }
+            DeferredOp::Wait(f, v) => {
+                // As on the caller's thread (lib.rs queue_wait): the wait goes on the MTL4 queue between the
+                // commits queued before it and those queued after.
+                let _st = self.lock_now();
+                self.mtl.waitForEvent_value(ProtocolObject::from_ref(&*f.event()), v);
             }
         }
     }

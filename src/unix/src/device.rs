@@ -567,11 +567,8 @@ impl Drop for Texture {
 pub struct Fence {
     state: std::sync::Arc<Mutex<FenceState>>,
     device: Mtl<ProtocolObject<dyn MTLDevice>>,
-    /// M4DX_FENCE_FAST=shm (FENCE_SHARED_VALUE): a value the fence has reached, read by the PE side's
-    /// GetCompletedValue without a unix call. Stored only under the state lock, from the current
-    /// event's signaledValue, so a rewind can't be overtaken by an older value.
-    shm: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    shm_on: AtomicBool,
+    /// The highest value of a queue Signal call made so far (queued or encoded), for M4DX_WAIT_QUEUED.
+    gpu_signal_called: std::sync::atomic::AtomicU64,
 }
 
 struct FenceState {
@@ -587,58 +584,6 @@ struct FenceState {
 static WAKE_SEQ: Mutex<u64> = Mutex::new(0);
 static WAKE_CV: std::sync::Condvar = std::sync::Condvar::new();
 
-/// Fence-wake tuning (research/fence_latency.md). All off by default; off is the old path exactly.
-/// `M4DX_FENCE_FAST=1` turns on the set that won on the microbench (tests/fencelat): `qos` and `kernel`.
-/// Single switches, for A/B: `M4DX_FENCE_FAST=qos,kernel,spin=<us>,listener`.
-///   qos       the fence-event thread runs at QOS_CLASS_USER_INTERACTIVE while in FENCE_NOTIFY_WAIT
-///   kernel    FENCE_NOTIFY_WAIT blocks in the shared event's own wait (waitUntilSignaledValue) on the
-///             pending watch instead of a listener block and a condvar
-///   spin=<us> FENCE_NOTIFY_WAIT first polls the pending watches' signaledValue for up to <us> µs
-///   listener  the MTLSharedEventListener runs on a USER_INTERACTIVE serial queue (default: its own queue)
-/// `M4DX_FENCE_TRACE=1` logs the listener -> event-thread hop of each wake (measurement only).
-pub struct FenceFast {
-    pub qos: bool,
-    pub kernel: bool,
-    pub spin_us: u64,
-    pub listener: bool,
-    pub trace: bool,
-}
-
-pub fn fence_fast() -> &'static FenceFast {
-    static F: std::sync::OnceLock<FenceFast> = std::sync::OnceLock::new();
-    F.get_or_init(|| {
-        let v = std::env::var("M4DX_FENCE_FAST").unwrap_or_default();
-        let mut f = FenceFast { qos: false, kernel: false, spin_us: 0, listener: false, trace: std::env::var("M4DX_FENCE_TRACE").is_ok_and(|v| v == "1") };
-        for w in v.split(',').map(str::trim) {
-            match w {
-                "1" => {
-                    f.qos = true;
-                    f.kernel = true;
-                }
-                "qos" => f.qos = true,
-                "kernel" => f.kernel = true,
-                "listener" => f.listener = true,
-                _ => {
-                    if let Some(us) = w.strip_prefix("spin=").and_then(|x| x.parse().ok()) {
-                        f.spin_us = us;
-                    }
-                }
-            }
-        }
-        if !v.is_empty() && v != "0" {
-            eprintln!("m4dx: fence fast path: qos {} kernel {} spin {} us listener {}", f.qos, f.kernel, f.spin_us, f.listener);
-        }
-        f
-    })
-}
-
-/// Watches the fence-event thread can wait on directly (`kernel` / `spin` only): (event, value),
-/// pruned as they're reached. A rewind adds the fresh event's watches; the old ones are reached at
-/// u64::MAX and pruned.
-static WATCHES: Mutex<Vec<(Mtl<ProtocolObject<dyn MTLSharedEvent>>, u64)>> = Mutex::new(Vec::new());
-/// M4DX_FENCE_TRACE: when the last listener block ran.
-static LAST_LISTENER: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-
 fn wake_waiter() {
     *WAKE_SEQ.lock().unwrap_or_else(|e| e.into_inner()) += 1;
     WAKE_CV.notify_all();
@@ -646,52 +591,13 @@ fn wake_waiter() {
 
 /// Wakes the fence-event thread once `event` reaches `value` (at once if it already has).
 fn watch(event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
-    let ff = fence_fast();
-    if ff.kernel || ff.spin_us > 0 {
-        WATCHES.lock().unwrap_or_else(|e| e.into_inner()).push((Mtl(objc2::Message::retain(event)), value));
-    }
-    let trace = ff.trace;
-    let block = block2::RcBlock::new(move |_ev: std::ptr::NonNull<ProtocolObject<dyn MTLSharedEvent>>, _value: u64| {
-        if trace {
-            *LAST_LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
-        }
-        wake_waiter()
-    });
+    let block = block2::RcBlock::new(|_ev: std::ptr::NonNull<ProtocolObject<dyn MTLSharedEvent>>, _value: u64| wake_waiter());
     unsafe { event.notifyListener_atValue_block(&fence_listener().0, value, block2::RcBlock::as_ptr(&block)) };
-}
-
-/// Drops reached watches; returns whether any was reached, and the first pending one.
-fn prune_watches() -> (bool, Option<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>, usize) {
-    let mut w = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
-    let before = w.len();
-    w.retain(|(e, v)| e.signaledValue() < *v);
-    let first = w.first().map(|(e, v)| (e.0.clone(), *v));
-    let n = w.len();
-    (n != before, first, n)
 }
 
 /// FENCE_NOTIFY_WAIT: blocks until the wake count differs from `seen` or `timeout_ms` passes
 /// (u32::MAX: no timeout). Returns the count now and whether it changed.
 pub fn wait_waiter_wake(seen: u64, timeout_ms: u32) -> (u64, bool) {
-    let ff = fence_fast();
-    if ff.qos {
-        set_thread_qos_interactive();
-    }
-    if ff.kernel || ff.spin_us > 0 {
-        if let Some(r) = wait_watches(seen, timeout_ms, ff) {
-            return r;
-        }
-    }
-    let r = wait_seq(seen, timeout_ms);
-    if ff.trace && r.1 {
-        if let Some(t) = LAST_LISTENER.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            eprintln!("m4dx: fence-trace listener->wake {:.1} us", t.elapsed().as_secs_f64() * 1e6);
-        }
-    }
-    r
-}
-
-fn wait_seq(seen: u64, timeout_ms: u32) -> (u64, bool) {
     let deadline = (timeout_ms != u32::MAX).then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64));
     let mut seq = WAKE_SEQ.lock().unwrap_or_else(|e| e.into_inner());
     while *seq == seen {
@@ -709,99 +615,17 @@ fn wait_seq(seen: u64, timeout_ms: u32) -> (u64, bool) {
     (*seq, true)
 }
 
-fn seq_now() -> u64 {
-    *WAKE_SEQ.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// `kernel` / `spin`: wait on the pending watches themselves. A reached watch bumps the wake count
-/// (its listener block bumps it again later: a spurious wake, which finds nothing to set). Returns
-/// None to fall back to the condvar (no watch pending, or more than one with `kernel`: a wait on one
-/// event can't see another's signal, the listener can).
-fn wait_watches(seen: u64, timeout_ms: u32, ff: &FenceFast) -> Option<(u64, bool)> {
-    let start = std::time::Instant::now();
-    if ff.spin_us > 0 {
-        let spin = std::time::Duration::from_micros(ff.spin_us);
-        loop {
-            let s = seq_now();
-            if s != seen {
-                return Some((s, true));
-            }
-            let (reached, first, _) = prune_watches();
-            if reached {
-                wake_waiter();
-                return Some((seq_now(), true));
-            }
-            if first.is_none() || start.elapsed() >= spin {
-                break;
-            }
-            std::hint::spin_loop();
-        }
-    }
-    if !ff.kernel {
-        return None;
-    }
-    // Waits in slices so a watch added meanwhile (another fence, an earlier value) is seen within a slice.
-    const SLICE_MS: u64 = 2;
-    loop {
-        let s = seq_now();
-        if s != seen {
-            return Some((s, true));
-        }
-        let (reached, first, n) = prune_watches();
-        if reached {
-            wake_waiter();
-            return Some((seq_now(), true));
-        }
-        let (Some((ev, v)), 1) = (first, n) else { return None };
-        let mut slice = SLICE_MS;
-        if timeout_ms != u32::MAX {
-            let left = (timeout_ms as u64).saturating_sub(start.elapsed().as_millis() as u64);
-            if left == 0 {
-                return Some((seq_now(), false));
-            }
-            slice = slice.min(left);
-        }
-        ev.waitUntilSignaledValue_timeoutMS(v, slice);
-    }
-}
-
-/// The calling thread (the PE side's fence-event thread, inside FENCE_NOTIFY_WAIT) at user-interactive QoS.
-fn set_thread_qos_interactive() {
-    thread_local!(static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
-    DONE.with(|d| {
-        if !d.get() {
-            d.set(true);
-            unsafe extern "C" {
-                fn pthread_set_qos_class_self_np(qos: u32, rel: i32) -> i32;
-            }
-            unsafe { pthread_set_qos_class_self_np(0x21 /* QOS_CLASS_USER_INTERACTIVE */, 0) };
-        }
-    });
-}
-
 /// Listener for forwarding GPU signals across a fence rewind (see Fence::cpu_signal).
 fn fence_listener() -> &'static Mtl<MTLSharedEventListener> {
     static L: std::sync::OnceLock<Mtl<MTLSharedEventListener>> = std::sync::OnceLock::new();
-    L.get_or_init(|| {
-        if fence_fast().listener {
-            // The blocks only take locks (WAKE_SEQ, a fence's state), so a concurrent queue is fine.
-            let q = dispatch2::DispatchQueue::global_queue(dispatch2::GlobalQueueIdentifier::QualityOfService(dispatch2::DispatchQoS::UserInteractive));
-            return Mtl(unsafe { MTLSharedEventListener::initWithDispatchQueue(objc2::AllocAnyThread::alloc(), &q) });
-        }
-        Mtl(MTLSharedEventListener::new())
-    })
+    L.get_or_init(|| Mtl(MTLSharedEventListener::new()))
 }
 
 impl Fence {
     pub fn create(device: &Device, initial: u64) -> Option<Fence> {
         let event = device.mtl.newSharedEvent()?;
         event.setSignaledValue(initial);
-        Some(Fence {
-            state: std::sync::Arc::new(Mutex::new(FenceState { event: Mtl(event), pending: Vec::new(), watches: Vec::new() })),
-            device: Mtl(device.mtl.0.clone()),
-            shm: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(initial)),
-            shm_on: AtomicBool::new(false),
-        })
+        Some(Fence { state: std::sync::Arc::new(Mutex::new(FenceState { event: Mtl(event), pending: Vec::new(), watches: Vec::new() })), device: Mtl(device.mtl.0.clone()), gpu_signal_called: std::sync::atomic::AtomicU64::new(0) })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, FenceState> {
@@ -813,23 +637,15 @@ impl Fence {
         self.lock().event.0.clone()
     }
 
-    /// The completed value (FENCE_GET), also published to the shared value when it is on.
-    pub fn completed(&self) -> u64 {
-        if !self.shm_on.load(Ordering::Relaxed) {
-            return self.event().signaledValue();
-        }
-        let st = self.lock();
-        let v = st.event.signaledValue();
-        self.shm.store(v, Ordering::Release);
-        v
+    /// A queue Signal of `value` was called (before it is queued or encoded).
+    pub fn note_signal_call(&self, value: u64) {
+        self.gpu_signal_called.fetch_max(value, Ordering::AcqRel);
     }
 
-    /// FENCE_SHARED_VALUE: the address of the shared completed value, kept current from now on.
-    pub fn shared_value(&self) -> u64 {
-        let st = self.lock();
-        self.shm_on.store(true, Ordering::Relaxed);
-        self.shm.store(st.event.signaledValue(), Ordering::Release);
-        std::sync::Arc::as_ptr(&self.shm) as u64
+    /// Whether a queue Signal of at least `value` was called before now: a GPU wait for `value` then
+    /// depends only on work submitted earlier in call order.
+    pub fn signal_called(&self, value: u64) -> bool {
+        self.gpu_signal_called.load(Ordering::Acquire) >= value
     }
 
     /// Records a GPU signal of `value` that a queue has just encoded against `event`.
@@ -839,21 +655,6 @@ impl Fence {
             let done = st.event.signaledValue();
             st.pending.retain(|&v| v > done);
             st.pending.push(value);
-        }
-        drop(st);
-        if self.shm_on.load(Ordering::Relaxed) {
-            // Publishes the value when the GPU reaches it. Registered outside the state lock: the block takes it.
-            let state = std::sync::Arc::downgrade(&self.state);
-            let shm = self.shm.clone();
-            let block = block2::RcBlock::new(move |ev: std::ptr::NonNull<ProtocolObject<dyn MTLSharedEvent>>, _value: u64| {
-                if let Some(state) = state.upgrade() {
-                    let st = state.lock().unwrap_or_else(|e| e.into_inner());
-                    if std::ptr::eq(&*st.event.0, unsafe { ev.as_ref() }) {
-                        shm.store(st.event.signaledValue(), Ordering::Release);
-                    }
-                }
-            });
-            unsafe { event.notifyListener_atValue_block(&fence_listener().0, value, block2::RcBlock::as_ptr(&block)) };
         }
     }
 
@@ -882,16 +683,12 @@ impl Fence {
         let mut st = self.lock();
         if value >= st.event.signaledValue() {
             st.event.setSignaledValue(value);
-            if self.shm_on.load(Ordering::Relaxed) {
-                self.shm.store(st.event.signaledValue(), Ordering::Release);
-            }
             return;
         }
         let Some(fresh) = self.device.newSharedEvent() else { return };
         fresh.setSignaledValue(value);
-        if self.shm_on.load(Ordering::Relaxed) {
-            self.shm.store(value, Ordering::Release);
-        }
+        // M4DX_WAIT_QUEUED: Signal calls from before a rewind no longer count as producers.
+        self.gpu_signal_called.store(value, Ordering::Release);
         let old = std::mem::replace(&mut st.event, Mtl(fresh));
         let done = old.signaledValue();
         let mut pending = std::mem::take(&mut st.pending);
@@ -909,15 +706,11 @@ impl Fence {
         };
         for v in pending {
             let state = std::sync::Arc::downgrade(&self.state);
-            let shm = self.shm_on.load(Ordering::Relaxed).then(|| self.shm.clone());
             let block = block2::RcBlock::new(move |ev: std::ptr::NonNull<ProtocolObject<dyn MTLSharedEvent>>, _value: u64| {
                 if let Some(state) = state.upgrade() {
                     let st = state.lock().unwrap_or_else(|e| e.into_inner());
                     if st.event.signaledValue() < v {
                         st.event.setSignaledValue(v);
-                    }
-                    if let Some(shm) = &shm {
-                        shm.store(st.event.signaledValue(), Ordering::Release);
                     }
                 }
                 if v == last {

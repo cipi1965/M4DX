@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 32u
+#define M4DX_WIRE_VERSION 31u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -51,7 +51,6 @@ enum m4dx_unix_call {
     M4DX_CALL_GPU_TIMESTAMP,
     M4DX_CALL_FENCE_NOTIFY,         /* wire v29 */
     M4DX_CALL_FENCE_NOTIFY_WAIT,    /* wire v29 */
-    M4DX_CALL_FENCE_SHARED_VALUE,   /* wire v32 */
     M4DX_CALL_COUNT
 };
 
@@ -257,17 +256,6 @@ struct m4dx_fence_notify_wait_params {
     uint64_t seq;               /* in: the count last seen; out: the count now */
     uint32_t timeout_ms;        /* in: 0xffffffff = infinite */
     uint32_t pad;
-};
-
-/* M4DX_CALL_FENCE_SHARED_VALUE (wire v32, M4DX_FENCE_FAST=shm): the address of a uint64_t the unix side
- * keeps at a value the fence has reached (8-byte aligned; read it atomically). It is updated by a CPU
- * Signal before the call returns, by every FENCE_GET and FENCE_WAIT, and by a listener on each GPU signal
- * value, so it can lag the fence by the listener's latency but is never above it. Valid until the fence
- * handle is released. `ptr` is 0 when not available (frame capture on: the replay needs the FENCE_GET
- * calls). Not recorded by frame captures. */
-struct m4dx_fence_shared_value_params {
-    uint64_t fence;             /* in */
-    uint64_t ptr;               /* out */
 };
 
 /* M4DX_CALL_DEBUG_READ_PIXEL: test hook; waits for the GPU and reads one texel as RGBA8. */

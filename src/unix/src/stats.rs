@@ -70,12 +70,14 @@ pub const TS_DEFERRED_COPIES: usize = 39;
 // the value was already reached (count only, M4DX_WAIT_SKIP_REACHED).
 pub const QUEUE_WAIT: usize = 40;
 pub const WAIT_SKIPPED: usize = 41;
-const N_SLOTS: usize = 42;
+// M4DX_WAIT_QUEUED: waits handed to the queue's thread instead of draining it on the caller's (count only).
+pub const WAIT_QUEUED: usize = 42;
+const N_SLOTS: usize = 43;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
     "pso_variant", "pso_dedupe", "pso_archive", "pso_archive_miss", "pso_archive_store", "encode_close", "encode_async", "ecl_wait", "submit_thread", "queue_drain", "pass_carried", "queue_chunks",
-    "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss", "ts_resolves", "ts_deferred_copies", "queue_wait", "wait_skipped"];
+    "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss", "ts_resolves", "ts_deferred_copies", "queue_wait", "wait_skipped", "wait_queued"];
 
 struct Slot {
     n: AtomicU64,
