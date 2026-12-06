@@ -271,8 +271,16 @@ pub struct Scan {
 impl Scan {
     /// `streams`: the unit's command lists in submission order.
     pub fn build(streams: &[&[u8]]) -> Scan {
+        if mode() == 0 || !stores() {
+            return Scan::default();
+        }
+        Scan::scan(streams)
+    }
+
+    /// `build` without the mode checks.
+    fn scan(streams: &[&[u8]]) -> Scan {
         let mut s = Scan::default();
-        if mode() == 0 || !stores() || !Scan::any_discard(streams) {
+        if !Scan::any_discard(streams) {
             return s;
         }
         let mut pos = 0u32;
@@ -530,11 +538,11 @@ mod tests {
     fn scan_without_discard_is_empty() {
         let h = size_of::<wire::m4dx_cmd_header>();
         let a = [rec(wire::M4DX_OP_DRAW, h + 16), rec(wire::M4DX_OP_DISPATCH, h + 8)].concat();
-        let s = Scan::build(&[&a]);
+        let s = Scan::scan(&[&a]);
         assert!(s.is_empty() && s.touch.is_empty());
         // With a discard: positions of the discard and of the texture-touching commands around it.
         let b = [rec(wire::M4DX_OP_DRAW, h + 16), discard(7), rec(wire::M4DX_OP_DISPATCH, h + 8)].concat();
-        let s = Scan::build(&[&a, &b]);
+        let s = Scan::scan(&[&a, &b]);
         assert_eq!(s.discards.iter().map(|d| d.0).collect::<Vec<_>>(), vec![3]);
         assert_eq!(s.touch, vec![0, 1, 2, 4]);
         assert!(s.later(7, 2) && !s.later(7, 3));
