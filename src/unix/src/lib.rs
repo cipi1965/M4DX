@@ -25,6 +25,7 @@ pub mod msc;
 pub mod passlog;
 pub mod pipeline;
 pub mod pso_cache;
+pub mod pso_defer;
 pub mod queue;
 pub mod resolve;
 pub mod shader_cache;

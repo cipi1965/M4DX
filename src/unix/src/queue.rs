@@ -2072,7 +2072,8 @@ impl Encoder {
                     }
                     if c.kind == wire::M4DX_INDIRECT_DISPATCH {
                         it.end_render();
-                        if let Some(p) = it.compute.clone().filter(|p| !p.skip && c.max_count > 0) {
+                        // M4DX_PSO_DEFER: `get` waits for the compile; a failed one drops the dispatches.
+                        if let Some(p) = it.compute.clone().filter(|p| !p.skip && c.max_count > 0 && p.state.get().is_some()) {
                             // All the commands in one compute encoder, like consecutive Dispatch calls
                             // (D3D12 doesn't order them either). One encoder per command made
                             // vkd3d's test_execute_indirect_state_predication (~800k dispatches in
@@ -2090,7 +2091,7 @@ impl Encoder {
                                     e
                                 }
                             };
-                            enc.setComputePipelineState(&p.state);
+                            enc.setComputePipelineState(p.state.get().unwrap());
                             self.bind_root(&it, 1, up, done, retire)?;
                             for i in 0..c.max_count as u64 {
                                 if let Some((t, ts)) = tlabs {
@@ -2914,6 +2915,8 @@ impl Encoder {
         if c.x == 0 || c.y == 0 || c.z == 0 || p.skip {
             return Ok(());
         }
+        // M4DX_PSO_DEFER: waits for the compile; a failed one drops the dispatch.
+        let Some(state) = p.state.get() else { return Ok(()) };
         // Consecutive dispatches share one compute encoder (MTL4 runs them concurrently unless a
         // barrier says otherwise; D3D12 orders them only through barriers too). A queue barrier
         // inside the encoder also orders the dispatches before it in this encoder.
@@ -2933,7 +2936,7 @@ impl Encoder {
                 e
             }
         };
-        enc.setComputePipelineState(&p.state);
+        enc.setComputePipelineState(state);
         self.bind_root(it, 1, up, done, retire)?;
         enc.setArgumentTable(Some(&self.table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(
@@ -3661,6 +3664,9 @@ impl Encoder {
         if p.skip {
             return false;
         }
+        // M4DX_PSO_DEFER: waits for the compile (before any pass is opened for the draw); a failed one
+        // drops the draw.
+        let Some(base_state) = p.state.get() else { return false };
         if crate::env_flags::trace() {
             if let Some(rts) = &it.rts {
                 let bound: Vec<(u32, u32)> = (0..rts.count.min(8) as usize).map(|i| (rts.rt[i].format, unsafe { handles::texture(rts.rt[i].texture) }.map_or(0, |t| t.dxgi_format))).collect();
@@ -3726,7 +3732,7 @@ impl Encoder {
                 enc.setDepthStencilState(Some(ds));
             }
         } else {
-            enc.setRenderPipelineState(&p.state);
+            enc.setRenderPipelineState(base_state);
             if let Some(ds) = &p.depth_stencil[ro] {
                 enc.setDepthStencilState(Some(ds));
             }
