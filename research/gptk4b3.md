@@ -137,6 +137,76 @@ were no crashes, no dialogs and no hangs. 4.0b3 issues about the same work per f
 ~140 dispatches on the HUD). The first 4.0b3 launch on a machine builds its shader cache, so its first load is much
 slower. Popcheck was not run.
 
+## Round 3: D3DMetal 4.0b3 vs M4DX e945bd1, defaults vs new flags (2026-12-06, V-sync off)
+
+Same machine and method as the rounds above: AC power checked before and after every run, a quiet window held by
+the coordinator, `gpu.lock` and the bottle lock held throughout. In-game V-sync was off (the bottle's profile ini,
+`M4DX_HZD_SETTINGS=keep`, standard ini restored afterwards). Gameplay was confirmed by HUD GPU time or M4DX stats,
+plus a screenshot. `bench/gpufreq` sampled the clock over each 18 s window (10 s still camera + 8 s walking).
+M4DX is origin/main **e945bd1**, built and installed into m4dx-hzd before the first run (the log banner reads
+`pe e945bd1a4191 unix e945bd1a4191`). One untimed warm-up run of C came first, for the shader caches.
+
+| arm | what |
+|---|---|
+| B | D3DMetal 4.0b3 via the clone (`CX_ROOT=<clone>`). Each B run mapped only clone images (8-9), none from /Applications |
+| C | M4DX e945bd1 defaults (`M4DX_STATS=1 M4DX_STATS_GPUFREQ=1 M4DX_ALLOW_TEARING=1`) |
+| D | as C plus `M4DX_RR_NARROW=1 M4DX_TS_MODE=cpu M4DX_PRESENT_ASYNC=1` |
+
+Order BCD DCB BCD, 3 runs per arm; all 9 valid on the first try. The load average was 9-13 (the game itself).
+
+**Per run, still camera (10 s), HUD frame log:**
+
+| run | fps | frame p50 ms | frame p99 ms | HUD GPU ms p50 | gpufreq MHz |
+|---|---|---|---|---|---|
+| B1 | 147.4 | 6.58 | 12.89 | 6.81 | 1563 |
+| C1 | 146.3 | 6.81 | 12.25 | 6.75 | 1495 |
+| D1 | 150.1 | 6.46 | 12.40 | 6.33 | 1537 |
+| D2 | 152.2 | 6.38 | 11.81 | 6.39 | 1516 |
+| C2 | 148.8 | 6.68 | 11.81 | 6.69 | 1532 |
+| B2 | 147.2 | 6.60 | 12.13 | 6.84 | 1582 |
+| B3 | 144.1 | 6.60 | 12.79 | 6.93 | 1579 |
+| C3 | 148.7 | 6.60 | 12.00 | 6.67 | 1505 |
+| D3 | 150.0 | 6.54 | 12.11 | 6.44 | 1528 |
+
+**Medians per arm:**
+
+| arm | fps still (runs) | fps still+walk (runs) | p50 / p99 ms (still) | HUD GPU ms | MHz |
+|---|---|---|---|---|---|
+| B 4.0b3 | 147.2 (147.4, 147.2, 144.1) | 146.4 (146.4, 147.4, 145.7) | 6.60 / 12.79 | 6.84 | 1579 |
+| C M4DX defaults | 148.7 (146.3, 148.8, 148.7) | 149.6 (147.9, 151.3, 149.6) | 6.68 / 12.00 | 6.69 | 1505 |
+| D M4DX + flags | 150.1 (150.1, 152.2, 150.0) | 151.8 (150.5, 153.0, 151.8) | 6.46 / 12.11 | 6.39 | 1528 |
+
+**M4DX's own counters** (`M4DX_STATS` + `M4DX_STATS_GPUFREQ`, the 2 s windows of the measured 18 s, median per
+run; Mcycles/frame = GPU busy ms per presented frame x gpu_clock MHz / 1000):
+
+| run | present fps | GPU busy ms/frame | MHz | Mcycles/frame |
+|---|---|---|---|---|
+| C1 | 147.8 | 5.54 | 1504 | 8.29 |
+| C2 | 149.2 | 5.49 | 1533 | 8.45 |
+| C3 | 149.2 | 5.47 | 1506 | 8.20 |
+| D1 | 150.2 | 5.19 | 1538 | 7.98 |
+| D2 | 153.2 | 5.31 | 1516 | 8.12 |
+| D3 | 150.2 | 5.26 | 1528 | 8.13 |
+| **C median** | 149.2 | 5.49 | 1506 | **8.29** |
+| **D median** | 150.2 | 5.26 | 1528 | **8.12** |
+
+**Gaps:**
+- **D vs C:** +0.9 % fps still (every D run is at or above every C run), +1.5 % still+walk (the runs overlap). GPU
+  busy -4.2 % ms/frame, and **-2.1 % Mcycles/frame**, since D ran at a 1.5 % higher clock. HUD GPU ms -4.5 %.
+  D records more barrier records per frame in M4DX_STATS (~730 vs ~520 per presented frame, `M4DX_RR_NARROW`),
+  yet spends fewer GPU cycles.
+- **D vs B (4.0b3):** **+2.0 % fps still, +3.7 % still+walk**. Every D run beats every B run. HUD GPU ms -6.6 %,
+  at a 3 % lower clock.
+- **C vs B:** +1.0 % still, +2.2 % still+walk. The runs overlap (B1 147.4 vs C1 146.3), so this is within noise,
+  as in round 2.
+- **Clock:** no run is more than 10 % from the others (median of all 9: 1532 MHz; extremes B2 1582, +3.3 %, and
+  C1 1495, -2.4 %). As before, D3DMetal settles at a slightly higher clock than M4DX.
+- **Frame-time tails:** p99 is 11.8-12.9 ms in every arm, and no arm has a worse tail.
+
+**Visual and stability:** all 10 runs (warm-up included) reached gameplay at the same spot and rendered correctly in
+the start and end screenshots. No crash, dialog, hang, GPU fault or "fence value never reached" in any log. Popcheck
+was not run for D's flags; they still need one before becoming defaults.
+
 ## Earlier attempt (invalid)
 
 The first series (#242) ran on battery, with other agents' vkd3d runs and builds loading the machine (load
