@@ -55,7 +55,7 @@ pub fn no_defer() -> bool {
 pub const SRC_DISCARD: u8 = 1;
 pub const SRC_ALIAS: u8 = 2;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Mark {
     tex: u64,
     /// wire::M4DX_DISCARD_ALL: every subresource and plane.
@@ -72,7 +72,7 @@ struct Mark {
 /// Explode a whole-texture mark into per-subresource marks only up to this many subresources.
 const EXPLODE_MAX: u32 = 256;
 
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq)]
 pub struct Undef {
     marks: Vec<Mark>,
     /// Some mark may have `uav` set (draws and dispatches then drop those).
@@ -251,7 +251,7 @@ impl Undef {
 /// attachment's subresources comes before any command that may read a texture (draws, dispatches,
 /// copies, resolves, clears: shaders may sample anything through descriptors, so any of them counts).
 /// Positions count every record of the unit's streams, in order (`Ecl::base` + index in the list).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Scan {
     /// (position, discarded subresources), in order.
     discards: Vec<(u32, Mark)>,
@@ -263,7 +263,7 @@ impl Scan {
     /// `streams`: the unit's command lists in submission order.
     pub fn build(streams: &[&[u8]]) -> Scan {
         let mut s = Scan::default();
-        if mode() == 0 || no_defer() {
+        if mode() == 0 || no_defer() || !Scan::any_discard(streams) {
             return s;
         }
         let mut pos = 0u32;
@@ -307,6 +307,29 @@ impl Scan {
         self.discards.is_empty()
     }
 
+    /// Some stream has a DISCARD record and none a SET_PREDICATION (build returns an empty Scan
+    /// otherwise): most calls have no discard, and finding that needs no touch list.
+    fn any_discard(streams: &[&[u8]]) -> bool {
+        let mut any = false;
+        for bytes in streams {
+            let mut b = *bytes;
+            while b.len() >= size_of::<wire::m4dx_cmd_header>() {
+                let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(b.as_ptr() as *const _) };
+                let size = h.size as usize;
+                if size < size_of::<wire::m4dx_cmd_header>() || size > b.len() {
+                    return false;
+                }
+                match h.op as u32 {
+                    wire::M4DX_OP_SET_PREDICATION => return false,
+                    wire::M4DX_OP_DISCARD => any = true,
+                    _ => {}
+                }
+                b = &b[size..];
+            }
+        }
+        any
+    }
+
     /// Some discard of `tex` comes after `pos`: a pass beginning there defers its store action.
     pub fn later(&self, tex: u64, pos: u32) -> bool {
         let i = self.discards.partition_point(|d| d.0 <= pos);
@@ -331,6 +354,27 @@ impl Scan {
             got & planes == planes
         })
     }
+}
+
+/// The position (Scan) of each stream's first record when `streams` are one unit, as `Scan::build`
+/// counts them (`Ecl::base` for a list encoded apart from the ones before it, M4DX_QUEUE_THREADS).
+pub fn list_bases(streams: &[&[u8]]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(streams.len());
+    let mut pos = 0u32;
+    for bytes in streams {
+        out.push(pos);
+        let mut b = *bytes;
+        while b.len() >= size_of::<wire::m4dx_cmd_header>() {
+            let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(b.as_ptr() as *const _) };
+            let size = h.size as usize;
+            if size < size_of::<wire::m4dx_cmd_header>() || size > b.len() {
+                break;
+            }
+            pos += 1;
+            b = &b[size..];
+        }
+    }
+    out
 }
 
 /// Commands that read or write no texture (state, barriers, discards, buffer-only work).
@@ -413,7 +457,7 @@ impl PendingStore {
 
 /// Discard state handed from one command list to the next of an ExecuteCommandLists call
 /// (M4DX_ENCODE_ASYNC=queue: the call's lists are encoded together, in order).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Ecl {
     pub undef: Undef,
     pub scan: Scan,
@@ -436,5 +480,54 @@ impl Undef {
             };
             self.record(&c, &[]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(op: u32, size: usize) -> Vec<u8> {
+        let mut v = vec![0u8; size];
+        let h = wire::m4dx_cmd_header { op: op as _, flags: 0, size: size as _ };
+        unsafe { std::ptr::write_unaligned(v.as_mut_ptr() as *mut wire::m4dx_cmd_header, h) };
+        v
+    }
+
+    fn discard(tex: u64) -> Vec<u8> {
+        let c = wire::m4dx_cmd_discard {
+            h: wire::m4dx_cmd_header { op: wire::M4DX_OP_DISCARD as _, flags: 0, size: size_of::<wire::m4dx_cmd_discard>() as _ },
+            texture: tex,
+            kind: wire::M4DX_DISCARD_RESOURCE,
+            mip: wire::M4DX_DISCARD_ALL,
+            slice: 0,
+            planes: 3,
+        };
+        let mut v = vec![0u8; size_of::<wire::m4dx_cmd_discard>()];
+        unsafe { std::ptr::write_unaligned(v.as_mut_ptr() as *mut wire::m4dx_cmd_discard, c) };
+        v
+    }
+
+    #[test]
+    fn list_bases_count_records() {
+        let h = size_of::<wire::m4dx_cmd_header>();
+        let a = [rec(wire::M4DX_OP_NOP, h), rec(wire::M4DX_OP_DRAW, h + 16)].concat();
+        let b = rec(wire::M4DX_OP_DISPATCH, h + 8);
+        let c = [rec(wire::M4DX_OP_NOP, h), rec(wire::M4DX_OP_NOP, h), rec(wire::M4DX_OP_NOP, h)].concat();
+        assert_eq!(list_bases(&[&a, &b, &c, &[]]), vec![0, 2, 3, 6]);
+    }
+
+    #[test]
+    fn scan_without_discard_is_empty() {
+        let h = size_of::<wire::m4dx_cmd_header>();
+        let a = [rec(wire::M4DX_OP_DRAW, h + 16), rec(wire::M4DX_OP_DISPATCH, h + 8)].concat();
+        let s = Scan::build(&[&a]);
+        assert!(s.is_empty() && s.touch.is_empty());
+        // With a discard: positions of the discard and of the texture-touching commands around it.
+        let b = [rec(wire::M4DX_OP_DRAW, h + 16), discard(7), rec(wire::M4DX_OP_DISPATCH, h + 8)].concat();
+        let s = Scan::build(&[&a, &b]);
+        assert_eq!(s.discards.iter().map(|d| d.0).collect::<Vec<_>>(), vec![3]);
+        assert_eq!(s.touch, vec![0, 1, 2, 4]);
+        assert!(s.later(7, 2) && !s.later(7, 3));
     }
 }
