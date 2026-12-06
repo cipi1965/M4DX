@@ -9,7 +9,11 @@
 //! barrier taken by an encoder), `P <stages>` (a producer barrier), `W`/`G` (fence wait / signal
 //! on a queue), `U <encoders>` (M4DX_QUEUE_CHUNK: the call's command buffer committed here), `F <frame>`
 //! (Present), `h` (a UAV barrier applied inside the open pass, Interp::hold_uav), `A <geo access>
-//! <geo writes> <ps access> <writes>` (a graphics pipeline's UAV use, at creation).
+//! <geo writes> <ps access> <writes>` (a graphics pipeline's UAV use, at creation), `Z <tex> <kind>
+//! <all|mip/slice/planes>` (a discard op), `N <attachment> <tex> <src> <MTLPixelFormat> <w>x<h> <mip>/<slice>`
+//! (a load became DontCare, before the pass's `R` line, where its load shows as `D`: src 1 DiscardResource,
+//! 2 aliasing), `O <attachment> <tex> <why>` (a store became DontCare: why 1 discarded
+//! later in the pass, 2 discarded after the pass with nothing in between).
 use std::cell::RefCell;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};

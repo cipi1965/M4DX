@@ -553,6 +553,10 @@ impl Queue {
         let mut ecl_in_cb = None;
         // one_cb: a render pass left open at the end of a list, for the next list to continue (Carry).
         let mut carry: Option<Carry> = None;
+        // one_cb: the call's lists are encoded here, together and in order, so what DiscardResource and
+        // aliasing barriers make undefined carries from one list to the next (load and store actions).
+        let mut ecl = (one_cb && crate::discard::mode() != 0 && lists.iter().all(|l| l.enc == 0))
+            .then(|| crate::discard::Ecl { scan: crate::discard::Scan::build(&streams), ..Default::default() });
         if one_cb {
             ecl_in_cb = Some(self.ecl_barrier_wanted(&st));
         } else {
@@ -612,7 +616,7 @@ impl Queue {
                 }
             };
             let mut up = std::mem::take(&mut st.upload);
-            let r = self.enc.encode_stream_carry(&mut up, &mut QueueSink { q: self, st: &mut st }, c, bytes, one_cb.then_some(&mut carry));
+            let r = self.enc.encode_stream_carry(&mut up, &mut QueueSink { q: self, st: &mut st }, c, bytes, one_cb.then_some(&mut carry), ecl.as_mut());
             st.upload = up;
             if crate::passlog::on() {
                 crate::passlog::write(&["L s".to_string()]);
@@ -634,7 +638,8 @@ impl Queue {
         }
         flush(self, &mut st, &mut pending, &mut held);
         if let Some(k) = carry.take() {
-            k.end();
+            let mut e = ecl.take().unwrap_or_default();
+            k.end(&e.scan, u32::MAX, &mut e.undef);
             if crate::passlog::on() {
                 crate::passlog::write(&crate::passlog::take());
             }
@@ -1027,12 +1032,13 @@ impl Encoder {
         cur: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
         bytes: &[u8],
     ) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
-        self.encode_stream_carry(up, sink, cur, bytes, None)
+        self.encode_stream_carry(up, sink, cur, bytes, None, None)
     }
 
     /// `encode_stream`; with `carry` (M4DX_ENCODE_ASYNC=queue, consecutive lists of one call in one command
     /// buffer) the list may continue the render pass the previous list left open there, and may leave its
-    /// own last pass open for the next list (`Carry`).
+    /// own last pass open for the next list (`Carry`). With `ecl` the discard state (`discard::Ecl`) comes
+    /// from the previous list of the call and goes on to the next; without, it covers this list only.
     pub(crate) fn encode_stream_carry(
         &self,
         up: &mut UploadRing,
@@ -1040,9 +1046,22 @@ impl Encoder {
         mut cur: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
         mut bytes: &[u8],
         mut carry: Option<&mut Option<Carry>>,
+        mut ecl: Option<&mut crate::discard::Ecl>,
     ) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
         let mut it = Interp::default();
         it.carry = carry.as_mut().and_then(|c| c.take());
+        let base = match ecl.as_deref_mut() {
+            Some(e) => {
+                it.undef = std::mem::take(&mut e.undef);
+                it.scan = std::mem::take(&mut e.scan);
+                e.base
+            }
+            None => {
+                it.scan = crate::discard::Scan::build(&[bytes]);
+                0
+            }
+        };
+        let mut index = 0u32;
         up.cur = None;
         let (mut done, mut retire) = sink.window();
         // Very long command lists (vkd3d's 65536-resolve torture test) can outlast the GPU
@@ -1067,6 +1086,8 @@ impl Encoder {
                 op_start = Some((op, now));
             }
             records += 1;
+            it.pos = base + index;
+            index += 1;
             if it.carry.is_some() {
                 let op = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const wire::m4dx_cmd_header) }.op as u32;
                 // Only state, barriers and draws keep the previous list's pass open (draws: prepare_draw).
@@ -2074,6 +2095,22 @@ impl Encoder {
                         }
                     }
                 }
+                wire::M4DX_OP_DISCARD => {
+                    // A predicated discard may not happen: ignored.
+                    if crate::discard::mode() != 0 && !it.predicate_skip {
+                        let c = read::<wire::m4dx_cmd_discard>(rec)?;
+                        crate::passlog::ev(|| format!("Z {:x} {} {}", c.texture, c.kind, if c.mip == wire::M4DX_DISCARD_ALL { "all".to_string() } else { format!("{}/{}/{}", c.mip, c.slice, c.planes) }));
+                        // The open pass (or the previous list's, still open) may draw into its
+                        // attachments after this: they aren't undefined, but may need no store.
+                        let mut open = if it.enc.is_some() { attachments(it.rts.as_ref()) } else { Vec::new() };
+                        if let Some(k) = &mut it.carry {
+                            open.extend(attachments(Some(&k.rts)));
+                            k.dstore.iter_mut().for_each(|p| p.on_discard(&c));
+                        }
+                        it.dstore.iter_mut().for_each(|p| p.on_discard(&c));
+                        it.undef.record(&c, &open);
+                    }
+                }
                 wire::M4DX_OP_NOP => {}
                 _ => return Err("unknown command"),
             }
@@ -2107,12 +2144,18 @@ impl Encoder {
                 cur = next;
                 (done, retire) = sink.window();
             }
+            it.undef.after_op(h.op as u32, rec);
+            // A draw after a discard of an attachment of its pass: the pass must store it again.
+            if !it.dstore.is_empty() && !crate::discard::no_texture_access(h.op as u32) {
+                it.dstore.iter_mut().for_each(|p| p.discarded = false);
+            }
             bytes = &bytes[size..];
         }
         if let Some((op, t)) = op_start {
             crate::stats::op_time(op, t.elapsed().as_nanos() as u64);
         }
         it.op = crate::stats::PASS_END_LIST;
+        it.pos = base + index;
         it.end_carry();
         if let Some(slot) = carry {
             if it.can_carry() {
@@ -2129,6 +2172,7 @@ impl Encoder {
                     geo_access: it.pass_geo_access,
                     hold_uav: std::mem::take(&mut it.hold_uav),
                     draws: it.pl_draws,
+                    dstore: std::mem::take(&mut it.dstore),
                 });
                 crate::passlog::ev(|| "k".to_string());
             }
@@ -2145,6 +2189,11 @@ impl Encoder {
         }
         if let Some(t) = t {
             crate::stats::op_time(crate::stats::OP_LIST_END, t.elapsed().as_nanos() as u64);
+        }
+        if let Some(e) = ecl {
+            e.undef = std::mem::take(&mut it.undef);
+            e.scan = std::mem::take(&mut it.scan);
+            e.base = base + index;
         }
         Ok(cur)
     }
@@ -2795,6 +2844,10 @@ impl Encoder {
         let mut layers = u32::MAX;
         // Pending clears taken over as Clear load actions: (colour slot or -1 for depth, clear, view size).
         let mut folded: Vec<(i32, PendingClear, u32, u32)> = Vec::new();
+        // Attachments whose store action waits for the pass's end (MTLStoreActionUnknown).
+        let mut dstore: Vec<crate::discard::PendingStore> = Vec::new();
+        // Depth and stencil attachments set up below (for the stats count).
+        let mut ds_bound = (false, false);
         for i in 0..rts.count.min(8) as usize {
             let v = &rts.rt[i];
             if mask & (1 << i) == 0 {
@@ -2808,6 +2861,23 @@ impl Encoder {
             set_layer(&att, &tex, v.slice);
             att.setLoadAction(MTLLoadAction::Load);
             att.setStoreAction(MTLStoreAction::Store);
+            // Contents undefined since a DiscardResource (or aliasing barrier): nothing to load.
+            if !it.undef.is_empty() {
+                let src = it.undef.undefined(v.texture, v.mip, v.slice, v.slices, 1);
+                if src != 0 {
+                    if !crate::discard::force_load() {
+                        att.setLoadAction(MTLLoadAction::DontCare);
+                    }
+                    crate::passlog::ev(|| format!("N c{i} {:x} {} {} {}x{} {}/{}", v.texture, src, tex.mtl.pixelFormat().0, (tex.width >> v.mip).max(1), (tex.height >> v.mip).max(1), v.mip, v.slice));
+                }
+                it.undef.written(v.texture, v.mip, v.slice, v.slices, 1);
+            }
+            // Discarded later in this unit: the store action is decided when the pass ends.
+            if !it.scan.is_empty() && !crate::discard::no_defer() && it.scan.later(v.texture, it.pos) {
+                att.setStoreAction(MTLStoreAction::Unknown);
+                dstore.push(crate::discard::PendingStore { slot: i as u8, tex: v.texture, mip: v.mip, slice: v.slice, slices: v.slices, plane: 1, discarded: false, kind: 0 });
+            }
+            // A folded clear (below) wins over DontCare: it replaces the load action again.
             // A pending clear of exactly this view becomes the pass's load action.
             if v.slices <= 1 {
                 if let Some(k) = it.pending_clears.iter().position(|p| matches!(p, PendingClear::Rtv(c) if c.texture == v.texture && c.mip == v.mip && c.slice == v.slice && c.dxgi_format == v.format)) {
@@ -2832,6 +2902,7 @@ impl Encoder {
                 da.setLoadAction(MTLLoadAction::Load);
                 da.setStoreAction(MTLStoreAction::Store);
                 let has_stencil = tex.mtl.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8;
+                ds_bound = (true, has_stencil);
                 if has_stencil {
                     let sa = rp.stencilAttachment();
                     sa.setTexture(Some(&tex.mtl));
@@ -2839,8 +2910,38 @@ impl Encoder {
                     sa.setLoadAction(MTLLoadAction::Load);
                     sa.setStoreAction(MTLStoreAction::Store);
                 }
-                // A pending clear of exactly this depth view becomes the load action(s).
+                // Undefined planes (DiscardResource / aliasing barrier): nothing to load. The depth
+                // attachment is always level 0 here, so only views of mip 0 qualify (and a view of
+                // another mip writes level 0 too).
                 let d = &rts.depth;
+                if !it.undef.is_empty() {
+                    let planes = if has_stencil { 3 } else { 1 };
+                    for (bit, plane) in [(1u8, 'd'), (2u8, 's')] {
+                        if d.mip != 0 || planes & bit == 0 {
+                            continue;
+                        }
+                        let src = it.undef.undefined(d.texture, 0, d.slice, d.slices, bit);
+                        if src != 0 {
+                            if crate::discard::force_load() {
+                            } else if bit == 1 { da.setLoadAction(MTLLoadAction::DontCare) } else { rp.stencilAttachment().setLoadAction(MTLLoadAction::DontCare) }
+                            crate::passlog::ev(|| format!("N {plane} {:x} {} {} {}x{} 0/{}", d.texture, src, tex.mtl.pixelFormat().0, tex.width, tex.height, d.slice));
+                        }
+                    }
+                    it.undef.written(d.texture, 0, d.slice, d.slices, planes);
+                    if d.mip != 0 {
+                        it.undef.written(d.texture, d.mip, d.slice, d.slices, planes);
+                    }
+                }
+                if d.mip == 0 && !it.scan.is_empty() && !crate::discard::no_defer() && it.scan.later(d.texture, it.pos) {
+                    da.setStoreAction(MTLStoreAction::Unknown);
+                    dstore.push(crate::discard::PendingStore { slot: crate::discard::SLOT_DEPTH, tex: d.texture, mip: 0, slice: d.slice, slices: d.slices, plane: 1, discarded: false, kind: 0 });
+                    if has_stencil {
+                        rp.stencilAttachment().setStoreAction(MTLStoreAction::Unknown);
+                        dstore.push(crate::discard::PendingStore { slot: crate::discard::SLOT_STENCIL, plane: 2, ..dstore[dstore.len() - 1] });
+                    }
+                }
+                // A folded clear (below) wins over DontCare.
+                // A pending clear of exactly this depth view becomes the load action(s).
                 if d.slices <= 1 && d.mip == 0 {
                     if let Some(k) = it.pending_clears.iter().position(|p| matches!(p, PendingClear::Dsv(c) if c.texture == d.texture && c.mip == 0 && c.slice == d.slice)) {
                         if let PendingClear::Dsv(c) = it.pending_clears.remove(k) {
@@ -2877,6 +2978,21 @@ impl Encoder {
                 }
             }
             it.pending_clears.insert(0, c);
+        }
+        // DontCare loads that survived the folded clears (placeholders come below).
+        if crate::stats::enabled() && crate::discard::mode() != 0 {
+            let mut n = (0..8).filter(|&i| mask & (1 << i) != 0 && unsafe { rp.colorAttachments().objectAtIndexedSubscript(i) }.loadAction() == MTLLoadAction::DontCare).count();
+            // Only attachments begin_render set up: the depth/stencil getters create descriptors, and a
+            // pass with them touched measured ~4 % slower on the GPU (hzd4, M5 Max and M2 Pro).
+            if ds_bound.0 && rp.depthAttachment().loadAction() == MTLLoadAction::DontCare {
+                n += 1;
+            }
+            if ds_bound.1 && rp.stencilAttachment().loadAction() == MTLLoadAction::DontCare {
+                n += 1;
+            }
+            if n != 0 {
+                crate::stats::count(crate::stats::DONTCARE_LOAD, n as u64);
+            }
         }
         if w == u32::MAX {
             // No attachments (UAV-only rendering): the pass covers the viewports, and the raster
@@ -2930,7 +3046,7 @@ impl Encoder {
         if crate::passlog::on() {
             let mut l = format!("R {w} {h}");
             let la = |a: MTLLoadAction| match a { MTLLoadAction::Load => "L", MTLLoadAction::Clear => "C", _ => "D" };
-            let sa = |a: MTLStoreAction| match a { MTLStoreAction::Store => "S", _ => "D" };
+            let sa = |a: MTLStoreAction| match a { MTLStoreAction::Store => "S", MTLStoreAction::Unknown => "?", _ => "D" };
             for i in 0..8 {
                 let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(i) };
                 if let Some(t) = att.texture() {
@@ -2967,6 +3083,7 @@ impl Encoder {
         it.pass_geo_uav = false;
         it.pass_geo_access = false;
         it.carried_frag_uav = false;
+        it.dstore = dstore;
         it.hold_uav = false;
         it.enc = Some(enc);
         true
@@ -3036,6 +3153,7 @@ impl Encoder {
         // The list set the same render targets again: a barrier on one of them ends the pass.
         it.rebound = true;
         it.pl_draws = k.draws;
+        it.dstore = k.dstore;
         crate::stats::count(crate::stats::PASS_CARRIED, 1);
         crate::passlog::ev(|| "K".to_string());
         true
@@ -3308,6 +3426,8 @@ fn clear_neutral(op: u32) -> bool {
             | wire::M4DX_OP_SET_TOPOLOGY
             | wire::M4DX_OP_SET_VERTEX_BUFFERS
             | wire::M4DX_OP_SET_VIEWPORTS
+            // A clear followed by a discard may still fold: Clear is a valid "undefined".
+            | wire::M4DX_OP_DISCARD
             // Draws flush in begin_render (the pass may sample a cleared texture it doesn't bind).
             | wire::M4DX_OP_DRAW
             | wire::M4DX_OP_DRAW_INDEXED
@@ -3351,6 +3471,14 @@ struct Interp {
     occlusion_seen: bool,
     pass_vis: bool,
     qops: Option<QueryOps>,
+    /// Subresources whose contents are undefined (M4DX_OP_DISCARD), for DontCare load actions.
+    undef: crate::discard::Undef,
+    /// Discards later in this unit (list, or call in M4DX_ENCODE_ASYNC=queue), for DontCare store actions.
+    scan: crate::discard::Scan,
+    /// Position of the record being encoded in the unit (`discard::Scan`).
+    pos: u32,
+    /// Attachments of the open render pass whose store action is decided when it ends.
+    dstore: Vec<crate::discard::PendingStore>,
     /// Full-view ClearRenderTargetView/ClearDepthStencilView not encoded yet: the next render pass
     /// that binds exactly that view starts with a Clear load action instead of a pass of its own.
     /// Anything else that may touch the texture flushes them first (flush_clears).
@@ -3411,15 +3539,47 @@ pub(crate) struct Carry {
     geo_access: bool,
     hold_uav: bool,
     draws: u32,
+    /// Interp::dstore.
+    dstore: Vec<crate::discard::PendingStore>,
 }
 
 impl Carry {
-    /// Ends the pass as the list that opened it would have.
-    fn end(mut self) {
+    /// Ends the pass as the list that opened it would have, at `pos` of `scan` (discard store actions).
+    fn end(mut self, scan: &crate::discard::Scan, pos: u32, undef: &mut crate::discard::Undef) {
         crate::stats::pass_end(crate::stats::PASS_END_LIST);
         crate::passlog::ev(|| format!("r {} {}", self.draws, crate::stats::pass_end_name(crate::stats::PASS_END_LIST)));
+        resolve_stores(&self.enc, std::mem::take(&mut self.dstore), scan, pos, undef);
         self.sync.end(ProtocolObject::from_ref(&*self.enc), Sync::RENDER);
         self.enc.endEncoding();
+    }
+}
+
+/// Sets the store actions a render pass deferred (MTLStoreActionUnknown, `discard::PendingStore`)
+/// as it ends at `pos`: DontCare when a discard makes the contents undefined before anything may
+/// read them, Store otherwise.
+fn resolve_stores(
+    enc: &ProtocolObject<dyn MTL4RenderCommandEncoder>,
+    dstore: Vec<crate::discard::PendingStore>,
+    scan: &crate::discard::Scan,
+    pos: u32,
+    undef: &mut crate::discard::Undef,
+) {
+    for p in dstore {
+        let why = p.decide(scan, pos);
+        let a = if why != 0 { MTLStoreAction::DontCare } else { MTLStoreAction::Store };
+        match p.slot {
+            crate::discard::SLOT_DEPTH => enc.setDepthStoreAction(a),
+            crate::discard::SLOT_STENCIL => enc.setStencilStoreAction(a),
+            i => unsafe { enc.setColorStoreAction_atIndex(a, i as _) },
+        }
+        if why != 0 {
+            crate::stats::count(crate::stats::DONTCARE_STORE, 1);
+            crate::passlog::ev(|| format!("O {} {:x} {why}", match p.slot { crate::discard::SLOT_DEPTH => "d".to_string(), crate::discard::SLOT_STENCIL => "s".to_string(), i => format!("c{i}") }, p.tex));
+        }
+        // Discarded after the pass's last draw: a later pass needn't load it either.
+        if why == 1 {
+            undef.mark(&p);
+        }
     }
 }
 
@@ -3462,7 +3622,7 @@ impl Interp {
     fn end_carry(&mut self) {
         if let Some(k) = self.carry.take() {
             let tail = k.sync.tail();
-            k.end();
+            k.end(&self.scan, self.pos, &mut self.undef);
             self.sync.inherit(tail);
         }
     }
@@ -3498,6 +3658,9 @@ impl Interp {
             crate::stats::pass_end(self.op);
             crate::passlog::ev(|| format!("r {} {}", self.pl_draws, crate::stats::pass_end_name(self.op)));
             let t = crate::stats::ops_enabled().then(std::time::Instant::now);
+            if !self.dstore.is_empty() {
+                resolve_stores(&e, std::mem::take(&mut self.dstore), &self.scan, self.pos, &mut self.undef);
+            }
             self.sync.end(ProtocolObject::from_ref(&*e), Sync::RENDER);
             e.endEncoding();
             self.pass_vis = false;
