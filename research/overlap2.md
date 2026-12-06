@@ -12,6 +12,9 @@ All numbers: **M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3**, capture hzd3 
 
 ## 1. Three flags (all off by default, queue mode only)
 
+Since 2026-12-06 `M4DX_LIST_CARRY` and `M4DX_PRODUCER_NARROW` are **on by default** (with `M4DX_UAV_TRACK` and
+`M4DX_QUEUE_THREADS=2`; NOTES.md, branch `best-default`); `=0` turns each off. `M4DX_COPY_NARROW` stays opt-in.
+
 | flag | what |
 |---|---|
 | `M4DX_LIST_CARRY=1` | Each list starts from the barrier state the previous list of its call ended with (`SyncTail`): the D3D12 part of the pending barrier, the attachments written since the last fragment wait, deferred geometry waits and #214's UAV-accessed stages. Replaces the list-start rules (every shader stage touched, geometry waits on everything, Fragment→Fragment). The first list of a call starts empty: the call's barrier, or an idle queue, ordered everything earlier. |

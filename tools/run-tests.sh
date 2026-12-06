@@ -30,6 +30,8 @@ check timestamptest "$RUN" "$T/timestamptest.exe" "Z:$ROOT/tests/sync"
 check tsordertest  "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
 check readbacktest  "$RUN" "$T/readbacktest.exe" "Z:$ROOT/tests/sync"
 check latencytest   "$RUN" "$T/latencytest.exe" "Z:$ROOT/tests/sync"
+check fenceevents   "$RUN" "$T/fenceevents.exe" 50
+check fencelat      "$RUN" "$T/fencelat.exe" 8 20
 check depthtest     "$RUN" "$T/depthtest.exe" "Z:$ROOT/tests/triangle"
 check heapstest     "$RUN" "$T/heapstest.exe"
 check misctest      "$RUN" "$T/misctest.exe" "Z:$ROOT/tests/compute"
@@ -43,6 +45,8 @@ check rectcleartest "$RUN" "$T/rectcleartest.exe"
 check discardtest   "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
 check discardtest-queue env M4DX_ENCODE_ASYNC=queue "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
 check discardtest-off env M4DX_DISCARD=0 "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
+check discardtest-store env M4DX_DISCARD_STORE=1 "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
+check discardtest-store-queue env M4DX_DISCARD_STORE=1 M4DX_ENCODE_ASYNC=queue "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
 check d3d11probe    "$RUN" "$T/d3d11probe.exe"
 # M4DX_IDLE_PROBE (diagnostic): a run that idles the GPU 2 ms per submission on the app's CPU must be
 # attributed to cpu_late with nothing in flight and the app thread outside M4DX after its Signal.
