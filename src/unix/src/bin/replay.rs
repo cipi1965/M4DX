@@ -848,6 +848,17 @@ fn main() {
         std::process::exit(2);
     }
     let cap = PathBuf::from(&args[1]);
+    // Placed textures that this run compresses but the live run didn't (M4DX_TEX_COMPRESS) can't
+    // reuse the capture's placements and raw heap contents: see device::REPLAY_DETACH.
+    // M4DX_REPLAY_DETACH=0/1 overrides the guess from the live run's environment.
+    let live_compressed = std::fs::read_to_string(cap.join("meta.json"))
+        .is_ok_and(|m| m.contains("\"M4DX_TEX_COMPRESS\"") && !m.contains("\"M4DX_TEX_COMPRESS\": \"0\""));
+    let detach = match std::env::var("M4DX_REPLAY_DETACH").as_deref() {
+        Ok("0") => false,
+        Ok(_) => true,
+        Err(_) => !live_compressed,
+    };
+    m4dxbridge::device::REPLAY_DETACH.store(detach, std::sync::atomic::Ordering::Relaxed);
     let out = PathBuf::from(&args[2]);
     let images = !args.iter().any(|a| a == "--no-images");
     let bench = args.iter().position(|a| a == "--pso-bench").and_then(|i| args.get(i + 1)).map(|v| {
@@ -947,6 +958,12 @@ fn run(cap: &Path, out: &Path, images: bool) -> std::io::Result<()> {
                     sg.used = 0;
                 }
                 r.aliases.clear();
+                if let Some(dev) = r.queues.first().and_then(|&q| unsafe { handles::queue(q) }).map(|q| q.device.clone()) {
+                    let n = m4dxbridge::device::finish_detached(&dev);
+                    if n > 0 {
+                        eprintln!("m4dx-replay: {n} placed textures detached for compression");
+                    }
+                }
                 t_setup = t_total.elapsed().as_secs_f64();
                 if let Some(Some((threads, limit))) = PSO_BENCH.get().copied() {
                     let mut pend: Vec<PendingPipe> = r.pend.drain().map(|(_, p)| p).collect();

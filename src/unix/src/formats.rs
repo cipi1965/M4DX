@@ -94,6 +94,51 @@ pub fn texture_format(dxgi: u32, depth_stencil: bool) -> Option<F> {
     mtl_format(dxgi)
 }
 
+fn f16_bits_to_f32(h: u32) -> f32 {
+    let (sign, e, m) = ((h >> 15) & 1, (h >> 10) & 31, h & 1023);
+    let mag = match (e, m) {
+        (0, _) => m as f32 * 2f32.powi(-24),
+        (31, 0) => f32::INFINITY,
+        (31, _) => f32::from_bits(0x7f80_0000 | (m << 13)), // NaN, payload kept in the top mantissa bits
+        _ => f32::from_bits(((e + 112) << 23) | (m << 13)),
+    };
+    if sign != 0 { -mag } else { mag }
+}
+
+/// An unsigned float with `mbits` mantissa bits and a 5-bit exponent (R11G11B10's channels).
+fn small_float_bits(bits: u32, mbits: u32) -> f32 {
+    let (e, m) = (bits >> mbits, bits & ((1 << mbits) - 1));
+    match e {
+        0 => m as f32 / (1 << mbits) as f32 * 2f32.powi(-14),
+        31 if m == 0 => f32::INFINITY,
+        31 => f32::NAN,
+        _ => (1.0 + m as f32 / (1 << mbits) as f32) * 2f32.powi(e as i32 - 15),
+    }
+}
+
+/// The float channels of one packed texel of a float format (values: the texel's bytes in memory
+/// order, as 32-bit words), for formats whose UAV uint clears otherwise go through an integer view.
+pub fn decode_float_texel(f: F, values: &[u32; 4]) -> Option<[f32; 4]> {
+    let w = values[0];
+    Some(match f {
+        F::R16Float => [f16_bits_to_f32(w & 0xffff), 0.0, 0.0, 1.0],
+        F::RG16Float => [f16_bits_to_f32(w & 0xffff), f16_bits_to_f32(w >> 16), 0.0, 1.0],
+        F::RGBA16Float => [f16_bits_to_f32(w & 0xffff), f16_bits_to_f32(w >> 16), f16_bits_to_f32(values[1] & 0xffff), f16_bits_to_f32(values[1] >> 16)],
+        F::RG11B10Float => [small_float_bits(w & 0x7ff, 6), small_float_bits((w >> 11) & 0x7ff, 6), small_float_bits(w >> 22, 5), 1.0],
+        F::RGB9E5Float => {
+            let e = (w >> 27) as i32 - 15 - 9;
+            let c = |m: u32| m as f32 * 2f32.powi(e);
+            [c(w & 0x1ff), c((w >> 9) & 0x1ff), c((w >> 18) & 0x1ff), 1.0]
+        }
+        _ => return None,
+    })
+}
+
+/// DXGI TYPELESS formats (views may reinterpret them in any member of the family).
+pub fn is_typeless(dxgi: u32) -> bool {
+    matches!(dxgi, 1 | 5 | 9 | 15 | 19 | 21 | 22 | 23 | 27 | 33 | 39 | 44 | 46 | 47 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97)
+}
+
 pub fn is_depth(f: F) -> bool {
     matches!(f, F::Depth32Float | F::Depth16Unorm | F::Depth32Float_Stencil8 | F::X32_Stencil8)
 }

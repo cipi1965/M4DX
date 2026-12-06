@@ -1717,6 +1717,18 @@ impl Encoder {
                     // A uint clear of a float texture whose bits must stay exact: write the packed texel
                     // through an integer alias view of the cleared mip and slices.
                     let mut skip = false;
+                    // A compressed texture (no PixelFormatView usage, see TexShape::needs_format_views)
+                    // can't take the alias view: clear it with the float the texel decodes to (exact
+                    // except for NaN payloads).
+                    if let (Some(t), 2 | 4 | 8) = (tex.as_deref(), c.elem_bytes) {
+                        if !t.mtl.usage().contains(MTLTextureUsage::PixelFormatView) {
+                            if let Some(v) = crate::formats::decode_float_texel(t.mtl.pixelFormat(), &c.values) {
+                                c.values = v.map(f32::to_bits);
+                                c.comp = wire::M4DX_CLEAR_FLOAT;
+                                c.elem_bytes = 0;
+                            }
+                        }
+                    }
                     if let (Some(t), 2 | 4 | 8) = (tex.as_deref(), c.elem_bytes) {
                         let fmt = match c.elem_bytes {
                             2 => MTLPixelFormat::R16Uint,

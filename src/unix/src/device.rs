@@ -356,8 +356,9 @@ impl TexShape {
         TexShape { dimension: 3, width: w, height: h, depth_or_array: 1, mips: 1, samples: 1, dxgi_format, flags }
     }
 
-    /// A Metal descriptor for this shape (storage mode left to the caller).
-    pub fn descriptor(&self) -> Option<(Retained<MTLTextureDescriptor>, MTLTextureType, u32, u32)> {
+    /// A Metal descriptor for this shape (storage mode left to the caller). `placed`: the texture
+    /// goes into a placement heap (or its allocation info is being asked for).
+    pub fn descriptor(&self, placed: bool) -> Option<(Retained<MTLTextureDescriptor>, MTLTextureType, u32, u32)> {
         let mut fmt = crate::formats::texture_format(self.dxgi_format, self.flags & wire::M4DX_TEXTURE_DEPTH_STENCIL != 0)?;
         // Typeless R32 UAV textures: base them on R32Uint so atomics work (float views stay possible).
         if self.flags & wire::M4DX_TEXTURE_UNORDERED != 0 && self.dxgi_format == 39 && fmt == MTLPixelFormat::R32Float {
@@ -402,12 +403,39 @@ impl TexShape {
                 usage |= MTLTextureUsage::ShaderAtomic;
             }
         }
-        // Views with another format of the same size class (D3D12 typeless families) need this.
-        usage |= MTLTextureUsage::PixelFormatView;
+        // Views with another format of the same size class (D3D12 typeless families) need this. It
+        // also turns off lossless compression of colour textures on Apple GPUs, so fully typed
+        // formats (whose views D3D12 limits to the same format; sRGB variants need no flag) go
+        // without it (M4DX_TEX_COMPRESS).
+        if self.needs_format_views(fmt, placed) {
+            usage |= MTLTextureUsage::PixelFormatView;
+        }
         desc.setUsage(usage);
         desc.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
         Some((desc, ty, array, depth))
     }
+}
+
+impl TexShape {
+    fn needs_format_views(&self, fmt: MTLPixelFormat, placed: bool) -> bool {
+        let mode = tex_compress_mode();
+        mode == 0
+            || (placed && mode == 1)
+            || crate::formats::is_depth(fmt) // stencil views; depth is compressed either way
+            || crate::formats::is_typeless(self.dxgi_format)
+            || self.flags & wire::M4DX_TEXTURE_CPU_ACCESS != 0
+            // ClearUnorderedAccessViewUint on float formats writes through an integer alias view.
+            || (self.flags & wire::M4DX_TEXTURE_UNORDERED != 0 && mode < 3)
+    }
+}
+
+/// M4DX_TEX_COMPRESS (experimental, default 0): which textures go without
+/// MTLTextureUsagePixelFormatView, i.e. may be losslessly compressed. 0 = none (every texture has
+/// the flag, as before); 1 = committed, fully typed colour textures that aren't UAVs; 2 = placed
+/// ones too; 3 = UAV-capable ones too. Typeless, depth and CPU-visible textures always keep it.
+pub fn tex_compress_mode() -> u32 {
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("M4DX_TEX_COMPRESS").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
 impl Texture {
@@ -440,8 +468,35 @@ impl Texture {
 
     /// Committed (heap None) or placed texture.
     pub fn create_shaped(device: &std::sync::Arc<Device>, s: &TexShape, heap: Option<(&std::sync::Arc<Heap>, u64)>) -> Option<Texture> {
-        let (desc, ty, array, depth) = s.descriptor()?;
+        let (desc, ty, array, depth) = s.descriptor(heap.is_some())?;
+        // Block-compressed formats aren't losslessly compressed: same layout either way.
+        let detach = heap.is_some()
+            && REPLAY_DETACH.load(Ordering::Relaxed)
+            && !desc.usage().contains(MTLTextureUsage::PixelFormatView)
+            && crate::formats::block_info(desc.pixelFormat()).is_none();
         let tex = match heap {
+            Some((h, off)) if detach => {
+                // Frame replay of a capture made without compression: its placement offsets and
+                // raw heap contents assume uncompressed layouts. The texture gets its own
+                // allocation; the window start copies its captured contents in (finish_detached).
+                let hm = h.mtl.as_ref()?;
+                if off >= h.size {
+                    return None;
+                }
+                desc.setStorageMode(MTLStorageMode::Private);
+                let t = device.mtl.newTextureWithDescriptor(&desc)?;
+                device.add_resident(ProtocolObject::from_ref(&*t));
+                // Textures created inside the window start with undefined contents (D3D12 rule).
+                if !DETACH_DONE.load(Ordering::Relaxed) {
+                    let od = s.descriptor(true)?.0;
+                    od.setUsage(od.usage() | MTLTextureUsage::PixelFormatView);
+                    od.setStorageMode(hm.storageMode());
+                    od.setCpuCacheMode(hm.cpuCacheMode());
+                    let orig = unsafe { hm.newTextureWithDescriptor_offset(&od, (off + h.pad) as usize) }?;
+                    DETACHED.lock().unwrap().push((Mtl(orig), Mtl(t.clone())));
+                }
+                t
+            }
             Some((h, off)) => {
                 let hm = h.mtl.as_ref()?; /* no textures in host heaps */
                 desc.setStorageMode(hm.storageMode());
@@ -480,10 +535,51 @@ impl Texture {
             array,
             depth,
             ty,
-            heap: heap.map(|(h, _)| h.clone()),
+            heap: if detach { None } else { heap.map(|(h, _)| h.clone()) },
             rt_views: Default::default(),
         })
     }
+}
+
+/// Frame replay only (set by m4dx-replay for captures made without M4DX_TEX_COMPRESS): placed
+/// textures that would be compressed get their own allocation, see `Texture::create_shaped`. Their
+/// D3D12 aliasing with other placed resources is lost, which D3D12 allows (an aliased resource's
+/// contents are undefined until the app initialises it).
+pub static REPLAY_DETACH: AtomicBool = AtomicBool::new(false);
+static DETACH_DONE: AtomicBool = AtomicBool::new(false);
+static DETACHED: Mutex<Vec<(Mtl<ProtocolObject<dyn MTLTexture>>, Mtl<ProtocolObject<dyn MTLTexture>>)>> = Mutex::new(Vec::new());
+
+/// Frame replay: copies the captured contents of detached placed textures (from an uncompressed
+/// alias at their heap placement) into their own allocations, and waits.
+pub fn finish_detached(device: &Device) -> usize {
+    DETACH_DONE.store(true, Ordering::Relaxed);
+    let pairs = std::mem::take(&mut *DETACHED.lock().unwrap());
+    if pairs.is_empty() {
+        return 0;
+    }
+    let run = || -> Option<()> {
+        let queue = device.mtl.newMTL4CommandQueue()?;
+        queue.addResidencySet(&device.residency);
+        device.commit_residency();
+        let alloc = device.mtl.newCommandAllocator()?;
+        let event = device.mtl.newSharedEvent()?;
+        let cb = device.mtl.newCommandBuffer()?;
+        cb.beginCommandBufferWithAllocator(&alloc);
+        let enc = cb.computeCommandEncoder()?;
+        for (src, dst) in &pairs {
+            unsafe { enc.copyFromTexture_toTexture(&src.0, &dst.0) };
+        }
+        enc.endEncoding();
+        cb.endCommandBuffer();
+        let mut ptr = std::ptr::NonNull::from(&*cb);
+        unsafe { queue.commit_count(std::ptr::NonNull::from(&mut ptr), 1) };
+        queue.signalEvent_value(ProtocolObject::from_ref(&*event), 1);
+        event.waitUntilSignaledValue_timeoutMS(1, 60_000).then_some(())
+    };
+    if run().is_none() {
+        eprintln!("m4dx: copying detached textures failed");
+    }
+    pairs.len()
 }
 
 /// ID3D12Heap: a placement MTLHeap.
