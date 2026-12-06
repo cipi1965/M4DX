@@ -1713,9 +1713,16 @@ impl Encoder {
                         bytes = &bytes[size..];
                         continue;
                     }
+                    crate::passlog::ev(|| {
+                        format!(
+                            "y r {} D {} {}x{}x{}:{}:{}",
+                            c.row_pitch as u64 * c.rows_per_image.max(1) as u64 * c.d.max(1) as u64, census_heap_buf(&b), c.w, c.hgt.max(1), c.d.max(1), t.mtl.pixelFormat().0, c.mip
+                        )
+                    });
                     flush_deferred_overlap(cb, &mut it, b.gpu_va, b.mtl.length() as u64)?;
                     // The texture (c.dst here) is the source, the buffer (c.src) the destination.
                     let enc = self.copy_encoder(cb, &mut it, c.dst, c.src)?;
+                    diag_label(&enc, || "cpr".to_string());
                     unsafe {
                         enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
                             &t.mtl,
@@ -1730,6 +1737,9 @@ impl Encoder {
                             plane_option(&t, c.plane),
                         )
                     };
+                    if diag_copy_label() {
+                        it.end_encoder();
+                    }
                     // D24 depth is stored as float32 (Apple GPUs have no 24-bit depth): convert the
                     // copied texels to D3D's UNORM24-in-32-bits.
                     if c.plane == 0 && matches!(t.dxgi_format, 44 | 45) {
@@ -1766,6 +1776,7 @@ impl Encoder {
                     } else {
                         (c.w, c.hgt.max(1), c.d.max(1))
                     };
+                    crate::passlog::ev(|| format!("y t {} D D {}x{}x{}:{}:{}", w as u64 * h as u64 * dd as u64 * census_bpp(s.mtl.pixelFormat()), w, h, dd, s.mtl.pixelFormat().0, c.w == 0));
                     let (sp, dp) = (c.planes & 0xff, (c.planes >> 8) & 0xff);
                     let depth_involved = crate::formats::is_depth(s.mtl.pixelFormat()) || crate::formats::is_depth(d.mtl.pixelFormat());
                     // A texture-to-texture copy of a depth-stencil format moves both planes; a
@@ -1851,6 +1862,7 @@ impl Encoder {
                         continue;
                     }
                     let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                    diag_label(&enc, || "cpt".to_string());
                     if it.sync.copy_known(c.src, c.dst) {
                         crate::passlog::ev(|| "C t copy_texture n".to_string());
                         it.sync.copy(ProtocolObject::from_ref(&*enc), false);
@@ -2417,6 +2429,7 @@ impl Encoder {
                     let c = read::<wire::m4dx_cmd_copy_buffer>(rec)?;
                     it.end_render();
                     let (Some(d), Some(s)) = (unsafe { handles::buffer(c.dst) }, unsafe { handles::buffer(c.src) }) else { return Err("bad copy buffer") };
+                    crate::passlog::ev(|| format!("y b {} {} {} {}", c.size, census_heap_buf(&s), census_heap_buf(&d), if h.flags as u32 & wire::M4DX_CMD_UNPREDICATED != 0 { "q" } else { "-" }));
                     // ResolveQueryData (unpredicated): the query heap's buffer is written by M4DX's own
                     // passes, which no D3D12 barrier orders: the full rule. Timestamps written
                     // earlier in this command buffer are resolved into it first.
@@ -2439,7 +2452,11 @@ impl Encoder {
                         // A CopyBufferRegion into the range of a deferred ResolveQueryData copy.
                         flush_deferred_overlap(cb, &mut it, d.gpu_va + c.dst_offset, c.size)?;
                         let enc = if unpredicated { self.transfer_encoder(cb, &mut it)? } else { self.copy_encoder(cb, &mut it, c.src, c.dst)? };
+                        diag_label(&enc, || format!("cpb{}{}", census_heap_buf(&s), census_heap_buf(&d)));
                         unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&s.mtl, c.src_offset as _, &d.mtl, c.dst_offset as _, c.size as _) };
+                        if diag_copy_label() && !unpredicated {
+                            it.end_encoder();
+                        }
                     }
                 }
                 wire::M4DX_OP_COPY_BUFFER_TO_TEXTURE => {
@@ -2450,6 +2467,12 @@ impl Encoder {
                         bytes = &bytes[size..];
                         continue;
                     }
+                    crate::passlog::ev(|| {
+                        format!(
+                            "y u {} {} D {}x{}x{}:{}:{}",
+                            c.row_pitch as u64 * c.rows_per_image.max(1) as u64 * c.d.max(1) as u64, census_heap_buf(&s), c.w, c.hgt.max(1), c.d.max(1), t.mtl.pixelFormat().0, c.mip
+                        )
+                    });
                     if crate::env_flags::trace() {
                         eprintln!(
                             "m4dx: copy b2t src={:x} off={} pitch={} rows={} size={}x{}x{} -> tex={:x} {:?} mip={} slice={} at {},{},{} buflen={}",
@@ -2495,6 +2518,7 @@ impl Encoder {
                     };
                     // Through a conversion kernel's scratch memory: the full rule (transfer_encoder).
                     let enc = if scratch.is_some() { self.transfer_encoder(cb, &mut it)? } else { self.copy_encoder(cb, &mut it, c.src, c.dst)? };
+                    diag_label(&enc, || "cpu".to_string());
                     unsafe {
                         enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
                             src_buf,
@@ -2509,6 +2533,9 @@ impl Encoder {
                             plane_option(&t, c.plane),
                         )
                     };
+                    if diag_copy_label() {
+                        it.end_encoder();
+                    }
                 }
                 // Barriers are hints; hazards are tracked by the layer (P5). The reference
                 // interpreter puts a full queue barrier in front of every encoder instead.
@@ -3203,6 +3230,9 @@ impl Encoder {
     /// D3D12 barriers): with M4DX_COPY_NARROW and both in copy states by recorded barriers, it takes
     /// Sync::copy instead of a full barrier on both sides.
     fn copy_encoder(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, src: u64, dst: u64) -> Result<Retained<ProtocolObject<dyn MTL4ComputeCommandEncoder>>, &'static str> {
+        if diag_copy_label() && src != 0 {
+            it.end_encoder();
+        }
         if it.sync.copy_known(src, dst) {
             if let Some(e) = &it.cenc {
                 let e = e.clone();
@@ -4233,6 +4263,41 @@ fn flush_deferred_overlap(cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut I
 fn timestamp_ns() -> u64 {
     static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     BASE.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+}
+
+/// M4DX_PASSLOG census of a copy: `y <kind> <bytes> <src heap> <dst heap> <detail>`; kind b (buffer->buffer),
+/// u (buffer->texture), t (texture->texture), r (texture->buffer); heap D/U/R, - for a texture or buffer
+/// without a D3D12 heap (committed textures are DEFAULT).
+fn census_heap_buf(b: &crate::device::Buffer) -> char {
+    match b.heap.as_ref().map(|h| h.kind) {
+        Some(wire::M4DX_HEAP_UPLOAD) => 'U',
+        Some(wire::M4DX_HEAP_READBACK) => 'R',
+        Some(_) => 'D',
+        None => '-',
+    }
+}
+
+/// Bytes per texel for the copy census (depth formats as stored: D32S8 = 4 + 1).
+fn census_bpp(f: MTLPixelFormat) -> u64 {
+    crate::formats::bytes_per_element(f).map(|b| b as u64).unwrap_or(match f {
+        MTLPixelFormat::Depth32Float_Stencil8 => 5,
+        MTLPixelFormat::Depth32Float => 4,
+        MTLPixelFormat::Depth16Unorm => 2,
+        _ => 0,
+    })
+}
+
+/// M4DX_DIAG_COPY_LABEL=1 (measurement only, research/copies.md): every copy gets its own compute encoder,
+/// labelled by kind (cpb<src heap><dst heap>, cpu, cpr, cpt), so a Metal System Trace attributes its GPU time.
+fn diag_copy_label() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_DIAG_COPY_LABEL").is_ok_and(|v| v == "1"))
+}
+
+fn diag_label(enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>, l: impl FnOnce() -> String) {
+    if diag_copy_label() {
+        enc.setLabel(Some(&objc2_foundation::NSString::from_str(&l())));
+    }
 }
 
 /// Metal asserts on out-of-range copies; D3D12 calls them undefined. Skip them instead.

@@ -206,7 +206,9 @@ unsafe extern "C" fn queue_create(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_queue_create_params| {
         let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
         let Some(q) = queue::Queue::create(&dev) else { return STATUS_NO_MEMORY };
-        p.queue = handles::into_handle(Object::Queue(Arc::new(q)));
+        let q = Arc::new(q);
+        passlog::line(|| format!("Qt {:x} {}", Arc::as_ptr(&q) as usize, p.type_));
+        p.queue = handles::into_handle(Object::Queue(q));
         STATUS_SUCCESS
     })
 }

@@ -13,7 +13,10 @@
 //! <all|mip/slice/planes>` (a discard op), `N <attachment> <tex> <src> <MTLPixelFormat> <w>x<h> <mip>/<slice>`
 //! (a load became DontCare, before the pass's `R` line, where its load shows as `D`: src 1 DiscardResource,
 //! 2 aliasing), `O <attachment> <tex> <why>` (a store became DontCare: why 1 discarded
-//! later in the pass, 2 discarded after the pass with nothing in between).
+//! later in the pass, 2 discarded after the pass with nothing in between),
+//! `Qt <queue> <D3D12_COMMAND_LIST_TYPE>` (a queue was created; `<queue>` as in `S` lines), `y <kind> <bytes>
+//! <src heap> <dst heap> <detail>` (a copy: kind b buffer, u buffer->texture, t texture->texture, r texture->buffer;
+//! heaps D/U/R or - for a buffer without a D3D12 heap; tools/replay/copies.py).
 use std::cell::RefCell;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
