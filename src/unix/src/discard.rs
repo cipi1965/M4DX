@@ -482,3 +482,52 @@ impl Undef {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(op: u32, size: usize) -> Vec<u8> {
+        let mut v = vec![0u8; size];
+        let h = wire::m4dx_cmd_header { op: op as _, flags: 0, size: size as _ };
+        unsafe { std::ptr::write_unaligned(v.as_mut_ptr() as *mut wire::m4dx_cmd_header, h) };
+        v
+    }
+
+    fn discard(tex: u64) -> Vec<u8> {
+        let c = wire::m4dx_cmd_discard {
+            h: wire::m4dx_cmd_header { op: wire::M4DX_OP_DISCARD as _, flags: 0, size: size_of::<wire::m4dx_cmd_discard>() as _ },
+            texture: tex,
+            kind: wire::M4DX_DISCARD_RESOURCE,
+            mip: wire::M4DX_DISCARD_ALL,
+            slice: 0,
+            planes: 3,
+        };
+        let mut v = vec![0u8; size_of::<wire::m4dx_cmd_discard>()];
+        unsafe { std::ptr::write_unaligned(v.as_mut_ptr() as *mut wire::m4dx_cmd_discard, c) };
+        v
+    }
+
+    #[test]
+    fn list_bases_count_records() {
+        let h = size_of::<wire::m4dx_cmd_header>();
+        let a = [rec(wire::M4DX_OP_NOP, h), rec(wire::M4DX_OP_DRAW, h + 16)].concat();
+        let b = rec(wire::M4DX_OP_DISPATCH, h + 8);
+        let c = [rec(wire::M4DX_OP_NOP, h), rec(wire::M4DX_OP_NOP, h), rec(wire::M4DX_OP_NOP, h)].concat();
+        assert_eq!(list_bases(&[&a, &b, &c, &[]]), vec![0, 2, 3, 6]);
+    }
+
+    #[test]
+    fn scan_without_discard_is_empty() {
+        let h = size_of::<wire::m4dx_cmd_header>();
+        let a = [rec(wire::M4DX_OP_DRAW, h + 16), rec(wire::M4DX_OP_DISPATCH, h + 8)].concat();
+        let s = Scan::build(&[&a]);
+        assert!(s.is_empty() && s.touch.is_empty());
+        // With a discard: positions of the discard and of the texture-touching commands around it.
+        let b = [rec(wire::M4DX_OP_DRAW, h + 16), discard(7), rec(wire::M4DX_OP_DISPATCH, h + 8)].concat();
+        let s = Scan::build(&[&a, &b]);
+        assert_eq!(s.discards.iter().map(|d| d.0).collect::<Vec<_>>(), vec![3]);
+        assert_eq!(s.touch, vec![0, 1, 2, 4]);
+        assert!(s.later(7, 2) && !s.later(7, 3));
+    }
+}

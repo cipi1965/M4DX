@@ -5073,3 +5073,33 @@ fn strip_cut_rewrite(it: &Interp, ib: &wire::m4dx_cmd_set_index_buffer) -> Optio
 fn index_is_32(format: u32) -> bool {
     format == 42 // DXGI_FORMAT_R32_UINT
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(op: u32) -> Vec<u8> {
+        let size = size_of::<wire::m4dx_cmd_header>() + 8;
+        let mut v = vec![0u8; size];
+        let h = wire::m4dx_cmd_header { op: op as _, flags: 0, size: size as _ };
+        unsafe { std::ptr::write_unaligned(v.as_mut_ptr() as *mut wire::m4dx_cmd_header, h) };
+        v
+    }
+
+    fn list(ops: &[u32]) -> Vec<u8> {
+        ops.iter().flat_map(|&o| rec(o)).collect()
+    }
+
+    #[test]
+    fn chunk_cut_rules() {
+        use wire::*;
+        // A list whose last command other than state, discards and barriers is a draw may leave its pass open.
+        assert!(may_leave_pass(&list(&[M4DX_OP_DISPATCH, M4DX_OP_DRAW, M4DX_OP_BARRIER, M4DX_OP_SET_PIPELINE, M4DX_OP_DISCARD])));
+        assert!(!may_leave_pass(&list(&[M4DX_OP_DRAW, M4DX_OP_DISPATCH, M4DX_OP_BARRIER])));
+        assert!(!may_leave_pass(&list(&[M4DX_OP_DRAW_INDEXED, M4DX_OP_WRITE_QUERY])));
+        assert!(!may_leave_pass(&list(&[M4DX_OP_SET_PIPELINE])));
+        // A list may continue a pass if a draw comes before anything but state and barriers.
+        assert!(may_adopt_carry(&list(&[M4DX_OP_BARRIER, M4DX_OP_SET_PIPELINE, M4DX_OP_DRAW_INDEXED])));
+        assert!(!may_adopt_carry(&list(&[M4DX_OP_BARRIER, M4DX_OP_CLEAR_RTV, M4DX_OP_DRAW])));
+    }
+}
