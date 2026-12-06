@@ -337,7 +337,10 @@ impl Swapchain {
             layer.setDisplaySyncEnabled(want_sync);
             ps.display_sync = want_sync;
         }
-        let drawable = crate::stats::timed(crate::stats::DRAWABLE_WAIT, || layer.nextDrawable()).ok_or("no drawable")?;
+        let drawable = {
+            let _probe = crate::idle::scope(crate::idle::NEXT_DRAWABLE);
+            crate::stats::timed(crate::stats::DRAWABLE_WAIT, || layer.nextDrawable()).ok_or("no drawable")?
+        };
         let as_drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
 
         let q = &self.queue;

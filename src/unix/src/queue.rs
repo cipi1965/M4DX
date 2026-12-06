@@ -25,6 +25,8 @@ pub struct Queue {
     state: Mutex<QueueState>,
     /// M4DX_ENCODE_ASYNC=queue: operations waiting for this queue's submit thread.
     deferred: Arc<Deferred>,
+    /// M4DX_IDLE_PROBE: this queue's number, last submitting app thread and submit thread.
+    pub idle: crate::idle::QueueIds,
 }
 
 /// M4DX_ENCODE_ASYNC=queue: ExecuteCommandLists and Signal of one queue, run in order on the queue's own
@@ -222,6 +224,7 @@ impl Queue {
             mtl: Mtl(mtl),
             enc: Encoder::create(device)?,
             deferred: Arc::new(Deferred::default()),
+            idle: Default::default(),
             state: Mutex::new(QueueState { timeline: Mtl(timeline), next_value: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new() }),
         })
     }
@@ -245,6 +248,7 @@ impl Queue {
         }
         let t = std::time::Instant::now();
         let mut waited = false;
+        let _probe = (st.busy || !st.ops.is_empty()).then(|| crate::idle::scope(crate::idle::DRAIN));
         while st.busy || !st.ops.is_empty() {
             waited = true;
             st = d.cv.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -281,10 +285,16 @@ impl Queue {
 
     fn deferred_thread(q: std::sync::Weak<Queue>, d: Arc<Deferred>) {
         unsafe { crate::encode_pool::set_interactive_qos() };
+        if let Some(q) = q.upgrade() {
+            q.idle.note_queue_thread();
+        }
         loop {
             let (op, ticket) = {
                 let mut st = d.st.lock().unwrap_or_else(|e| e.into_inner());
                 st.busy = false;
+                if st.ops.is_empty() {
+                    crate::idle::mark(crate::idle::QT_IDLE);
+                }
                 d.cv.notify_all();
                 loop {
                     if let Some(o) = st.ops.pop_front() {
@@ -307,6 +317,7 @@ impl Queue {
     fn run_deferred(&self, op: DeferredOp) {
         match op {
             DeferredOp::Submit(streams) => {
+                crate::idle::mark(crate::idle::QT_ENCODE);
                 let lists: Vec<wire::m4dx_cmd_list> =
                     streams.iter().map(|s| wire::m4dx_cmd_list { data: s.as_ptr() as u64, size: s.len() as u64, enc: 0 }).collect();
                 if let Err(e) = self.submit_now(&lists, true) {
@@ -314,12 +325,14 @@ impl Queue {
                 }
             }
             DeferredOp::Signal(f, v) => {
+                crate::idle::mark(crate::idle::QT_SIGNAL);
                 // The rewind check ran at the call (queue_signal): the GPU may have passed `v` since, through
                 // another queue's later signal, and that must not turn this one into a CPU rewind.
                 let mut st = self.lock_now();
                 self.signal_gpu(&mut st, &f, v);
             }
             DeferredOp::Present(sc, back, sync_interval) => {
+                crate::idle::mark(crate::idle::QT_PRESENT);
                 if let Err(e) = crate::stats::timed(crate::stats::PRESENT_THREAD, || sc.present_now(&back, sync_interval, true)) {
                     // The app already got S_OK; a missing drawable (window occluded, 1 s timeout) repeats every frame.
                     static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -440,10 +453,21 @@ impl Queue {
         let opts = MTL4CommitOptions::new();
         // Frame replay: GPU start/end of every commit, tagged with the frame it was committed in.
         let timing = COMMIT_TIMING.get().map(|_| (COMMIT_TAG.load(std::sync::atomic::Ordering::Relaxed), ptrs.len()));
+        // M4DX_IDLE_PROBE: who committed, and when, for the GPU-idle attribution.
+        let probe = self.idle.commit_rec();
+        let _probe = crate::idle::scope(crate::idle::COMMIT);
+        // M4DX_TS_MODE=cpu: CPU jobs and timestamp values of these command buffers, done at completion.
+        let ts_batches = crate::timestamps::committed(cbs, &st.timeline, st.next_value + 1);
         let handler = block2::RcBlock::new(move |fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
             static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if let Some(b) = &ts_batches {
+                crate::timestamps::completed(b);
+            }
             let fb = unsafe { fb.as_ref() };
             crate::stats::gpu_span(fb.GPUStartTime(), fb.GPUEndTime());
+            if let Some(r) = probe {
+                crate::idle::feedback(r, fb.GPUStartTime(), fb.GPUEndTime());
+            }
             if let Some(e) = fb.error() {
                 if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
                     eprintln!("m4dx: GPU error {}: {}", e.code(), e.localizedDescription());
@@ -588,6 +612,7 @@ impl Queue {
                 let mut g = job.st.lock().unwrap_or_else(|e| e.into_inner());
                 if matches!(*g, ChunkState::Running) {
                     let t = std::time::Instant::now();
+                    let _probe = crate::idle::scope(crate::idle::QT_PAR_WAIT);
                     while matches!(*g, ChunkState::Running) {
                         g = job.cv.wait(g).unwrap_or_else(|e| e.into_inner());
                     }
@@ -744,6 +769,7 @@ impl Queue {
         // M4DX_ENCODE_ASYNC: the lists' encodes finish before the queue is locked (each one encoded here
         // if no pool thread has started it).
         if crate::encode_pool::active() {
+            let _probe = crate::idle::scope(crate::idle::QT_ECL_WAIT);
             crate::stats::timed(crate::stats::ECL_WAIT, || {
                 for l in lists.iter().filter(|l| l.enc != 0) {
                     if let Some(e) = unsafe { crate::handles::encoded(l.enc) } {
@@ -2491,6 +2517,27 @@ impl Encoder {
                     // (timestamps::defer_copy).
                     let unpredicated = h.flags as u32 & wire::M4DX_CMD_UNPREDICATED != 0;
                     let mut deferred = false;
+                    // M4DX_TS_MODE=cpu: timestamps owed to the source go to a CPU job (READBACK) or are
+                    // materialized into it first (timestamps::cpu_copy).
+                    if unpredicated && crate::timestamps::cpu_mode() {
+                        let readback = h.flags as u32 & wire::M4DX_CMD_READBACK_DST != 0;
+                        match crate::timestamps::cpu_copy(cb, &s, c.src_offset, &d, c.dst_offset, c.size, readback)? {
+                            crate::timestamps::CpuPlan::Copy => {}
+                            crate::timestamps::CpuPlan::Materialize(m) => {
+                                it.end_encoder();
+                                m.run(cb)?;
+                                it.sync.need_int(MTLStages::Blit, MTLStages::All);
+                            }
+                            crate::timestamps::CpuPlan::Job(gpu) => {
+                                for (so, dso, n) in gpu {
+                                    let enc = self.transfer_encoder(cb, &mut it)?;
+                                    unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&s.mtl, so as _, &d.mtl, dso as _, n as _) };
+                                }
+                                bytes = &bytes[size..];
+                                continue;
+                            }
+                        }
+                    }
                     if unpredicated && crate::timestamps::pending(cb) {
                         if h.flags as u32 & wire::M4DX_CMD_READBACK_DST != 0 {
                             deferred = crate::timestamps::defer_copy(cb, &s, c.src_offset, &d, c.dst_offset, c.size);
@@ -4308,6 +4355,8 @@ fn read<T: Copy>(rec: &[u8]) -> Result<T, &'static str> {
 /// `cb`'s end (timestamps.rs) targets that range, run it (and the pending resolves) now, so the
 /// later write lands last, as recorded.
 fn flush_deferred_overlap(cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, va: u64, len: u64) -> Result<(), &'static str> {
+    // M4DX_TS_MODE=cpu: the CPU must not write over it later either.
+    crate::timestamps::supersede(va, len);
     if crate::timestamps::deferred_copy_overlaps(cb, va, len) {
         it.end_encoder();
         crate::timestamps::flush(cb)?;

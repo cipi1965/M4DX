@@ -16,10 +16,29 @@
 //! later copy or immediate write into the range of a deferred copy flushes first
 //! (`deferred_copy_overlaps`), so the two writes keep their order.
 //!
-//! `M4DX_TS_RESOLVE=now` (or `=0`): resolve each timestamp right after writing it, as before.
-//! Values are GPU ticks at `MTLDevice.queryTimestampFrequency`, which GetTimestampFrequency reports.
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+//! `M4DX_TS_RESOLVE=now` (or `=0`, or `M4DX_TS_MODE=now`): resolve each timestamp right after writing
+//! it, as before. Values are GPU ticks at `MTLDevice.queryTimestampFrequency`, which GetTimestampFrequency
+//! reports.
+//!
+//! `M4DX_TS_MODE=cpu` (opt-in, `cpu` below): no `resolveCounterHeap` on the common path at all. A
+//! timestamp's query heap entry becomes "owed": the counter-heap slot that holds its value, and the
+//! command buffer that writes it. A ResolveQueryData into a READBACK heap (only copies write those and
+//! only the CPU reads them) copies the entries that aren't owed on the GPU as usual and turns the owed
+//! ones into a CPU job: once the command buffer has completed, `MTL4CounterHeap resolveCounterRange:`
+//! reads the slots on the CPU and the values are written into the READBACK memory. Jobs run from the
+//! commit feedback handler, and before any CPU observation of a fence (FENCE_GET, FENCE_WAIT, which all
+//! of ID3D12Fence's paths go through) returns: a fence value the app sees reached comes after the queue
+//! timeline value of every command buffer committed before the Signal, so its jobs are written first.
+//! Any other reader of an owed entry (ResolveQueryData into GPU-visible memory) first materializes it
+//! into the query heap in its own command buffer (`materialize`): from the CPU-resolved value once the
+//! writer completed, otherwise with a GPU resolve of the slot (the old cost, rare path). A later GPU write
+//! into READBACK bytes a job still has to write takes those bytes from the job (`supersede`), so the later
+//! write wins as recorded. The owed map is looked up at encode time, so it relies on lists being encoded
+//! in queue order: cpu mode is on only with the default `M4DX_ENCODE_ASYNC=queue`, `M4DX_QUEUE_THREADS`
+//! 1 and no `M4DX_PARALLEL_ENCODE` (otherwise the per-command-buffer mode, with a log line).
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
@@ -36,6 +55,9 @@ pub struct Timestamps {
     pub heap: Mtl<ProtocolObject<dyn MTL4CounterHeap>>,
     /// Resolve target: slot n's value lands at byte 8n.
     scratch: Mtl<ProtocolObject<dyn MTLBuffer>>,
+    /// cpu mode: CPU-resolved values on their way to a query heap entry (`materialize`), at byte 8n of
+    /// a ring slot n taken for the purpose.
+    values: Mtl<ProtocolObject<dyn MTLBuffer>>,
     fences: Vec<Mtl<ProtocolObject<dyn MTLFence>>>,
     next: AtomicUsize,
     next_fence: AtomicUsize,
@@ -47,6 +69,8 @@ unsafe impl Sync for Timestamps {}
 /// reads one. Kept in recording order.
 enum Item {
     Stamp { slot: usize, dst: Arc<Buffer>, offset: u64 },
+    /// cpu mode: a known value staged at `values[slot]`.
+    Value { slot: usize, dst: Arc<Buffer>, offset: u64 },
     Copy { src: Arc<Buffer>, src_offset: u64, dst: Arc<Buffer>, dst_offset: u64, size: u64 },
 }
 
@@ -64,10 +88,30 @@ unsafe impl Send for Pending {}
 static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
 const PENDING_MAX: usize = SLOTS / 2;
 
-/// M4DX_TS_RESOLVE=now or =0: resolve each timestamp right after writing it (the old behaviour).
+/// M4DX_TS_RESOLVE=now or =0 (or M4DX_TS_MODE=now): resolve each timestamp right after writing it
+/// (the old behaviour).
 fn resolve_now() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_TS_RESOLVE").is_ok_and(|v| v == "now" || v == "0"))
+    *V.get_or_init(|| {
+        std::env::var("M4DX_TS_RESOLVE").is_ok_and(|v| v == "now" || v == "0") || std::env::var("M4DX_TS_MODE").is_ok_and(|v| v == "now")
+    })
+}
+
+/// M4DX_TS_MODE=cpu, with lists encoded in queue order (see the module comment).
+pub fn cpu_mode() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        if !std::env::var("M4DX_TS_MODE").is_ok_and(|v| v == "cpu") || resolve_now() {
+            return false;
+        }
+        let ordered = crate::encode_pool::mode() == crate::encode_pool::Mode::Queue
+            && crate::encode_pool::queue_threads() == 1
+            && !std::env::var("M4DX_PARALLEL_ENCODE").is_ok_and(|v| v == "1");
+        if !ordered {
+            eprintln!("m4dx: M4DX_TS_MODE=cpu needs lists encoded in queue order (M4DX_ENCODE_ASYNC=queue, no M4DX_QUEUE_THREADS/M4DX_PARALLEL_ENCODE); timestamps resolve per command buffer");
+        }
+        ordered
+    })
 }
 
 fn key(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> usize {
@@ -91,6 +135,9 @@ fn push(p: Pending) {
 /// A new command buffer: entries left at its address by a dropped one are stale.
 pub fn begin(cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
     let k = key(cb);
+    if cpu_mode() && OPEN.load(Ordering::Relaxed) != 0 {
+        cpu_forget(k);
+    }
     let mut v = pending_lock();
     if v.iter().any(|p| p.cb == k) {
         v.retain(|p| p.cb != k);
@@ -178,8 +225,10 @@ impl Timestamps {
         }
         let scratch = device.mtl.newBufferWithLength_options(SLOTS * 8, MTLResourceOptions::StorageModePrivate).ok_or("timestamp scratch")?;
         device.add_resident(ProtocolObject::from_ref(&*scratch));
+        let values = device.mtl.newBufferWithLength_options(SLOTS * 8, MTLResourceOptions::StorageModeShared).ok_or("timestamp values")?;
+        device.add_resident(ProtocolObject::from_ref(&*values));
         let fences = (0..FENCES).map(|_| device.mtl.newFence().map(Mtl)).collect::<Option<Vec<_>>>().ok_or("fences")?;
-        Ok(Timestamps { heap: Mtl(heap), scratch: Mtl(scratch), fences, next: AtomicUsize::new(0), next_fence: AtomicUsize::new(0) })
+        Ok(Timestamps { heap: Mtl(heap), scratch: Mtl(scratch), values: Mtl(values), fences, next: AtomicUsize::new(0), next_fence: AtomicUsize::new(0) })
     }
 
     fn fence(&self) -> &ProtocolObject<dyn MTLFence> {
@@ -193,6 +242,20 @@ impl Timestamps {
     pub fn write(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, dst: &Arc<Buffer>, offset: u64) -> Result<bool, &'static str> {
         let slot = self.next.fetch_add(1, Ordering::Relaxed) % SLOTS;
         unsafe { cb.writeTimestampIntoHeap_atIndex(&self.heap, slot) };
+        if cpu_mode() {
+            let mut c = cpu_lock();
+            let batch = c.batch_of(key(cb));
+            let e = c.owed.entry(Arc::as_ptr(dst) as usize).or_insert_with(|| (Arc::downgrade(dst), BTreeMap::new()));
+            if !e.0.ptr_eq(&Arc::downgrade(dst)) {
+                *e = (Arc::downgrade(dst), BTreeMap::new());
+            }
+            let prev = e.1.insert(offset, Owed { slot, ts: self, batch, value: None });
+            if prev.is_none_or(|p| p.value.is_some()) {
+                c.unresolved += 1;
+            }
+            c.update_live();
+            return Ok(false);
+        }
         let item = Item::Stamp { slot, dst: dst.clone(), offset };
         if resolve_now() {
             self.run(cb, std::iter::once(&item))?;
@@ -257,6 +320,10 @@ impl Timestamps {
                     unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&self.scratch, 8 * *slot, &dst.mtl, *offset as _, 8) };
                     unordered = true;
                 }
+                Item::Value { slot, dst, offset } => {
+                    unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&self.values, 8 * *slot, &dst.mtl, *offset as _, 8) };
+                    unordered = true;
+                }
                 Item::Copy { src, src_offset, dst, dst_offset, size } => {
                     if unordered {
                         crate::needed::log("ts", MTLStages::Blit.0, MTLStages::Blit.0, crate::needed::WHY_TS);
@@ -270,4 +337,350 @@ impl Timestamps {
         enc.endEncoding();
         Ok(())
     }
+}
+
+// ---- M4DX_TS_MODE=cpu ----------------------------------------------------------------------------
+
+/// A queue timeline event and the value it reaches after a commit.
+type TimelineAt = (Mtl<ProtocolObject<dyn MTLSharedEvent>>, u64);
+
+/// The command buffer a timestamp or a CPU job belongs to: complete once its commit's feedback
+/// handler ran or the queue timeline reached its value.
+struct Batch {
+    done: AtomicBool,
+    at: Mutex<Option<TimelineAt>>,
+}
+
+impl Batch {
+    fn reached(&self) -> bool {
+        self.done.load(Ordering::Acquire) || self.at.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(ev, v)| ev.signaledValue() >= *v)
+    }
+}
+
+/// A query heap entry whose latest timestamp is only in the counter heap (cpu mode).
+struct Owed {
+    slot: usize,
+    ts: *const Timestamps,
+    batch: Arc<Batch>,
+    /// Read on the CPU once `batch` completed (the slot may be reused after that).
+    value: Option<u64>,
+}
+
+enum Src {
+    Slot(usize, *const Timestamps),
+    Value(u64),
+}
+
+/// 8 bytes of a READBACK buffer the CPU writes once `Job::batch` completed; `mask`: which bytes are
+/// still ours (a later GPU write takes the others).
+struct JobWrite {
+    dst: Arc<Buffer>,
+    off: u64,
+    src: Src,
+    mask: u8,
+}
+
+struct Job {
+    batch: Arc<Batch>,
+    writes: Vec<JobWrite>,
+}
+
+#[derive(Default)]
+struct CpuState {
+    /// Batches of command buffers not yet committed, by command buffer address.
+    open: Vec<(usize, Arc<Batch>)>,
+    /// Owed entries per query heap buffer (by address; the Weak tells a reused address apart).
+    owed: HashMap<usize, (Weak<Buffer>, BTreeMap<u64, Owed>)>,
+    /// Jobs in recording order.
+    jobs: Vec<Job>,
+    /// Owed entries without a value yet.
+    unresolved: usize,
+}
+unsafe impl Send for CpuState {}
+
+static CPU: Mutex<Option<CpuState>> = Mutex::new(None);
+/// Jobs + unresolved owed entries: `drain` has nothing to do at 0.
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+/// Open batches: `committed` has nothing to do at 0.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+struct CpuGuard(std::sync::MutexGuard<'static, Option<CpuState>>);
+impl std::ops::Deref for CpuGuard {
+    type Target = CpuState;
+    fn deref(&self) -> &CpuState {
+        self.0.as_ref().unwrap()
+    }
+}
+impl std::ops::DerefMut for CpuGuard {
+    fn deref_mut(&mut self) -> &mut CpuState {
+        self.0.as_mut().unwrap()
+    }
+}
+
+fn cpu_lock() -> CpuGuard {
+    let mut g = CPU.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none() {
+        *g = Some(CpuState::default());
+    }
+    CpuGuard(g)
+}
+
+impl CpuState {
+    fn batch_of(&mut self, cb: usize) -> Arc<Batch> {
+        if let Some((_, b)) = self.open.iter().find(|(k, _)| *k == cb) {
+            return b.clone();
+        }
+        let b = Arc::new(Batch { done: AtomicBool::new(false), at: Mutex::new(None) });
+        self.open.push((cb, b.clone()));
+        OPEN.store(self.open.len(), Ordering::Relaxed);
+        b
+    }
+
+    fn update_live(&self) {
+        LIVE.store(self.jobs.len() + self.unresolved, Ordering::Release);
+    }
+
+    fn recount(&mut self) {
+        self.unresolved = self.owed.values().flat_map(|(_, m)| m.values()).filter(|o| o.value.is_none()).count();
+        self.update_live();
+    }
+
+    /// Takes the bytes [va, va + len) away from every job not run yet.
+    fn supersede(&mut self, va: u64, len: u64) {
+        for j in &mut self.jobs {
+            for w in &mut j.writes {
+                let a = w.dst.gpu_va + w.off;
+                if va < a + 8 && a < va.saturating_add(len) {
+                    for b in 0..8u64 {
+                        if (a + b) >= va && (a + b) < va + len {
+                            w.mask &= !(1u8 << b);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn resolve_slot(ts: *const Timestamps, slot: usize) -> u64 {
+    let ts = unsafe { &*ts };
+    let d = unsafe { ts.heap.resolveCounterRange(objc2_foundation::NSRange { location: slot, length: 1 }) };
+    match d {
+        Some(d) if d.len() >= 8 => {
+            let v = d.to_vec();
+            u64::from_le_bytes(v[..8].try_into().unwrap())
+        }
+        _ => 0,
+    }
+}
+
+/// A command buffer dropped without being committed (an encode retried later): its timestamps and
+/// jobs will never complete.
+fn cpu_forget(cb: usize) {
+    let mut c = cpu_lock();
+    let Some(i) = c.open.iter().position(|(k, _)| *k == cb) else { return };
+    let (_, b) = c.open.swap_remove(i);
+    OPEN.store(c.open.len(), Ordering::Relaxed);
+    c.jobs.retain(|j| !Arc::ptr_eq(&j.batch, &b));
+    for (_, m) in c.owed.values_mut() {
+        m.retain(|_, o| !Arc::ptr_eq(&o.batch, &b));
+    }
+    c.recount();
+}
+
+/// Batches handed to the commit feedback handler (`completed`).
+pub struct Committed(Vec<Arc<Batch>>);
+
+/// `cbs` were just committed on a queue whose timeline reaches `value` after them.
+pub fn committed(cbs: &[&ProtocolObject<dyn MTL4CommandBuffer>], timeline: &ProtocolObject<dyn MTLSharedEvent>, value: u64) -> Option<Committed> {
+    if OPEN.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let mut c = cpu_lock();
+    let mut out = Vec::new();
+    for cb in cbs {
+        let k = key(cb);
+        if let Some(i) = c.open.iter().position(|(o, _)| *o == k) {
+            let (_, b) = c.open.swap_remove(i);
+            *b.at.lock().unwrap_or_else(|e| e.into_inner()) = Some((Mtl(objc2::Message::retain(timeline)), value));
+            out.push(b);
+        }
+    }
+    OPEN.store(c.open.len(), Ordering::Relaxed);
+    (!out.is_empty()).then_some(Committed(out))
+}
+
+/// From the commit feedback handler: the batches' GPU work is done.
+pub fn completed(c: &Committed) {
+    for b in &c.0 {
+        b.done.store(true, Ordering::Release);
+    }
+    drain();
+}
+
+/// Reads the values of completed timestamps and runs the completed jobs. Called from the commit
+/// feedback handler and after every CPU fence observation, before it returns.
+pub fn drain() {
+    if LIVE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    objc2::rc::autoreleasepool(|_| {
+        let mut c = cpu_lock();
+        if c.unresolved != 0 {
+            let mut n = 0;
+            for (_, m) in c.owed.values_mut() {
+                for o in m.values_mut() {
+                    if o.value.is_none() && o.batch.reached() {
+                        o.value = Some(resolve_slot(o.ts, o.slot));
+                        n += 1;
+                    }
+                }
+            }
+            c.unresolved -= n;
+        }
+        if !c.jobs.is_empty() {
+            let jobs = std::mem::take(&mut c.jobs);
+            let mut rest = Vec::new();
+            let mut ran = 0u64;
+            for j in jobs {
+                if !j.batch.reached() {
+                    rest.push(j);
+                    continue;
+                }
+                for w in &j.writes {
+                    if w.mask == 0 || w.dst.cpu_ptr == 0 {
+                        continue;
+                    }
+                    let v = match w.src {
+                        Src::Value(v) => v,
+                        Src::Slot(s, ts) => resolve_slot(ts, s),
+                    }
+                    .to_le_bytes();
+                    let p = (w.dst.cpu_ptr + w.off) as *mut u8;
+                    for (b, byte) in v.iter().enumerate() {
+                        if w.mask & (1 << b) != 0 {
+                            unsafe { p.add(b).write_volatile(*byte) };
+                        }
+                    }
+                }
+                ran += 1;
+            }
+            c.jobs = rest;
+            crate::stats::count(crate::stats::TS_CPU_JOBS, ran);
+        }
+        // Owed entries of freed query heaps.
+        if c.owed.len() > 64 {
+            c.owed.retain(|_, (w, _)| w.strong_count() != 0);
+            c.recount();
+        }
+        c.update_live();
+    });
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// GPU work about to write bytes [va, va + len) (a copy into a buffer): CPU jobs recorded earlier
+/// don't write those bytes any more.
+pub fn supersede(va: u64, len: u64) {
+    if !cpu_mode() || LIVE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut c = cpu_lock();
+    if !c.jobs.is_empty() {
+        c.supersede(va, len);
+    }
+}
+
+/// What a ResolveQueryData (an unpredicated buffer copy) has to do in cpu mode.
+pub enum CpuPlan {
+    /// No owed entry in the source range: an ordinary copy.
+    Copy,
+    /// The owed entries went to a CPU job; copy these (src offset, dst offset, size) on the GPU.
+    Job(Vec<(u64, u64, u64)>),
+    /// The owed entries have to be materialized into the query heap first (`Materialize::run`, with
+    /// no encoder open), then an ordinary copy.
+    Materialize(Materialize),
+}
+
+pub struct Materialize {
+    ts: *const Timestamps,
+    items: Vec<Item>,
+}
+
+impl Materialize {
+    /// Later readers of the query heap have to wait on the blit stage.
+    pub fn run(self, cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> Result<(), &'static str> {
+        crate::stats::count(crate::stats::TS_MATERIALIZED, self.items.len() as u64);
+        unsafe { &*self.ts }.run(cb, self.items.iter())
+    }
+}
+
+/// ResolveQueryData from `src` (a query heap) in cpu mode. `readback`: the destination is a D3D12
+/// READBACK heap (CPU-visible, read only by the CPU).
+pub fn cpu_copy(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &Arc<Buffer>, src_offset: u64, dst: &Arc<Buffer>, dst_offset: u64, size: u64, readback: bool) -> Result<CpuPlan, &'static str> {
+    let mut c = cpu_lock();
+    let k = Arc::as_ptr(src) as usize;
+    let Some((w, m)) = c.owed.get(&k) else { return Ok(CpuPlan::Copy) };
+    if !w.ptr_eq(&Arc::downgrade(src)) {
+        c.owed.remove(&k);
+        c.recount();
+        return Ok(CpuPlan::Copy);
+    }
+    let end = src_offset.saturating_add(size);
+    let lo = src_offset.saturating_sub(7);
+    let hits: Vec<u64> = m.range(lo..end).map(|(o, _)| *o).filter(|o| o + 8 > src_offset).collect();
+    if hits.is_empty() {
+        return Ok(CpuPlan::Copy);
+    }
+    let aligned = hits.iter().all(|o| *o >= src_offset && o + 8 <= end);
+    if readback && aligned && dst.cpu_ptr != 0 {
+        let batch = c.batch_of(key(cb));
+        let mut writes = Vec::with_capacity(hits.len());
+        let mut gpu = Vec::new();
+        let mut at = src_offset;
+        for o in &hits {
+            let e = &c.owed[&k].1[o];
+            if *o > at {
+                gpu.push((at, dst_offset + (at - src_offset), o - at));
+            }
+            let src = match e.value {
+                Some(v) => Src::Value(v),
+                None => Src::Slot(e.slot, e.ts),
+            };
+            writes.push(JobWrite { dst: dst.clone(), off: dst_offset + (o - src_offset), src, mask: 0xff });
+            at = o + 8;
+        }
+        if end > at {
+            gpu.push((at, dst_offset + (at - src_offset), end - at));
+        }
+        // This copy writes the whole destination range after the jobs recorded so far.
+        c.supersede(dst.gpu_va + dst_offset, size);
+        c.jobs.push(Job { batch, writes });
+        c.update_live();
+        crate::stats::count(crate::stats::TS_DEFERRED_COPIES, 1);
+        return Ok(CpuPlan::Job(gpu));
+    }
+    // Materialize the owed entries into the query heap here.
+    let map = &mut c.owed.get_mut(&k).unwrap().1;
+    let mut items = Vec::with_capacity(hits.len());
+    let mut ts_ptr: *const Timestamps = std::ptr::null();
+    let mut cleared = 0;
+    for o in &hits {
+        let e = map.remove(o).unwrap();
+        ts_ptr = e.ts;
+        let ts = unsafe { &*e.ts };
+        items.push(match e.value {
+            Some(v) => {
+                let slot = ts.next.fetch_add(1, Ordering::Relaxed) % SLOTS;
+                unsafe { (ts.values.contents().as_ptr() as *mut u64).add(slot).write_volatile(v) };
+                Item::Value { slot, dst: src.clone(), offset: *o }
+            }
+            None => {
+                cleared += 1;
+                Item::Stamp { slot: e.slot, dst: src.clone(), offset: *o }
+            }
+        });
+    }
+    c.unresolved -= cleared;
+    c.update_live();
+    Ok(CpuPlan::Materialize(Materialize { ts: ts_ptr, items }))
 }

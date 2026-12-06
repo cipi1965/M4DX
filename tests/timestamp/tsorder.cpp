@@ -10,6 +10,12 @@
  *     immediate value must win.
  *  D. ResolveQueryData of two timestamps around a dispatch into READBACK (deferred): t0 < t1, both
  *     inside the calibration window.
+ * Then across command lists (M4DX_TS_MODE=cpu keeps a timestamp only in the counter heap until a reader
+ * needs it), in two more lists submitted together after the first one completed:
+ *  E. ResolveQueryData of t0, t1 again (written by the first list) into READBACK: the same values.
+ *  F. ResolveQueryData of t1 into the CUSTOM buffer, then a GPU copy of it into READBACK: t1.
+ *  G. EndQuery in one list, ResolveQueryData of it in the next (READBACK, and CUSTOM + GPU copy): the
+ *     same value, after t1.
  * Usage: tsordertest.exe <dir with sync_write_cs.dxil>
  */
 #include <windows.h>
@@ -139,12 +145,48 @@ int main(int argc, char **argv)
     UINT64 *c; CHECK(cbuf->Map(0, nullptr, (void **)&c));
     UINT64 a_custom = c[0];
     cbuf->Unmap(0, nullptr);
+
+    ID3D12CommandAllocator *alloc2, *alloc3;
+    CHECK(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void **)&alloc2));
+    CHECK(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void **)&alloc3));
+    ID3D12GraphicsCommandList2 *l2, *l3;
+    CHECK(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc2, nullptr, __uuidof(ID3D12GraphicsCommandList2), (void **)&l2));
+    CHECK(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc3, nullptr, __uuidof(ID3D12GraphicsCommandList2), (void **)&l3));
+    // E, F (cbuf is in COPY_SOURCE now).
+    l2->ResolveQueryData(qh, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, readback, 128);
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    l2->ResourceBarrier(1, &b);
+    l2->ResolveQueryData(qh, D3D12_QUERY_TYPE_TIMESTAMP, 1, 1, cbuf, 0);
+    // G: written here, resolved in l3.
+    l2->EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, 5);
+    CHECK(l2->Close());
+    l3->ResolveQueryData(qh, D3D12_QUERY_TYPE_TIMESTAMP, 5, 1, readback, 200);
+    l3->ResolveQueryData(qh, D3D12_QUERY_TYPE_TIMESTAMP, 5, 1, cbuf, 8);
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    l3->ResourceBarrier(1, &b);
+    l3->CopyBufferRegion(readback, 176, cbuf, 0, 16);
+    CHECK(l3->Close());
+    ID3D12CommandList *lists2[] = { l2, l3 };
+    queue->ExecuteCommandLists(2, lists2);
+    CHECK(queue->Signal(fence, 2));
+    CHECK(fence->SetEventOnCompletion(2, ev));
+    if (WaitForSingleObject(ev, 10000) != WAIT_OBJECT_0) { std::printf("FAIL: GPU timeout (2)\n"); return 1; }
+    CHECK(readback->Map(0, nullptr, (void **)&r));
+    UINT64 e0 = r[16], e1 = r[17], f_val = r[22], g_copy = r[23], g_rb = r[25];
+    readback->Unmap(0, nullptr);
     std::printf("D: t0 %llu t1 %llu (calibration %llu..%llu)\n", (unsigned long long)t0, (unsigned long long)t1,
                 (unsigned long long)cal_gpu0, (unsigned long long)cal_gpu1);
     std::printf("A: custom %llu, GPU copy of it %llu\n", (unsigned long long)a_custom, (unsigned long long)a_copy);
     std::printf("B: %016llx (want %016llx)\n", (unsigned long long)b_val, (unsigned long long)magic);
     std::printf("C: low dword %08x (want %08x)\n", (unsigned)(c_val & 0xffffffffu), imm);
+    std::printf("E: %llu %llu, F: %llu, G: readback %llu, GPU copy %llu\n", (unsigned long long)e0, (unsigned long long)e1,
+                (unsigned long long)f_val, (unsigned long long)g_rb, (unsigned long long)g_copy);
     int bad = 0;
+    if (e0 != t0 || e1 != t1) { std::printf("  E: a later list read other values\n"); bad++; }
+    if (f_val != t1) { std::printf("  F: the GPU read of the CUSTOM buffer in a later list missed the timestamp\n"); bad++; }
+    if (!g_rb || g_rb != g_copy || g_rb <= t1) { std::printf("  G: a timestamp from the previous list resolved wrong\n"); bad++; }
     if (!(t0 && t0 < t1 && t0 >= cal_gpu0 && t1 <= cal_gpu1)) { std::printf("  D: timestamps out of order or outside calibration\n"); bad++; }
     if (!a_custom || a_copy != a_custom || a_custom < t1 || a_custom > cal_gpu1) { std::printf("  A: the GPU read of the CUSTOM buffer missed the timestamp\n"); bad++; }
     if (b_val != magic) { std::printf("  B: the deferred resolve overwrote the later copy\n"); bad++; }

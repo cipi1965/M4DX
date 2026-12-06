@@ -82,14 +82,18 @@ pub const STAGE_MEMO_HIT: usize = 44;
 pub const PRESENT_DRAIN: usize = 45;
 pub const DRAWABLE_WAIT: usize = 46;
 pub const PRESENT_THREAD: usize = 47;
-const N_SLOTS: usize = 48;
+// M4DX_TS_MODE=cpu: CPU jobs run (READBACK values written by the CPU) and owed entries materialized
+// into a query heap for a GPU reader (count only).
+pub const TS_CPU_JOBS: usize = 48;
+pub const TS_MATERIALIZED: usize = 49;
+const N_SLOTS: usize = 50;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
     "pso_variant", "pso_dedupe", "pso_archive", "pso_archive_miss", "pso_archive_store", "encode_close", "encode_async", "ecl_wait", "submit_thread", "queue_drain", "pass_carried", "queue_chunks",
     "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss", "ts_resolves", "ts_deferred_copies", "queue_wait", "wait_skipped",
     "pso_deferred", "pso_defer_wait", "stage_memo_hit",
-    "present_drain", "drawable_wait", "present_thread"];
+    "present_drain", "drawable_wait", "present_thread", "ts_cpu_jobs", "ts_materialized"];
 
 struct Slot {
     n: AtomicU64,
@@ -192,6 +196,7 @@ fn report(t0: &Instant) {
 
 /// Writes the report now and starts a new period (the replayer's window boundaries).
 pub fn flush() {
+    crate::idle::flush();
     if let Some(t0) = start() {
         let now = t0.elapsed().as_millis() as u64;
         let last = LAST.swap(now, Relaxed);
