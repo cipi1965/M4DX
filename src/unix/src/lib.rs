@@ -371,6 +371,8 @@ unsafe extern "C" fn fence_get(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_fence_get_params| {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
         p.value = f.event().signaledValue();
+        // M4DX_TS_MODE=cpu: READBACK values of command buffers done before this value, written first.
+        timestamps::drain();
         STATUS_SUCCESS
     })
 }
@@ -389,6 +391,7 @@ unsafe extern "C" fn fence_wait(args: *mut c_void) -> NTSTATUS {
                 break;
             }
         });
+        timestamps::drain();
         if p.reached != 0 { STATUS_SUCCESS } else { STATUS_TIMEOUT }
     })
 }
