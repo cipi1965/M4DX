@@ -399,11 +399,16 @@ impl Queue {
         Some(Mtl(cb))
     }
 
+    /// Everything committed on this queue has completed on the GPU.
+    pub fn idle(&self, st: &QueueState) -> bool {
+        st.timeline.signaledValue() >= st.next_value
+    }
+
     fn ecl_barrier_wanted(&self, st: &QueueState) -> bool {
         if list_sync_full() || barrier_mode() == 2 {
             return false;
         }
-        !(ecl_idle_skip() && st.timeline.signaledValue() >= st.next_value)
+        !(ecl_idle_skip() && self.idle(st))
     }
 
     /// Ends and commits a command buffer started with `begin`, then advances the timeline.
