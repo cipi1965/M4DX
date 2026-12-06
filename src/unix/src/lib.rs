@@ -22,6 +22,7 @@ pub mod formats;
 pub mod gpufreq;
 pub mod gsemu;
 pub mod handles;
+pub mod idle;
 pub mod msc;
 pub mod passlog;
 pub mod pipeline;
@@ -285,6 +286,7 @@ unsafe extern "C" fn swapchain_present(args: *mut c_void) -> NTSTATUS {
 unsafe extern "C" fn queue_submit(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_queue_submit_params| {
         let Some(q) = (unsafe { handles::queue(p.queue) }) else { return STATUS_INVALID_HANDLE };
+        q.idle.note_submitter();
         let lists: &[wire::m4dx_cmd_list] = if p.count == 0 || p.lists == 0 {
             &[]
         } else {
@@ -318,6 +320,7 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
             return STATUS_SUCCESS;
         }
         let Some(q) = (unsafe { handles::queue(p.queue) }) else { return STATUS_INVALID_HANDLE };
+        q.idle.note_submitter();
         stats::count(stats::QUEUE_SIGNAL, 1);
         passlog::line(|| format!("G {:x} {:x} {}", p.queue, p.fence, p.value));
         // M4DX_ENCODE_ASYNC=queue: after the queue's queued submissions, on its thread.
@@ -628,6 +631,8 @@ unsafe extern "C" fn entry<const ID: usize>(args: *mut c_void) -> NTSTATUS {
     if capture::on() {
         return capture::call(ID as u32, args, REAL[ID]);
     }
+    // M4DX_IDLE_PROBE: what each app thread is doing, for the GPU-idle attribution.
+    let _probe = idle::on().then(|| idle::call(ID as u32));
     unsafe { REAL[ID](args) }
 }
 
