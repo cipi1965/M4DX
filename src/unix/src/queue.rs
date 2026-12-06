@@ -456,8 +456,13 @@ impl Queue {
         // M4DX_IDLE_PROBE: who committed, and when, for the GPU-idle attribution.
         let probe = self.idle.commit_rec();
         let _probe = crate::idle::scope(crate::idle::COMMIT);
+        // M4DX_TS_MODE=cpu: CPU jobs and timestamp values of these command buffers, done at completion.
+        let ts_batches = crate::timestamps::committed(cbs, &st.timeline, st.next_value + 1);
         let handler = block2::RcBlock::new(move |fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
             static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if let Some(b) = &ts_batches {
+                crate::timestamps::completed(b);
+            }
             let fb = unsafe { fb.as_ref() };
             crate::stats::gpu_span(fb.GPUStartTime(), fb.GPUEndTime());
             if let Some(r) = probe {
@@ -2470,6 +2475,27 @@ impl Encoder {
                     // (timestamps::defer_copy).
                     let unpredicated = h.flags as u32 & wire::M4DX_CMD_UNPREDICATED != 0;
                     let mut deferred = false;
+                    // M4DX_TS_MODE=cpu: timestamps owed to the source go to a CPU job (READBACK) or are
+                    // materialized into it first (timestamps::cpu_copy).
+                    if unpredicated && crate::timestamps::cpu_mode() {
+                        let readback = h.flags as u32 & wire::M4DX_CMD_READBACK_DST != 0;
+                        match crate::timestamps::cpu_copy(cb, &s, c.src_offset, &d, c.dst_offset, c.size, readback)? {
+                            crate::timestamps::CpuPlan::Copy => {}
+                            crate::timestamps::CpuPlan::Materialize(m) => {
+                                it.end_encoder();
+                                m.run(cb)?;
+                                it.sync.need_int(MTLStages::Blit, MTLStages::All);
+                            }
+                            crate::timestamps::CpuPlan::Job(gpu) => {
+                                for (so, dso, n) in gpu {
+                                    let enc = self.transfer_encoder(cb, &mut it)?;
+                                    unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&s.mtl, so as _, &d.mtl, dso as _, n as _) };
+                                }
+                                bytes = &bytes[size..];
+                                continue;
+                            }
+                        }
+                    }
                     if unpredicated && crate::timestamps::pending(cb) {
                         if h.flags as u32 & wire::M4DX_CMD_READBACK_DST != 0 {
                             deferred = crate::timestamps::defer_copy(cb, &s, c.src_offset, &d, c.dst_offset, c.size);
@@ -4289,6 +4315,8 @@ fn read<T: Copy>(rec: &[u8]) -> Result<T, &'static str> {
 /// `cb`'s end (timestamps.rs) targets that range, run it (and the pending resolves) now, so the
 /// later write lands last, as recorded.
 fn flush_deferred_overlap(cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, va: u64, len: u64) -> Result<(), &'static str> {
+    // M4DX_TS_MODE=cpu: the CPU must not write over it later either.
+    crate::timestamps::supersede(va, len);
     if crate::timestamps::deferred_copy_overlaps(cb, va, len) {
         it.end_encoder();
         crate::timestamps::flush(cb)?;

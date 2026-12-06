@@ -1,17 +1,19 @@
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
-# Live HZD: D3DMetal 3.0 vs D3DMetal 4.0b3 vs M4DX (2026-12-06, incomplete)
+# Live HZD: D3DMetal 3.0 vs D3DMetal 4.0b3 vs M4DX (2026-12-06)
 
-Machine: **M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3**. Bottle m4dx-hzd (APFS clone of the play bottle, msync
-on), `tools/hzd-settings/graphicsconfig.ini` (1814x1178, no upscaling, V-sync on, no FPS cap), the same save as every
-other HZD run. D3DMetal was observed only through the Metal HUD and the list of images mapped by our own game
-process. Nothing inside D3DMetal was disassembled.
+All numbers: **M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3**, on AC power. Bottle m4dx-hzd (APFS clone of the
+play bottle, msync on), same save and scene as every HZD run. Settings are `tools/hzd-settings/graphicsconfig.ini`
+(1814x1178, no upscaling, no FPS cap), with V-sync as stated per round. D3DMetal was observed only through the Metal
+HUD, the list of images mapped by our own game process and the GPU clock. Nothing inside D3DMetal was disassembled.
 
-**Status: the method works and is verified. The interleaved A/B is not valid and has to be rerun.** At 16:35 the
-laptop switched to battery power, one minute before the measured series began. Other agents' vkd3d runs and rustc
-builds then pushed the load average to 20-110, with about 40 % GPU utilisation from other processes between runs.
-Someone was also using the desktop: the app switcher appears in a run's screenshot. In those conditions every arm
-ran 2-5x slower than its warm-up run, and GPU time per frame almost doubled. I stopped the series after 6 of the
-planned 9 runs.
+**Summary.**
+- With the standard settings (V-sync on, 120 Hz panel), all three arms run at the refresh cap: 118-120 fps
+  displayed. 4.0b3 alone misses a vsync now and then (p99 16.7 ms, 118 fps).
+- With in-game V-sync off, every arm runs uncapped. M4DX (main f6372c6, defaults) is **+4.6 % fps over D3DMetal 3.0**
+  (still camera, 143.2 vs 137.0) and **-1.0 % against D3DMetal 4.0b3** (144.7), which is within run-to-run noise.
+  4.0b3 is ~5-8 % faster than 3.0 here.
+- The per-frame GPU time on the HUD is lowest for 3.0 (5.9-6.0 ms). M4DX and 4.0b3 are about equal (6.6-7.0 ms),
+  even though M4DX runs at a 3-7 % lower GPU clock.
 
 ## Arms
 
@@ -19,12 +21,12 @@ planned 9 runs.
 |---|---|---|
 | A | D3DMetal 3.0 (CrossOver 26.3 as shipped) | `CX_GRAPHICS_BACKEND=d3dmetal WINEDLLOVERRIDES="d3d12,dxgi,d3d11=b;nvapi64,nvapi=d"` |
 | B | D3DMetal 4.0b3 (GPTK 4.0 beta 3 redist) | as A, plus `CX_ROOT=<clone>` (below) |
-| C | M4DX main f6372c6, defaults | `tools/hzd.sh install` + launch (`M4DX_STATS=1 M4DX_ALLOW_TEARING=1`, as the speed gate) |
+| C | M4DX main f6372c6, defaults (UAV_TRACK, LIST_CARRY, PRODUCER_NARROW, QUEUE_THREADS=2) | installed with `tools/hzd.sh install`, launched with `M4DX_STATS=1 M4DX_ALLOW_TEARING=1` (as the speed gate) |
 
-All three arms run with `MTL_HUD_ENABLED=1 MTL_HUD_LOG_ENABLED=1`. The `metal-HUD:` log lines give frame interval and
-GPU time for every frame, for D3DMetal and M4DX alike. This is the same metric `tools/returnal-ab.sh` uses.
-`CX_APPLEGPTK_LIBD3DSHARED_PATH` is set to the arm's own `libd3dshared.dylib`, as CrossOver's `bin/wine` would
-set it. `run-in-bottle.sh` doesn't set it.
+All three arms run with `MTL_HUD_ENABLED=1 MTL_HUD_LOG_ENABLED=1`. The `metal-HUD:` log lines give the frame interval
+and GPU time of every frame for D3DMetal and M4DX alike, the same metric `tools/returnal-ab.sh` uses.
+`CX_APPLEGPTK_LIBD3DSHARED_PATH` is set to each arm's own `libd3dshared.dylib`, as CrossOver's `bin/wine` would
+set it (`run-in-bottle.sh` doesn't).
 
 ## Running D3DMetal 4.0b3 without touching CrossOver.app
 
@@ -62,49 +64,86 @@ is not used for anything other than these runs.
 
 The HUD labels 4.0b3 as Metal 4, like M4DX, and 3.0 as classic Metal.
 
-## Numbers
+## Procedure
 
-From the Metal HUD frame log: 10 s of still camera (the record-hzd.sh phase), then 8 s walking forward. fps is
-frames / summed frame intervals, and p50/p99 are frame-interval percentiles. The HUD reports *displayed* intervals
-("Composited"), so they are quantised to the 120 Hz refresh (8.33 / 16.67 / 25 ms ...) for every arm, including
-M4DX with tearing allowed. GPU ms is the HUD's per-frame GPU time (p50).
+- **Conditions.** AC power, checked before every run and again at its end (`pmset -g batt`). The coordinator
+  held a quiet window: no other agent's replay, vkd3d run, build or xctrace, and nobody at the desktop. The load
+  average stayed at 6-13 during the runs, about the game's own load. `gpu.lock` and the bottle lock were held
+  throughout.
+- **Order.** Interleaved ABC CBA ABC (V-sync on, 3 runs per arm). Then a second round with V-sync off,
+  ABC CBA (2 runs per arm). For that round only `Vsync = False` was written into the bottle's own profile
+  `graphicsconfig.ini`, launched with `M4DX_HZD_SETTINGS=keep`. The standard ini was restored afterwards.
+- **Getting to gameplay.** For each run: launch, main menu, Continue (F), then wait for gameplay.
+  - M4DX: `wait-gameplay.py` on the M4DX stats.
+  - D3DMetal: the HUD's median GPU time per frame stays above 4 ms for 3 log lines in a row. The menu is about
+    1.4 ms, the loading screen about 0.6 ms, gameplay about 6-7 ms.
+  - Every run took a screenshot at the start and end of the measured window. All 15 show gameplay in the same
+    spot, with no pause menu and no loading screen. The D3DMetal arms reached gameplay 25-31 s after Continue,
+    M4DX after 10-12 s.
+- **Window.** 15 s settle, then 10 s still camera and 8 s walking forward (W), as in `record-hzd.sh` speed mode.
+- **Clock.** `bench/gpufreq --ms 250` (#241, built from main) ran for the whole 18 s window of every run. MHz is
+  the median of its 250 ms samples (residency-weighted mean clock while the GPU is not off).
+- **Metrics.** fps = frames / sum of frame intervals. p50 and p99 are frame-interval percentiles. GPU ms is the
+  HUD's per-frame GPU time (p50). Each table entry is the median over the runs.
 
-**Warm-up runs, on AC power, one run per arm (indicative only):**
+## Results
 
-| run | phase | frames | fps | ft p50 | ft p99 | GPU ms p50 | note |
-|---|---|---|---|---|---|---|---|
-| A (3.0) | still | 901 | 89.3 | 8.33 | 16.67 | 6.81 | gameplay |
-| A (3.0) | still+walk | 1770 | 87.5 | 8.33 | 17.96 | 6.73 | |
-| B (4.0b3) | still | 1064 | 105.5 | 8.33 | 16.67 | 6.94 | **invalid: the game was in its pause menu** (first 4.0b3 run: cold shader cache, the window lost focus during the long load) |
-| C (M4DX) | still | 966 | 97.5 | 8.33 | 41.67 | 7.18 | gameplay; M4DX_STATS presents 172-199 per 2 s |
-| C (M4DX) | still+walk | 1865 | 93.4 | 8.33 | 41.67 | 6.98 | |
+**V-sync on (standard settings), 3 runs per arm, still camera (10 s):**
 
-**Interleaved series (A1 B1 C1 C2 B2 A2, on battery, machine loaded): not valid:**
-
-| run | fps (still) | ft p50 | ft p99 | GPU ms p50 | note |
+| arm | fps (median; runs) | frame p50 ms | frame p99 ms | GPU ms p50 | GPU MHz |
 |---|---|---|---|---|---|
-| A1 | 66.2 | 16.67 | 25.0 | 7.49 | |
-| B1 | 36.8 | 25.0 | 100 | 8.01 | |
-| C1 | 40.8 | 25.0 | 41.7 | 11.13 | gameplay reached after 59 s (warm-up: 44 s) |
-| C2 | 23.2 | 41.7 | 99 | 12.04 | gameplay reached after 379 s; same compile counts as the warm-up, so the M4DX caches were warm |
-| B2 | 18.8 | 41.7 | 317 | 12.11 | HUD showed 15.7 fps / 27 ms GPU at the start |
-| A2 | 41.9 | 16.67 | 81 | 0.64 | still on the loading screen when measured (the 90 s fixed wait wasn't enough) |
+| A D3DMetal 3.0 | 119.6 (119.6, 119.8, 119.5) | 8.33 | 8.33 | 5.97 | 1616 (1597, 1616, 1618) |
+| B D3DMetal 4.0b3 | 118.0 (118.0, 118.6, 118.0) | 8.33 | **16.67** | 6.66 | 1615 (1615, 1617, 1615) |
+| C M4DX f6372c6 | 119.6 (119.7, 119.6, 119.3) | 8.33 | 8.33 | 6.64 | 1505 (1505, 1620, 1479) |
 
-GPU time per frame almost doubled for the same scene (7 -> 12 ms) between the warm-ups and the series. That
-points to GPU contention and/or a battery power state, not to anything an arm did. No conclusion about B vs A or
-vs C should be drawn from these runs.
+Still + walk (18 s) gives the same picture: A 119.4 / 5.90 ms, B 118.1 / 6.65 ms, C 119.4 / 6.56 ms. With V-sync on,
+the HUD reports *displayed* intervals ("Composited"), quantised to the 120 Hz panel. M4DX's own present count
+(`M4DX_STATS`) is 239 per 2 s window, so it also stops at the cap even with `M4DX_ALLOW_TEARING=1`. This round
+can't rank the backends by speed. It shows that all three hold 120 Hz in this scene and that 4.0b3 alone misses a
+vsync now and then.
+
+**V-sync off (uncapped), 2 runs per arm, ABC CBA:**
+
+| arm | phase | fps (median; runs) | frame p50 ms | frame p99 ms | GPU ms p50 | GPU MHz |
+|---|---|---|---|---|---|---|
+| A D3DMetal 3.0 | still | 137.0 (134.6, 139.3) | 7.17 | 11.95 | 5.88 | 1588 (1593, 1582) |
+| B D3DMetal 4.0b3 | still | 144.7 (143.4, 145.9) | 6.84 | 12.30 | 7.03 | 1550 (1552, 1547) |
+| C M4DX f6372c6 | still | 143.2 (140.6, 145.8) | 6.91 | 12.37 | 6.91 | 1501 (1487, 1515) |
+| A | still+walk | 135.5 (133.2, 137.7) | 7.36 | 12.31 | 5.79 | |
+| B | still+walk | 146.8 (146.0, 147.6) | 6.60 | 12.43 | 6.91 | |
+| C | still+walk | 145.0 (142.6, 147.3) | 6.79 | 12.38 | 6.80 | |
+
+M4DX's own present rate in this round: 282 and 292 per 2 s (141 and 146 fps), which agrees with the HUD.
+
+**M4DX's gap:**
+- **vs D3DMetal 3.0: +4.6 % fps** with the still camera, +7.0 % for still + walk. Both M4DX runs are faster than
+  both 3.0 runs.
+- **vs D3DMetal 4.0b3: -1.0 %** with the still camera, -1.3 % for still + walk. That is within noise: the runs
+  overlap, and M4DX spreads 3.7 % between its two runs.
+- With V-sync on, all three are at the cap: M4DX equals 3.0, and 4.0b3 is 1.3 % lower because of missed vsyncs.
+
+**GPU clock:** no run differs more than 10 % from the others. The V-sync-on median across all runs is 1615 MHz.
+The furthest from it are C1 (1505, -6.8 %) and C3 (1479, -8.4 %). In both rounds M4DX runs at a 3-7 % lower clock
+than D3DMetal at the same or higher frame rate (DVFS settles lower). Its HUD GPU ms (about 6.6-6.9 ms, the same as
+4.0b3) is therefore partly a clock effect. Scaled to the D3DMetal clock it would be 3-7 % lower, about 6.2-6.5 ms: still above 3.0's 5.9 ms.
+Caveat: the HUD's GPU time comes from Metal's own command-buffer timing. 3.0 uses classic Metal, while 4.0b3 and
+M4DX use Metal 4 queues, so the GPU ms column may not be strictly comparable across that line
+(`research/live_gpu_vs_d3dmetal.md` saw Instruments miss part of M4DX's Metal 4 work).
 
 ## Visual / stability
 
-All arms rendered the scene correctly in the screenshots taken at the start and end of each phase. No crash and no
-dialog appeared. HZD on 4.0b3 behaves like 3.0 (same draw/dispatch counts on the HUD: ~1350 draws and ~140
-dispatches per frame). The first 4.0b3 launch compiles its shaders from scratch and loads much more slowly.
+All 15 measured runs reached gameplay and rendered the scene correctly at the start and end of the window. There
+were no crashes, no dialogs and no hangs. 4.0b3 issues about the same work per frame as 3.0 (~1,350-1,400 draws,
+~140 dispatches on the HUD). The first 4.0b3 launch on a machine builds its shader cache, so its first load is much
+slower. Popcheck was not run.
 
-## Rerun recipe (to do)
+## Earlier attempt (invalid)
 
-On AC power, with no vkd3d/replay/build running and nobody at the desktop: ABC CBA ABC (>= 3 runs per arm). Use
-a gameplay check for the D3DMetal arms instead of the fixed 90 s wait: HUD GPU ms > ~4, or a screenshot. The
-loading screen measures ~0.6 ms and the pause menu ~6.9 ms, so also look at the screenshot. Record
-`pmset -g batt` and the load average per run. The driver used here (`gptk4b3-run.sh`, `gptk4b3-series.sh`,
-`gptk4b3-agg.py`) is record-hzd.sh's speed mode plus the HUD log. It was kept in the session scratchpad, not
-in git.
+The first series (#242) ran on battery, with other agents' vkd3d runs and builds loading the machine (load
+average 20-110) and someone using the desktop. Every arm ran 2-5x slower than here. Those numbers are void.
+The one useful finding from it: a fixed wait isn't enough to reach gameplay, so check the HUD and take a
+screenshot.
+
+The driver scripts (`gptk4b3-run2.sh` / `-run3.sh`, `-series2.sh`, `-agg.py`, `-hudgpu.py`) are
+`record-hzd.sh` speed mode plus the HUD log, the gpufreq sampler and the gameplay check above. They were kept in
+the session scratchpad, not in git.
