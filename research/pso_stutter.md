@@ -122,3 +122,31 @@ Reading:
   sdk_configuration*, root_signature_embedded) and test_rgb9e5_rendering crash -> timeout (failing in both).
 Thread safety: PSO creation from many app threads already ran concurrently (pso-bench uses 16); the memo and the
 pipeline dedupe take a per-key lock while they create, the pool and first-use waits share one per-PSO slot.
+
+## Live result on the M4: DEFER is worse for HZD (2026-12-06)
+
+Mac mini M4 10-core GPU, macOS 27.0.1, CrossOver 26.3, main f1c0fb1, HZD 1280×720 lowest
+(`M4DX_HZD_SETTINGS=keep`). CrossOver's own Metal cache
+(`$(getconf DARWIN_USER_CACHE_DIR)com.codeweavers.CrossOver.wineloader/com.apple.metal`, not the shared
+macOS one) was emptied before every run; 180 s cool-down; order off, s, s, off, off, s
+(s = `M4DX_PSO_DEFER=1 M4DX_PSO_STAGES=1`). Frame intervals over the last 60 s of the run:
+
+| run | >50 / >100 / >250 ms | worst ms | fps | MHz / Mcycles per frame | mtl_pipeline CPU ms (run) |
+|---|---|---|---|---|---|
+| off | 10 / 4 / 1 | 267 | 53.6 | 1466 / 20.7 | 456 k |
+| off | 13 / 5 / 1 | 300 | 45.4 | 1299 / 19.6 | 534 k |
+| off | 18 / 2 / 0 | 233 | 50.2 | 1412 / 20.6 | 459 k |
+| s | 144 / 73 / 30 | 1233 | 29.5 | 1300 / 18.1 | 579 k |
+| s | 140 / 73 / 30 | 1000 | 26.8 | 1157 / 15.3 | 593 k |
+| s | 134 / 80 / 41 | 1183 | 28.2 | 1083 / 20.6 | 905 k |
+
+- With a cold cache HZD creates ~26.3k PSOs at load. Off, the compiles finish inside the creating calls at about
+  the time gameplay starts, and gameplay is clean.
+- With DEFER the creating calls return at once, so gameplay starts while ~240 compiles per 2 s window are still
+  running (~7 of 10 cores), and draws block on uncompiled PSOs (`pso_defer_wait` ≈290–435, ~18–20 s in total).
+  Total compile CPU is also higher (more parallel compiles under Rosetta).
+- GPU cycles per frame are equal, so the difference is CPU-side.
+
+Decision: `M4DX_PSO_DEFER` stays opt-in and is not a default candidate. It only helps games that create PSOs during
+gameplay; for precreate-at-load games it moves the backlog into gameplay. Possible mitigations (drain before the
+first Present after a burst, low-QoS workers capped at ~4) would at best match off on HZD and were not pursued.
