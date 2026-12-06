@@ -1625,6 +1625,10 @@ impl Encoder {
                         let recs = it.sync.nd.take(why);
                         self.nd_record(cb, &mut it, recs, matches!(why, 'a' | 'd'))?;
                     }
+                    if std::env::var_os("M4DX_CENSUS_ACCESS").is_some() {
+                        let j = |v: &[u64]| v.iter().map(|k| format!("{k:x}")).collect::<Vec<_>>().join(",");
+                        crate::passlog::ev(|| format!("Nx {op} w:{} r:{}", j(&a.wr), j(&a.acc)));
+                    }
                     it.sync.nd.note(&a);
                 }
             }
