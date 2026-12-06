@@ -22,6 +22,7 @@ pub mod formats;
 pub mod gsemu;
 pub mod handles;
 pub mod msc;
+pub mod needed;
 pub mod passlog;
 pub mod pipeline;
 pub mod pso_cache;

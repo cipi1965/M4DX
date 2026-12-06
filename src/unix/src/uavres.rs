@@ -17,12 +17,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
 
-/// M4DX_UAV_RESOURCE=1 and M4DX_UAV_TRACK=1, or M4DX_DISPATCH_OVERLAP=1.
+/// M4DX_UAV_RESOURCE=1 and M4DX_UAV_TRACK=1, or M4DX_DISPATCH_OVERLAP=1, or needed.rs's
+/// M4DX_BARRIER_CENSUS=1 / M4DX_DIAG_NEEDED_ONLY=1.
 pub fn enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         let on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
-        (on("M4DX_UAV_RESOURCE") && on("M4DX_UAV_TRACK")) || on("M4DX_DISPATCH_OVERLAP")
+        (on("M4DX_UAV_RESOURCE") && on("M4DX_UAV_TRACK")) || on("M4DX_DISPATCH_OVERLAP") || crate::needed::on()
     })
 }
 
@@ -33,6 +34,8 @@ pub enum UavSlot {
     Root(u32),
     /// A descriptor table at this byte offset; the descriptor at this index from the table's start.
     Table(u32, u32),
+    /// A CBV register backed by root constants: no resource.
+    Const,
 }
 
 /// The UAVs one group of shader stages (vertex-side, pixel or compute) of a pipeline may access.
@@ -132,6 +135,15 @@ impl Registry {
     }
 }
 
+/// The buffer containing GPU address `va` (vertex, index and other buffer addresses): its handle,
+/// ANY if unknown or ambiguous, None for address 0.
+pub fn buffer(va: u64) -> Option<u64> {
+    if va == 0 {
+        return None;
+    }
+    Some(reg().read().unwrap().buffer_at(va).map_or(ANY, |b| b.0))
+}
+
 /// Resolves a pipeline stage group's UAV slots against the root arguments `data` (top-level argument
 /// buffer of the bound root signature with hash `sig_hash`): the resources it may access, ANY in
 /// `out` for anything unknown. Duplicates are skipped.
@@ -157,6 +169,7 @@ pub fn resolve(u: &UavUse, sig_hash: u64, data: &[u8], out: &mut Vec<u64>) {
                 Some(va) => r.buffer_at(va).map_or(ANY, |b| b.0),
                 None => ANY,
             },
+            UavSlot::Const => continue,
             UavSlot::Table(off, index) => (|| {
                 let table = rd64(off)?;
                 let va = table.checked_add(index as u64 * 24)?;

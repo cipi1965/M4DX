@@ -222,6 +222,7 @@ impl Timestamps {
             // The resolves have to see the writes: an encoder that waits for all earlier work on
             // the queue and then updates the fence the resolves wait for.
             let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+            crate::needed::log("ts", MTLStages::All.0, MTLStages::Dispatch.0, crate::needed::WHY_TS);
             enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Dispatch, MTL4VisibilityOptions::Device);
             enc.updateFence_afterEncoderStages(written, MTLStages::Dispatch);
             enc.endEncoding();
@@ -242,6 +243,7 @@ impl Timestamps {
         }
         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
         if runs.is_empty() {
+            crate::needed::log("ts", MTLStages::All.0, MTLStages::Blit.0, crate::needed::WHY_TS);
             enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Blit, MTL4VisibilityOptions::Device);
         } else {
             enc.waitForFence_beforeEncoderStages(resolved, MTLStages::Blit);
@@ -257,6 +259,7 @@ impl Timestamps {
                 }
                 Item::Copy { src, src_offset, dst, dst_offset, size } => {
                     if unordered {
+                        crate::needed::log("ts", MTLStages::Blit.0, MTLStages::Blit.0, crate::needed::WHY_TS);
                         enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Blit, MTLStages::Blit, MTL4VisibilityOptions::Device);
                         unordered = false;
                     }

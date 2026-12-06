@@ -1050,6 +1050,11 @@ fn encode_ecl_barrier(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> Option<()> 
     Some(())
 }
 
+thread_local! {
+    /// needed.rs: origin bits of the tail barrier about to be encoded (encode_tail_barrier's `M` line).
+    static TAIL_WHY: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// The barrier at the end of a list (Sync::tail): an encoder that waits for earlier `after` stages and
 /// makes later `before` stages wait for it, as the ExecuteCommandLists barrier does for everything.
 fn encode_tail_barrier(cb: &ProtocolObject<dyn MTL4CommandBuffer>, after: MTLStages, before: MTLStages) {
@@ -1061,6 +1066,7 @@ fn encode_tail_barrier(cb: &ProtocolObject<dyn MTL4CommandBuffer>, after: MTLSta
     let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
     let here = MTLStages::Dispatch | MTLStages::Blit;
     crate::passlog::ev(|| format!("E {:x} {:x}", after.0, before.0));
+    crate::needed::log("E", after.0, before.0, TAIL_WHY.with(|w| w.get()));
     barrier("tail", e, after, here);
     crate::stats::count(crate::stats::BARRIERS, 1);
     crate::stats::barrier_kind("tail_end", here.bits() as u64, before.bits() as u64);
@@ -1558,6 +1564,42 @@ impl Encoder {
             // ExecuteIndirect with an emulated (mesh) pipeline: (records in upload memory, count,
             // stride, kind), drawn one by one after a GPU round trip.
             let mut emu_indirect: Option<(*const u32, u32, u64, u32)> = None;
+            // M4DX_BARRIER_CENSUS / M4DX_DIAG_NEEDED_ONLY (needed.rs): D3D12 barriers held back until
+            // a command needs them.
+            if crate::needed::on() {
+                let op = h.op as u32;
+                if op == wire::M4DX_OP_BARRIER {
+                    let c = read::<wire::m4dx_cmd_barrier>(rec)?;
+                    if crate::needed::State::deferrable(c.texture, c.state_before, c.state_after) {
+                        let held = it.sync.nd.hold(rec, c.texture);
+                        it.sync.nd_status = 0;
+                        if crate::needed::holds() {
+                            if !held {
+                                crate::passlog::ev(|| format!("B0 {:x} {:x} {:x}", c.texture, c.state_before, c.state_after));
+                            }
+                            bytes = &bytes[size..];
+                            continue;
+                        }
+                    } else {
+                        // Another barrier (aliasing): the held ones first, in order.
+                        if it.sync.nd.held() {
+                            let recs = it.sync.nd.take('o');
+                            self.nd_record(cb, &mut it, recs, true)?;
+                        }
+                        it.sync.nd.full();
+                        it.sync.nd_status = 1;
+                    }
+                } else if let Some(a) = nd_access(&it, op, rec) {
+                    if let Some(why) = it.sync.nd.conflict(&a) {
+                        if why == 'a' {
+                            crate::passlog::ev(|| format!("Na {op} {}", nd_any_why(&it, op)));
+                        }
+                        let recs = it.sync.nd.take(why);
+                        self.nd_record(cb, &mut it, recs, matches!(why, 'a' | 'd'))?;
+                    }
+                    it.sync.nd.note(&a);
+                }
+            }
             it.op = h.op as u32;
             if !it.pending_clears.is_empty() && !clear_neutral(h.op as u32) {
                 let keep = h.op as u32 == wire::M4DX_OP_BARRIER && {
@@ -2531,42 +2573,7 @@ impl Encoder {
                 // interpreter puts a full queue barrier in front of every encoder instead.
                 wire::M4DX_OP_BARRIER => {
                     let c = read::<wire::m4dx_cmd_barrier>(rec)?;
-                    crate::passlog::ev(|| format!("B {:x} {:x} {:x}", c.texture, c.state_before, c.state_after));
-                    // A transition of the open previous pass's attachments ends it. Barriers without a
-                    // resource (UAV, aliasing; both are texture 0 in v27 captures) don't: nothing ran
-                    // since the pass's draws, which wrote only its attachments unless they may have
-                    // written UAVs (adopt_carry then follows Sync::in_pass), and the barrier goes into
-                    // the continued pass as a queue barrier against earlier encoders.
-                    if let Some(k) = &it.carry {
-                        if c.texture != 0 && attachments(Some(&k.rts)).contains(&c.texture) {
-                            it.end_carry();
-                        }
-                    }
-                    if it.rebound && it.rts.as_ref().is_some_and(|r| binds(r, c.texture)) {
-                        it.end_render();
-                    }
-                    // A UAV barrier inside a render pass none of whose draws so far accessed UAVs from
-                    // vertex-side stages: only fragment work of the pass can be on either side of it
-                    // until a draw whose vertex-side stages access UAVs, which ends the pass first
-                    // (`hold_uav`, prepare_draw). Its vertex-side wait stays deferred instead of
-                    // ending the pass, and the fragment side goes into the pass (Sync::in_pass) only
-                    // when a draw follows in it (`in_pass_due`): barriers at the end of a pass, before
-                    // a dispatch, copy or clear, go to the next encoder as before.
-                    let hold = it.enc.is_some() && !it.pass_geo_access && Sync::uav_barrier(c.texture, c.state_before, c.state_after) && uav_in_pass();
-                    let recent = it.sync.geo_recent;
-                    it.sync.barrier(c.texture, c.state_before, c.state_after);
-                    if hold && it.sync.geo_recent != recent {
-                        it.hold_uav = true;
-                        it.in_pass_due = true;
-                        it.sync.geo_recent = recent;
-                        crate::passlog::ev(|| "h".to_string());
-                    } else if it.enc.is_some() {
-                        if it.sync.in_pass(ProtocolObject::from_ref(&**it.enc.as_ref().unwrap())) {
-                            it.in_pass_due = false;
-                        } else {
-                            it.end_render();
-                        }
-                    }
+                    apply_barrier(&mut it, &c);
                 }
                 wire::M4DX_OP_DISCARD => {
                     // A predicated discard may not happen: ignored.
@@ -2627,6 +2634,12 @@ impl Encoder {
         if let Some((op, t)) = op_start {
             crate::stats::op_time(op, t.elapsed().as_nanos() as u64);
         }
+        // needed.rs: barriers still held are recorded at the list's end (needed.rs: not handed on).
+        if crate::needed::on() && it.sync.nd.held() {
+            let recs = it.sync.nd.take('l');
+            it.pos = base + index;
+            self.nd_record(&cur, &mut it, recs, true)?;
+        }
         it.op = crate::stats::PASS_END_LIST;
         it.pos = base + index;
         it.end_carry();
@@ -2643,6 +2656,8 @@ impl Encoder {
                     }
                     let mut k = Sync { pending: [None, None], geo_wait: MTLStages::empty(), uav_access: MTLStages::empty(), ..Sync::default() };
                     k.producer = std::mem::replace(&mut it.sync.producer, MTLStages::empty());
+                    k.producer_why = std::mem::take(&mut it.sync.producer_why);
+                    k.geo_pass_why = std::mem::take(&mut it.sync.geo_pass_why);
                     k.geo_pass = std::mem::take(&mut it.sync.geo_pass);
                     k
                 } else {
@@ -2687,6 +2702,31 @@ impl Encoder {
             e.base = base + index;
         }
         Ok(cur)
+    }
+
+    /// needed.rs: the held barrier records `recs` are recorded now, before the current command (`unk`:
+    /// because something was unknown). In census mode they were recorded where the application put
+    /// them; only their origin bits change.
+    fn nd_record(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, recs: Vec<Vec<u8>>, unk: bool) -> Result<(), &'static str> {
+        if !crate::needed::holds() {
+            it.sync.nd_promote(unk);
+            return Ok(());
+        }
+        let op = it.op;
+        it.sync.nd_status = if unk { 2 } else { 1 };
+        for r in &recs {
+            let c = read::<wire::m4dx_cmd_barrier>(r)?;
+            // As the main loop does for a barrier record.
+            if !it.pending_clears.is_empty() && (c.texture == 0 || it.pending_clears.iter().any(|p| p.texture() == c.texture)) {
+                self.flush_clears(cb, it);
+            }
+            it.op = wire::M4DX_OP_BARRIER;
+            apply_barrier(it, &c);
+            it.undef.after_op(wire::M4DX_OP_BARRIER, r);
+        }
+        it.op = op;
+        it.sync.nd_status = 0;
+        Ok(())
     }
 
     /// Encodes the pending clears as passes of their own, in recording order.
@@ -4372,6 +4412,17 @@ struct Sync {
     recorded: Option<(MTLStages, MTLStages)>,
     /// M4DX_DISPATCH_OVERLAP=1: what the dispatches of the open compute encoder access.
     dov: DispatchDeps,
+    /// M4DX_BARRIER_CENSUS / M4DX_DIAG_NEEDED_ONLY (needed.rs): held barriers and UAV accesses.
+    nd: crate::needed::State,
+    /// needed.rs origin bits (WHY_*) of `pending`'s slots, of what the open encoder took (its producer
+    /// barrier), of the deferred geometry wait and of the one the open pass took. Passlog only.
+    why: [u32; 2],
+    producer_why: u32,
+    geo_why: u32,
+    geo_pass_why: u32,
+    /// Origin bits of the barrier being recorded (`need`), and the status of D3D12 barriers recorded now.
+    tag: u32,
+    nd_status: u8,
 }
 
 /// The resources one dispatch may access and write (crate::uavres keys: unix handles, ANY = unknown).
@@ -4480,11 +4531,21 @@ pub(crate) struct SyncTail {
     geo_wait: MTLStages,
     uav_access: MTLStages,
     states: Vec<(u64, u32)>,
+    nd: crate::needed::State,
+    why: [u32; 2],
 }
 
 impl Default for SyncTail {
     fn default() -> SyncTail {
-        SyncTail { pending: [None, None], attachments: Vec::new(), geo_wait: MTLStages::empty(), uav_access: MTLStages::empty(), states: Vec::new() }
+        SyncTail {
+            pending: [None, None],
+            attachments: Vec::new(),
+            geo_wait: MTLStages::empty(),
+            uav_access: MTLStages::empty(),
+            states: Vec::new(),
+            nd: crate::needed::State::fresh(),
+            why: [0, 0],
+        }
     }
 }
 
@@ -4501,7 +4562,30 @@ impl Default for Sync {
         let geo_wait = if narrow_stages() { MTLStages::All } else { MTLStages::empty() };
         let uav_access = if uav_track() { Sync::SHADERS } else { MTLStages::empty() };
         let start = Sync::slots(start.0, start.1);
-        Sync { pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None, dov: DispatchDeps::default() }
+        let why = start.map(|p| if p.is_some() { crate::needed::WHY_LSTART } else { 0 });
+        Sync {
+            pending: start,
+            producer: MTLStages::empty(),
+            attachments: Vec::new(),
+            geo_wait,
+            geo_recent: MTLStages::empty(),
+            recent_other: false,
+            geo_pass: false,
+            uav_access,
+            tailed: false,
+            app: start,
+            int_before: MTLStages::empty(),
+            states: Vec::new(),
+            recorded: None,
+            dov: DispatchDeps::default(),
+            nd: crate::needed::State::default(),
+            why,
+            producer_why: 0,
+            geo_why: if geo_wait.is_empty() { 0 } else { crate::needed::WHY_LSTART },
+            geo_pass_why: 0,
+            tag: 0,
+            nd_status: 0,
+        }
     }
 }
 
@@ -4525,12 +4609,15 @@ impl Sync {
             if uav_track() {
                 self.uav_access = t.uav_access;
             }
+            self.why = t.why;
         } else {
+            self.tag = crate::needed::WHY_CARRY;
             for (a, b) in t.pending.into_iter().flatten() {
                 self.need(a, b);
             }
         }
         self.states = t.states;
+        self.nd = t.nd;
         crate::passlog::ev(|| {
             let f = |p: Option<(MTLStages, MTLStages)>| p.map_or("-".to_string(), |(a, b)| format!("{:x}:{:x}", a.0, b.0));
             format!("t {} {} {:x} {:x}", f(self.pending[0]), f(self.pending[1]), self.geo_wait.0, self.uav_access.0)
@@ -4545,6 +4632,8 @@ impl Sync {
             geo_wait: self.geo_wait,
             uav_access: self.uav_access,
             states: std::mem::take(&mut self.states),
+            nd: std::mem::take(&mut self.nd),
+            why: std::mem::take(&mut self.why),
         }
     }
 
@@ -4595,6 +4684,7 @@ impl Sync {
     /// barrier, as before). The D3D12 and own parts go too.
     fn taken(&mut self, k: usize, after: MTLStages) {
         self.pending[k] = None;
+        self.why[k] = 0;
         if !self.split() {
             if let Some(p) = &mut self.pending[1 - k] {
                 p.0 = after;
@@ -4613,8 +4703,32 @@ impl Sync {
         if self.split() { self.pending[k] } else { self.union() }
     }
 
+    /// Origin bits of what encoders of slot `k` take now (Sync::view).
+    fn why_of(&self, k: usize) -> u32 {
+        if self.split() { self.why[k] } else { self.why[0] | self.why[1] }
+    }
+
+    /// Origin bits `w` for the slots `before` reaches.
+    fn mark(&mut self, before: MTLStages, w: u32) {
+        for (k, kind) in Sync::KINDS.iter().enumerate() {
+            if before.intersects(*kind) {
+                self.why[k] |= w;
+            }
+        }
+    }
+
+    /// needed.rs: the held D3D12 barriers are recorded now (census: they would be); those still
+    /// pending count as needed (`unk`: for an unknown reason).
+    fn nd_promote(&mut self, unk: bool) {
+        for w in &mut self.why {
+            *w = crate::needed::promote(*w, unk);
+        }
+        self.geo_why = crate::needed::promote(self.geo_why, unk);
+    }
+
     /// A wait M4DX's own work needs (not a D3D12 one): it ends with the list (SyncTail).
     fn need_int(&mut self, after: MTLStages, before: MTLStages) {
+        self.mark(before, crate::needed::WHY_INT);
         Sync::or_into(&mut self.pending, after, before);
         self.int_before |= before & (Sync::COMPUTE | Sync::RENDER);
     }
@@ -4630,6 +4744,7 @@ impl Sync {
     /// Everything after waits for everything before (M4DX's own passes).
     fn pending_all(&mut self) {
         self.pending = Sync::slots(MTLStages::All, MTLStages::All);
+        self.why = [crate::needed::WHY_INT; 2];
         self.app = [None, None];
         self.int_before = Sync::COMPUTE | Sync::RENDER;
         self.recorded = None;
@@ -4677,12 +4792,14 @@ impl Sync {
                 let compute_pending = self.pending[0].is_some() || self.dov.pre;
                 let after = if compute_pending { MTLStages::Dispatch | MTLStages::Blit } else { MTLStages::Blit };
                 crate::stats::barrier_kind("enc_copy", after.bits() as u64, MTLStages::Blit.bits() as u64);
+                crate::needed::log("Yc", after.0, MTLStages::Blit.0, crate::needed::WHY_INT);
                 enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(after, MTLStages::Blit, MTL4VisibilityOptions::Device);
             }
         } else {
             crate::stats::count(crate::stats::ENCODERS, 1);
             note_encoder();
         }
+        self.tag = crate::needed::WHY_INT;
         self.need(MTLStages::Blit, MTLStages::Blit);
         self.emit(enc, Sync::COMPUTE);
         self.need_int(MTLStages::Blit, Sync::COMPUTE | Sync::RENDER);
@@ -4697,6 +4814,7 @@ impl Sync {
     }
 
     fn need(&mut self, after: MTLStages, before: MTLStages) {
+        self.mark(before, self.tag);
         Sync::or_into(&mut self.pending, after, before);
         Sync::or_into(&mut self.app, after, before);
     }
@@ -4717,11 +4835,13 @@ impl Sync {
         let (a, b) = self.recorded?;
         let (_, pb) = self.union()?;
         let b = b & pb;
+        TAIL_WHY.with(|w| w.set(self.why[0] | self.why[1]));
         (!b.is_empty() && !a.is_empty()).then_some((a, b))
     }
 
     /// The tail of the previous list's carried render pass: still pending in this list.
     fn inherit(&mut self, t: Option<(MTLStages, MTLStages)>) {
+        self.tag = crate::needed::WHY_CARRY;
         if let Some((a, b)) = t {
             self.need_recorded(a, b);
         }
@@ -4741,6 +4861,13 @@ impl Sync {
                 self.dov.other = true;
             }
         }
+        self.tag = if Sync::uav_barrier(resource, before, after) {
+            crate::needed::why_d3d12(true, self.nd_status)
+        } else if resource == 0 {
+            crate::needed::WHY_ALIAS
+        } else {
+            crate::needed::why_d3d12(false, self.nd_status)
+        };
         if resource != 0 && self.tailed && copy_narrow() {
             match self.states.iter_mut().find(|(h, _)| *h == resource) {
                 Some(e) => e.1 = after,
@@ -4790,6 +4917,7 @@ impl Sync {
         let strict = if other == 0 { MTLStages::empty() } else { state_stages(other) };
         let defer = b & geometry & !strict;
         if !defer.is_empty() {
+            self.geo_why |= self.tag;
             self.geo_wait |= a;
             self.geo_recent |= a;
             self.recent_other |= !Sync::uav_barrier(resource, before, after);
@@ -4810,12 +4938,15 @@ impl Sync {
         self.geo_pass = true;
         let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
         crate::passlog::ev(|| format!("v {:x} {:x}", after.0, geometry.0));
+        self.geo_pass_why |= std::mem::take(&mut self.geo_why);
+        crate::needed::log("v", after.0, geometry.0, self.geo_pass_why);
         barrier("geo_draw", enc, after, geometry);
     }
 
     /// A full barrier on the next encoder covers every deferred geometry wait: that encoder waits for
     /// everything and its producer barrier orders all later work.
     fn geo_clear(&mut self) {
+        self.geo_why = 0;
         self.geo_wait = MTLStages::empty();
         self.geo_recent = MTLStages::empty();
         self.recent_other = false;
@@ -4865,10 +4996,13 @@ impl Sync {
         let k = Sync::kind(stages);
         if let Some((after, before)) = self.view(k) {
             let now = before & stages;
+            let why = self.why_of(k);
             if !now.is_empty() {
                 crate::passlog::ev(|| format!("Q {:x} {:x}", after.0, now.0));
+                crate::needed::log("Q", after.0, now.0, why);
                 barrier("emit", enc, after, now);
             }
+            self.producer_why |= why;
             self.producer |= self.producer_for(before, stages);
             // The rest (the other kind's stages) stays pending for the next encoder of that kind.
             self.taken(k, after);
@@ -4878,6 +5012,8 @@ impl Sync {
     /// The open app encoder (running `stages`) ends: the producer barrier, if it waited for one.
     fn end(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, stages: MTLStages) {
         let before = std::mem::replace(&mut self.producer, MTLStages::empty());
+        let pwhy = std::mem::take(&mut self.producer_why);
+        let gwhy = std::mem::take(&mut self.geo_pass_why);
         let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
         if std::mem::take(&mut self.geo_pass) && !before.contains(geometry) && !Sync::full() && barrier_mode() != 2 {
             // Narrow: this encoder's vertex-side stages took the deferred geometry wait (`draw`); later
@@ -4886,6 +5022,7 @@ impl Sync {
             crate::stats::count(crate::stats::BARRIERS, 1);
             crate::stats::barrier_kind("end_geo", geometry.bits() as u64, geometry.bits() as u64);
             crate::passlog::ev(|| format!("p {:x}", geometry.0));
+            crate::needed::log("p", geometry.0, geometry.0, gwhy);
             enc.barrierAfterStages_beforeQueueStages_visibilityOptions(geometry, geometry, vis);
         }
         if before.is_empty() || Sync::full() || barrier_mode() == 2 {
@@ -4895,6 +5032,7 @@ impl Sync {
         crate::stats::count(crate::stats::BARRIERS, 1);
         crate::stats::barrier_kind("end", stages.bits() as u64, before.bits() as u64);
         crate::passlog::ev(|| format!("P {:x}", before.0));
+        crate::needed::log("P", stages.0, before.0, pwhy);
         enc.barrierAfterStages_beforeQueueStages_visibilityOptions(stages, before, vis);
     }
 
@@ -4909,9 +5047,11 @@ impl Sync {
         if !self.geo_recent.is_empty() {
             let a = std::mem::replace(&mut self.geo_recent, MTLStages::empty());
             self.recent_other = false;
+            self.tag = self.geo_why;
             self.need_recorded(a, MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh);
         }
         let Some((after, before)) = self.view(1) else { return true };
+        let why = self.why_of(1);
         let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
         if before.intersects(geometry) && after.intersects(MTLStages::Fragment) {
             return false;
@@ -4922,14 +5062,17 @@ impl Sync {
         let render = MTLStages::Fragment | geometry;
         // Later non-render work (dispatches, copies) still needs it as well (it stays pending).
         self.producer |= self.producer_for(before, Sync::RENDER);
+        self.producer_why |= why;
         self.taken(1, after);
         if before.intersects(render) {
             crate::passlog::ev(|| format!("q {:x} {:x}", after.0, (before & render).0));
+            crate::needed::log("q", after.0, (before & render).0, why);
             barrier("in_pass", enc, after, before & render);
         }
         if after.intersects(MTLStages::Fragment) && before.intersects(MTLStages::Fragment) && barrier_mode() != 2 {
             let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
             crate::stats::barrier_kind("enc_in_pass", MTLStages::Fragment.bits() as u64, MTLStages::Fragment.bits() as u64);
+            crate::needed::log("qe", MTLStages::Fragment.0, MTLStages::Fragment.0, why);
             enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Fragment, MTLStages::Fragment, vis);
         }
         true
@@ -4942,10 +5085,13 @@ impl Sync {
         self.recent_other = false;
         if let Some((after, before)) = self.view(1) {
             let render = before & Sync::RENDER;
+            let why = self.why_of(1);
             if !render.is_empty() {
                 crate::passlog::ev(|| format!("q {:x} {:x}", after.0, render.0));
+                crate::needed::log("qc", after.0, render.0, why);
                 barrier("carry", enc, after, render);
             }
+            self.producer_why |= why;
             self.producer |= self.producer_for(before, Sync::RENDER);
             // Compute stages stay pending.
             self.taken(1, after);
@@ -5005,6 +5151,7 @@ impl Sync {
             if barrier_mode() != 2 {
                 // Blit too: copies share the encoder (transfer_encoder).
                 crate::passlog::ev(|| format!("e {:x}", self.view(0).map_or(0, |p| p.0 .0)));
+                crate::needed::log("e", (MTLStages::Dispatch | MTLStages::Blit).0, MTLStages::Dispatch.0, self.why_of(0));
                 crate::stats::barrier_kind("enc_continue", 0, 0);
                 enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Dispatch | MTLStages::Blit, MTLStages::Dispatch, vis);
             }
@@ -5032,6 +5179,7 @@ impl Sync {
             let stages = MTLStages::Dispatch | MTLStages::Blit;
             enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(stages, stages, vis);
         }
+        crate::needed::log("Tc", MTLStages::All.0, MTLStages::All.0, crate::needed::WHY_INT);
         barrier("transfer_cont", enc, MTLStages::All, MTLStages::All);
         self.attachments.clear();
         self.geo_clear();
@@ -5043,6 +5191,7 @@ impl Sync {
         if attachments.iter().any(|a| *a != 0 && self.attachments.contains(a)) {
             // Narrow: only render passes wrote them (copies and M4DX's own passes clear the list), and
             // attachment loads and stores belong to the fragment stage (bench/ovbarrier.m, RT reuse).
+            self.tag = crate::needed::WHY_RT;
             if narrow_stages() {
                 self.need(MTLStages::Fragment, MTLStages::Fragment);
             } else {
@@ -5071,6 +5220,225 @@ impl Sync {
         self.attachments.clear();
         self.geo_clear();
         self.pending_all();
+    }
+}
+
+/// needed.rs: what command `op` may access, None if it accesses no resource (state, queries).
+/// Commands not known here may access anything.
+fn nd_access(it: &Interp, op: u32, rec: &[u8]) -> Option<crate::needed::Access> {
+    if matches!(
+        op,
+        wire::M4DX_OP_NOP
+            | wire::M4DX_OP_SET_BLEND_FACTOR
+            | wire::M4DX_OP_SET_DEPTH_BIAS
+            | wire::M4DX_OP_SET_DESCRIPTOR_HEAPS
+            | wire::M4DX_OP_SET_INDEX_BUFFER
+            | wire::M4DX_OP_SET_PIPELINE
+            | wire::M4DX_OP_SET_RENDER_TARGETS
+            | wire::M4DX_OP_SET_ROOT_CONSTANTS
+            | wire::M4DX_OP_SET_ROOT_DESCRIPTOR
+            | wire::M4DX_OP_SET_ROOT_SIGNATURE
+            | wire::M4DX_OP_SET_ROOT_TABLE
+            | wire::M4DX_OP_SET_SCISSORS
+            | wire::M4DX_OP_SET_STENCIL_REF
+            | wire::M4DX_OP_SET_STENCIL_REFS
+            | wire::M4DX_OP_SET_TOPOLOGY
+            | wire::M4DX_OP_SET_VERTEX_BUFFERS
+            | wire::M4DX_OP_SET_VIEWPORTS
+            | wire::M4DX_OP_SO_SET_TARGETS
+            | wire::M4DX_OP_WRITE_QUERY
+    ) {
+        return None;
+    }
+    // A record too short to read: anything.
+    let mut a = nd_work_access(it, op, rec).unwrap_or_else(crate::needed::Access::any);
+    // Resources placed in heaps, for barriers that may be aliasing barriers (needed.rs).
+    for &k in &a.acc {
+        if k == crate::uavres::ANY {
+            continue;
+        }
+        let heap = unsafe { handles::texture(k) }
+            .and_then(|t| t.heap.as_ref().map(|h| Arc::as_ptr(h) as u64))
+            .or_else(|| unsafe { handles::buffer(k) }.and_then(|b| b.heap.as_ref().map(|h| Arc::as_ptr(h) as u64)));
+        if let Some(h) = heap {
+            a.mem.push((h, k));
+        }
+    }
+    Some(a)
+}
+
+/// needed.rs passlog: why a command may access anything (`Na` lines): e emulated stages or stream
+/// output, n no pipeline, r a binding didn't resolve, o another command.
+fn nd_any_why(it: &Interp, op: u32) -> String {
+    // Which binding classes (u UAV, s SRV, c CBV) hold an unresolved one, b a vertex/index buffer.
+    let unresolved = |uses: &[&crate::uavres::UavUse], root: &RootState| {
+        let (hash, data) = root.sig.as_ref().map_or((0, &[][..]), |s| (s.ir.1, &root.data[..]));
+        let mut w = String::new();
+        for (u, ch) in uses.iter().zip(['u', 's', 'c']) {
+            let mut v = Vec::new();
+            crate::uavres::resolve(u, hash, data, &mut v);
+            if v.contains(&crate::uavres::ANY) {
+                w.push(ch);
+                if u.any {
+                    w.push('!');
+                }
+            }
+        }
+        w
+    };
+    match op {
+        wire::M4DX_OP_DRAW | wire::M4DX_OP_DRAW_INDEXED => match &it.pipeline {
+            None => "n".into(),
+            Some(p) if p.emu.is_some() || p.so.is_some() => "e".into(),
+            Some(p) => {
+                let Some(r) = p.res.as_deref() else { return "n".into() };
+                let mut w = unresolved(&[&r[0], &r[1], &r[2]], &it.root[0]);
+                if it.vbs.iter().any(|v| crate::uavres::buffer(v.gpu_va) == Some(crate::uavres::ANY)) || crate::uavres::buffer(it.ib.gpu_va) == Some(crate::uavres::ANY) {
+                    w.push('b');
+                }
+                format!("r{w}")
+            }
+        },
+        wire::M4DX_OP_DISPATCH => match &it.compute {
+            Some(p) => format!("r{}", unresolved(&[&p.uav, &p.srv, &p.cbv], &it.root[1])),
+            None => "n".into(),
+        },
+        _ => "o".into(),
+    }
+}
+
+/// `nd_access` for a command that accesses resources (None: unreadable record).
+fn nd_work_access(it: &Interp, op: u32, rec: &[u8]) -> Option<crate::needed::Access> {
+    use crate::needed::Access;
+    let mut a = Access::default();
+    let buf = |va: u64| crate::uavres::buffer(va);
+    match op {
+        wire::M4DX_OP_DRAW | wire::M4DX_OP_DRAW_INDEXED => {
+            let Some(p) = &it.pipeline else { return Some(Access::any()) };
+            let Some(res) = p.res.as_deref() else { return Some(Access::any()) };
+            if p.emu.is_some() || p.so.is_some() {
+                return Some(Access::any());
+            }
+            let root = &it.root[0];
+            let (hash, data) = root.sig.as_ref().map_or((0, &[][..]), |s| (s.ir.1, &root.data[..]));
+            let mut u = Vec::new();
+            crate::uavres::resolve(&res[0], hash, data, &mut u);
+            for k in u {
+                a.uav(k, res[0].writes);
+            }
+            let mut r = Vec::new();
+            crate::uavres::resolve(&res[1], hash, data, &mut r);
+            crate::uavres::resolve(&res[2], hash, data, &mut r);
+            for k in r {
+                a.read(k);
+            }
+            for vb in &it.vbs {
+                if let Some(k) = buf(vb.gpu_va) {
+                    a.read(k);
+                }
+            }
+            if op == wire::M4DX_OP_DRAW_INDEXED {
+                if let Some(k) = buf(it.ib.gpu_va) {
+                    a.read(k);
+                }
+            }
+            for t in attachments(it.rts.as_ref()) {
+                if t != 0 {
+                    a.write(t);
+                }
+            }
+        }
+        wire::M4DX_OP_DISPATCH => {
+            let Some(p) = &it.compute else { return Some(Access::any()) };
+            let root = &it.root[1];
+            let (hash, data) = root.sig.as_ref().map_or((0, &[][..]), |s| (s.ir.1, &root.data[..]));
+            let mut u = Vec::new();
+            crate::uavres::resolve(&p.uav, hash, data, &mut u);
+            for k in u {
+                a.uav(k, p.uav.writes);
+            }
+            let mut r = Vec::new();
+            crate::uavres::resolve(&p.srv, hash, data, &mut r);
+            crate::uavres::resolve(&p.cbv, hash, data, &mut r);
+            for k in r {
+                a.read(k);
+            }
+        }
+        wire::M4DX_OP_COPY_BUFFER => {
+            let c = read::<wire::m4dx_cmd_copy_buffer>(rec).ok()?;
+            a.read(c.src);
+            a.write(c.dst);
+        }
+        wire::M4DX_OP_COPY_TEXTURE => {
+            let c = read::<wire::m4dx_cmd_copy_texture>(rec).ok()?;
+            a.read(c.src);
+            a.write(c.dst);
+        }
+        wire::M4DX_OP_COPY_BUFFER_TO_TEXTURE | wire::M4DX_OP_COPY_TEXTURE_TO_BUFFER => {
+            let c = read::<wire::m4dx_cmd_copy_buffer_to_texture>(rec).ok()?;
+            a.write(c.src);
+            a.write(c.dst);
+        }
+        wire::M4DX_OP_RESOLVE => {
+            let c = read::<wire::m4dx_cmd_resolve>(rec).ok()?;
+            a.read(c.src);
+            a.write(c.dst);
+        }
+        wire::M4DX_OP_CLEAR_RTV => a.write(read::<wire::m4dx_cmd_clear_rtv>(rec).ok()?.texture),
+        wire::M4DX_OP_CLEAR_DSV => a.write(read::<wire::m4dx_cmd_clear_dsv>(rec).ok()?.texture),
+        wire::M4DX_OP_DISCARD => a.write(read::<wire::m4dx_cmd_discard>(rec).ok()?.texture),
+        wire::M4DX_OP_CLEAR_UAV => {
+            let c = read::<wire::m4dx_cmd_clear_uav>(rec).ok()?;
+            let k = if c.texture != 0 { c.texture } else { buf(c.buffer_va).unwrap_or(crate::uavres::ANY) };
+            a.uav(k, true);
+        }
+        wire::M4DX_OP_WRITE_IMMEDIATE => {
+            let c = read::<wire::m4dx_cmd_write_immediate>(rec).ok()?;
+            a.write(buf(c.gpu_va).unwrap_or(crate::uavres::ANY));
+        }
+        // ExecuteIndirect, SetPredication, anything else.
+        _ => return Some(Access::any()),
+    }
+    Some(a)
+}
+
+/// A recorded D3D12 barrier (M4DX_OP_BARRIER), applied to the list's encoding state.
+fn apply_barrier(it: &mut Interp, c: &wire::m4dx_cmd_barrier) {
+    crate::passlog::ev(|| format!("B {:x} {:x} {:x}", c.texture, c.state_before, c.state_after));
+    // A transition of the open previous pass's attachments ends it. Barriers without a
+    // resource (UAV, aliasing; both are texture 0 in v27 captures) don't: nothing ran
+    // since the pass's draws, which wrote only its attachments unless they may have
+    // written UAVs (adopt_carry then follows Sync::in_pass), and the barrier goes into
+    // the continued pass as a queue barrier against earlier encoders.
+    if let Some(k) = &it.carry {
+        if c.texture != 0 && attachments(Some(&k.rts)).contains(&c.texture) {
+            it.end_carry();
+        }
+    }
+    if it.rebound && it.rts.as_ref().is_some_and(|r| binds(r, c.texture)) {
+        it.end_render();
+    }
+    // A UAV barrier inside a render pass none of whose draws so far accessed UAVs from
+    // vertex-side stages: only fragment work of the pass can be on either side of it
+    // until a draw whose vertex-side stages access UAVs, which ends the pass first
+    // (`hold_uav`, prepare_draw). Its vertex-side wait stays deferred instead of
+    // ending the pass, and the fragment side goes into the pass (Sync::in_pass) only
+    // when a draw follows in it (`in_pass_due`): barriers at the end of a pass, before
+    // a dispatch, copy or clear, go to the next encoder as before.
+    let hold = it.enc.is_some() && !it.pass_geo_access && Sync::uav_barrier(c.texture, c.state_before, c.state_after) && uav_in_pass();
+    let recent = it.sync.geo_recent;
+    it.sync.barrier(c.texture, c.state_before, c.state_after);
+    if hold && it.sync.geo_recent != recent {
+        it.hold_uav = true;
+        it.in_pass_due = true;
+        it.sync.geo_recent = recent;
+        crate::passlog::ev(|| "h".to_string());
+    } else if it.enc.is_some() {
+        if it.sync.in_pass(ProtocolObject::from_ref(&**it.enc.as_ref().unwrap())) {
+            it.in_pass_due = false;
+        } else {
+            it.end_render();
+        }
     }
 }
 
@@ -5141,6 +5509,7 @@ fn state_stages(state: u32) -> MTLStages {
 pub fn full_barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
     crate::stats::count(crate::stats::ENCODERS, 1);
     note_encoder();
+    crate::needed::log("I", MTLStages::All.0, MTLStages::All.0, crate::needed::WHY_INT);
     barrier("full_barrier", enc, MTLStages::All, MTLStages::All);
 }
 
