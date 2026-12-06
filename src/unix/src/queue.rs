@@ -2821,6 +2821,8 @@ impl Encoder {
         let mut folded: Vec<(i32, PendingClear, u32, u32)> = Vec::new();
         // Attachments whose store action waits for the pass's end (MTLStoreActionUnknown).
         let mut dstore: Vec<crate::discard::PendingStore> = Vec::new();
+        // Depth and stencil attachments set up below (for the stats count).
+        let mut ds_bound = (false, false);
         for i in 0..rts.count.min(8) as usize {
             let v = &rts.rt[i];
             if mask & (1 << i) == 0 {
@@ -2875,6 +2877,7 @@ impl Encoder {
                 da.setLoadAction(MTLLoadAction::Load);
                 da.setStoreAction(MTLStoreAction::Store);
                 let has_stencil = tex.mtl.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8;
+                ds_bound = (true, has_stencil);
                 if has_stencil {
                     let sa = rp.stencilAttachment();
                     sa.setTexture(Some(&tex.mtl));
@@ -2954,9 +2957,14 @@ impl Encoder {
         // DontCare loads that survived the folded clears (placeholders come below).
         if crate::stats::enabled() && crate::discard::mode() != 0 {
             let mut n = (0..8).filter(|&i| mask & (1 << i) != 0 && unsafe { rp.colorAttachments().objectAtIndexedSubscript(i) }.loadAction() == MTLLoadAction::DontCare).count();
-            n += [rp.depthAttachment().texture().is_some() && rp.depthAttachment().loadAction() == MTLLoadAction::DontCare,
-                  rp.stencilAttachment().texture().is_some() && rp.stencilAttachment().loadAction() == MTLLoadAction::DontCare]
-                .iter().filter(|&&b| b).count();
+            // Only attachments begin_render set up: the depth/stencil getters create descriptors, and a
+            // pass with them touched measured ~4 % slower on the GPU (hzd4, M5 Max and M2 Pro).
+            if ds_bound.0 && rp.depthAttachment().loadAction() == MTLLoadAction::DontCare {
+                n += 1;
+            }
+            if ds_bound.1 && rp.stencilAttachment().loadAction() == MTLLoadAction::DontCare {
+                n += 1;
+            }
             if n != 0 {
                 crate::stats::count(crate::stats::DONTCARE_LOAD, n as u64);
             }

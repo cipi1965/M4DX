@@ -76,6 +76,8 @@ const EXPLODE_MAX: u32 = 256;
 #[derive(Default)]
 pub struct Undef {
     marks: Vec<Mark>,
+    /// Some mark may have `uav` set (draws and dispatches then drop those).
+    has_uav: bool,
 }
 
 impl Undef {
@@ -102,6 +104,7 @@ impl Undef {
         // A UAV write needs the texture in UNORDERED_ACCESS: a transition barrier we see (after_op),
         // except for simultaneous-access textures, which are promoted implicitly.
         let uav = c.kind & wire::M4DX_DISCARD_SIMULTANEOUS != 0 && t.mtl.usage().contains(MTLTextureUsage::ShaderWrite);
+        self.has_uav |= uav;
         if self.marks.iter().any(|m| m.tex == c.texture && m.mip == wire::M4DX_DISCARD_ALL) {
             return;
         }
@@ -220,7 +223,10 @@ impl Undef {
             // Render-target writes were handled when the pass began; UAV writes may hit any
             // shader-writable texture.
             wire::M4DX_OP_DRAW | wire::M4DX_OP_DRAW_INDEXED | wire::M4DX_OP_DISPATCH | wire::M4DX_OP_EXECUTE_INDIRECT => {
-                self.marks.retain(|m| !m.uav);
+                if self.has_uav {
+                    self.marks.retain(|m| !m.uav);
+                    self.has_uav = false;
+                }
                 return;
             }
             wire::M4DX_OP_CLEAR_RTV => rd::<wire::m4dx_cmd_clear_rtv>(rec).map(|c| c.texture),
@@ -258,7 +264,7 @@ impl Scan {
     /// `streams`: the unit's command lists in submission order.
     pub fn build(streams: &[&[u8]]) -> Scan {
         let mut s = Scan::default();
-        if mode() == 0 {
+        if mode() == 0 || no_defer() {
             return s;
         }
         let mut pos = 0u32;
