@@ -378,6 +378,68 @@ def overlap(R):
     return o2e, oVF, oCR
 
 
+def concurrency(T):
+    """Splits 'compute alongside V/F' (per frame, ms) by where the compute work came from: the same command buffer
+    as the render work it ran with, a command buffer with no render work (a compute or copy queue, or compute-only
+    lists of the direct queue), or another command buffer with render work; and how much of it ran with render
+    work submitted before the latest present (the previous frame's)."""
+    b0, b1 = T.bounds[0], T.bounds[-1]
+    R = [r for r in T.R if b0 < r['s'] <= b1]
+    render_cbs = {r['cb'] for r in R if r['cb'] and chk(r['ch']) in 'VF'}
+    ev = []
+    for i, r in enumerate(R):
+        ev.append((r['s'], 1, i))
+        ev.append((r['e'], -1, i))
+    ev.sort(key=lambda x: (x[0], x[1]))
+    act = set()
+    out = collections.Counter()
+    last = None
+    pres = T.presents
+    for t, dl, i in ev:
+        if last is not None and t > last and act:
+            C = [R[j] for j in act if chk(R[j]['ch']) == 'C']
+            G = [R[j] for j in act if chk(R[j]['ch']) != 'C']
+            if C and G:
+                dt = t - last
+                gcb = {g['cb'] for g in G}
+                if any(c['cb'] and c['cb'] in gcb for c in C):
+                    k = 'same command buffer'
+                elif all(c['cb'] and c['cb'] not in render_cbs for c in C):
+                    k = 'compute-only command buffer'
+                else:
+                    k = 'other command buffer with render work'
+                out[k] += dt
+                # Cross-frame: a present between the render work's submit and the compute work's submit.
+                cs = max((c['submit'] or 0) for c in C)
+                gs = min((g['submit'] or 0) for g in G)
+                if pres and gs and cs and bisect.bisect_left(pres, cs) > bisect.bisect_left(pres, gs):
+                    out['... with the previous frame\'s render work'] += dt
+                out['total'] += dt
+        for_ = act.add if dl > 0 else act.discard
+        for_(i)
+        last = t
+    cc = collections.Counter()
+    for r in R:
+        if chk(r['ch']) == 'C':
+            cc['compute-only command buffer' if r['cb'] and r['cb'] not in render_cbs else 'command buffer with render work'] += r['d']
+    nf = max(len(T.bounds) - 1, 1) * T.div
+    return {k: v / NS / nf for k, v in out.items()}, {k: v / NS / nf for k, v in cc.items()}
+
+
+def print_concurrency(T, js):
+    o, cc = concurrency(T)
+    if js:
+        print(json.dumps(dict(alongside=o, compute=cc), indent=1))
+        return
+    print('compute-channel time per frame (ms):')
+    for k, v in sorted(cc.items()):
+        print('  %-44s %8.3f' % (k, v))
+    print('compute alongside V/F per frame (ms), by where the compute work came from:')
+    for k in ['total', 'same command buffer', 'compute-only command buffer', 'other command buffer with render work',
+              "... with the previous frame's render work"]:
+        print('  %-44s %8.3f' % (k, o.get(k, 0.0)))
+
+
 def frame_rows(T):
     """Assign each target interval to a frame k (bounds[k-1], bounds[k]] by its start time."""
     b = T.bounds
@@ -888,7 +950,7 @@ def print_timeline(T, bucket_ms):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('cmd', choices=['summary', 'gaps', 'compare', 'passes', 'timeline'])
+    ap.add_argument('cmd', choices=['summary', 'gaps', 'compare', 'passes', 'timeline', 'concurrency'])
     ap.add_argument('traces', nargs='+')
     ap.add_argument('--process', help='target process (substring); default: the non-WindowServer process with '
                     'the most GPU time')
@@ -934,6 +996,8 @@ def main(argv=None):
         print_summary(T, summarize(T), a.json)
     elif a.cmd == 'timeline':
         print_timeline(T, a.bucket_ms)
+    elif a.cmd == 'concurrency':
+        print_concurrency(T, a.json)
     else:
         print_gaps(T, a.top, a.json, a.csv)
 
