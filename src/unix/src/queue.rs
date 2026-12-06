@@ -1038,7 +1038,7 @@ impl Encoder {
         cur: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
         bytes: &[u8],
     ) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
-        self.encode_stream_carry(up, sink, cur, bytes, None, None)
+        self.encode_stream_carry(up, sink, cur, bytes, None, None, None)
     }
 
     /// `encode_stream`; with `carry` (M4DX_ENCODE_ASYNC=queue, consecutive lists of one call in one command
@@ -3272,8 +3272,8 @@ impl Encoder {
         it.pl_draws += 1;
         it.pass_uav |= p.writes_uavs;
         it.pass_geo_uav |= p.geo_writes_uavs;
-        it.pass_geo_access |= p.geo_uav_access;
         it.sync.note_draw_uavs(p.geo_uav_access, p.uav_access);
+        it.pass_geo_access |= p.geo_uav_access;
         let t_state = crate::stats::ops_enabled().then(std::time::Instant::now);
         let enc = it.enc.as_ref().unwrap();
         it.sync.draw(ProtocolObject::from_ref(&**enc), p.geo_reads);
