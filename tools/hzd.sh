@@ -35,12 +35,20 @@ launch)
     esac
     "$0" kill >/dev/null 2>&1 || true
     # Same in-game settings on every Mac (Gioele, #m4dx 2026-12-06): 1814x1178, no upscaling, V-sync on, no FPS cap.
-    # Overwrites every graphicsconfig.ini the game reads in this bottle (cfgredirect's AppData/Local/HZD-Mac and the
-    # default under Documents). M4DX_HZD_SETTINGS=keep leaves the bottle's own settings alone.
+    # Overwrites the graphicsconfig.ini files the game reads in this bottle (cfgredirect's AppData/Local/HZD-Mac, the
+    # default under Documents), but only files that really live inside the bottle: a Documents folder linked to the
+    # Mac's ~/Documents is shared with other bottles (someone's play bottle), so it is left alone with a warning.
+    # M4DX_HZD_SETTINGS=keep leaves the bottle's own settings alone.
     if [ "${M4DX_HZD_SETTINGS:-}" != keep ]; then
-        n=$(find "$PFX/drive_c/users" -name graphicsconfig.ini \( -path '*/HZD-Mac/*' -o -path '*/Documents/*' \) \
-            -exec cp "$ROOT/tools/hzd-settings/graphicsconfig.ini" {} \; -print 2>/dev/null | wc -l | tr -d ' ')
-        [ "$n" = 0 ] && echo "hzd.sh: no graphicsconfig.ini in $BOTTLE yet (start the game once): shared settings not applied" >&2
+        real_pfx=$(cd "$PFX" && pwd -P); n=0
+        for f in $(find -L "$PFX/drive_c/users" -name graphicsconfig.ini \( -path '*/HZD-Mac/*' -o -path '*/Documents/*' \) 2>/dev/null | tr ' ' '\001'); do
+            f=$(printf '%s' "$f" | tr '\001' ' '); real=$(cd "$(dirname "$f")" && pwd -P)
+            case "$real" in
+                "$real_pfx"/*) cp "$ROOT/tools/hzd-settings/graphicsconfig.ini" "$f" && n=$((n+1)) ;;
+                *) echo "hzd.sh: $real is outside $BOTTLE (shared with other bottles): shared settings not written there" >&2 ;;
+            esac
+        done
+        [ "$n" = 0 ] && echo "hzd.sh: no graphicsconfig.ini of $BOTTLE's own (start the game once, or use cfgredirect): shared settings not applied" >&2
     fi
     export WINEDEBUG="${WINEDEBUG:--all,err+module}"
     nohup perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' "$ROOT/tools/run-in-bottle.sh" --bottle "$BOTTLE" \
