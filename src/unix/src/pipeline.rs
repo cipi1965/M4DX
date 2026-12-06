@@ -387,6 +387,8 @@ pub struct Pipeline {
     pub writes_uavs: bool,
     /// Its vertex-side stages may write UAVs.
     pub geo_writes_uavs: bool,
+    /// Its vertex-side stages may read or write UAVs (declared UAVs, heap indexing or stream output).
+    pub geo_uav_access: bool,
 }
 
 /// The descriptor a pipeline was created from, kept to make variants for other depth formats.
@@ -862,10 +864,13 @@ impl Pipeline {
                 rs.src.check_bindings(code)?;
             }
         }
-        // Stream output writes through UAVs in the vertex-side stages.
-        let geo_writes_uavs = p.so_entry_count != 0
-            || [vs_code, slice(p.hs, p.hs_size as u32), slice(p.ds, p.ds_size as u32), gs_code].iter().any(|c| crate::sig::writes_uavs(c));
+        // Stream output writes through UAVs in the vertex-side stages. Writes are per stage, from the
+        // DXIL (sig::writes_uavs); computed once here, the draws read the flags.
+        let geo_stages = [vs_code, slice(p.hs, p.hs_size as u32), slice(p.ds, p.ds_size as u32), gs_code];
+        let geo_writes_uavs = p.so_entry_count != 0 || geo_stages.iter().any(|c| crate::sig::writes_uavs(c));
+        let geo_uav_access = p.so_entry_count != 0 || geo_stages.iter().any(|c| crate::sig::accesses_uavs(c));
         let writes_uavs = geo_writes_uavs || crate::sig::writes_uavs(ps_code);
+        crate::passlog::line(|| format!("A {} {} {} {}", geo_uav_access as u8, geo_writes_uavs as u8, crate::sig::accesses_uavs(ps_code) as u8, writes_uavs as u8));
         let geo_reads = p.so_entry_count != 0
             || [vs_code, slice(p.hs, p.hs_size as u32), slice(p.ds, p.ds_size as u32), gs_code].iter().any(|c| crate::sig::reads_resources(c));
         // Stream output: a generated pass-through GS (so.rs) and a root signature with its UAVs.
@@ -1261,6 +1266,7 @@ impl Pipeline {
             geo_reads,
             writes_uavs,
             geo_writes_uavs,
+            geo_uav_access,
         })
     }
 }
