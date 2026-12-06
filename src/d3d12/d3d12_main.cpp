@@ -1840,7 +1840,46 @@ public:
         }
         append(M4DX_OP_RESOLVE, &c, sizeof(c));
     }
-    void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *, const D3D12_DISCARD_REGION *) override {} /* a hint; contents stay valid */
+    /* Recorded for the unix side, which may then skip loading the discarded subresources in the next
+     * render pass that attaches them (src/unix/src/discard.rs). Regions with rects are ignored. */
+    void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *resource, const D3D12_DISCARD_REGION *region) override
+    {
+        auto *r = static_cast<Resource *>(resource);
+        if (!r || !r->texture() || r->video() || r->desc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+            return;
+        if (region && region->NumRects && region->pRects)
+            return;
+        const auto &d = r->desc();
+        UINT mips = d.MipLevels ? d.MipLevels : 1;
+        UINT layers = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : (d.DepthOrArraySize ? d.DepthOrArraySize : 1);
+        UINT total = mips * layers * format_planes(d.Format);
+        m4dx_cmd_discard c = {};
+        c.texture = r->texture();
+        c.kind = M4DX_DISCARD_RESOURCE | (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS ? M4DX_DISCARD_SIMULTANEOUS : 0);
+        if (!region || (!region->FirstSubresource && region->NumSubresources >= total)) {
+            c.mip = M4DX_DISCARD_ALL;
+            append(M4DX_OP_DISCARD, &c, sizeof(c));
+            return;
+        }
+        UINT end = region->FirstSubresource + region->NumSubresources;
+        for (UINT i = region->FirstSubresource; i < end && i < total; i++) {
+            uint32_t plane = 0;
+            subresource(d, i, &c.mip, &c.slice, &plane);
+            c.planes = 1u << plane;
+            append(M4DX_OP_DISCARD, &c, sizeof(c));
+        }
+    }
+    /* Depth-stencil formats have a stencil plane (planar video formats aren't discarded). */
+    static UINT format_planes(DXGI_FORMAT f)
+    {
+        switch (f) {
+        case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+        case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+            return 2;
+        default:
+            return 1;
+        }
+    }
     void STDMETHODCALLTYPE SetMarker(UINT, const void *, UINT) override {}
     void STDMETHODCALLTYPE BeginEvent(UINT, const void *, UINT) override {}
     void STDMETHODCALLTYPE EndEvent() override {}
@@ -1948,6 +1987,22 @@ public:
                 b.state_before = b.state_after = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             }
             append(M4DX_OP_BARRIER, &b, sizeof(b));
+            /* Aliasing: the activated texture's contents are undefined until initialised, and the
+             * deactivated one's are lost (src/unix/src/discard.rs). */
+            if (barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+                ID3D12Resource *res[2] = { barriers[i].Aliasing.pResourceAfter, barriers[i].Aliasing.pResourceBefore };
+                for (int k = 0; k < 2; k++) {
+                    auto *r = static_cast<Resource *>(res[k]);
+                    if (!r || !r->texture() || r->video() || r->desc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+                        continue;
+                    m4dx_cmd_discard c = {};
+                    c.texture = r->texture();
+                    c.kind = (k == 0 ? M4DX_DISCARD_ALIAS_AFTER : M4DX_DISCARD_ALIAS_BEFORE) |
+                             (r->desc().Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS ? M4DX_DISCARD_SIMULTANEOUS : 0);
+                    c.mip = M4DX_DISCARD_ALL;
+                    append(M4DX_OP_DISCARD, &c, sizeof(c));
+                }
+            }
         }
     }
     void STDMETHODCALLTYPE OMSetRenderTargets(UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE *rtvs, WINBOOL single, const D3D12_CPU_DESCRIPTOR_HANDLE *dsv) override

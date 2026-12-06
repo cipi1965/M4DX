@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-//! `M4DX_ENCODE_ASYNC=<threads>`: encode command lists on a pool of the layer's own threads instead of
-//! inside `ID3D12GraphicsCommandList::Close` on the app's thread (default off: Close encodes, as before).
+//! Where command lists are encoded, `M4DX_ENCODE_ASYNC` (read once, `mode`):
+//! - unset (default): `queue`, below (`deferred_submit`).
+//! - `0` or `off`: encoded inside `ID3D12GraphicsCommandList::Close` on the app's thread, no pool or submit
+//!   thread (the default until 2026-12-06). `M4DX_ENCODE_AT_SUBMIT=1` with `M4DX_ENCODE_ASYNC` unset also selects
+//!   this mode, so that flag keeps its meaning (encode in ExecuteCommandLists on the caller's thread).
+//! - `queue`: ExecuteCommandLists/Signal run on a per-queue submit thread that encodes and commits.
+//! - `<threads>`: encode command lists on a pool of the layer's own threads instead of inside Close.
+//!
+//! The rest of this comment is about the pool (`<threads>`).
 //!
 //! Close copies the stream and queues the list (`Allocator::encode_async`); ExecuteCommandLists waits only
 //! for the lists it submits (`Encoded::wait`, which encodes a list itself if no pool thread has started it
@@ -24,18 +31,55 @@ use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 
 use crate::queue::Encoded;
 
-/// Pool threads from `M4DX_ENCODE_ASYNC=<n>` (0 or unset: off). Read once.
-pub fn threads() -> usize {
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("M4DX_ENCODE_ASYNC").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(32))
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// Encode at Close (`M4DX_ENCODE_ASYNC=0`/`off`).
+    Close,
+    /// Encode on a pool of n threads (`M4DX_ENCODE_ASYNC=<n>`, n >= 1, at most 32).
+    Pool(usize),
+    /// Per-queue submit thread (`M4DX_ENCODE_ASYNC=queue`, or unset: the default).
+    Queue,
 }
 
-/// `M4DX_ENCODE_ASYNC=queue`: ExecuteCommandLists and Signal go to a per-queue thread that encodes each
-/// call's lists into one command buffer (in chunks, `queue_chunk`) and commits it (`Queue::enqueue`); Wait drains it first. Lists aren't encoded at
-/// Close (as with M4DX_ENCODE_AT_SUBMIT=1). Read once.
+fn parse_mode(v: Option<&str>, at_submit: bool) -> Mode {
+    match v.map(str::trim) {
+        None | Some("") if at_submit => Mode::Close,
+        None | Some("") => Mode::Queue,
+        Some(s) if s.eq_ignore_ascii_case("queue") => Mode::Queue,
+        Some(s) if s.eq_ignore_ascii_case("off") => Mode::Close,
+        Some(s) => match s.parse::<usize>() {
+            Ok(0) => Mode::Close,
+            Ok(n) => Mode::Pool(n.min(32)),
+            // Unrecognised: the default.
+            Err(_) => Mode::Queue,
+        },
+    }
+}
+
+/// The `M4DX_ENCODE_ASYNC` mode. Read once.
+pub fn mode() -> Mode {
+    static M: OnceLock<Mode> = OnceLock::new();
+    *M.get_or_init(|| {
+        let v = std::env::var("M4DX_ENCODE_ASYNC").ok();
+        let at_submit = std::env::var("M4DX_ENCODE_AT_SUBMIT").is_ok_and(|v| v == "1");
+        parse_mode(v.as_deref(), at_submit)
+    })
+}
+
+/// Pool threads from `M4DX_ENCODE_ASYNC=<n>` (0 in every other mode).
+pub fn threads() -> usize {
+    match mode() {
+        Mode::Pool(n) => n,
+        _ => 0,
+    }
+}
+
+/// `M4DX_ENCODE_ASYNC=queue` (the default, also when unset): ExecuteCommandLists and Signal go to a per-queue
+/// thread that encodes each call's lists into one command buffer (in chunks, `queue_chunk`) and commits it
+/// (`Queue::enqueue`); Wait drains it first. Lists aren't encoded at Close (as with M4DX_ENCODE_AT_SUBMIT=1).
+/// `M4DX_ENCODE_ASYNC=0` turns it off.
 pub fn deferred_submit() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_ENCODE_ASYNC").is_ok_and(|v| v.trim() == "queue"))
+    mode() == Mode::Queue
 }
 
 /// `M4DX_ENCODE_ASYNC=queue` chunked commits: (encoders, µs). The queue thread ends and commits the call's
@@ -190,4 +234,24 @@ pub(crate) fn defer_release(h: u64) -> bool {
     let t = st.next_ticket;
     st.grave.push((t, h));
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_mode, Mode};
+
+    #[test]
+    fn modes() {
+        assert_eq!(parse_mode(None, false), Mode::Queue);
+        assert_eq!(parse_mode(Some(""), false), Mode::Queue);
+        assert_eq!(parse_mode(Some("queue"), false), Mode::Queue);
+        assert_eq!(parse_mode(Some(" queue "), true), Mode::Queue);
+        assert_eq!(parse_mode(Some("0"), false), Mode::Close);
+        assert_eq!(parse_mode(Some("off"), false), Mode::Close);
+        assert_eq!(parse_mode(Some("OFF"), false), Mode::Close);
+        assert_eq!(parse_mode(Some("4"), false), Mode::Pool(4));
+        assert_eq!(parse_mode(Some("99"), false), Mode::Pool(32));
+        assert_eq!(parse_mode(None, true), Mode::Close);
+        assert_eq!(parse_mode(Some("bogus"), false), Mode::Queue);
+    }
 }

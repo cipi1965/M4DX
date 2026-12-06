@@ -3,7 +3,8 @@
 # gate.py BASE_LOG... -- NEW_LOG...: speed gate for a PR (merge-pipeline rule 2, #m4dx 2026-12-05).
 # Arguments are NAME.stats files that record-hzd.sh writes (the M4DX_STATS windows logged while the clips were
 # recorded), or whole M4DX_STATS logs, of which the last POPCHECK_GATE_WINDOWS (9) windows count. A run's speed is
-# its GPU time per presented frame over those windows when every run has the gpu field, else its presented fps. Runs with a NAME.void next to them are skipped. The gate compares the median
+# its GPU time per presented frame over those windows when every run has the gpu field and all runs submit work
+# the same way (see shape()), else its presented fps. Runs with a NAME.void next to them are skipped. The gate compares the median
 # of the new runs with the median of the base runs and fails when the new one is more than POPCHECK_GATE_PCT (3)
 # percent slower. When the run-to-run spread on either side is as large as the limit, the verdict would be noise:
 # INCONCLUSIVE, run more rounds. Runs must be uncapped, or a regression below the refresh rate is invisible: use
@@ -15,8 +16,24 @@ pct = float(os.environ.get("POPCHECK_GATE_PCT", "3"))
 last_n = int(os.environ.get("POPCHECK_GATE_WINDOWS", "9"))
 
 
+# Counters whose presence tells how a run submits its work. The gpu field is the union of each command buffer's
+# GPUStart..GPUEnd, so it counts time a command buffer has started but waits (on another queue, or on the next
+# chunk). With fewer, longer command buffers (M4DX_ENCODE_ASYNC=queue, M4DX_QUEUE_CHUNK) that grows while the GPU
+# does less work: on the M2 Pro, =queue with chunks read 10 % slower in it and was 4 % faster in fps and in a
+# Metal System Trace (#m4dx 2026-12-06). So runs that submit differently are compared on fps.
+# Since 2026-12-06 queue mode is the default (submit_thread, queue_chunks) and M4DX_ENCODE_ASYNC=0 gives the old
+# encode-at-Close shape (encoded_at_close), so a main build from before that change is compared on fps too.
+SHAPE_KEYS = ("encoded_at_close", "submit_thread", "queue_chunks")
+
+
+def shape(text):
+    """Which SHAPE_KEYS counters the run's stats windows have."""
+    return tuple(k for k in SHAPE_KEYS if re.search(r"\| %s n=[1-9]" % k, text))
+
+
 def run_speed(path):
-    """(presented fps, GPU ms per presented frame or None) of one run, None when void/too short, "capped" for a pop run."""
+    """(presented fps, GPU ms per presented frame or None, shape) of one run, None when void/too short, "capped"
+    for a pop run."""
     # NAME.stats -> NAME.void (record-hzd.sh's naming); for a whole log, LOG.log -> LOG.void.
     if os.path.exists(path.rsplit(".", 1)[0] + ".void"):
         return None
@@ -35,11 +52,12 @@ def run_speed(path):
             wins.append((int(m[1]), int(m[2]), float(g[1]) if g else None))
     if len(wins) < 3:
         return None
+    sh = shape("\n".join(lines))
     fps = sum(p for _, p, _ in wins) * 1000.0 / sum(w for w, _, _ in wins)
     gpu = None
     if all(g is not None for _, _, g in wins):
         gpu = sum(g for _, _, g in wins) / sum(p for _, p, _ in wins)
-    return fps, gpu
+    return fps, gpu, sh
 
 
 def side(logs):
@@ -69,7 +87,11 @@ if len(base) < 2 or len(new) < 2:
     sys.exit(2)
 # GPU time per frame when every run has it (M4DX_STATS with commit feedback): it isn't capped by vsync
 # or hidden by a CPU bottleneck. Otherwise presented fps. d > 0 means the new build is faster.
-if all(r[1] is not None for r in base + new):
+shapes = {r[2] for r in base + new}
+if len(shapes) > 1:
+    print("  the runs submit work differently (%s): comparing fps, because GPU ms/frame counts command-buffer "
+          "in-flight time" % " vs ".join(sorted(",".join(x) or "none" for x in shapes)))
+if len(shapes) == 1 and all(r[1] is not None for r in base + new):
     unit, B, N = "GPU ms/frame", [r[1] for r in base], [r[1] for r in new]
     b, n = statistics.median(B), statistics.median(N)
     d = (b - n) / b * 100
