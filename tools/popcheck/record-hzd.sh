@@ -21,9 +21,10 @@ case $MODE in
 esac
 KEYSAFE=${KEYSAFE:-keysafe}   # sends a key to the game window (any focus-safe key sender works)
 LOG="${M4DX_HZD_LOG:-$(cd "$(dirname "$0")/../.." && pwd)/out/hzd.log}"
-cd "$(dirname "$0")/../.." && tools/hzd.sh launch M4DX_STATS=1 M4DX_ALLOW_TEARING=$TEAR "$@" >/dev/null
+cd "$(dirname "$0")/../.." && tools/hzd.sh launch M4DX_STATS=1 M4DX_ALLOW_TEARING=$TEAR "$@" >/dev/null || exit 1   # refused: the stale log would fool the waits
 for i in $(seq 60); do pgrep -f '^C:.*HorizonZeroDawn.exe' >/dev/null && break; sleep 2; done
-sleep 100
+# Wait for the menu instead of a fixed 100 s (M2 Pro, warm MSC cache: menu ~45 s after launch). No stats: old fixed wait.
+python3 tools/popcheck/wait-menu.py menu "$LOG"; [ $? = 3 ] && sleep 100
 front() { osascript -e 'tell application "System Events" to set frontmost of (first process whose name contains "HorizonZeroDawn") to true' >/dev/null 2>&1; }
 P=$(pgrep -f '^C:.*HorizonZeroDawn.exe' | head -1); front; sleep 0.5
 # Continue: F. HZD's main menu can open on a different entry each launch (and wraps), so F alone may pick
@@ -32,7 +33,13 @@ P=$(pgrep -f '^C:.*HorizonZeroDawn.exe' | head -1); front; sleep 0.5
 [ -n "${POPCHECK_SELECT:-}" ] && { KS_FRONT_ONLY=1 $KEYSAFE $P "$POPCHECK_SELECT" 100 1; sleep 1; }
 screencapture -x "$OUT/${n}_menu.png" 2>/dev/null || true
 OFF=$(wc -c < "$LOG" 2>/dev/null || echo 0)
-KS_FRONT_ONLY=1 $KEYSAFE $P 3 200 1
+# The menu ignores input for a while after it appears: press F again until a load starts (POPCHECK_PRESSES, default 12,
+# 8 s apart). Without stats the check always fails, so that path keeps the old single press.
+for try in $(seq ${POPCHECK_PRESSES:-12}); do
+  front; sleep 0.3; KS_FRONT_ONLY=1 $KEYSAFE $P 3 200 1
+  grep -q "m4dx stats:" "$LOG" 2>/dev/null || break
+  python3 tools/popcheck/wait-menu.py load "$LOG" "$OFF" 8 && { echo "$n load started (press $try)"; break; }
+done
 # Wait for real gameplay instead of a fixed time: a first load after a shader-cache change can take minutes.
 # Never reached (POPCHECK_LOAD_MAX, default 600 s): the run is void (NAME.void), nothing is recorded.
 rm -f "$OUT/${n}.void"
