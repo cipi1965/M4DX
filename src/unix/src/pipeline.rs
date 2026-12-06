@@ -53,6 +53,98 @@ impl RootSig {
             .collect()
     }
 
+    /// Where register `reg` of `space` of `class` (UAV, SRV, CBV) lives in the root arguments, as seen by
+    /// a stage with D3D12_SHADER_VISIBILITY `vis` (None: a compute shader, which sees every parameter).
+    /// Some(None): no resource (a CBV in root constants). From #219/#221 (uavres).
+    fn binding_slot(&self, space: u32, reg: u32, vis: Option<u32>, class: crate::sig::Class) -> Option<Option<crate::uavres::UavSlot>> {
+        use crate::sig::Class;
+        // Root parameter type and descriptor range type: UAV 4 / 1, SRV 3 / 0, CBV 2 / 2.
+        let (root_type, range_type) = match class {
+            Class::Srv => (3, 0),
+            Class::Uav => (4, 1),
+            Class::Cbv => (2, 2),
+            Class::Sampler => return Some(None),
+        };
+        use crate::uavres::UavSlot;
+        let seen = |p: &wire::m4dx_root_param| vis.is_none_or(|v| p.visibility == 0 || p.visibility == v);
+        for (i, p) in self.src.params.iter().enumerate() {
+            if p.space == space && p.shader_register == reg && seen(p) {
+                if p.type_ == root_type {
+                    return Some(Some(UavSlot::Root(*self.offsets.get(i)?)));
+                }
+                if class == Class::Cbv && p.type_ == 1 {
+                    // 32-bit root constants: values in the argument buffer itself.
+                    return Some(None);
+                }
+            }
+        }
+        for (i, p) in self.src.params.iter().enumerate() {
+            if p.type_ != 0 || !seen(p) {
+                continue;
+            }
+            // Descriptor offsets from the table start; OFFSET_APPEND (0xffffffff) follows the previous range.
+            let mut next = Some(0u32);
+            for r in self.src.ranges.iter().skip(p.first_range as usize).take(p.range_count as usize) {
+                let start = if r.offset == u32::MAX { next } else { Some(r.offset) };
+                if r.type_ == range_type && r.space == space && reg >= r.base_register && (r.count == u32::MAX || reg - r.base_register < r.count) {
+                    return Some(Some(UavSlot::Table(*self.offsets.get(i)?, start?.checked_add(reg - r.base_register)?)));
+                }
+                next = if r.count == u32::MAX { None } else { start.and_then(|s| s.checked_add(r.count)) };
+            }
+        }
+        None
+    }
+
+    /// M4DX_RR_NARROW: the resources a group of shader stages `(code, visibility)` may read through SRVs
+    /// or UAVs (what Pipeline::geo_reads covers), resolved against this root signature where it can be
+    /// (crate::uavres). Off: unused (any).
+    pub fn srv_uav_use(rs: Option<&RootSig>, stages: &[(&[u8], Option<u32>)]) -> crate::uavres::UavUse {
+        use crate::sig::Class;
+        let mut u = crate::uavres::UavUse { sig_hash: rs.map_or(0, |r| r.ir.1), ..Default::default() };
+        if !crate::uavres::enabled() {
+            u.access = true;
+            u.any = true;
+            return u;
+        }
+        for &(code, vis) in stages {
+            if code.is_empty() {
+                continue;
+            }
+            for class in [Class::Srv, Class::Uav] {
+                // None: the shader indexes the resource heap, or its bindings are unknown (no PSV0 or RDEF).
+                let bindings = crate::sig::class_bindings(code, class);
+                if bindings.as_ref().is_some_and(|b| b.is_empty()) {
+                    continue;
+                }
+                u.access = true;
+                if u.any {
+                    continue;
+                }
+                let (Some(rs), Some(bindings)) = (rs, bindings) else {
+                    u.any = true;
+                    continue;
+                };
+                for b in bindings {
+                    if b.upper == u32::MAX || (b.upper - b.lower) as usize >= crate::uavres::MAX_SLOTS || u.slots.len() > crate::uavres::MAX_SLOTS {
+                        u.any = true;
+                        break;
+                    }
+                    for reg in b.lower..=b.upper {
+                        match rs.binding_slot(b.space, reg, vis, class) {
+                            Some(Some(s)) if !u.slots.contains(&s) => u.slots.push(s),
+                            Some(_) => {}
+                            None => u.any = true,
+                        }
+                    }
+                }
+            }
+        }
+        if u.any {
+            u.slots.clear();
+        }
+        u
+    }
+
     /// Parameter `i` as (D3D12_ROOT_PARAMETER_TYPE, value count for constants), to tell whether a
     /// root argument can carry over to another root signature.
     pub fn param_kind(&self, i: usize) -> Option<(u32, u32)> {
@@ -392,6 +484,8 @@ pub struct Pipeline {
     /// stages a UAV barrier waits for with M4DX_UAV_TRACK=1 (queue.rs Sync::uav_access).
     pub geo_uav_access: bool,
     pub uav_access: bool,
+    /// M4DX_RR_NARROW: the resources its vertex-side stages may read through SRVs or UAVs.
+    pub rr_geo: crate::uavres::UavUse,
 }
 
 /// The descriptor a pipeline was created from, kept to make variants for other depth formats.
@@ -875,6 +969,17 @@ impl Pipeline {
         let writes_uavs = geo_writes_uavs || crate::sig::writes_uavs(ps_code);
         let uav_access = geo_uav_access || crate::sig::accesses_uavs(ps_code);
         crate::passlog::line(|| format!("A {} {} {} {}", geo_uav_access as u8, geo_writes_uavs as u8, crate::sig::accesses_uavs(ps_code) as u8, writes_uavs as u8));
+        // D3D12_SHADER_VISIBILITY: vertex 1, hull 2, domain 3, geometry 4. Stream output's own GS and
+        // root UAVs: any (its root signature is a derived one, whose hash differs).
+        let mut rr_geo = RootSig::srv_uav_use(
+            rootsig.as_deref(),
+            &[(vs_code, Some(1)), (slice(p.hs, p.hs_size as u32), Some(2)), (slice(p.ds, p.ds_size as u32), Some(3)), (gs_code, Some(4))],
+        );
+        if p.so_entry_count != 0 {
+            rr_geo.access = true;
+            rr_geo.any = true;
+            rr_geo.slots.clear();
+        }
         let geo_reads = p.so_entry_count != 0
             || [vs_code, slice(p.hs, p.hs_size as u32), slice(p.ds, p.ds_size as u32), gs_code].iter().any(|c| crate::sig::reads_resources(c));
         // Stream output: a generated pass-through GS (so.rs) and a root signature with its UAVs.
@@ -1272,6 +1377,7 @@ impl Pipeline {
             geo_writes_uavs,
             geo_uav_access,
             uav_access,
+            rr_geo,
         })
     }
 }
