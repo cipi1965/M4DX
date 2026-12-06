@@ -1122,8 +1122,22 @@ impl Encoder {
                     }
                 }
                 wire::M4DX_OP_SET_RENDER_TARGETS => {
-                    it.end_encoder();
-                    it.rts = Some(read::<wire::m4dx_cmd_set_render_targets>(rec)?);
+                    let c = read::<wire::m4dx_cmd_set_render_targets>(rec)?;
+                    // Rebinding the views of the open pass keeps it (a split stores and reloads every
+                    // attachment: HZD's G-buffer, 6 full-res attachments). Not with a read-only DSV,
+                    // which may be sampled. A barrier on one of its attachments after this ends the
+                    // pass (`rebound`): #134 merged such a case and a draw sampled its own attachment.
+                    let keep = same_rts()
+                        && it.enc.is_some()
+                        && c.has_depth & 6 == 0
+                        && it.rts.as_ref().is_some_and(|r| same_views(r, &c));
+                    if keep {
+                        it.rebound = true;
+                        crate::passlog::ev(|| "k rts".to_string());
+                    } else {
+                        it.end_encoder();
+                        it.rts = Some(c);
+                    }
                 }
                 wire::M4DX_OP_SET_PIPELINE => {
                     let c = read::<wire::m4dx_cmd_set_handle>(rec)?;
@@ -2016,9 +2030,30 @@ impl Encoder {
                             it.end_carry();
                         }
                     }
-                    it.sync.barrier(c.texture, c.state_before, c.state_after);
-                    if it.enc.is_some() && !it.sync.in_pass(ProtocolObject::from_ref(&**it.enc.as_ref().unwrap())) {
+                    if it.rebound && it.rts.as_ref().is_some_and(|r| binds(r, c.texture)) {
                         it.end_render();
+                    }
+                    // A UAV barrier inside a render pass none of whose draws so far accessed UAVs from
+                    // vertex-side stages: only fragment work of the pass can be on either side of it
+                    // until a draw whose vertex-side stages access UAVs, which ends the pass first
+                    // (`hold_uav`, prepare_draw). Its vertex-side wait stays deferred instead of
+                    // ending the pass, and the fragment side goes into the pass (Sync::in_pass) only
+                    // when a draw follows in it (`in_pass_due`): barriers at the end of a pass, before
+                    // a dispatch, copy or clear, go to the next encoder as before.
+                    let hold = it.enc.is_some() && !it.pass_geo_access && Sync::uav_barrier(c.texture, c.state_before, c.state_after) && uav_in_pass();
+                    let recent = it.sync.geo_recent;
+                    it.sync.barrier(c.texture, c.state_before, c.state_after);
+                    if hold && it.sync.geo_recent != recent {
+                        it.hold_uav = true;
+                        it.in_pass_due = true;
+                        it.sync.geo_recent = recent;
+                        crate::passlog::ev(|| "h".to_string());
+                    } else if it.enc.is_some() {
+                        if it.sync.in_pass(ProtocolObject::from_ref(&**it.enc.as_ref().unwrap())) {
+                            it.in_pass_due = false;
+                        } else {
+                            it.end_render();
+                        }
                     }
                 }
                 wire::M4DX_OP_NOP => {}
@@ -2073,6 +2108,8 @@ impl Encoder {
                     sync: std::mem::take(&mut it.sync),
                     uav: it.pass_uav,
                     geo_uav: it.pass_geo_uav,
+                    geo_access: it.pass_geo_access,
+                    hold_uav: std::mem::take(&mut it.hold_uav),
                     draws: it.pl_draws,
                 });
                 crate::passlog::ev(|| "k".to_string());
@@ -2903,7 +2940,9 @@ impl Encoder {
         it.pass_mask = mask as u16 | (placeholders as u16) << 8;
         it.pass_uav = false;
         it.pass_geo_uav = false;
+        it.pass_geo_access = false;
         it.carried_frag_uav = false;
+        it.hold_uav = false;
         it.enc = Some(enc);
         true
     }
@@ -2930,12 +2969,20 @@ impl Encoder {
             // Only fragment work of the pass may have written UAVs: a Fragment->Fragment encoder barrier
             // orders them for this list's fragment work (Sync::in_pass). Vertex-side waits stay deferred
             // (geo_wait); a draw that takes one ends the pass first (prepare_draw, carried_frag_uav).
-            it.sync.geo_recent = MTLStages::empty();
+            // Waits deferred by this list's barriers so far: when they all came from UAV barriers and no
+            // draw of the pass accessed UAVs from vertex-side stages, only draws whose vertex-side
+            // stages access UAVs need to end the pass (hold_uav), as for a UAV barrier inside a pass.
+            let recent = std::mem::replace(&mut it.sync.geo_recent, MTLStages::empty());
+            let uav_only = !std::mem::take(&mut it.sync.recent_other);
             if k.geo_uav || !it.sync.in_pass(e) {
                 crate::passlog::ev(|| format!("Kx uav geo={}", k.geo_uav));
                 return false;
             }
-            it.carried_frag_uav = true;
+            if uav_only && !k.geo_access && uav_in_pass() {
+                it.hold_uav |= !recent.is_empty();
+            } else {
+                it.carried_frag_uav = true;
+            }
         } else {
             it.sync.carry_in(e);
         }
@@ -2957,6 +3004,10 @@ impl Encoder {
         it.pass_vis = false;
         it.pass_uav = k.uav;
         it.pass_geo_uav = k.geo_uav;
+        it.pass_geo_access = k.geo_access;
+        it.hold_uav |= k.hold_uav;
+        // The list set the same render targets again: a barrier on one of them ends the pass.
+        it.rebound = true;
         it.pl_draws = k.draws;
         crate::stats::count(crate::stats::PASS_CARRIED, 1);
         crate::passlog::ev(|| "K".to_string());
@@ -2994,6 +3045,15 @@ impl Encoder {
             it.op = wire::M4DX_OP_BARRIER;
             it.end_render();
         }
+        // A UAV barrier was kept inside the pass (hold_uav): vertex-side UAV accesses can't wait in it.
+        if it.enc.is_some() && it.hold_uav && p.geo_uav_access {
+            it.op = wire::M4DX_OP_BARRIER;
+            it.end_render();
+        }
+        if it.enc.is_some() && std::mem::take(&mut it.in_pass_due) && !it.sync.in_pass(ProtocolObject::from_ref(&**it.enc.as_ref().unwrap())) {
+            it.op = wire::M4DX_OP_BARRIER;
+            it.end_render();
+        }
         if it.enc.is_none() {
             it.end_compute();
             if self.prepare_pass_visibility(cb, it, up, done, retire).is_err() {
@@ -3006,6 +3066,7 @@ impl Encoder {
         it.pl_draws += 1;
         it.pass_uav |= p.writes_uavs;
         it.pass_geo_uav |= p.geo_writes_uavs;
+        it.pass_geo_access |= p.geo_uav_access;
         let t_state = crate::stats::ops_enabled().then(std::time::Instant::now);
         let enc = it.enc.as_ref().unwrap();
         it.sync.draw(ProtocolObject::from_ref(&**enc), p.geo_reads);
@@ -3169,6 +3230,31 @@ impl PendingClear {
 }
 
 /// `M4DX_DEFER_CLEARS=0`: every clear is its own render pass (the old path), for A/B runs.
+/// M4DX_SAME_RTS=0: rebinding the open pass's render targets ends it, as before.
+fn same_rts() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("M4DX_SAME_RTS").is_ok_and(|v| v == "0"))
+}
+
+/// The two records bind the same views (only the bound slots are compared).
+fn same_views(a: &wire::m4dx_cmd_set_render_targets, b: &wire::m4dx_cmd_set_render_targets) -> bool {
+    let v = |x: &wire::m4dx_rt_view, y: &wire::m4dx_rt_view| {
+        x.texture == y.texture && x.format == y.format && x.mip == y.mip && x.slice == y.slice && x.slices == y.slices
+    };
+    let n = a.count.min(8) as usize;
+    a.count == b.count
+        && a.has_depth == b.has_depth
+        && (0..n).all(|i| v(&a.rt[i], &b.rt[i]))
+        && (a.has_depth & 1 == 0 || v(&a.depth, &b.depth))
+}
+
+/// The record binds `texture` as a render target or depth-stencil view.
+fn binds(r: &wire::m4dx_cmd_set_render_targets, texture: u64) -> bool {
+    texture != 0
+        && (r.rt[..r.count.min(8) as usize].iter().any(|v| v.texture == texture)
+            || (r.has_depth & 1 != 0 && r.depth.texture == texture))
+}
+
 fn defer_clears() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("M4DX_DEFER_CLEARS").is_ok_and(|v| v == "0"))
@@ -3271,6 +3357,16 @@ struct Interp {
     /// The previous list's render pass, still open (M4DX_ENCODE_ASYNC=queue): continued by this list's
     /// first draw (adopt_carry) or ended before anything else that needs an encoder.
     carry: Option<Carry>,
+    /// The open render pass was kept across a SetRenderTargets of the same views, or continued from
+    /// the previous list (adopt_carry).
+    rebound: bool,
+    /// Some draw in the open render pass may access UAVs from vertex-side stages (declared UAVs).
+    pass_geo_access: bool,
+    /// Deferred geometry waits of UAV barriers applied inside the open render pass (`M4DX_OP_BARRIER`):
+    /// a draw whose vertex-side stages access UAVs ends the pass first; the pass's end re-arms them.
+    hold_uav: bool,
+    /// The pending barrier of a kept UAV barrier (hold_uav) goes into the open pass at its next draw.
+    in_pass_due: bool,
 }
 
 /// A render pass left open at the end of a list for the next list of the same ExecuteCommandLists call
@@ -3285,6 +3381,8 @@ pub(crate) struct Carry {
     sync: Sync,
     uav: bool,
     geo_uav: bool,
+    geo_access: bool,
+    hold_uav: bool,
     draws: u32,
 }
 
@@ -3348,6 +3446,7 @@ impl Interp {
         let has_att = self.pass_mask & 0xff != 0 || self.rts.as_ref().is_some_and(|r| r.has_depth & 1 != 0);
         self.enc.is_some()
             && self.cenc.is_none()
+            && !self.in_pass_due
             && has_att
             && self.pending_clears.is_empty()
             && self.qops.is_none()
@@ -3359,6 +3458,11 @@ impl Interp {
     }
 
     fn end_render(&mut self) {
+        self.rebound = false;
+        self.in_pass_due = false;
+        if std::mem::take(&mut self.hold_uav) {
+            self.sync.geo_wait |= state_stages(0x8);
+        }
         if let Some(e) = self.enc.take() {
             crate::stats::pass_end(self.op);
             crate::passlog::ev(|| format!("r {} {}", self.pl_draws, crate::stats::pass_end_name(self.op)));
@@ -3504,6 +3608,8 @@ struct Sync {
     geo_wait: MTLStages,
     /// Deferred geometry waits recorded since the open render pass began (in_pass folds them back).
     geo_recent: MTLStages,
+    /// Some of geo_recent came from a barrier other than a UAV barrier.
+    recent_other: bool,
     /// The open render encoder took deferred geometry waits: it ends with a producer barrier from its
     /// vertex-side stages to later vertex-side stages, which then carries them.
     geo_pass: bool,
@@ -3520,13 +3626,18 @@ impl Default for Sync {
         // deferred, and their producer barriers don't carry them: the first draws that need one wait
         // for everything.
         let geo_wait = if narrow_stages() { MTLStages::All } else { MTLStages::empty() };
-        Sync { pending: Some(start), producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_recent: MTLStages::empty(), geo_pass: false }
+        Sync { pending: Some(start), producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false }
     }
 }
 
 impl Sync {
     fn full() -> bool {
         barrier_mode() == 3
+    }
+
+    /// A UAV barrier (no resource, both states UNORDERED_ACCESS), unless M4DX_UAV_FULL=1.
+    fn uav_barrier(resource: u64, before: u32, after: u32) -> bool {
+        resource == 0 && before == 0x8 && after == 0x8 && !uav_full()
     }
 
     fn need(&mut self, after: MTLStages, before: MTLStages) {
@@ -3560,6 +3671,7 @@ impl Sync {
         if !defer.is_empty() {
             self.geo_wait |= a;
             self.geo_recent |= a;
+            self.recent_other |= !Sync::uav_barrier(resource, before, after);
         }
         self.need(a, b & !defer);
     }
@@ -3585,6 +3697,7 @@ impl Sync {
     fn geo_clear(&mut self) {
         self.geo_wait = MTLStages::empty();
         self.geo_recent = MTLStages::empty();
+        self.recent_other = false;
     }
 
     /// Stages a compute encoder runs (dispatches, copies).
@@ -3649,6 +3762,7 @@ impl Sync {
         // queue barrier doesn't order: they go back to the pending barrier, as without narrowing.
         if !self.geo_recent.is_empty() {
             let a = std::mem::replace(&mut self.geo_recent, MTLStages::empty());
+            self.recent_other = false;
             self.need(a, MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh);
         }
         let Some((after, before)) = self.pending else { return true };
@@ -3680,6 +3794,7 @@ impl Sync {
     /// no draw of the pass wrote UAVs): queue barriers for its draws; compute stages stay pending.
     fn carry_in(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
         self.geo_recent = MTLStages::empty();
+        self.recent_other = false;
         if let Some((after, before)) = self.pending.take() {
             let render = before & Sync::RENDER;
             if !render.is_empty() {
@@ -3754,6 +3869,7 @@ impl Sync {
         note_encoder();
         self.emit(enc, Sync::RENDER);
         self.geo_recent = MTLStages::empty();
+        self.recent_other = false;
         for a in attachments {
             if *a != 0 && !self.attachments.contains(a) {
                 self.attachments.push(*a);
@@ -3853,6 +3969,13 @@ fn cont_any() -> bool {
 fn narrow_stages() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("M4DX_BARRIER_STAGES").is_ok_and(|v| v == "full" || v == "0"))
+}
+
+/// M4DX_UAV_IN_PASS=0: a UAV barrier inside a render pass ends it whenever vertex-side work would wait
+/// (the rule before `hold_uav`).
+fn uav_in_pass() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("M4DX_UAV_IN_PASS").is_ok_and(|v| v == "0"))
 }
 
 /// M4DX_UAV_FULL=1: UAV barriers are full barriers (the old behaviour).
