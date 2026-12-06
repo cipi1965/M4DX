@@ -83,17 +83,33 @@ frame, so the whole chain is ~0.25-0.3 ms/frame and M4DX's own share ~0.05 ms. T
 "cpu-late mid-frame" idle. The remaining candidates are on the submit side: the queue thread arriving late
 (`research/arm64.md` §4), and `ID3D12CommandQueue::Wait` draining the queue thread on the app's thread (below).
 
-## Queue Wait without the drain (`M4DX_WAIT_QUEUED=1`)
+## Queue Wait without the drain (tried, not kept)
 
 In queue mode (the default) `ID3D12CommandQueue::Wait` first drains the queue's submit thread, then encodes the
 wait on the caller's thread, so the app's thread blocks until every earlier submit of that queue is encoded and
-committed. HZD calls ~6 Waits per frame on its submitting thread, one right before the frame's big direct-queue ECL.
-`M4DX_WAIT_SKIP_REACHED=1` (#230) removes the waits whose value is already reached. `M4DX_WAIT_QUEUED=1` also
-handles the rest: a value some queue's Signal call has already been made for (in call order) becomes an op on the
-waiting queue's thread, encoded between the commits queued before and after it, and the caller goes on at once.
-Values with no Signal call yet (a CPU Signal to come, wait-before-signal) keep the draining path: that keeps the
-case that deadlocked queued waits before (vkd3d's ping-pong stress) out, since every queued wait's producer is
-earlier in call order and the queue threads can't wait on each other in a cycle. A rewind (CPU Signal to a lower
-value) resets the producer mark.
+committed. HZD calls ~6 Waits per frame on its submitting thread (one right before the frame's big direct-queue
+ECL). In the hzd3 replay every one of them is for a value already reached (M4DX_STATS: 195 `wait_skipped`, 0
+unreached), and the caller-thread time in QUEUE_WAIT was 108 ms over the 60-frame window without a skip vs 0.25 ms
+with it; `M4DX_WAIT_SKIP_REACHED=1` (#230) already removes exactly these.
 
-Results: see the PR.
+For the unreached case (live, when the CPU runs ahead of the GPU, e.g. GPU-bound on the M2 Pro) a non-blocking Wait
+was tried: an op on the waiting queue's submit thread, encoded between the commits queued before and after it, the
+caller not blocking. Two producer rules:
+- queue it when a queue Signal of at least the value was already *called* (so its producer is earlier in call order);
+- queue it only when that signal is already *on an MTL4 queue* (`signalEvent` done, not just queued on a thread).
+
+Both deadlock vkd3d's `test_fence_ping_pong_deadlock_stress_plain/_shared` (3 runs of each, every time: "Threads
+deadlocked at fence value of 2", and the test's CPU `Signal(fence, UINT64_MAX)` doesn't free them), the same failure
+the queued waits of #208 hit. The rest of the suite was unchanged (559 pass with the first rule: the two ping-pong
+tests fail, `root_signature_embedded` crash → timeout, a known flake). Placing the wait on the caller's thread
+*without* the drain (earlier in the MTL4 queue than the submits queued before it) is stricter than D3D12 but can
+deadlock on the GPU when the producer itself waits on one of those earlier submits. So the drain stays; for reached
+values #230's skip is the lever, and the replay can't show anything more (it has no unreached Waits).
+
+## What this leaves for the 2 ms "cpu-late mid-frame" idle
+
+Not the fence → app chain (~0.05 ms/frame of M4DX's own time on the M5 Max). Candidates, in order: the submit
+thread arriving late at the GPU (`research/arm64.md` §4: the replay's GPU span vs busy gap), queue Waits draining
+that thread on the app's thread (#230's skip, opt-in, live A/B pending), and the app's own CPU time between its
+fence wait and its next submit. A Metal System Trace of a live M2 Pro run that marks our fence-event thread's
+`SetEvent` and the next ECL commit would split the last two.

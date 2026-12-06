@@ -567,8 +567,6 @@ impl Drop for Texture {
 pub struct Fence {
     state: std::sync::Arc<Mutex<FenceState>>,
     device: Mtl<ProtocolObject<dyn MTLDevice>>,
-    /// The highest value of a queue Signal call made so far (queued or encoded), for M4DX_WAIT_QUEUED.
-    gpu_signal_called: std::sync::atomic::AtomicU64,
 }
 
 struct FenceState {
@@ -625,7 +623,7 @@ impl Fence {
     pub fn create(device: &Device, initial: u64) -> Option<Fence> {
         let event = device.mtl.newSharedEvent()?;
         event.setSignaledValue(initial);
-        Some(Fence { state: std::sync::Arc::new(Mutex::new(FenceState { event: Mtl(event), pending: Vec::new(), watches: Vec::new() })), device: Mtl(device.mtl.0.clone()), gpu_signal_called: std::sync::atomic::AtomicU64::new(0) })
+        Some(Fence { state: std::sync::Arc::new(Mutex::new(FenceState { event: Mtl(event), pending: Vec::new(), watches: Vec::new() })), device: Mtl(device.mtl.0.clone()) })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, FenceState> {
@@ -635,17 +633,6 @@ impl Fence {
     /// The current event (GPU signals and waits are encoded against it).
     pub fn event(&self) -> Retained<ProtocolObject<dyn MTLSharedEvent>> {
         self.lock().event.0.clone()
-    }
-
-    /// A queue Signal of `value` was called (before it is queued or encoded).
-    pub fn note_signal_call(&self, value: u64) {
-        self.gpu_signal_called.fetch_max(value, Ordering::AcqRel);
-    }
-
-    /// Whether a queue Signal of at least `value` was called before now: a GPU wait for `value` then
-    /// depends only on work submitted earlier in call order.
-    pub fn signal_called(&self, value: u64) -> bool {
-        self.gpu_signal_called.load(Ordering::Acquire) >= value
     }
 
     /// Records a GPU signal of `value` that a queue has just encoded against `event`.
@@ -687,8 +674,6 @@ impl Fence {
         }
         let Some(fresh) = self.device.newSharedEvent() else { return };
         fresh.setSignaledValue(value);
-        // M4DX_WAIT_QUEUED: Signal calls from before a rewind no longer count as producers.
-        self.gpu_signal_called.store(value, Ordering::Release);
         let old = std::mem::replace(&mut st.event, Mtl(fresh));
         let done = old.signaledValue();
         let mut pending = std::mem::take(&mut st.pending);

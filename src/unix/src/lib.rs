@@ -316,7 +316,6 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
         let Some(q) = (unsafe { handles::queue(p.queue) }) else { return STATUS_INVALID_HANDLE };
         stats::count(stats::QUEUE_SIGNAL, 1);
         passlog::line(|| format!("G {:x} {:x} {}", p.queue, p.fence, p.value));
-        f.note_signal_call(p.value);
         // M4DX_ENCODE_ASYNC=queue: after the queue's queued submissions, on its thread.
         // A value below the fence's current one is a rewind, decided now as without the thread; it runs
         // here once the queue's earlier operations have.
@@ -349,36 +348,12 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
             passlog::line(|| format!("W- {:x} {:x} {}", p.queue, p.fence, p.value));
             return STATUS_SUCCESS;
         }
-        // M4DX_WAIT_QUEUED=1 (queue mode): no drain. A reached value needs no GPU wait (as above); a value some
-        // queue's Signal call has already been made for becomes an op on this queue's thread, so it lands on
-        // the MTL4 queue in submission order and the caller goes on at once. Its producer comes earlier in
-        // call order, so the queue threads can't wait on each other in a cycle. Any other value (a CPU Signal
-        // still to come, a wait-before-signal) keeps the draining path below.
-        if wait_queued() && encode_pool::deferred_submit() && !capture::on() {
-            if f.event().signaledValue() >= p.value {
-                stats::count(stats::WAIT_SKIPPED, 1);
-                passlog::line(|| format!("W- {:x} {:x} {}", p.queue, p.fence, p.value));
-                return STATUS_SUCCESS;
-            }
-            if f.signal_called(p.value) {
-                stats::count(stats::WAIT_QUEUED, 1);
-                passlog::line(|| format!("W> {:x} {:x} {}", p.queue, p.fence, p.value));
-                q.enqueue(queue::DeferredOp::Wait(f, p.value));
-                return STATUS_SUCCESS;
-            }
-        }
         stats::timed(stats::QUEUE_WAIT, || {
             let _st = q.lock();
             q.mtl.waitForEvent_value(objc2::runtime::ProtocolObject::from_ref(&*f.event()), p.value);
         });
         STATUS_SUCCESS
     })
-}
-
-/// `M4DX_WAIT_QUEUED=1` (default off): ID3D12CommandQueue::Wait doesn't drain the queue's thread (queue_wait). Read once.
-fn wait_queued() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_WAIT_QUEUED").is_ok_and(|v| !v.is_empty() && v != "0"))
 }
 
 /// `M4DX_WAIT_SKIP_REACHED=1` (default off): ID3D12CommandQueue::Wait returns at once when the fence already
