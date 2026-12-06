@@ -55,7 +55,7 @@ pub fn no_defer() -> bool {
 pub const SRC_DISCARD: u8 = 1;
 pub const SRC_ALIAS: u8 = 2;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Mark {
     tex: u64,
     /// wire::M4DX_DISCARD_ALL: every subresource and plane.
@@ -72,7 +72,7 @@ struct Mark {
 /// Explode a whole-texture mark into per-subresource marks only up to this many subresources.
 const EXPLODE_MAX: u32 = 256;
 
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq)]
 pub struct Undef {
     marks: Vec<Mark>,
     /// Some mark may have `uav` set (draws and dispatches then drop those).
@@ -251,7 +251,7 @@ impl Undef {
 /// attachment's subresources comes before any command that may read a texture (draws, dispatches,
 /// copies, resolves, clears: shaders may sample anything through descriptors, so any of them counts).
 /// Positions count every record of the unit's streams, in order (`Ecl::base` + index in the list).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Scan {
     /// (position, discarded subresources), in order.
     discards: Vec<(u32, Mark)>,
@@ -331,6 +331,27 @@ impl Scan {
             got & planes == planes
         })
     }
+}
+
+/// The position (Scan) of each stream's first record when `streams` are one unit, as `Scan::build`
+/// counts them (`Ecl::base` for a list encoded apart from the ones before it, M4DX_QUEUE_THREADS).
+pub fn list_bases(streams: &[&[u8]]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(streams.len());
+    let mut pos = 0u32;
+    for bytes in streams {
+        out.push(pos);
+        let mut b = *bytes;
+        while b.len() >= size_of::<wire::m4dx_cmd_header>() {
+            let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(b.as_ptr() as *const _) };
+            let size = h.size as usize;
+            if size < size_of::<wire::m4dx_cmd_header>() || size > b.len() {
+                break;
+            }
+            pos += 1;
+            b = &b[size..];
+        }
+    }
+    out
 }
 
 /// Commands that read or write no texture (state, barriers, discards, buffer-only work).
@@ -413,7 +434,7 @@ impl PendingStore {
 
 /// Discard state handed from one command list to the next of an ExecuteCommandLists call
 /// (M4DX_ENCODE_ASYNC=queue: the call's lists are encoded together, in order).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Ecl {
     pub undef: Undef,
     pub scan: Scan,
