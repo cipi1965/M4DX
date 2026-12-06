@@ -19,6 +19,7 @@ pub mod dxil_scan;
 pub mod dxilconv;
 pub mod encode_pool;
 pub mod formats;
+pub mod gpufreq;
 pub mod gsemu;
 pub mod handles;
 pub mod msc;

@@ -948,9 +948,111 @@ def print_timeline(T, bucket_ms):
         print('  %8.3f s  busy %8.2f ms  presents %d' % (b * bk / 1e9, busy[b] / NS, pres[b]))
 
 
+def merged(iv):
+    """Union of (s, e) intervals as a sorted list of disjoint intervals."""
+    out = []
+    for s, e in sorted(iv):
+        if out and s <= out[-1][1]:
+            if e > out[-1][1]:
+                out[-1][1] = e
+        else:
+            out.append([s, e])
+    return out
+
+
+def print_perfstate(T, bucket_ms, min_gap_us, js, window, min_seg_ms=5.0):
+    """GPU performance state over time next to the target's GPU busy fraction and idle-gap pattern
+    (research/gpu_perfstate.md). Covers the target's first to last GPU work, or the --window frames."""
+    B = merged((r['s'], r['e']) for r in T.R)
+    lo, hi = B[0][0], B[-1][1]
+    if window:
+        lo, hi = T.bounds[0], T.bounds[-1]
+        B = [[max(s, lo), min(e, hi)] for s, e in B if e > lo and s < hi]
+    G = [(B[i][1], B[i + 1][0]) for i in range(len(B) - 1) if B[i + 1][0] - B[i][1] >= min_gap_us * 1e3]
+    P = sorted((s, s + d, st_, ind) for s, d, st_, ind in T.perf if s is not None and d)
+    order = {'Minimum': 0, 'Medium': 1, 'Maximum': 2}
+
+    def state_at(t0, t1):
+        c = collections.Counter()
+        for s, e, name, _ in P:
+            ov = min(e, t1) - max(s, t0)
+            if ov > 0:
+                c[name] += ov
+        return c
+
+    def stats(t0, t1):
+        span = t1 - t0
+        busy = sum(max(0, min(e, t1) - max(s, t0)) for s, e in B)
+        g = [min(e, t1) - max(s, t0) for s, e in G if e > t0 and s < t1]
+        g = [x for x in g if x > 0]
+        return dict(ms=span / NS, busy_pct=busy / span * 100 if span else 0, gaps=len(g),
+                    gaps_per_ms=len(g) / (span / NS) if span else 0, gap_med_us=med(g) / 1e3 if g else 0,
+                    gap_max_us=max(g) / 1e3 if g else 0, idle_in_short_pct=(sum(x for x in g if x < 1e6) /
+                                                                           max(1, span - busy) * 100))
+
+    segs = []
+    for s, e, name, ind in P:
+        s, e = max(s, lo), min(e, hi)
+        if e <= s:
+            continue
+        d = stats(s, e)
+        d.update(start_s=s / 1e9, state=name, induced=ind == 'Yes')
+        segs.append(d)
+    per_state = collections.OrderedDict()
+    for name in sorted({x['state'] for x in segs}, key=lambda n: order.get(n, -1)):
+        ss = [x for x in segs if x['state'] == name]
+        tot = sum(x['ms'] for x in ss)
+        per_state[name] = dict(ms=tot, pct=tot / ((hi - lo) / NS) * 100, segments=len(ss),
+                               busy_pct=sum(x['busy_pct'] * x['ms'] for x in ss) / tot,
+                               gaps_per_ms=sum(x['gaps'] for x in ss) / tot)
+    bk = bucket_ms * NS
+    buckets = []
+    t = lo
+    while t < hi:
+        c = state_at(t, t + bk)
+        d = stats(t, min(hi, t + bk))
+        d.update(t_s=t / 1e9, state=c.most_common(1)[0][0] if c else '-')
+        buckets.append(d)
+        t += bk
+    if js:
+        json.dump(dict(process=T.proc, segments=segs, per_state=per_state, buckets=buckets), sys.stdout, indent=1)
+        print()
+        return
+    print('process: %s, target GPU work %.3f-%.3f s; idle gaps >= %.0f us' % (T.proc, lo / 1e9, hi / 1e9, min_gap_us))
+    if not P:
+        print('no gpu-performance-state-intervals in this trace')
+        return
+    print('\nper state                 ms   %% of run  segments  busy %%  gaps/ms')
+    for name, d in per_state.items():
+        print('  %-12s %12.1f %9.1f %9d %8.1f %8.2f' % (name, d['ms'], d['pct'], d['segments'], d['busy_pct'],
+                                                      d['gaps_per_ms']))
+    print('\nstate segments (in order)\n    start s     ms  state         busy %%  gaps/ms  med gap us  max gap us  idle in <1ms gaps %%')
+    for x in segs:
+        print('  %9.3f %7.1f  %-12s %7.1f %8.2f %11.1f %11.1f %10.1f%s' % (
+            x['start_s'], x['ms'], x['state'], x['busy_pct'], x['gaps_per_ms'], x['gap_med_us'], x['gap_max_us'],
+            x['idle_in_short_pct'], ' (induced)' if x['induced'] else ''))
+    print('\ntimeline (%g ms buckets)\n    t s      state         busy %%  gaps  med gap us  max gap us' % bucket_ms)
+    for x in buckets:
+        print('  %8.3f  %-12s %7.1f %5d %11.1f %11.1f' % (x['t_s'], x['state'], x['busy_pct'], x['gaps'],
+                                                         x['gap_med_us'], x['gap_max_us']))
+    # Before each drop to a lower state: what the preceding bucket looked like.
+    # Segments shorter than min_seg_ms are ignored (Instruments reports a state only while the GPU is active,
+    # so short idle-time segments come and go between frames).
+    long_ = [x for x in segs if x['ms'] >= min_seg_ms]
+    drops = [(i, long_[i], long_[i - 1]) for i in range(1, len(long_))
+             if order.get(long_[i]['state'], 9) < order.get(long_[i - 1]['state'], 9)]
+    if drops:
+        print('\ndrops to a lower state (segments >= %g ms; previous -> new):' % min_seg_ms)
+        for i, x, p in drops:
+            pre = stats(max(lo, x['start_s'] * 1e9 - bk), x['start_s'] * 1e9)
+            print('  %.3f s %s -> %s; the %g ms before: busy %.1f %%, %d gaps (med %.0f us, max %.0f us)' % (
+                x['start_s'], p['state'], x['state'], bucket_ms, pre['busy_pct'], pre['gaps'], pre['gap_med_us'],
+                pre['gap_max_us']))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('cmd', choices=['summary', 'gaps', 'compare', 'passes', 'timeline', 'concurrency'])
+    ap.add_argument('cmd', choices=['summary', 'gaps', 'compare', 'passes', 'timeline', 'concurrency', 'perfstate'])
     ap.add_argument('traces', nargs='+')
     ap.add_argument('--process', help='target process (substring); default: the non-WindowServer process with '
                     'the most GPU time')
@@ -970,7 +1072,7 @@ def main(argv=None):
     ap.add_argument('--submit-lat-us', type=float, default=100.0,
                     help='work submitted less than this before the GPU went idle is "submitted just before idle" '
                     '(a new commit takes ~100 us from submit to GPU start on an idle M5 Max)')
-    ap.add_argument('--bucket-ms', type=float, default=100.0, help='timeline: bucket size')
+    ap.add_argument('--bucket-ms', type=float, default=100.0, help='timeline, perfstate: bucket size')
     ap.add_argument('--top', type=int, default=20)
     ap.add_argument('--csv', help='gaps: write every gap to this CSV')
     ap.add_argument('--json', action='store_true')
@@ -998,6 +1100,8 @@ def main(argv=None):
         print_timeline(T, a.bucket_ms)
     elif a.cmd == 'concurrency':
         print_concurrency(T, a.json)
+    elif a.cmd == 'perfstate':
+        print_perfstate(T, a.bucket_ms, a.min_gap_us, a.json, a.window)
     else:
         print_gaps(T, a.top, a.json, a.csv)
 
