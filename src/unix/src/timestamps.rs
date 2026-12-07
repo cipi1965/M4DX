@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! GPU timestamps for D3D12 timestamp queries: a device-wide Metal 4 counter heap used as a ring.
 //!
+//! The default is cpu mode (below). Without it (`M4DX_TS_MODE=cb`, the default until 2026-12-07):
 //! EndQuery(TIMESTAMP) writes a slot at command-buffer level (Metal captures it after all earlier
 //! work in the command buffer completes, as D3D12 does). Getting the value out costs a
 //! `resolveCounterHeap` call, and each call stalls the GPU for about 30-40 us wherever it sits
@@ -20,7 +21,7 @@
 //! it, as before. Values are GPU ticks at `MTLDevice.queryTimestampFrequency`, which GetTimestampFrequency
 //! reports.
 //!
-//! `M4DX_TS_MODE=cpu` (opt-in, `cpu` below): no `resolveCounterHeap` on the common path at all. A
+//! `M4DX_TS_MODE=cpu` (default, `cpu` below; `=cb` is #224): no `resolveCounterHeap` on the common path. A
 //! timestamp's query heap entry becomes "owed": the counter-heap slot that holds its value, and the
 //! command buffer that writes it. A ResolveQueryData into a READBACK heap (only copies write those and
 //! only the CPU reads them) copies the entries that aren't owed on the GPU as usual and turns the owed
@@ -108,15 +109,20 @@ fn resolve_now() -> bool {
     })
 }
 
-/// M4DX_TS_MODE=cpu, with lists encoded in queue order (see the module comment).
+/// cpu mode (the default since 2026-12-07; `M4DX_TS_MODE=cb` gives the per-command-buffer GPU resolve
+/// of #224, `=now` the resolve right after each write), with lists encoded in queue order (see the
+/// module comment). Measured: M5 Max −10 % GPU busy (hzd4), M4 −18 % Mcycles/frame live, M2 Pro +11 %
+/// fps live (research/m3vm4_copyts.md: an MTL4 resolve costs 110–132 µs per call on Apple8).
 pub fn cpu_mode() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
-        if !std::env::var("M4DX_TS_MODE").is_ok_and(|v| v == "cpu") || resolve_now() {
+        let mode = std::env::var("M4DX_TS_MODE").unwrap_or_default();
+        let explicit = mode == "cpu";
+        if !(explicit || mode.is_empty()) || resolve_now() {
             return false;
         }
         let ordered = crate::encode_pool::mode() == crate::encode_pool::Mode::Queue && !std::env::var("M4DX_PARALLEL_ENCODE").is_ok_and(|v| v == "1");
-        if !ordered {
+        if !ordered && explicit {
             eprintln!("m4dx: M4DX_TS_MODE=cpu needs the queue threads (M4DX_ENCODE_ASYNC=queue, no M4DX_PARALLEL_ENCODE); timestamps resolve per command buffer");
         }
         ordered

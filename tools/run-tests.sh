@@ -46,6 +46,10 @@ check dispatchordertest-overlap env M4DX_DISPATCH_OVERLAP=1 "$RUN" "$T/dispatcho
 check timestamptest "$RUN" "$T/timestamptest.exe" "Z:$ROOT/tests/sync"
 check tsordertest  "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
 check readbacktest  "$RUN" "$T/readbacktest.exe" "Z:$ROOT/tests/sync"
+# Timestamps resolve on the CPU by default (M4DX_TS_MODE=cpu); =cb is the per-command-buffer GPU resolve.
+check timestamptest-cb env M4DX_TS_MODE=cb "$RUN" "$T/timestamptest.exe" "Z:$ROOT/tests/sync"
+check tsordertest-cb  env M4DX_TS_MODE=cb "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
+check readbacktest-cb env M4DX_TS_MODE=cb "$RUN" "$T/readbacktest.exe" "Z:$ROOT/tests/sync"
 check latencytest   "$RUN" "$T/latencytest.exe" "Z:$ROOT/tests/sync"
 check fenceevents   "$RUN" "$T/fenceevents.exe" 50
 check fenceevents-gate env M4DX_WAIT_GATE=1 M4DX_WAIT_CHECK=1 "$RUN" "$T/fenceevents.exe" 50
