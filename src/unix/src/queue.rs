@@ -69,6 +69,8 @@ pub struct QueueState {
     tl: Arc<crate::gpuevent::Timeline>,
     /// M4DX_GPU_EVENT: a queue Wait was encoded after the last commit.
     waited: bool,
+    /// M4DX_GPU_EVENT: the last value `timeline` was signalled with (only for Signals that signal a fence's shared event).
+    tl_signalled: u64,
     next_value: u64,
     /// next_value as the device sees it, for deferred resource release (Device::release_after_gpu).
     submitted: Arc<std::sync::atomic::AtomicU64>,
@@ -240,7 +242,7 @@ impl Queue {
             enc: Encoder::create(device)?,
             deferred: Arc::new(Deferred::default()),
             idle: Default::default(),
-            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, next_value: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new(), wait_probe: None }),
+            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, tl_signalled: 0, next_value: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new(), wait_probe: None }),
         })
     }
 
@@ -378,6 +380,7 @@ impl Queue {
                 return;
             }
             crate::passlog::line(|| format!("Ws {value} {}", event.signaledValue()));
+            f.note_shared_wait(event, value);
         }
         crate::stats::count(crate::stats::SHARED_WAITS, 1);
         self.mtl.waitForEvent_value(ProtocolObject::from_ref(event), value);
@@ -464,22 +467,34 @@ impl Queue {
     fn signal_gpu(&self, st: &mut QueueState, f: &crate::device::Fence, value: u64, promised: Option<Mtl<ProtocolObject<dyn MTLEvent>>>) {
         self.flush_for_signal(st);
         if crate::gpuevent::on() {
-            // The forward's commit must come after a Wait encoded since the last one.
-            if st.waited {
+            // The fence's GPU event, if this queue owns it (Waits on other queues may use it).
+            let evs = f.gpu_signal_events(value, promised, self as *const Queue as usize);
+            // A GPU Wait on the shared event is pending, or several queues signal the fence: signal the shared
+            // event on the GPU as without the flag (a forward would put a CPU round trip between the queues).
+            let shared = f.shared_signal_wanted();
+            // Otherwise the forward's commit must come after a Wait encoded since the last one.
+            if !shared && st.waited {
                 crate::passlog::line(|| "Ge".to_string());
                 if let Some(cb) = self.begin(st) {
                     self.end_and_commit(st, &cb);
                     crate::stats::count(crate::stats::GPU_EVENT_EMPTY_COMMITS, 1);
                 }
             }
-            // The fence's GPU event, if this queue owns it (Waits on other queues may use it), and the forward.
-            let evs = f.gpu_signal_events(value, promised, self as *const Queue as usize);
             for ev in &evs {
                 self.mtl.signalEvent_value(ev, value);
             }
             crate::stats::count(crate::stats::GPU_EVENT_SIGNALS, evs.len() as u64);
-            st.tl.forward(st.next_value, f.forward_target(value), value);
-            return;
+            if !shared {
+                st.tl.forward(st.next_value, f.forward_target(value), value);
+                return;
+            }
+            // The timeline first, so a CPU observer of the value finds the timestamp jobs of these commits due.
+            if st.tl_signalled < st.next_value {
+                st.tl_signalled = st.next_value;
+                self.mtl.signalEvent_value(ProtocolObject::from_ref(&*st.timeline.0), st.next_value);
+                crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
+            }
+            crate::passlog::line(|| format!("Gs {value}"));
         }
         let ev = f.event();
         self.mtl.signalEvent_value(ProtocolObject::from_ref(&*ev), value);

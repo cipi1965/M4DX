@@ -597,6 +597,8 @@ pub struct FenceState {
     gpu: Option<GpuEvent>,
     /// M4DX_GPU_EVENT: values queues will forward into `event` once their timeline gets there, one entry each.
     fwd: Vec<u64>,
+    /// M4DX_GPU_EVENT: values of queue Waits encoded on `event` before it had them (pruned as it gets them).
+    gpu_waits: Vec<u64>,
     /// M4DX_GPU_EVENT: events a rewind replaced while forwards were outstanding. Forwards set them too, and
     /// the last one takes them to u64::MAX (as the old event's pending GPU signals do without the flag).
     retired: Vec<Mtl<ProtocolObject<dyn MTLSharedEvent>>>,
@@ -702,7 +704,7 @@ impl Fence {
         let event = device.mtl.newSharedEvent()?;
         FENCES_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         event.setSignaledValue(initial);
-        let st = FenceState { event: Mtl(event), pending: Vec::new(), watches: Vec::new(), gpu: None, fwd: Vec::new(), retired: Vec::new() };
+        let st = FenceState { event: Mtl(event), pending: Vec::new(), watches: Vec::new(), gpu: None, fwd: Vec::new(), gpu_waits: Vec::new(), retired: Vec::new() };
         Some(Fence { state: std::sync::Arc::new(Mutex::new(st)), device: Mtl(device.mtl.0.clone()) })
     }
 
@@ -791,6 +793,23 @@ impl Fence {
         (!g.multi && g.promised.iter().any(|&v| v >= value)).then(|| Mtl(g.ev.0.clone()))
     }
 
+    /// M4DX_GPU_EVENT: a queue Wait for `value` was encoded on the shared event `event`.
+    pub fn note_shared_wait(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+        let mut st = self.lock();
+        if std::ptr::eq(&*st.event.0, event) && st.event.signaledValue() < value {
+            st.gpu_waits.push(value);
+        }
+    }
+
+    /// M4DX_GPU_EVENT: whether a queue Signal should also signal the shared event on the GPU (as without the flag):
+    /// a queue Wait on it hasn't been satisfied yet, or more than one queue signals the fence.
+    pub fn shared_signal_wanted(&self) -> bool {
+        let mut st = self.lock();
+        let done = st.event.signaledValue();
+        st.gpu_waits.retain(|&v| v > done);
+        !st.gpu_waits.is_empty() || st.gpu.as_ref().is_some_and(|g| g.multi)
+    }
+
     /// M4DX_GPU_EVENT: a queue will forward `value` into the shared event (`forward_landed`).
     pub fn forward_target(&self, value: u64) -> crate::gpuevent::FenceTarget {
         self.lock().fwd.push(value);
@@ -863,6 +882,7 @@ impl Fence {
         let Some(fresh) = self.device.newSharedEvent() else { return };
         fresh.setSignaledValue(value);
         let old = std::mem::replace(&mut st.event, Mtl(fresh));
+        st.gpu_waits.clear();
         let done = old.signaledValue();
         let mut pending = std::mem::take(&mut st.pending);
         pending.retain(|&v| v > done);
