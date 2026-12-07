@@ -10,13 +10,14 @@
 //! It is the data for choosing the cut between the 3D scene and the UI, which both stereo modes need.
 use std::fmt::Write as _;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::wire;
 
 /// `M4DX_STEREO` (research/stereo.md): unset or 0 = off. `mono`, `reproject`, `sbs`: the output is full
 /// side by side, two eyes wide, once the PE side has made the game see one eye (src/dxgi/stereo_win.cpp,
-/// M4DX_CALL_STEREO_OUTPUT). Until the stereo modes exist, every mode shows the same 2D image in both eyes.
+/// M4DX_CALL_STEREO_OUTPUT). `mono` shows the same 2D image in both eyes, `reproject` makes the eyes at present
+/// (stereo_reproject.rs, with the UI cut of stereo_cut.rs); `sbs` is still 2D in both eyes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Off,
@@ -61,11 +62,33 @@ pub fn set_output(p: &wire::m4dx_stereo_output_params) {
         return;
     }
     EYES.store(2, Ordering::Relaxed);
-    let todo = if m == Mode::Mono { "" } else { " (not implemented yet: 2D in both eyes)" };
+    let todo = if m == Mode::Sbs { " (not implemented yet: 2D in both eyes)" } else { "" };
     eprintln!("m4dx: stereo: {m:?}, side-by-side output two eyes wide{todo}");
 }
 
-static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// What Queue::submit must call into (bits): HOOK_TRACE while a frame is being traced, HOOK_CUT with the
+/// stereo UI cut on (stereo_cut.rs). Zero: one relaxed load per submit and nothing else.
+static HOOKS: AtomicU32 = AtomicU32::new(0);
+pub const HOOK_TRACE: u32 = 1;
+pub const HOOK_CUT: u32 = 2;
+
+#[inline]
+pub fn hooked() -> bool {
+    HOOKS.load(Ordering::Relaxed) != 0
+}
+
+pub fn set_hook(bit: u32, on: bool) {
+    if on {
+        HOOKS.fetch_or(bit, Ordering::AcqRel);
+    } else {
+        HOOKS.fetch_and(!bit, Ordering::AcqRel);
+    }
+}
+
+/// The trace was active (and is now off).
+fn trace_stop() -> bool {
+    HOOKS.fetch_and(!HOOK_TRACE, Ordering::AcqRel) & HOOK_TRACE != 0
+}
 
 struct Trace {
     out: String,
@@ -103,8 +126,8 @@ fn present_traced(n: u64, back: &Mutex<Vec<std::sync::Arc<crate::device::Texture
     if frame % n == 0 {
         let back = back.lock().unwrap().iter().map(|t| std::sync::Arc::as_ptr(t) as usize).collect();
         *TRACE.lock().unwrap() = Some(Trace { out: String::new(), lists: 0, back, ids: Vec::new() });
-        ACTIVE.store(true, Ordering::Release);
-    } else if frame % n == 1 && ACTIVE.swap(false, Ordering::AcqRel) {
+        set_hook(HOOK_TRACE, true);
+    } else if frame % n == 1 && trace_stop() {
         if let Some(t) = TRACE.lock().unwrap().take() {
             let prefix = std::env::var("M4DX_STEREO_TRACE_PATH").unwrap_or_else(|_| "/tmp/m4dx-stereo-trace".into());
             let path = format!("{prefix}-{frame}.txt");
@@ -118,10 +141,9 @@ fn present_traced(n: u64, back: &Mutex<Vec<std::sync::Arc<crate::device::Texture
     }
 }
 
-/// Called by Queue::submit with the streams of one ExecuteCommandLists, in order.
-#[inline]
+/// Called by Queue::submit (when `hooked`) with the streams of one ExecuteCommandLists, in order.
 pub fn on_submit(streams: &[&[u8]]) {
-    if ACTIVE.load(Ordering::Relaxed) {
+    if HOOKS.load(Ordering::Relaxed) & HOOK_TRACE != 0 {
         record(streams);
     }
 }

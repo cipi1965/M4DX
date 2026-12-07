@@ -53,6 +53,8 @@ struct PresentState {
     drawable_format: MTLPixelFormat,
     /// M4DX_PRESENT_VERIFY=1: what each present showed, read back once its command buffer completed.
     verify: Option<Verify>,
+    /// M4DX_STEREO=reproject: the per-eye compose (made at the first stereo present).
+    reproject: Option<crate::stereo_reproject::Reproject>,
 }
 
 /// M4DX_PRESENT_VERIFY=1 (tests): the present command buffer also copies the back buffer's centre texel
@@ -132,6 +134,10 @@ impl Swapchain {
         let td = MTL4ArgumentTableDescriptor::new();
         td.setMaxTextureBindCount(1);
         let table = device.mtl.newArgumentTableWithDescriptor_error(&td).map_err(|_| "argument table failed")?;
+        // The UI cut runs for the modes whose present ends its frame (stereo_cut::end_frame).
+        if crate::stereo::eyes() == 2 && crate::stereo::mode() == crate::stereo::Mode::Reproject {
+            crate::stereo_cut::set_queue(Arc::as_ptr(queue) as usize);
+        }
 
         Ok(Swapchain {
             queue: queue.clone(),
@@ -145,6 +151,7 @@ impl Swapchain {
                 frame: 0,
                 drawable_format: dfmt,
                 verify: if present_verify() { Verify::new(device) } else { None },
+                reproject: None,
             }),
         })
     }
@@ -163,7 +170,7 @@ impl Swapchain {
             back_buffers: Mutex::new(back_buffers),
             layer: None,
             view: None,
-            present: Mutex::new(PresentState { pipeline: Mtl(pipeline), table: Mtl(table), display_sync: true, frame: 0, drawable_format: dfmt, verify: None }),
+            present: Mutex::new(PresentState { pipeline: Mtl(pipeline), table: Mtl(table), display_sync: true, frame: 0, drawable_format: dfmt, verify: None, reproject: None }),
         })
     }
 
@@ -254,29 +261,12 @@ impl Swapchain {
         };
         q.mtl.waitForDrawable(as_drawable);
         let cb = q.begin(&mut st).ok_or("no command buffer")?;
-        let rp = MTL4RenderPassDescriptor::new();
-        let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(0) };
-        att.setTexture(Some(&drawable.texture()));
-        att.setLoadAction(MTLLoadAction::DontCare);
-        att.setStoreAction(MTLStoreAction::Store);
-        let enc = cb.renderCommandEncoderWithDescriptor(&rp).ok_or("no present encoder")?;
-        full_barrier(ProtocolObject::from_ref(&*enc));
-        enc.setRenderPipelineState(&ps.pipeline);
-        unsafe { ps.table.setTexture_atIndex(back.mtl.gpuResourceID(), 0) };
-        enc.setArgumentTable_atStages(&ps.table, MTLRenderStages::Fragment);
         let eyes = crate::stereo::eyes();
-        if eyes == 1 {
-            unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
+        if eyes == 2 && crate::stereo::mode() == crate::stereo::Mode::Reproject {
+            self.present_reproject(&mut ps, &cb, &drawable.texture(), back)?;
         } else {
-            // Stereo: the drawable is two eyes wide; each half gets the eye image (2D in both eyes until a
-            // stereo mode makes the two differ).
-            let (dw, dh) = (back.width as f64, back.height as f64);
-            for e in 0..eyes {
-                enc.setViewport(MTLViewport { originX: e as f64 * dw, originY: 0.0, width: dw, height: dh, znear: 0.0, zfar: 1.0 });
-                unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
-            }
+            self.present_pass(&ps, &cb, &drawable.texture(), back, eyes)?;
         }
-        enc.endEncoding();
         let slot = ps.verify.as_mut().map(|v| {
             let slot = (v.next as usize) % VERIFY_SLOTS;
             v.next += 1;
@@ -294,7 +284,11 @@ impl Swapchain {
                 ce.endEncoding();
             }
         }
-        q.end_and_commit(&mut st, &cb);
+        if eyes == 2 {
+            q.end_and_commit_span(&mut st, &cb, crate::stats::STEREO_PRESENT_GPU);
+        } else {
+            q.end_and_commit(&mut st, &cb);
+        }
         q.mtl.signalDrawable(as_drawable);
         drawable.present();
         let (done, last) = q.timeline_values(&st);
@@ -310,6 +304,56 @@ impl Swapchain {
             }
         }
         crate::stereo::on_present(&self.back_buffers);
+        Ok(())
+    }
+
+    /// M4DX_STEREO=reproject: both eyes from the frame that ends here (stereo_reproject.rs).
+    #[cold]
+    fn present_reproject(&self, ps: &mut PresentState, cb: &ProtocolObject<dyn MTL4CommandBuffer>, target: &ProtocolObject<dyn MTLTexture>, back: &Texture) -> Result<(), &'static str> {
+        let bufs = self.back_buffers.lock().unwrap().clone();
+        let cut = crate::stereo_cut::end_frame(&bufs);
+        if ps.reproject.as_ref().is_none_or(|r| r.format() != ps.drawable_format) {
+            match crate::stereo_reproject::Reproject::new(&self.queue.device, ps.drawable_format) {
+                Ok(r) => ps.reproject = Some(r),
+                Err(e) => {
+                    eprintln!("m4dx: stereo reproject unavailable: {e}");
+                    return self.present_pass(ps, cb, target, back, 2);
+                }
+            }
+        }
+        if ps.frame % 30 == 1 {
+            if let Some(v) = &self.view {
+                v.track_screen_rect();
+            }
+        }
+        let cursor = crate::stereo_reproject::cursor(crate::macview::screen_rect(), target.width() as u32, target.height() as u32, back.width);
+        ps.reproject.as_mut().unwrap().encode(cb, target, back, cut, cursor)
+    }
+
+    /// The present pass: `back` into the drawable (each eye's half with the SBS output on).
+    fn present_pass(&self, ps: &PresentState, cb: &ProtocolObject<dyn MTL4CommandBuffer>, target: &ProtocolObject<dyn MTLTexture>, back: &Texture, eyes: u32) -> Result<(), &'static str> {
+        let rp = MTL4RenderPassDescriptor::new();
+        let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(0) };
+        att.setTexture(Some(target));
+        att.setLoadAction(MTLLoadAction::DontCare);
+        att.setStoreAction(MTLStoreAction::Store);
+        let enc = cb.renderCommandEncoderWithDescriptor(&rp).ok_or("no present encoder")?;
+        full_barrier(ProtocolObject::from_ref(&*enc));
+        enc.setRenderPipelineState(&ps.pipeline);
+        unsafe { ps.table.setTexture_atIndex(back.mtl.gpuResourceID(), 0) };
+        enc.setArgumentTable_atStages(&ps.table, MTLRenderStages::Fragment);
+        if eyes == 1 {
+            unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
+        } else {
+            // Stereo: the drawable is two eyes wide; each half gets the eye image (2D in both eyes until a
+            // stereo mode makes the two differ).
+            let (dw, dh) = (back.width as f64, back.height as f64);
+            for e in 0..eyes {
+                enc.setViewport(MTLViewport { originX: e as f64 * dw, originY: 0.0, width: dw, height: dh, znear: 0.0, zfar: 1.0 });
+                unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
+            }
+        }
+        enc.endEncoding();
         Ok(())
     }
 }

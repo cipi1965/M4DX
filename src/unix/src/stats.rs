@@ -133,7 +133,11 @@ pub const SHARED_WAITS: usize = 69;
 pub const GPU_EVENT_SIGNALS: usize = 70;
 pub const GPU_EVENT_WAITS: usize = 71;
 pub const GPU_EVENT_EMPTY_COMMITS: usize = 72;
-const N_SLOTS: usize = 73;
+// Stereo (M4DX_STEREO with the SBS output on): GPU time of the present command buffer (stereo_present_gpu:
+// the two-eye present pass, or reproject's compose) and of the UI cut's snapshot copies (stereo_snap_gpu).
+pub const STEREO_PRESENT_GPU: usize = 73;
+pub const STEREO_SNAP_GPU: usize = 74;
+const N_SLOTS: usize = 75;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -143,7 +147,8 @@ const NAMES: [&str; N_SLOTS] = [
     "present_drain", "drawable_wait", "present_thread", "ts_cpu_jobs", "ts_materialized", "submit_thread_cpu", "queue_par_cpu",
     "gpu_errors", "wait_gated", "wait_check_bad", "wait_long", "wait_unpromised", "ts_spec_miss", "inpass_uav", "inpass_split",
     "ts_at_compute", "ts_at_render", "ts_at_carry", "ts_at_none", "ts_inline", "ts_next", "ts_tail", "ts_kept",
-    "shared_signals", "shared_waits", "gpu_event_signals", "gpu_event_waits", "gpu_event_empty_commits"];
+    "shared_signals", "shared_waits", "gpu_event_signals", "gpu_event_waits", "gpu_event_empty_commits",
+    "stereo_present_gpu", "stereo_snap_gpu"];
 
 struct Slot {
     n: AtomicU64,

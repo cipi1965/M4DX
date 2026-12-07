@@ -38,6 +38,8 @@ pub mod shader_cache;
 pub mod sig;
 pub mod so;
 pub mod stereo;
+pub mod stereo_cut;
+pub mod stereo_reproject;
 pub mod stats;
 pub mod swapchain;
 pub mod timestamps;

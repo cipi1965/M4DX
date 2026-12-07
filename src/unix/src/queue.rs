@@ -576,8 +576,19 @@ impl Queue {
         self.commit_ended(st, &[cb]);
     }
 
+    /// `end_and_commit`, adding the command buffer's GPU span to M4DX_STATS slot `slot` (stereo: present and
+    /// snapshot cost).
+    pub fn end_and_commit_span(&self, st: &mut QueueState, cb: &ProtocolObject<dyn MTL4CommandBuffer>, slot: usize) {
+        crate::timestamps::end(&cb);
+        self.commit_ended_span(st, &[cb], Some(slot));
+    }
+
     /// Commits ended command buffers, in order, with one commit call; then advances the timeline.
     fn commit_ended(&self, st: &mut QueueState, cbs: &[&ProtocolObject<dyn MTL4CommandBuffer>]) {
+        self.commit_ended_span(st, cbs, None)
+    }
+
+    fn commit_ended_span(&self, st: &mut QueueState, cbs: &[&ProtocolObject<dyn MTL4CommandBuffer>], span: Option<usize>) {
         if cbs.is_empty() {
             return;
         }
@@ -607,6 +618,9 @@ impl Queue {
             }
             let fb = unsafe { fb.as_ref() };
             crate::stats::gpu_span(fb.GPUStartTime(), fb.GPUEndTime());
+            if let Some(slot) = span {
+                crate::stats::add_time(slot, ((fb.GPUEndTime() - fb.GPUStartTime()).max(0.0) * 1e9) as u64);
+            }
             if let Some(r) = probe {
                 crate::idle::feedback(r, fb.GPUStartTime(), fb.GPUEndTime());
             }
@@ -907,13 +921,41 @@ impl Queue {
     /// `one_cb` (M4DX_ENCODE_ASYNC=queue): the start-of-call barrier goes into the lists' command buffer
     /// instead of one of its own, so a call is one command buffer and one commit.
     fn submit_now(&self, lists: &[wire::m4dx_cmd_list], one_cb: bool) -> Result<(), &'static str> {
+        if crate::stereo::hooked() {
+            return self.submit_stereo(lists, one_cb);
+        }
+        self.submit_lists(lists, one_cb)
+    }
+
+    /// `submit_now` with M4DX_STEREO_TRACE tracing a frame or the stereo UI cut on (stereo_cut.rs): the call is
+    /// split at the list boundaries where the cut wants a snapshot, with the snapshot's copy in between.
+    #[cold]
+    fn submit_stereo(&self, lists: &[wire::m4dx_cmd_list], one_cb: bool) -> Result<(), &'static str> {
+        let streams: Vec<&[u8]> = lists
+            .iter()
+            .filter(|l| l.data != 0 && l.size != 0)
+            .map(|l| unsafe { std::slice::from_raw_parts(l.data as *const u8, l.size as usize) })
+            .collect();
+        crate::stereo::on_submit(&streams);
+        let Some(cuts) = crate::stereo_cut::on_submit(self as *const Queue as usize, lists) else {
+            return self.submit_lists(lists, one_cb);
+        };
+        let mut start = 0;
+        for (i, snap) in cuts {
+            self.submit_lists(&lists[start..=i], one_cb)?;
+            crate::stereo_cut::snapshot(self, &snap);
+            start = i + 1;
+        }
+        if start < lists.len() { self.submit_lists(&lists[start..], one_cb) } else { Ok(()) }
+    }
+
+    fn submit_lists(&self, lists: &[wire::m4dx_cmd_list], one_cb: bool) -> Result<(), &'static str> {
         let streams: Vec<&[u8]> = lists
             .iter()
             .filter(|l| l.data != 0 && l.size != 0)
             .map(|l| unsafe { std::slice::from_raw_parts(l.data as *const u8, l.size as usize) })
             .collect();
         crate::stats::count(crate::stats::LISTS, streams.len() as u64);
-        crate::stereo::on_submit(&streams);
         if streams.len() >= 2 && parallel_encode() && lists.iter().all(|l| l.enc == 0) {
             return self.submit_parallel(&streams);
         }

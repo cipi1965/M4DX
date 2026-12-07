@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// M4DX_STEREO=reproject: the per-eye compose at present (research/stereo.md §3).
+//
+// Ported to MSL from sfstereo's compose shader (src/sfs_hlsl.h, generated from proposed.hlsl, and the pass
+// sequence in src/sfs12.c), by Gioele, who wrote sfstereo as his own depth-SBS proxy and allows M4DX to adapt
+// it under LGPL-3.0-or-later. Kept from it: the disparity model (zero-parallax distance, max disparity, the
+// smooth pop-out knee), the temporal disparity (nearest of 3x3, EMA clamped to the 3x3 range), the per-eye
+// background-side envelope, the per-eye march + bisection (each eye shifted by half the disparity, opposite
+// directions), tex_fill 2/3 (mirror / clone the background strip next to a silhouette) and the HUD-layer and
+// snapshot-difference UI modes. M4DX changes: compute kernels instead of pixel shaders for the two map passes,
+// the scene snapshot (before the UI) fills what the UI hides at a shifted position, and a cursor.
+//
+// Sign convention (sfstereo's): disparity d > 0 behind the zero-parallax plane, < 0 in front. The left eye
+// shows source u + d/2, the right eye u - d/2: a near object (d < 0) moves right in the left eye and left in
+// the right eye (towards the centre of the side-by-side frame: crossed, in front of the screen); a far one
+// moves outwards (uncrossed, behind the screen). Disparities are fractions of the eye's width.
+#include <metal_stdlib>
+using namespace metal;
+
+struct P {
+    float2 outSize;   // drawable, both eyes
+    float2 srcSize;   // one eye (the back buffer)
+    float maxDisp, zpd, nearCm, popOut;
+    float hasDepth, hasScene, steps, uiThresh;   // hasScene: 0 none, 1 back-buffer snapshot (difference), 2 UI layer
+    float swapEyes, debug, depthRev, envG;
+    float tAlpha, popKnee, curMed, texFill;
+    float2 cursor;    // cursor hot spot in eye pixels
+    float cursorEye;  // -1 none, 0 left, 1 right, 2 both
+    float cursorScale;
+    float hasSnap, reset, pad0, pad1;
+};
+
+static float zdisp(constant P &p, float z) {
+    float lin = p.nearCm / max(z, 1e-7f);
+    float x = 1 - p.zpd / lin;
+    if (p.popKnee > 0 && x < 0) return p.maxDisp * p.popOut * x / (p.popKnee - x);
+    return clamp(p.maxDisp * x, -p.maxDisp * p.popOut, p.maxDisp);
+}
+
+// sfstereo PST: disparity at eye resolution from the scene depth (any size: texel mapped by its own
+// dimensions), current = nearest of 3x3 (or lower median with curMed), EMA with last frame clamped to the 3x3
+// range. out = (temporal disparity, nearest of 3x3).
+kernel void sfs_pst(constant P &p [[buffer(0)]], depth2d<float, access::read> dep [[texture(0)]],
+                    texture2d<float, access::read> prev [[texture(1)]], texture2d<float, access::write> out [[texture(2)]],
+                    uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= uint(p.srcSize.x) || gid.y >= uint(p.srcSize.y)) return;
+    float dW = dep.get_width(), dH = dep.get_height();
+    int2 pd = int2((float2(gid) + 0.5f) * float2(dW, dH) / p.srcSize), mxd = int2(dW, dH) - 1;
+    float c = 0, lo = 1e9, hi = -1e9; float v9[9]; int n9 = 0;
+    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        float d = dep.read(uint2(clamp(pd + int2(x, y), int2(0), mxd)));
+        float v = zdisp(p, p.depthRev > 0.5f ? d : 1.0f - d);
+        lo = min(lo, v); hi = max(hi, v); v9[n9++] = v; if (x == 0 && y == 0) c = v;
+    }
+    float2 r;
+    if (p.tAlpha <= 0) r = float2(c, lo);
+    else if (p.reset > 0.5f) r = float2(lo, lo);
+    else {
+        float2 h = prev.read(gid).xy;
+        float cur = lo;
+        if (p.curMed > 0.5f) {
+            for (int i = 0; i < 9; i++) { int lt = 0, le = 0;
+                for (int j = 0; j < 9; j++) { lt += v9[j] < v9[i] ? 1 : 0; le += v9[j] <= v9[i] ? 1 : 0; }
+                if (lt <= 4 && le >= 5) cur = v9[i]; }
+        }
+        r = float2(mix(clamp(h.x, lo, hi), cur, p.tAlpha), lo);
+    }
+    out.write(float4(r, 0, 0), gid);
+}
+
+// sfstereo PSE: per-eye background-side envelope E_L(x) = min_k D(x+k) + g*k, E_R(x) = min_k D(x-k) + g*k.
+kernel void sfs_pse(constant P &p [[buffer(0)]], texture2d<float, access::read> disp [[texture(0)]],
+                    texture2d<float, access::write> out [[texture(1)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= uint(p.srcSize.x) || gid.y >= uint(p.srcSize.y)) return;
+    int W = int(p.srcSize.x), x0 = int(gid.x);
+    float d0 = disp.read(gid).x, eL = d0, eR = d0, g = p.envG / p.srcSize.x, dmin = -p.maxDisp * p.popOut;
+    int K = int(ceil(p.maxDisp * (1 + p.popOut) * p.srcSize.x / p.envG));
+    for (int k = 1; k <= K; k++) {
+        float c = g * k; if (c >= max(eL, eR) - dmin) break;
+        eL = min(eL, disp.read(uint2(min(x0 + k, W - 1), gid.y)).x + c);
+        eR = min(eR, disp.read(uint2(max(x0 - k, 0), gid.y)).x + c);
+    }
+    out.write(float4(eL, eR, 0, 0), gid);
+}
+
+struct V { float4 pos [[position]]; float2 uv; };
+vertex V sfs_vs(uint vid [[vertex_id]]) {
+    float2 q = float2((vid << 1) & 2, vid & 2);
+    V o; o.pos = float4(q * 2.0 - 1.0, 0.0, 1.0); o.uv = float2(q.x, 1.0 - q.y); return o;
+}
+
+static float dispAt(constant P &p, texture2d<float> tDisp, sampler sl, float2 uv, float eye) {
+    if (p.hasDepth < 0.5f) return 0;
+    float2 e = tDisp.sample(sl, uv, level(0)).rg;
+    return (p.envG > 0 && eye > 0.5f) ? e.y : e.x;
+}
+
+static float2 dl(texture2d<float> t, int x, int y, int W) { return t.read(uint2(clamp(x, 0, W - 1), uint(y))).rg; }
+
+CURSOR_BITMAP
+
+fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
+                            texture2d<float> tFinal [[texture(0)]], texture2d<float> tUi [[texture(1)]],
+                            texture2d<float> tScene [[texture(2)]], texture2d<float> tDisp [[texture(3)]]) {
+    constexpr sampler sp(filter::nearest, address::clamp_to_edge);
+    constexpr sampler sl(filter::linear, address::clamp_to_edge);
+    float2 uv = in.uv;
+    float half_ = uv.x >= 0.5f ? 1 : 0;
+    float eyeR = half_; if (p.swapEyes > 0.5f) eyeR = 1 - eyeR;
+    float2 u = float2(fract(uv.x * 2), uv.y);
+    float s = eyeR > 0.5f ? -0.5f : 0.5f;          // left eye: src = u + d/2 ; right eye: src = u - d/2
+    float off = 0;
+    if (p.hasDepth > 0.5f) {
+        float oMin = -p.maxDisp * p.popOut * 0.5f, oMax = p.maxDisp * 0.5f; int n = int(p.steps);
+        off = oMax; float prevF = 1, prevO = oMin; bool hit = false; float hitO = 0; int hk = 0;
+        for (int k = 0; k <= n; k++) {
+            float o = mix(oMin, oMax, k / float(n));
+            float f = dispAt(p, tDisp, sl, u + float2(s * 2 * o, 0), eyeR) * 0.5f - o;
+            if (f <= 0) { float t = prevF / max(prevF - f, 1e-6f); off = k == 0 ? o : mix(prevO, o, saturate(t)); hit = true; hitO = o; hk = k; break; }
+            prevF = f; prevO = o;
+        }
+        if (p.envG > 0 && hit && hk > 0) {     // bisection refine
+            float lo = prevO, hi = hitO, flo = prevF;
+            for (int b = 0; b < 6; b++) { float m = 0.5f * (lo + hi); float fm = dispAt(p, tDisp, sl, u + float2(s * 2 * m, 0), eyeR) * 0.5f - m; if (fm > 0) { lo = m; flo = fm; } else hi = m; }
+            float fhi = dispAt(p, tDisp, sl, u + float2(s * 2 * hi, 0), eyeR) * 0.5f - hi;
+            off = mix(lo, hi, saturate(flo / max(flo - fhi, 1e-6f)));
+        }
+    }
+    float2 su = u + float2(s * 2 * off, 0);
+    // tex_fill 2/3: the march landed on a steep part of this eye's map (the disocclusion next to a near object):
+    // 2 mirrors the background about the ramp start, 3 clones the background strip just outside the foreground edge.
+    if (p.texFill > 1.5f && p.envG > 0 && p.hasDepth > 0.5f) {
+        int W = int(p.srcSize.x); int y = min(int(uv.y * p.srcSize.y), int(p.srcSize.y) - 1); int xi = clamp(int(su.x * p.srcSize.x), 0, W - 1);
+        int dirBg = eyeR > 0.5f ? 1 : -1; float T2 = 2.0f / p.srcSize.x;
+        float2 eA = dl(tDisp, xi + dirBg, y, W), eB = dl(tDisp, xi - dirBg, y, W);
+        if ((eyeR > 0.5f ? eA.g - eB.g : eA.r - eB.r) > T2) {
+            int ax = -1;
+            float2 pB = dl(tDisp, xi, y, W), pA = eA; float e0 = eyeR > 0.5f ? pB.g : pB.r;
+            for (int j = 1; j <= 48 && ax < 0; j++) { int q = clamp(xi + dirBg * j, 0, W - 1);
+                float2 n2 = dl(tDisp, q + dirBg, y, W);
+                if ((eyeR > 0.5f ? n2.g - pB.g : n2.r - pB.r) <= T2) ax = q; pB = pA; pA = n2; }
+            if (ax >= 0) {
+                float2 ea2 = dl(tDisp, ax, y, W); float Dbg = eyeR > 0.5f ? ea2.g : ea2.r;
+                if (Dbg - e0 > 2.0f / p.srcSize.x) {
+                    float au = (ax + 0.5f) / p.srcSize.x; float px = u.x + s * Dbg;
+                    if (p.texFill < 2.5f) su.x = saturate(2 * au - px);
+                    else {
+                        float2 hi2 = dl(tDisp, xi, y, W), mid2 = eB; int ex = -1; float Efg = e0;
+                        for (int j = 1; j <= 48 && ex < 0; j++) { int q = clamp(xi - dirBg * j, 0, W - 1);
+                            float2 lo2 = dl(tDisp, q - dirBg, y, W);
+                            if ((eyeR > 0.5f ? hi2.g - lo2.g : hi2.r - lo2.r) <= T2) { ex = q; Efg = eyeR > 0.5f ? mid2.g : mid2.r; } hi2 = mid2; mid2 = lo2; }
+                        if (ex >= 0) su.x = saturate(px + dirBg * ((Dbg - Efg) * 0.5f + 1.0f / p.srcSize.x));
+                    }
+                }
+            }
+        }
+    }
+    float4 c;
+    if (p.hasScene > 1.5f) {
+        // UI layer (alpha): solid UI (a > uiThresh) stays flat at screen depth in both eyes; translucent UI is warped
+        // with the scene. A shifted sample may not carry more UI than this pixel has: there the scene snapshot
+        // (taken before the UI) gives what the UI hides; without one, step away along the row (sfstereo).
+        float au = tUi.sample(sp, u).a, lim = au + 0.06f;
+        float4 cw = tFinal.sample(sl, su); float as0 = tUi.sample(sl, su).a;
+        if (as0 > lim) {
+            if (p.hasSnap > 0.5f) cw = float4(tScene.sample(sl, su).rgb, 1);
+            else {
+                float2 st = float2(s * 4 / p.srcSize.x, 0); float2 q = su; bool ok = false;
+                for (int h = 1; h <= 24 && !ok; h++) { q = su + st * h; if (tUi.sample(sl, q).a <= lim) ok = true; }
+                cw = ok ? tFinal.sample(sl, q) : tFinal.sample(sp, u);
+            }
+        }
+        c = mix(cw, tFinal.sample(sp, u), smoothstep(p.uiThresh * 0.75f, p.uiThresh * 1.25f, au));
+    } else c = p.hasScene > 0.5f ? tScene.sample(sl, su) : tFinal.sample(sl, su);
+    if (su.x < 0 || su.x > 1) c = float4(0, 0, 0, 1);
+    if (p.hasScene > 0.5f && p.hasScene < 1.5f) {   // back-buffer snapshot: what differs from it is UI, kept flat
+        float4 f0 = tFinal.sample(sp, u); float4 s0 = tScene.sample(sp, u);
+        float3 dd = abs(f0.rgb - s0.rgb); if (max(dd.r, max(dd.g, dd.b)) > p.uiThresh) c = f0;
+    }
+    if (p.debug > 0.5f && p.debug < 1.5f && p.hasDepth > 0.5f) { float d = dispAt(p, tDisp, sl, u, eyeR) / p.maxDisp; c = float4(saturate(d), saturate(-d * 3), 0, 1); }
+    if (p.debug > 4.5f && p.debug < 5.5f) c = half_ > 0.5f ? tFinal.sample(sp, u) : (p.hasScene > 1.5f ? float4(tUi.sample(sp, u).aaa, 1) : tScene.sample(sp, u));
+    if (p.debug > 7.5f && p.debug < 8.5f) c = half_ > 0.5f ? float4(tUi.sample(sp, u).rgb, 1) : float4(tScene.sample(sp, u).rgb, 1);
+    c.a = 1;
+    // Cursor: the system cursor is drawn by macOS in one eye; the same arrow in the other eye (or both).
+    if (p.cursorEye >= 0 && (p.cursorEye > 1.5f || p.cursorEye == half_)) {
+        int2 q = int2(floor((u * p.srcSize - p.cursor) / p.cursorScale));
+        if (q.x >= 0 && q.y >= 0 && q.x < 12 && q.y < 19) {
+            uint code = (kArrow[q.y] >> (2 * q.x)) & 3u;
+            if (code == 1) c = float4(0, 0, 0, 1); else if (code == 2) c = float4(1, 1, 1, 1);
+        }
+    }
+    return c;
+}
