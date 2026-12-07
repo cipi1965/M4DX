@@ -136,8 +136,57 @@ Tests (M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3):
   `test_root_signature_embedded` (crash → timeout) and `test_vs_instance_input_nonuniform_workarounds`
   (fail → pass).
 
+## Finding 3: the trigger is M4DX's synchronous Present on app threads without an autorelease pool
+
+Live HZD runs on the M5 Max (40-core GPU, macOS 27.2.1, CrossOver 26.3) with `M4DX_WAIT_CHECK=1 M4DX_STATS=1`
+(main 192d4ef + experiment knobs). A native probe (`waitrepro mtl4 5 0 1 0` and `classic`) ran every ~2 s in
+another process, over about 80 probes per run: launch, menu, press Continue, load, gameplay, three walks, kill.
+
+| run | setting | native MTL4 probes skipped |
+|---|---|---|
+| wc1, wc2, ti1 | default (synchronous present) | 46 of 80 each: from the second Continue is pressed until HZD exits |
+| wg1 | `M4DX_WAIT_GATE=1` | 46 of 80, the same |
+| pa1, pa2 | `M4DX_PRESENT_ASYNC=1` (present on the queue thread) | 0 of 80, 0 of 79 |
+| dt1 | experiment: the synchronous `present_now` on a fresh thread per present, joined | 0 of 80 |
+| ap1 | experiment: the synchronous `present_now` in an autorelease pool on the app thread | 0 of 80 |
+| fx1 | **fix**: every unix call in an autorelease pool (default settings) | **0 of 80** |
+| fx0 | fix built, `M4DX_CALL_POOL=0` | skipped from the load press on (HZD also stopped making progress during the load; killed after 6 min) |
+
+- HZD's own Waits are harmless here. The `M4DX_WAIT_CHECK` census during the default runs showed: 8 live fences,
+  ~700 Waits/s, essentially all for values **already reached** when encoded (8 unpromised during the load), no Wait
+  outstanding past 3 s, none went past, no GPU errors. HZD is not leaving a queue waiting, and finding 1 doesn't
+  occur in HZD.
+- `M4DX_PRESENT_DEBUG_THREAD=info` (an experiment knob, not merged) logged the presenting thread. At the title
+  menu HZD presents from one thread. From the load on, it calls Present from **~14 different job-system threads**
+  (the tid changes every frame; QoS 0x15, SCHED_OTHER priority 31, no time-constraint). The episode starts at
+  exactly that point.
+- These are Wine threads. They never drain an autorelease pool, so whatever Metal and Core Animation autorelease
+  during `present_now` (`nextDrawable`, `waitForDrawable`, the present pass, `signalDrawable`, `present`) is kept
+  until the thread exits. The queue thread (`M4DX_PRESENT_ASYNC=1`) wraps each op in a pool. A thread that exits
+  after one present drains its pool on exit. Both are clean, and so is a pool around the call.
+- Which leaked object does it is not pinned down. `bench/presenthop.m` is a native window that presents through an
+  MTL4 queue + CAMetalLayer exactly like `present_now`, from one thread, a new thread per frame or a pool of 14,
+  arm64 and x86_64, with no pool (`NOPOOL=1`) or with drawables, encoders and command buffers kept alive (`LEAK=1..3`).
+  It never triggered an episode. One guess is objc2's autoreleased-return handoff failing under Rosetta, so that the
+  objects really sit in the pool, but that is unproven. Other native holders that did not trigger it: 138k
+  commits/signals/waits per second, a 16 GB residency set, real-time/FIFO/UI/background threads committing MTL4 work,
+  blocked or timed-out waits, 75 s of 100 % GPU load.
+
+Fix: `lib.rs` `with()` (every unix call) runs the call in `objc2::rc::autoreleasepool`. `M4DX_CALL_POOL=0` turns
+it off. A pool push and pop per call costs tens of ns (HZD makes a few thousand calls per frame). Tests:
+`tools/run-tests.sh` 44/44. Full vkd3d: 561 pass, 29 fail, 4 crash, 5 timeout of 599, the same as `pm/m166-off.csv`
+(561), apart from flakes: `test_device_factory` timed out twice while another agent's vkd3d run was active and
+passed 2/2 alone with the pool on; `test_sdk_configuration_set_sdk_path` timeout → pass; `test_root_signature_embedded`
+crash → timeout. The live frame rate was vsync-bound (~117 presents/s) in every run, so these runs give no
+performance comparison: it needs the HZD popcheck and an M2 Pro run.
+
+What this means for the wall on the M2 Pro: during an episode every MTL4 queue wait in the system is skipped,
+HZD's included. Under M4DX, HZD's own Waits were for values already reached when encoded, so the Waits themselves
+lose nothing. That leaves `waitForDrawable` (also a queue wait) and the other processes. Whether the episode
+explains the missing wall needs the M2 Pro with this fix. The M2 Pro round-3 arm D (with `PRESENT_ASYNC`) still
+lost the wall 1 time in 3, which suggests the wall has another cause as well.
+
 ## Open
 
-- What HZD under M4DX does that starts finding 2, and why arm E was clean once. Next step: a live HZD run with
-  `M4DX_WAIT_CHECK=1 M4DX_STATS=1` and the native watcher.
-- Whether HZD has Waits longer than 4 s (finding 1): `M4DX_WAIT_CHECK` logs `wait_long`.
+- The exact leaked object, and a native reproducer of the episode (presenthop doesn't yet trigger it).
+- M2 Pro / Mac mini: does the fix (or `M4DX_PRESENT_ASYNC=1`) remove the episodes there, and the missing wall?

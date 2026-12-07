@@ -14,6 +14,9 @@
 // Build: clang -O2 -fobjc-arc -framework Metal -framework Foundation bench/waitrepro.m -o waitrepro
 // Usage: waitrepro [mtl4|classic (default mtl4)] [rounds (200)] [cbs per wait (0)] [delay ms (2)] [iters (0)]
 //        env FENCES (16), QUEUES (3), PREWORK=1: also commit a command buffer before each wait.
+// Holder modes (run a checker next to them): block|blockc <ms> (a queue waiting on an unsignalled event; HOLD_MS,
+// AFTER=n), flood <queues> <ms>, storm <s> <queues> (commit/signal/wait rate), resid <GB> <s> (residency set size),
+// rt <s> <tc|fifo|qui|bg> (thread scheduling of the committing thread). None of them sets off the system-wide skip.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <mach/mach_time.h>
@@ -21,6 +24,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <mach/mach.h>
+#include <mach/thread_policy.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 
 static double now_s(void)
 {
@@ -61,6 +68,146 @@ int main(int argc, char **argv)
 
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         NSError *err = nil;
+        if (!strcmp(mode, "rt")) {
+            // waitrepro rt <seconds> <policy>: a thread commits an empty MTL4 command buffer + signalEvent every 8 ms;
+            // policy: tc (Mach time-constraint, a real-time thread), qui (QoS user-interactive), bg (QoS background),
+            // fifo (SCHED_FIFO priority 47), none.
+            double secs = argc > 2 ? atof(argv[2]) : 15;
+            const char *pol = argc > 3 ? argv[3] : "tc";
+            __block int ok = -1;
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            NSThread *t = [[NSThread alloc] initWithBlock:^{
+                if (!strcmp(pol, "tc")) {
+                    mach_timebase_info_data_t tb;
+                    mach_timebase_info(&tb);
+                    double ms = 1e6 * tb.denom / tb.numer; // abs units per ms
+                    thread_time_constraint_policy_data_t p = { (uint32_t)(8 * ms), (uint32_t)(2 * ms), (uint32_t)(8 * ms), 1 };
+                    ok = thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+                } else if (!strcmp(pol, "qui")) {
+                    ok = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+                } else if (!strcmp(pol, "bg")) {
+                    ok = pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+                } else if (!strcmp(pol, "fifo")) {
+                    struct sched_param sp = { .sched_priority = 47 };
+                    ok = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+                }
+                id<MTL4CommandQueue> q = [dev newMTL4CommandQueue];
+                id<MTL4CommandAllocator> al = [dev newCommandAllocator];
+                id<MTLSharedEvent> e = [dev newSharedEvent];
+                uint64_t v = 0;
+                double t0 = now_s();
+                while (now_s() - t0 < secs) {
+                    @autoreleasepool {
+                        id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
+                        [cb beginCommandBufferWithAllocator:al];
+                        [cb endCommandBuffer];
+                        [q commit:&cb count:1];
+                        [q signalEvent:e value:++v];
+                        [e waitUntilSignaledValue:v timeoutMS:5000];
+                        [al reset];
+                        usleep(8000);
+                    }
+                }
+                dispatch_semaphore_signal(done);
+            }];
+            [t start];
+            dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+            printf("rt: policy %s set -> %d\n", pol, ok);
+            return 0;
+        }
+        if (!strcmp(mode, "resid")) {
+            // waitrepro resid <GB> <seconds> [MB per buffer]: <GB> of private buffers in one residency set on an MTL4
+            // queue (M4DX keeps every allocation in one device-wide set), an empty commit every 10 ms, held <seconds>.
+            double gb = argc > 2 ? atof(argv[2]) : 8;
+            double secs = argc > 3 ? atof(argv[3]) : 20;
+            double mb = argc > 4 ? atof(argv[4]) : 256;
+            MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
+            id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rsd error:&err];
+            id<MTL4CommandQueue> q = [dev newMTL4CommandQueue];
+            [q addResidencySet:rs];
+            NSMutableArray *bufs = [NSMutableArray array];
+            int n = (int)(gb * 1024 / mb);
+            for (int i = 0; i < n; i++) {
+                id<MTLBuffer> b = [dev newBufferWithLength:(NSUInteger)(mb * 1048576) options:MTLResourceStorageModePrivate];
+                if (!b) { printf("resid: allocation %d failed\n", i); break; }
+                [bufs addObject:b];
+                [rs addAllocation:b];
+            }
+            [rs commit];
+            [rs requestResidency];
+            printf("resid: %lu buffers, %.1f GB resident set, device allocated %.1f GB\n", (unsigned long)bufs.count, rs.allocatedSize / 1073741824.0,
+                   dev.currentAllocatedSize / 1073741824.0);
+            fflush(stdout);
+            id<MTL4CommandAllocator> al = [dev newCommandAllocator];
+            id<MTLSharedEvent> e = [dev newSharedEvent];
+            uint64_t v = 0;
+            double t0 = now_s();
+            while (now_s() - t0 < secs) {
+                @autoreleasepool {
+                    id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
+                    [cb beginCommandBufferWithAllocator:al];
+                    [cb endCommandBuffer];
+                    [q commit:&cb count:1];
+                    [q signalEvent:e value:++v];
+                    [e waitUntilSignaledValue:v timeoutMS:5000];
+                    [al reset];
+                    usleep(10000);
+                }
+            }
+            printf("resid: done\n");
+            return 0;
+        }
+        if (!strcmp(mode, "storm")) {
+            // waitrepro storm <seconds> <queues> [cbs per step] [waits per step]: each step, on each queue, commits <cbs>
+            // empty command buffers, signals that queue's timeline event and waits (already reached) for another
+            // queue's last value, as fast as the CPU goes (M4DX's commit + timeline signal + cross-queue Wait shape at
+            // HZD's rates). Run a checker next to it.
+            double secs = argc > 2 ? atof(argv[2]) : 20;
+            int nq = argc > 3 ? atoi(argv[3]) : 3;
+            int ncb = argc > 4 ? atoi(argv[4]) : 1;
+            int nw = argc > 5 ? atoi(argv[5]) : 1;
+            NSMutableArray *qs = [NSMutableArray array], *evs = [NSMutableArray array], *als = [NSMutableArray array];
+            for (int i = 0; i < nq; i++) {
+                [qs addObject:[dev newMTL4CommandQueue]];
+                [evs addObject:[dev newSharedEvent]];
+                [als addObject:[dev newCommandAllocator]];
+            }
+            uint64_t *val = calloc(nq, sizeof *val), steps = 0, commits = 0, signals = 0, waits = 0;
+            double t0 = now_s();
+            while (now_s() - t0 < secs) {
+                @autoreleasepool {
+                    for (int i = 0; i < nq; i++) {
+                        id<MTL4CommandQueue> q = qs[i];
+                        for (int c = 0; c < ncb; c++) {
+                            id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
+                            [cb beginCommandBufferWithAllocator:als[i]];
+                            [cb endCommandBuffer];
+                            [q commit:&cb count:1];
+                            commits++;
+                        }
+                        val[i]++;
+                        [q signalEvent:evs[i] value:val[i]];
+                        signals++;
+                        for (int w = 0; w < nw; w++) {
+                            int j = (i + 1 + w) % nq;
+                            id<MTLSharedEvent> e = evs[j];
+                            uint64_t v = e.signaledValue;
+                            [q waitForEvent:e value:v];
+                            waits++;
+                        }
+                    }
+                    steps++;
+                    // keep at most ~64 steps in flight so the allocators can be reset
+                    if ((steps & 63) == 0) {
+                        for (int i = 0; i < nq; i++) [(id<MTLSharedEvent>)evs[i] waitUntilSignaledValue:val[i] timeoutMS:5000];
+                        for (int i = 0; i < nq; i++) [(id<MTL4CommandAllocator>)als[i] reset];
+                    }
+                }
+            }
+            double dt = now_s() - t0;
+            printf("storm: %.1f s, %d queues: %.0f commits/s, %.0f signals/s, %.0f waits/s\n", dt, nq, commits / dt, signals / dt, waits / dt);
+            return 0;
+        }
         if (!strcmp(mode, "flood")) {
             // waitrepro flood <queues> <ms> [waits per queue]: <queues> MTL4 queues each wait for <waits> unsignalled
             // events (a command buffer behind each wait), held <ms> ms, then all released. Run a checker next to it.
