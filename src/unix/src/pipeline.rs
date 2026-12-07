@@ -557,6 +557,8 @@ pub struct Pipeline {
     /// stages a UAV barrier waits for with M4DX_UAV_TRACK=1 (queue.rs Sync::uav_access).
     pub geo_uav_access: bool,
     pub uav_access: bool,
+    /// FNV-1a of the VS and PS bytecode (the M4DX_SHADER_DUMP names), for M4DX_PASSLOG only (0 without it).
+    pub shader_hashes: [u64; 2],
     /// M4DX_RR_NARROW: the resources its vertex-side stages may read through SRVs or UAVs.
     pub rr_geo: crate::uavres::UavUse,
 }
@@ -1586,6 +1588,7 @@ impl Pipeline {
             geo_uav_access,
             uav_access,
             rr_geo,
+            shader_hashes: if crate::passlog::on() { [shader_hash(vs_code), shader_hash(ps_code)] } else { [0, 0] },
         })
     }
 }
