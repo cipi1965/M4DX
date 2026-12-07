@@ -132,13 +132,15 @@ with no table change at all), and on HZD it can't be avoided.
    to the resolve instead of returning a new `Vec`. Identical command stream; always on.
 3. Census and CPU-time stats (section 1).
 
+4. **`M4DX_STATE_DIET=1` (opt-in, follow-up PR; supersedes #129, whose diff predates render-pass carry):** render
+   state the open render encoder already has is not set again. `RenderShadow` (reset at begin_render and
+   adopt_carry) records PSO, depth-stencil, cull/winding/fill, depth bias, depth clip, blend colour, stencil
+   reference, viewports and scissors; the blend/stencil/bias records set while a pass is open update it; the last
+   pipeline is held so a PSO or depth-stencil address can't come back as another's. Off, prepare_draw makes the same
+   calls in the same order as before. Its A/B is section 6, arm D (measured on the experiment branch with the same
+   logic).
+
 Not done here:
-- **Redundant render state (the largest item: 13,000 calls/frame, ~0.14 ms/frame) belongs to #129** (open,
-  from 2026-12-04; its diff is against that day's prepare_draw, before render-pass carry/adopt_carry, so it needs
-  a rebase). An experiment with the same idea on today's code is on branch `metal-call-diet-state`
-  (`M4DX_STATE_DIET=1`: shadow reset at begin_render and adopt_carry, holds the last pipeline so a PSO address
-  can't be reused, op-time sets update the shadow); its A/B is in section 6 (arm D).
-  Rebasing #129 (or taking that branch) is the next step.
 - Render-encoder opens (21.7 % of the encode threads) are the biggest single cost, but only fewer passes reduce them
   (pass merging; research/pass_merge.md). Descriptor reuse saves only our setup (research/cpu_profile_hzd.md).
 - RR_NARROW's `buffer_at` lookups (2.4 %): caching resolves per (pipeline, root data) would need invalidation on
