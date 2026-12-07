@@ -3237,7 +3237,7 @@ impl Encoder {
         let enc = new_cenc(cb, "clear_uav_stage").ok_or("no compute encoder")?;
         sync.transfer(ProtocolObject::from_ref(&*enc));
         enc.setComputePipelineState(&p);
-        unsafe { self.table.setAddress_atIndex(gpu, 0) };
+        self.tset(gpu, 0);
         enc.setArgumentTable(Some(&self.table));
         enc.dispatchThreads_threadsPerThreadgroup(grid, MTLSize { width: 64, height: 1, depth: 1 });
         enc.endEncoding();
