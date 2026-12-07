@@ -6,9 +6,13 @@
 //!
 //! `M4DX_MSC_PATH` is also how experiments load another MSC release (research/msc3_vs_msc4.md:
 //! `M4DX_MSC_PATH=~/Developer/toolchains/msc-3.0/lib`). When it is set, only that dylib is tried (an
-//! A/B arm must never fall back to the default converter silently), the path is logged once, and a
-//! pre-4.0 dylib gets the 4.0-only compatibility flags masked out (`compat_flags`). The bindings are
-//! generated from the 4.0b3 headers; MSC 3.0's dylib exports every function they declare.
+//! A/B arm must never fall back to the default converter silently).
+//!
+//! Whichever path it comes from, the loaded dylib's version is detected (`detect_pre4`) and logged once
+//! (`m4dx: msc: <path> (version 4.x|pre-4.0, pre4=yes|no)`). A pre-4.0 dylib (e.g. MSC 3.0.x, whose
+//! installer puts it in /usr/local/lib) gets the 4.0-only compatibility flags masked out (`compat_flags`)
+//! and unbounded descriptor ranges clamped (`range_count`). The bindings are generated from the 4.0b3
+//! headers; MSC 3.0's dylib exports every function they declare but one.
 #![allow(non_upper_case_globals, non_camel_case_types, non_snake_case, dead_code, clippy::all)]
 
 use std::ffi::{CStr, c_char};
@@ -23,7 +27,7 @@ pub use ffi::*;
 pub struct Msc {
     lib: MscLib,
     pub path: PathBuf,
-    /// Loaded through `M4DX_MSC_PATH` and older than 4.0 (see `is_pre4`); always false otherwise.
+    /// Older than 4.0 (see `detect_pre4`; `M4DX_MSC_PRE4=0|1` overrides).
     pub pre4: bool,
 }
 // The MSC C API is documented as usable from multiple threads with separate compiler objects.
@@ -38,20 +42,25 @@ fn override_path() -> Option<PathBuf> {
     Some(if p.is_dir() { p.join("libmetalirconverter.dylib") } else { p })
 }
 
-/// Whether the dylib predates MSC 4.0. The C API has no version query and the functions M4DX calls are
-/// the same in 3.0 and 4.0b3, so this looks for a symbol only 4.0 exports
-/// (`IRCompilerSetNodeShaderDescriptorOverrides`; 3.0 has every other `IR*` C symbol of 4.0b3).
-/// `M4DX_MSC_PRE4=0|1` overrides the guess.
-fn is_pre4(path: &std::path::Path) -> bool {
-    if let Ok(v) = std::env::var("M4DX_MSC_PRE4") {
-        return v == "1";
-    }
-    // Already loaded by MscLib::new: this only takes another reference to the same image.
-    let Ok(lib) = (unsafe { libloading::Library::new(path) }) else {
-        return false;
-    };
-    let missing = unsafe { lib.get::<unsafe extern "C" fn()>(b"IRCompilerSetNodeShaderDescriptorOverrides\0") }.is_err();
-    missing
+/// Whether a loaded MSC dylib predates 4.0. MSC has no runtime version query (ir_version.h's
+/// IR_VERSION_* are header macros; the dylib's current version is 0.0.0 and it embeds no version string),
+/// and the functions M4DX calls are the same in 3.0 and 4.0b3, so this looks for the one C symbol only 4.0
+/// exports: `IRCompilerSetNodeShaderDescriptorOverrides` (3.0.6 exports every other `IR*` symbol of
+/// 4.0b3; the 4.0b3 header doesn't declare it, so it is looked up here rather than through the bindings).
+pub fn detect_pre4(lib: &libloading::Library) -> bool {
+    unsafe { lib.get::<unsafe extern "C" fn()>(b"IRCompilerSetNodeShaderDescriptorOverrides\0") }.is_err()
+}
+
+/// Opens an MSC dylib: its bindings and whether it predates 4.0 (`detect_pre4`, no environment override).
+unsafe fn open(path: &std::path::Path) -> Result<(MscLib, bool), libloading::Error> {
+    let lib = unsafe { libloading::Library::new(path) }?;
+    let pre4 = detect_pre4(&lib);
+    Ok((unsafe { MscLib::from_library(lib) }?, pre4))
+}
+
+/// `M4DX_MSC_PRE4=0|1`: overrides `detect_pre4` (any value but 1 means 0).
+fn pre4_override() -> Option<bool> {
+    std::env::var("M4DX_MSC_PRE4").ok().map(|v| v == "1")
 }
 
 fn candidates() -> Vec<PathBuf> {
@@ -74,13 +83,20 @@ pub fn get() -> Result<&'static Msc, &'static str> {
             if !path.exists() {
                 continue;
             }
-            match unsafe { MscLib::new(&path) } {
-                Ok(lib) => {
-                    let explicit = override_path().is_some();
-                    let pre4 = explicit && is_pre4(&path);
-                    if explicit {
-                        eprintln!("m4dx: MSC from M4DX_MSC_PATH: {} ({})", path.display(), if pre4 { "pre-4.0" } else { "4.x" });
-                    }
+            match unsafe { open(&path) } {
+                Ok((lib, detected)) => {
+                    let forced = pre4_override();
+                    let pre4 = forced.unwrap_or(detected);
+                    eprintln!(
+                        "m4dx: msc: {} (version {}, pre4={}{})",
+                        path.display(),
+                        if detected { "pre-4.0" } else { "4.x" },
+                        if pre4 { "yes" } else { "no" },
+                        match forced {
+                            Some(f) => format!(", forced by M4DX_MSC_PRE4={}", f as u8),
+                            None => String::new(),
+                        }
+                    );
                     return Ok(Msc { lib, path, pre4 });
                 }
                 Err(e) => last = format!("{}: {e}", path.display()),
@@ -415,6 +431,30 @@ impl Msc {
             }
             l.IRMetalLibBinaryDestroy(lib);
             ok.then_some(v)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Detection on both official dylibs, when the development toolchains are installed (each one is
+    /// skipped otherwise). Loads them directly, independent of `get()` and the environment.
+    #[test]
+    fn detect_pre4_on_official_dylibs() {
+        let Some(home) = std::env::var_os("HOME") else { return };
+        let tc = PathBuf::from(home).join("Developer/toolchains");
+        for (dir, want) in [("msc-3.0", true), ("msc-4.0b3", false)] {
+            let p = tc.join(dir).join("lib/libmetalirconverter.dylib");
+            if !p.exists() {
+                eprintln!("skip {}: not installed", p.display());
+                continue;
+            }
+            let (lib, pre4) = unsafe { open(&p) }.unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            assert_eq!(pre4, want, "{}", p.display());
+            // The bindings' other entry points resolve in both (dynamic_link_require_all(false)).
+            assert!(lib.IRCompilerCreate.is_ok() && lib.IRObjectGetMetalLibBinary.is_ok(), "{}", p.display());
         }
     }
 }

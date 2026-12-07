@@ -53,6 +53,10 @@ Compared: the headers (`include/metal_irconverter*`) of both toolchains and the 
   `IRCompilerSetNodeShaderDescriptorOverrides`; `M4DX_MSC_PRE4=0|1` overrides the guess. For a pre-4.0 dylib it
   also clamps unbounded descriptor ranges with a nonzero base (above, logged once). Without `M4DX_MSC_PATH`
   nothing changes (no log, same candidates, same flags).
+- Later (branch msc-version-detect): the version is detected for every load, not only `M4DX_MSC_PATH` ones. An MSC
+  3.0.x in /usr/local/lib (where its installer puts it) used to load as 4.x when 4.0b3 wasn't in the toolchain path,
+  and HZD failed with thousands of "MSC error 4 ... not referenced by the root signature". Every load now logs
+  `m4dx: msc: <path> (version 4.x|pre-4.0, pre4=yes|no[, forced by M4DX_MSC_PRE4=0|1])` once.
 - Shader-cache keys (`shader_cache::key`, `key_pre`) already hash the MSC dylib's path, size and mtime, so the two
   converters never share entries even in one cache directory. The pipeline caches key on the converted code
   (`pso_cache::library_id` of the metallib). The kit still gives each arm its own fresh `M4DX_SHADER_CACHE`.
