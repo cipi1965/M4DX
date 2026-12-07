@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-//! `M4DX_GPU_EVENT=1` (opt-in): no `MTLSharedEvent` signals on the app's queues in steady state.
+//! `M4DX_GPU_EVENT` (on by default since 2026-12-07, NOTES.md; `=0` restores the old path): no
+//! `MTLSharedEvent` signals on the app's queues in steady state.
 //!
 //! On Apple8 (M2 Pro) every `MTLSharedEvent` signal a queue encodes idles the GPU for 10-23 µs, and a queue
 //! wait on a shared event whose value was signalled just before costs ~30 µs; a non-shared `MTLEvent`
@@ -24,7 +25,7 @@
 //! - A Signal right after a queue Wait (no commit between) commits an empty command buffer first, so the
 //!   forward's commit comes after the wait.
 //!
-//! Off, nothing here runs and the queue and fence code paths are main's.
+//! Off (`M4DX_GPU_EVENT=0`), nothing here runs and the queue and fence code paths are the pre-default ones.
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -35,10 +36,10 @@ use objc2_metal::*;
 
 use crate::device::Mtl;
 
-/// `M4DX_GPU_EVENT=1`. Read once.
+/// `M4DX_GPU_EVENT`: on unless `=0`. Read once.
 pub fn on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_GPU_EVENT").is_ok_and(|v| v.trim() == "1"))
+    *V.get_or_init(|| !std::env::var("M4DX_GPU_EVENT").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// A fence's shared state, set to a value once a queue's timeline reaches a commit (crate::device).

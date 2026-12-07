@@ -50,10 +50,12 @@ check readbacktest  "$RUN" "$T/readbacktest.exe" "Z:$ROOT/tests/sync"
 check timestamptest-cb env M4DX_TS_MODE=cb "$RUN" "$T/timestamptest.exe" "Z:$ROOT/tests/sync"
 check tsordertest-cb  env M4DX_TS_MODE=cb "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
 check readbacktest-cb env M4DX_TS_MODE=cb "$RUN" "$T/readbacktest.exe" "Z:$ROOT/tests/sync"
-# M4DX_TS_INLINE=1: timestamps written inside encoders (timestamps.rs), with the CPU and the GPU resolve.
-check timestamptest-inline env M4DX_TS_INLINE=1 "$RUN" "$T/timestamptest.exe" "Z:$ROOT/tests/sync"
-check tsordertest-inline  env M4DX_TS_INLINE=1 "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
-check tsordertest-inline-cb env M4DX_TS_INLINE=1 M4DX_TS_MODE=cb "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
+# Timestamps are written inside encoders by default (M4DX_TS_INLINE, timestamps.rs; the checks above, and -cb
+# with the GPU resolve); M4DX_TS_INLINE=0 is the command-buffer-level stamp, with the CPU and the GPU resolve.
+check timestamptest-noinline env M4DX_TS_INLINE=0 "$RUN" "$T/timestamptest.exe" "Z:$ROOT/tests/sync"
+check tsordertest-noinline  env M4DX_TS_INLINE=0 "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
+check tsordertest-noinline-cb env M4DX_TS_INLINE=0 M4DX_TS_MODE=cb "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
+check readbacktest-noinline env M4DX_TS_INLINE=0 "$RUN" "$T/readbacktest.exe" "Z:$ROOT/tests/sync"
 check latencytest   "$RUN" "$T/latencytest.exe" "Z:$ROOT/tests/sync"
 check fenceevents   "$RUN" "$T/fenceevents.exe" 50
 check fenceevents-gate env M4DX_WAIT_GATE=1 M4DX_WAIT_CHECK=1 "$RUN" "$T/fenceevents.exe" 50
@@ -84,6 +86,22 @@ check discardtest-off env M4DX_DISCARD=0 "$RUN" "$T/discardtest.exe" "Z:$ROOT/te
 check discardtest-store env M4DX_DISCARD_STORE=1 "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
 check discardtest-store-queue env M4DX_DISCARD_STORE=1 M4DX_ENCODE_ASYNC=queue "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
 check d3d11probe    "$RUN" "$T/d3d11probe.exe"
+# M4DX_ENC_FOLD, M4DX_TS_INLINE, M4DX_GPU_EVENT and M4DX_TEX_USAGE_NARROW=1 are on by default (2026-12-07); the
+# sync, copy, clear, fence and texture tests again with all four off (the paths from before that date).
+OFF4="M4DX_ENC_FOLD=0 M4DX_TS_INLINE=0 M4DX_GPU_EVENT=0 M4DX_TEX_USAGE_NARROW=0"
+check synctest-off4      env $OFF4 "$RUN" "$T/synctest.exe" "Z:$ROOT/tests/sync"
+check copysynctest-off4  env $OFF4 "$RUN" "$T/copysynctest.exe" "Z:$ROOT/tests/sync"
+check readbacktest-off4  env $OFF4 "$RUN" "$T/readbacktest.exe" "Z:$ROOT/tests/sync"
+check latencytest-off4   env $OFF4 "$RUN" "$T/latencytest.exe" "Z:$ROOT/tests/sync"
+check fenceevents-off4   env $OFF4 "$RUN" "$T/fenceevents.exe" 50
+check fenceevents-gate-off4 env $OFF4 M4DX_WAIT_GATE=1 M4DX_WAIT_CHECK=1 "$RUN" "$T/fenceevents.exe" 50
+check longwait-gate-off4 env $OFF4 M4DX_WAIT_GATE=1 "$RUN" "$T/longwait.exe" 6
+check fencelat-off4      env $OFF4 "$RUN" "$T/fencelat.exe" 8 20
+check cleartest-off4     env $OFF4 "$RUN" "$T/cleartest.exe"
+check rectcleartest-off4 env $OFF4 "$RUN" "$T/rectcleartest.exe"
+check typedtest-off4     env $OFF4 "$RUN" "$T/typedtest.exe" "Z:$ROOT/tests/typed"
+check depthtest-off4     env $OFF4 "$RUN" "$T/depthtest.exe" "Z:$ROOT/tests/triangle"
+check discardtest-off4   env $OFF4 "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
 # M4DX_IDLE_PROBE (diagnostic): a run that idles the GPU 2 ms per submission on the app's CPU must be
 # attributed to cpu_late with nothing in flight and the app thread outside M4DX after its Signal.
 check idlegaptest   sh -c "M4DX_IDLE_PROBE=1 \"$RUN\" \"$T/idlegaptest.exe\" \"Z:$ROOT/tests/sync\" cpu 2>&1 | tee /dev/stderr | grep 'm4dx idle:' | grep -q 'top \\[out_after_signal|idle|inflight=0|cpu_late\\]' && echo PASS"

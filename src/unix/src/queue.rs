@@ -6367,15 +6367,16 @@ fn gate_wait(f: &crate::device::Fence, ev: &ProtocolObject<dyn MTLSharedEvent>, 
     }
 }
 
-/// M4DX_ENC_FOLD=1: fewer MTL4 compute-encoder boundaries, each 10-20 µs of GPU time on Apple8 and 3-7 µs on
+/// M4DX_ENC_FOLD: fewer MTL4 compute-encoder boundaries, each 10-20 µs of GPU time on Apple8 and 3-7 µs on
 /// the M5 Max (research/m3vm4_sync.md, research/fix_encfold.md). The ExecuteCommandLists barrier encoder stays
 /// open for the call's first list (ecl_open), and CopyTextureRegion's plain copies and ClearUnorderedAccessView
 /// continue the open compute encoder with an encoder barrier plus their full queue barrier (copy_encoder /
 /// transfer_continue), as buffer copies and consecutive dispatches already do, instead of ending it and
-/// opening one of their own. Only with the default barrier mode. Off by default.
+/// opening one of their own. Only with the default barrier mode. On by default (NOTES.md, 2026-12-07);
+/// `M4DX_ENC_FOLD=0` restores the old path (every such copy, clear and list in an encoder of its own).
 pub(crate) fn enc_fold() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_ENC_FOLD").is_ok_and(|v| v.trim() == "1") && barrier_mode() == 0)
+    *V.get_or_init(|| !std::env::var("M4DX_ENC_FOLD").is_ok_and(|v| v.trim() == "0") && barrier_mode() == 0)
 }
 
 fn ecl_idle_skip() -> bool {

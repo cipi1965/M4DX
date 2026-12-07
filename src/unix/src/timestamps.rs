@@ -131,7 +131,9 @@ pub fn cpu_mode() -> bool {
     })
 }
 
-/// `M4DX_TS_INLINE=1`: EndQuery(TIMESTAMP) is written inside an encoder instead of at command-buffer level.
+/// `M4DX_TS_INLINE` (on by default, NOTES.md 2026-12-07; `=0` restores the command-buffer-level stamps):
+/// EndQuery(TIMESTAMP) is written inside an encoder instead of at command-buffer level. Never with
+/// `M4DX_TS_MODE=now` (`resolve_now`).
 /// On Apple8 (M2 Pro) a command-buffer-level `writeTimestampIntoHeap` costs ~14 us of GPU time, an
 /// encoder-level stamp ~0 (research/m3vm4_copyts.md, research/fix_tsinline.md).
 /// - An encoder is open (the list's compute encoder or render pass, or the previous list's render pass
@@ -164,7 +166,7 @@ pub fn cpu_mode() -> bool {
 /// Values stay ticks of the same counter, read back the same way (cpu mode or the GPU resolve).
 pub fn inline() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_TS_INLINE").is_ok_and(|v| v == "1") && !resolve_now())
+    *V.get_or_init(|| !std::env::var("M4DX_TS_INLINE").is_ok_and(|v| v.trim() == "0") && !resolve_now())
 }
 
 /// An open encoder for `Timestamps::write_in`.
@@ -441,7 +443,7 @@ impl Timestamps {
         self.write_in(cb, enc, dst, offset)
     }
 
-    /// M4DX_TS_INLINE=1 with no encoder open on `cb`: the stamp goes at the start of the next encoder begun
+    /// M4DX_TS_INLINE with no encoder open on `cb`: the stamp goes at the start of the next encoder begun
     /// on this thread (`at_encoder_start`), or into an encoder of its own if none comes first (`settle`).
     pub fn defer(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, dst: &Arc<Buffer>, offset: u64) -> Result<(), &'static str> {
         if DEFER.with(|d| d.borrow().len()) >= MAX_DEFER {
