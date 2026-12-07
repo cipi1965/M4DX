@@ -413,8 +413,12 @@ impl TexShape {
                 usage |= MTLTextureUsage::ShaderAtomic;
             }
         }
-        // Views with another format of the same size class (D3D12 typeless families) need this.
-        usage |= MTLTextureUsage::PixelFormatView;
+        // Views with another format of the same size class (D3D12 typeless families) need this. It
+        // turns off lossless compression, so M4DX_TEX_USAGE_NARROW=<level> leaves it out where no view
+        // can reinterpret (formats::needs_format_view).
+        if crate::formats::needs_format_view(self.dxgi_format, fmt, self.flags) {
+            usage |= MTLTextureUsage::PixelFormatView;
+        }
         desc.setUsage(usage);
         desc.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
         Some((desc, ty, array, depth))
@@ -429,6 +433,7 @@ impl Texture {
         let Some(fmt) = crate::formats::mtl_format(dxgi_format).filter(|f| *f != base && !crate::formats::is_depth(base)) else {
             return self.mtl.0.clone();
         };
+        reinterpret_check(&self.mtl, fmt);
         let mut views = self.rt_views.lock().unwrap();
         if let Some((_, v)) = views.iter().find(|(f, _)| *f == fmt) {
             return v.0.clone();
@@ -854,6 +859,7 @@ impl View {
         let mips = if mip_count == 0 { tex.mips - first_mip } else { mip_count.min(tex.mips - first_mip) };
         let slices = if slice_count == 0 { layers - first_slice } else { slice_count.min(layers - first_slice) };
         let ty = view_mtl_type(view_type).unwrap_or(tex.ty);
+        reinterpret_check(&tex.mtl, fmt);
         let levels = objc2_foundation::NSRange::new(first_mip as usize, mips.max(1) as usize);
         let layers = objc2_foundation::NSRange::new(first_slice as usize, slices.max(1) as usize);
         if let Some(sw) = view_swizzle(dxgi_format, swizzle) {
@@ -866,6 +872,20 @@ impl View {
         let v = unsafe { tex.mtl.newTextureViewWithPixelFormat_textureType_levels_slices(fmt, ty, levels, layers) }?;
         Some(View { texture: tex.clone(), mtl: Mtl(v) })
     }
+}
+
+/// M4DX_TEX_USAGE_NARROW: a view in `fmt` of a texture created without PixelFormatView must only
+/// change sRGB encoding. D3D12 allows nothing else on the resources that lack the flag
+/// (formats::needs_format_view drops it only where no allowed view reinterprets); an app that does
+/// it anyway gets the view (as Metal creates it, the data may read wrong if the texture is
+/// compressed) and one log line.
+pub fn reinterpret_check(t: &ProtocolObject<dyn MTLTexture>, fmt: MTLPixelFormat) {
+    if t.usage().contains(MTLTextureUsage::PixelFormatView) || crate::formats::srgb_only(t.pixelFormat(), fmt) {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let base = t.pixelFormat();
+    ONCE.call_once(|| eprintln!("m4dx: view in {fmt:?} of a fully typed {base:?} texture without PixelFormatView (M4DX_TEX_USAGE_NARROW; not valid D3D12)"));
 }
 
 /// The Metal swizzle of an SRV's D3D12 Shader4ComponentMapping (0 = the default mapping), or None

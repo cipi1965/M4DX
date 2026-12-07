@@ -1,0 +1,49 @@
+shader writes into compressed textures (1728x1117), 10 trials per case: trials whose bytes differ from the uncompressed (PixelFormatView) twin
+  RGBA16F   write all          tg  8x8   0/10 bad
+  RGBA16F   write all          tg 32x1   0/10 bad
+  RGBA16F   write all          tg  1x32  0/10 bad
+  RGBA16F   checkerboard       tg  8x8   0/10 bad
+  RGBA16F   checkerboard       tg 32x1   0/10 bad
+  RGBA16F   checkerboard       tg  1x32  0/10 bad
+  RGBA16F   read-modify-write  tg  8x8   0/10 bad
+  RGBA16F   read-modify-write  tg 32x1   0/10 bad
+  RGBA16F   read-modify-write  tg  1x32  0/10 bad
+  RGBA16F   scattered          tg  8x8   0/10 bad
+  RGBA16F   scattered          tg 32x1   0/10 bad
+  RGBA16F   scattered          tg  1x32  0/10 bad
+  RGBA8     write all          tg  8x8   0/10 bad
+  RGBA8     write all          tg 32x1   0/10 bad
+  RGBA8     write all          tg  1x32  0/10 bad
+  RGBA8     checkerboard       tg  8x8   0/10 bad
+  RGBA8     checkerboard       tg 32x1   0/10 bad
+  RGBA8     checkerboard       tg  1x32  0/10 bad
+  RGBA8     read-modify-write  tg  8x8   0/10 bad
+  RGBA8     read-modify-write  tg 32x1   0/10 bad
+  RGBA8     read-modify-write  tg  1x32  0/10 bad
+  RGBA8     scattered          tg  8x8   0/10 bad
+  RGBA8     scattered          tg 32x1   0/10 bad
+  RGBA8     scattered          tg  1x32  0/10 bad
+  RG11B10F  write all          tg  8x8   0/10 bad
+  RG11B10F  write all          tg 32x1   0/10 bad
+  RG11B10F  write all          tg  1x32  0/10 bad
+  RG11B10F  checkerboard       tg  8x8   0/10 bad
+  RG11B10F  checkerboard       tg 32x1   0/10 bad
+  RG11B10F  checkerboard       tg  1x32  0/10 bad
+  RG11B10F  read-modify-write  tg  8x8   0/10 bad
+  RG11B10F  read-modify-write  tg 32x1   0/10 bad
+  RG11B10F  read-modify-write  tg  1x32  0/10 bad
+  RG11B10F  scattered          tg  8x8   0/10 bad
+  RG11B10F  scattered          tg 32x1   0/10 bad
+  RG11B10F  scattered          tg  1x32  0/10 bad
+  R16F      write all          tg  8x8   0/10 bad
+  R16F      write all          tg 32x1   0/10 bad
+  R16F      write all          tg  1x32  0/10 bad
+  R16F      checkerboard       tg  8x8   0/10 bad
+  R16F      checkerboard       tg 32x1   0/10 bad
+  R16F      checkerboard       tg  1x32  0/10 bad
+  R16F      read-modify-write  tg  8x8   0/10 bad
+  R16F      read-modify-write  tg 32x1   0/10 bad
+  R16F      read-modify-write  tg  1x32  0/10 bad
+  R16F      scattered          tg  8x8   0/10 bad
+  R16F      scattered          tg 32x1   0/10 bad
+  R16F      scattered          tg  1x32  0/10 bad
