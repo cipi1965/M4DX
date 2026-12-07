@@ -3529,6 +3529,11 @@ impl Encoder {
         // barrier says otherwise; D3D12 orders them only through barriers too). A queue barrier
         // inside the encoder also orders the dispatches before it in this encoder.
         let access = dispatch_overlap().then(|| dispatch_access(&p, &it.root[1]));
+        // M4DX_DISPATCH_SPLIT=1 (diagnostic): every dispatch in a compute encoder of its own, so dispatches are
+        // ordered by queue barriers between encoders instead of encoder barriers inside one (research/popping.md).
+        if dispatch_split() && it.cenc.is_some() && it.pl_cops > 0 {
+            it.end_compute();
+        }
         let enc = match &it.cenc {
             Some(e) => {
                 let e = e.clone();
@@ -6171,6 +6176,11 @@ fn dispatch_access(p: &crate::pipeline::ComputePipeline, root: &RootState) -> Di
     let wr = if p.uav.writes { acc.clone() } else { Vec::new() };
     crate::uavres::resolve(&p.srv, hash, data, &mut acc);
     DispatchAccess { acc, wr }
+}
+
+fn dispatch_split() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_DISPATCH_SPLIT").is_ok_and(|v| v == "1"))
 }
 
 /// M4DX_CONT_ANY=1: an encoder barrier before the next dispatch whenever any barrier is pending.

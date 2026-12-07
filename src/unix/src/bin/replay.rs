@@ -170,6 +170,8 @@ struct Replay {
     images: bool,
     stats: Stats,
     warned: HashMap<&'static str, u64>,
+    /// M4DX_REPLAY_DUMP_T2B=<dir>: new handles of the READBACK copy destinations seen this frame.
+    t2b: Vec<u64>,
 }
 
 fn warn(r: &mut Replay, what: &'static str, detail: String) {
@@ -332,6 +334,18 @@ impl Replay {
     }
 
     /// Rewrites handles, GPU addresses and resource IDs in a recorded command stream.
+    /// M4DX_REPLAY_DUMP_T2B: a copy into `b` (new handle); kept when it is CPU-visible (READBACK, not a host heap).
+    fn note_readback(&mut self, b: u64) {
+        if !dump_t2b() || self.t2b.contains(&b) {
+            return;
+        }
+        if let Some(bb) = unsafe { handles::buffer(b) } {
+            if bb.mtl.storageMode() == objc2_metal::MTLStorageMode::Shared && !bb.host {
+                self.t2b.push(b);
+            }
+        }
+    }
+
     fn patch_stream(&mut self, s: &mut [u8]) {
         let mut pos = 0usize;
         while pos + 8 <= s.len() {
@@ -412,6 +426,10 @@ impl Replay {
                 M4DX_OP_COPY_BUFFER => {
                     hf!(offset_of!(m4dx_cmd_copy_buffer, dst));
                     hf!(offset_of!(m4dx_cmd_copy_buffer, src));
+                    if hdr.flags == 0 {
+                        let b = u64_at(rec, offset_of!(m4dx_cmd_copy_buffer, dst));
+                        self.note_readback(b);
+                    }
                     // Before v31 the PE side didn't mark ResolveQueryData copies into READBACK heaps
                     // (M4DX_CMD_READBACK_DST). Approximation for those captures: a CPU-visible
                     // destination that isn't a host heap (CUSTOM write-back heaps look the same).
@@ -428,6 +446,10 @@ impl Replay {
                 M4DX_OP_COPY_BUFFER_TO_TEXTURE | M4DX_OP_COPY_TEXTURE_TO_BUFFER => {
                     hf!(offset_of!(m4dx_cmd_copy_buffer_to_texture, src));
                     hf!(offset_of!(m4dx_cmd_copy_buffer_to_texture, dst));
+                    if hdr.op as u32 == M4DX_OP_COPY_TEXTURE_TO_BUFFER {
+                        // Same record as buffer-to-texture: `src` is the buffer.
+                        self.note_readback(u64_at(rec, offset_of!(m4dx_cmd_copy_buffer_to_texture, src)));
+                    }
                 }
                 M4DX_OP_COPY_TEXTURE => {
                     hf!(offset_of!(m4dx_cmd_copy_texture, src));
@@ -475,6 +497,11 @@ impl Replay {
             pos += size;
         }
     }
+}
+
+fn dump_t2b() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("M4DX_REPLAY_DUMP_T2B").is_some_and(|v| !v.is_empty()))
 }
 
 fn read_partial<T: Copy + Default>(rec: &[u8]) -> T {
@@ -826,6 +853,17 @@ impl Replay {
             }
         }
         let _ = t_img;
+        // M4DX_REPLAY_DUMP_T2B=<dir>: every READBACK copy destination of the frame, as the CPU would read it
+        // (t2b_<frame>_<n>.bin, n = order of the first copy into it), for run-to-run comparisons.
+        if dump_t2b() {
+            let dir = std::env::var("M4DX_REPLAY_DUMP_T2B").unwrap_or_default();
+            for (i, &b) in std::mem::take(&mut self.t2b).iter().enumerate() {
+                if let Some(buf) = unsafe { handles::buffer(b) } {
+                    let bytes = unsafe { std::slice::from_raw_parts(buf.mtl.contents().as_ptr() as *const u8, buf.mtl.length()) };
+                    let _ = std::fs::write(format!("{dir}/t2b_{:03}_{i}.bin", self.frame), bytes);
+                }
+            }
+        }
         self.frame += 1;
         if self.frame == 5 {
             // M4DX_STATS: report the cold first frames apart; the final report covers frames 5 to the end.
@@ -1033,6 +1071,7 @@ fn run(cap: &Path, out: &Path, images: bool) -> std::io::Result<()> {
         images,
         stats: Stats::default(),
         warned: HashMap::new(),
+        t2b: Vec::new(),
     };
     let mut t_setup = 0.0;
     let mut t_window = Instant::now();

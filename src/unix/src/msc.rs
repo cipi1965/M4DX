@@ -182,7 +182,7 @@ pub(crate) fn compat_flags() -> u32 {
             | IRCompatibilityFlagTextureMinLODClamp as u32
             | IRCompatibilityFlagSamplerLODBias as u32
             | IRCompatibilityFlagDisableNanInfOptimization as u32,
-    ) | position_invariance();
+    ) | position_invariance() | tg_coherency();
     match get() {
         Ok(m) if m.pre4 => pre4_flags(flags),
         _ => flags,
@@ -198,6 +198,21 @@ fn position_invariance() -> u32 {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *V.get_or_init(|| std::env::var("M4DX_POSITION_INVARIANCE").is_ok_and(|v| v.trim() == "1")) {
         IRCompatibilityFlagPositionInvariance as u32
+    } else {
+        0
+    }
+}
+
+/// M4DX_TG_COHERENCY=1: IRCompatibilityFlagEnsureTGMemoryCoherency (MSC 4.0+), barriers so that threadgroup
+/// memory accesses are observed in program order within a simdgroup, as D3D12 shaders assume within a wave
+/// (groupshared counters and prefix sums without GroupMemoryBarrier). Without it the M2 Pro (Apple8) lost a
+/// 64-entry group of HZD's async-compute culling list in 2 of 3 replays of one frame and reduced floats in a
+/// nondeterministic order; research/popping.md. Opt-in (unset: flags and shader cache keys as before); a pre-4.0
+/// MSC drops it (pre4_flags).
+fn tg_coherency() -> u32 {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *V.get_or_init(|| std::env::var("M4DX_TG_COHERENCY").is_ok_and(|v| v.trim() == "1")) {
+        IRCompatibilityFlagEnsureTGMemoryCoherency as u32
     } else {
         0
     }
