@@ -182,10 +182,24 @@ pub(crate) fn compat_flags() -> u32 {
             | IRCompatibilityFlagTextureMinLODClamp as u32
             | IRCompatibilityFlagSamplerLODBias as u32
             | IRCompatibilityFlagDisableNanInfOptimization as u32,
-    );
+    ) | position_invariance();
     match get() {
         Ok(m) if m.pre4 => pre4_flags(flags),
         _ => flags,
+    }
+}
+
+/// M4DX_POSITION_INVARIANCE=1: IRCompatibilityFlagPositionInvariance, so that two vertex shaders computing a
+/// position with the same operations produce bit-identical results, as D3D12 drivers do. Games that draw a mesh in a
+/// depth pre-pass with one vertex shader and again with another under D3D12_COMPARISON_FUNC_EQUAL (HZD: rocks,
+/// cliffs, terrain, structures) lose the pixels where the two differ by an ulp; research/popping.md. Opt-in
+/// (unset: flags and shader cache keys as before).
+fn position_invariance() -> u32 {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *V.get_or_init(|| std::env::var("M4DX_POSITION_INVARIANCE").is_ok_and(|v| v.trim() == "1")) {
+        IRCompatibilityFlagPositionInvariance as u32
+    } else {
+        0
     }
 }
 

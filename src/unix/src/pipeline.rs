@@ -1531,7 +1531,13 @@ impl Pipeline {
         let ds_state = |ro: usize| {
             let dd = MTLDepthStencilDescriptor::new();
             if p.depth_enable != 0 {
-                dd.setDepthCompareFunction(compare(p.depth_func));
+                // M4DX_DEPTH_EQUAL_AS_LE=1 (diagnostic, wrong results for apps that select with EQUAL): EQUAL as
+                // LESS_EQUAL, to show pixels an EQUAL pass loses when its positions don't match the depth
+                // pre-pass bit for bit (M4DX_POSITION_INVARIANCE, research/popping.md).
+                static EQ_LE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let eq_le = *EQ_LE.get_or_init(|| std::env::var("M4DX_DEPTH_EQUAL_AS_LE").is_ok_and(|v| v == "1"));
+                let f = if p.depth_func == 3 && eq_le { 4 } else { p.depth_func };
+                dd.setDepthCompareFunction(compare(f));
                 dd.setDepthWriteEnabled(p.depth_write != 0 && ro & 1 == 0);
             }
             if p.stencil_enable != 0 {
