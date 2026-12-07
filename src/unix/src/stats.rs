@@ -105,7 +105,14 @@ pub const WAIT_UNPROMISED: usize = 56;
 // M4DX_TS_MODE=cpu with M4DX_QUEUE_THREADS > 1: helper chunks encoded again because a timestamp read in
 // them saw other owed entries than in queue order (timestamps::spec_apply; count only).
 pub const TS_SPEC_MISS: usize = 57;
-const N_SLOTS: usize = 58;
+// inpass_uav (count only): D3D12 barriers applied inside an open render pass (Sync::in_pass) that order render
+// stages after render stages while a draw of the pass may access UAVs: Metal doesn't make one pixel's UAV
+// writes visible to another pixel of a later draw through them (research/m3vm4_sync.md, `ip`).
+// inpass_split (count only): M4DX_INPASS_SPLIT=1 ended the pass at such a barrier (after UAV writes), or at the
+// first later draw that may write UAVs (after UAV reads only).
+pub const INPASS_UAV: usize = 58;
+pub const INPASS_SPLIT: usize = 59;
+const N_SLOTS: usize = 60;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -113,7 +120,7 @@ const NAMES: [&str; N_SLOTS] = [
     "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss", "ts_resolves", "ts_deferred_copies", "queue_wait", "wait_skipped",
     "pso_deferred", "pso_defer_wait", "stage_memo_hit",
     "present_drain", "drawable_wait", "present_thread", "ts_cpu_jobs", "ts_materialized", "submit_thread_cpu", "queue_par_cpu",
-    "gpu_errors", "wait_gated", "wait_check_bad", "wait_long", "wait_unpromised", "ts_spec_miss"];
+    "gpu_errors", "wait_gated", "wait_check_bad", "wait_long", "wait_unpromised", "ts_spec_miss", "inpass_uav", "inpass_split"];
 
 struct Slot {
     n: AtomicU64,

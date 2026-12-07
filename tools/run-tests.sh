@@ -37,6 +37,10 @@ check computetest   "$RUN" "$T/computetest.exe" "Z:$ROOT/tests/compute"
 check synctest      "$RUN" "$T/synctest.exe" "Z:$ROOT/tests/sync"
 check copysynctest  "$RUN" "$T/copysynctest.exe" "Z:$ROOT/tests/sync"
 check rrnarrowtest   "$RUN" "$T/rrnarrowtest.exe" "Z:$ROOT/tests/sync"
+# UAV barriers between draws of one render pass, cross-pixel: without M4DX_INPASS_SPLIT=1 scenario E (write
+# after read in a pass continued from the previous list) fails, so the default run leaves it out.
+check inpasstest    "$RUN" "$T/inpasstest.exe" "Z:$ROOT/tests/sync" 64 ABCDFG
+check inpasstest-split env M4DX_INPASS_SPLIT=1 "$RUN" "$T/inpasstest.exe" "Z:$ROOT/tests/sync"
 check dispatchordertest "$RUN" "$T/dispatchordertest.exe" "Z:$ROOT/tests/sync"
 check dispatchordertest-overlap env M4DX_DISPATCH_OVERLAP=1 "$RUN" "$T/dispatchordertest.exe" "Z:$ROOT/tests/sync"
 check timestamptest "$RUN" "$T/timestamptest.exe" "Z:$ROOT/tests/sync"
