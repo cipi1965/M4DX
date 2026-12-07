@@ -1,0 +1,287 @@
+info,device,Apple M2 Pro,rounds=10,reps=15,heat_ms=2.0
+raw,sub,22 passes x ~200 us (big),classic 1 CB,0,1398,4441.375,-1.000,-1.000,0.375,4441.375
+raw,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,0,1396,4458.958,11.083,0.542,0.375,4433.083
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,0,1398,7257.958,2835.521,123.438,120.250,4406.104
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent signal only,0,1398,4656.438,201.271,0.625,0.562,4442.292
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait (value already reached),0,1398,4444.771,12.146,0.500,0.375,4430.313
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,0,1396,4461.937,11.042,0.500,0.375,4449.854
+raw,sub,22 passes x ~200 us (big),MTL4 1 CB,0,1396,4473.750,-1.000,-1.000,0.375,4473.750
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,0,1396,4439.187,-1.000,-1.000,0.542,4439.187
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,0,1396,4461.667,12.208,0.563,0.521,4445.312
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,0,1397,5215.021,800.771,31.542,29.125,4409.479
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent signal only,0,1396,4655.062,219.917,0.646,0.646,4448.604
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),0,1398,4464.354,12.125,0.583,0.583,4452.229
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,0,1396,4461.917,10.708,0.521,0.604,4450.542
+raw,sub,22 passes x ~200 us (big),classic 1 CB,1,1398,4458.625,-1.000,-1.000,0.438,4458.625
+raw,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,1,1396,4434.021,10.792,0.521,0.375,4421.521
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,1,1398,6940.396,2551.229,112.500,110.667,4426.750
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent signal only,1,1396,4640.604,206.729,0.625,0.438,4454.813
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait (value already reached),1,1396,4455.958,10.729,0.500,0.375,4438.125
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,1,1398,4466.812,11.500,0.583,0.375,4454.125
+raw,sub,22 passes x ~200 us (big),MTL4 1 CB,1,1396,4423.792,-1.000,-1.000,0.375,4423.792
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,1,1396,4450.750,-1.000,-1.000,0.563,4450.750
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,1,1396,4447.042,12.333,0.625,0.563,4435.687
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,1,1398,5212.396,810.083,30.729,27.937,4426.750
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent signal only,1,1396,4658.604,208.875,0.625,0.625,4454.417
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),1,1398,4458.646,11.521,0.604,0.542,4446.521
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,1,1396,4464.646,11.833,0.583,0.542,4451.729
+raw,sub,22 passes x ~200 us (big),classic 1 CB,2,1396,4461.771,-1.000,-1.000,0.375,4461.771
+raw,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,2,1398,4449.167,11.313,0.500,0.375,4438.313
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,2,1398,7239.313,2834.792,118.771,119.792,4424.979
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent signal only,2,1396,4658.687,208.187,0.646,0.583,4446.771
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait (value already reached),2,1398,4459.521,11.833,0.500,0.375,4449.771
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,2,1396,4456.813,11.042,0.521,0.375,4445.458
+raw,sub,22 passes x ~200 us (big),MTL4 1 CB,2,1396,4431.708,-1.000,-1.000,0.417,4431.708
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,2,1396,4451.625,-1.000,-1.000,0.375,4451.625
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,2,1396,4455.333,12.062,0.583,0.479,4442.312
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,2,1397,5264.021,828.875,31.562,29.938,4419.646
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent signal only,2,1396,4639.688,210.562,0.625,0.625,4432.312
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),2,1396,4451.562,12.646,0.583,0.542,4438.229
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,2,1398,4452.375,11.250,0.500,0.458,4442.313
+raw,sub,22 passes x ~200 us (big),classic 1 CB,3,1396,4429.479,-1.000,-1.000,0.375,4429.479
+raw,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,3,1398,4469.208,12.042,0.583,0.375,4452.062
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,3,1397,7277.125,2852.958,125.021,120.146,4398.771
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent signal only,3,1396,4674.958,210.375,0.625,0.583,4450.750
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait (value already reached),3,1396,4457.063,11.542,0.500,0.375,4445.563
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,3,1396,4483.542,11.021,0.500,0.396,4472.417
+raw,sub,22 passes x ~200 us (big),MTL4 1 CB,3,1396,4461.417,-1.000,-1.000,0.437,4461.417
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,3,1396,4461.188,-1.000,-1.000,0.500,4461.188
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,3,1398,4459.313,11.646,0.521,0.438,4447.188
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,3,1397,5203.750,804.167,30.083,28.750,4402.167
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent signal only,3,1396,4645.771,206.438,0.667,0.688,4436.854
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),3,1396,4451.083,12.625,0.604,0.500,4437.437
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,3,1396,4445.625,11.750,0.542,0.500,4434.458
+raw,sub,22 passes x ~200 us (big),classic 1 CB,4,1398,4455.125,-1.000,-1.000,0.375,4455.125
+raw,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,4,1398,4447.750,10.896,0.500,0.375,4436.188
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,4,1397,7240.896,2797.542,121.625,119.250,4404.604
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent signal only,4,1398,4645.417,206.000,0.625,0.479,4437.521
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait (value already reached),4,1398,4469.771,12.625,0.542,0.375,4450.417
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,4,1398,4450.500,11.354,0.458,0.375,4439.396
+raw,sub,22 passes x ~200 us (big),MTL4 1 CB,4,1398,4447.625,-1.000,-1.000,0.438,4447.625
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,4,1398,4462.938,-1.000,-1.000,0.438,4462.938
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,4,1396,4426.979,11.771,0.563,0.500,4416.042
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,4,1398,5190.479,795.229,30.250,30.854,4398.271
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent signal only,4,1396,4650.104,208.229,0.625,0.625,4441.875
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),4,1398,4470.375,11.979,0.583,0.500,4457.854
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,4,1396,4462.854,12.104,0.625,0.500,4451.875
+raw,sub,22 passes x ~200 us (big),classic 1 CB,5,1396,4441.583,-1.000,-1.000,0.417,4441.583
+raw,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,5,1398,4475.729,11.208,0.521,0.375,4463.417
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,5,1397,6971.937,2536.979,115.604,115.479,4424.000
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent signal only,5,1396,4670.187,201.188,0.625,0.604,4458.062
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait (value already reached),5,1398,4461.646,11.021,0.479,0.375,4449.979
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,5,1398,4461.812,11.479,0.521,0.333,4444.063
+raw,sub,22 passes x ~200 us (big),MTL4 1 CB,5,1396,4473.063,-1.000,-1.000,0.417,4473.063
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,5,1396,4459.104,-1.000,-1.000,0.563,4459.104
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,5,1398,4469.542,11.604,0.563,0.417,4455.771
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,5,1396,5200.542,790.021,30.396,29.646,4402.917
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent signal only,5,1396,4633.521,211.792,0.625,0.583,4437.479
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),5,1396,4453.979,12.271,0.604,0.438,4440.917
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,5,1396,4446.187,12.021,0.583,0.500,4431.646
+raw,sub,22 passes x ~200 us (big),classic 1 CB,6,1396,4456.042,-1.000,-1.000,0.375,4456.042
+raw,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,6,1396,4453.104,11.542,0.500,0.458,4440.667
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,6,1397,7319.542,2861.125,122.083,122.500,4410.021
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent signal only,6,1396,4660.812,219.854,0.625,0.542,4461.979
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait (value already reached),6,1396,4462.458,12.208,0.542,0.375,4449.792
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,6,1398,4477.646,10.958,0.500,0.396,4466.313
+raw,sub,22 passes x ~200 us (big),MTL4 1 CB,6,1396,4453.271,-1.000,-1.000,0.417,4453.271
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,6,1396,4458.813,-1.000,-1.000,0.417,4458.813
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,6,1396,4449.354,11.792,0.583,0.500,4436.917
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,6,1396,5206.750,786.417,31.000,30.875,4401.021
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent signal only,6,1396,4635.625,215.062,0.667,0.521,4420.833
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),6,1396,4453.646,11.708,0.542,0.542,4440.688
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,6,1396,4456.542,11.646,0.542,0.438,4444.562
+raw,sub,22 passes x ~200 us (big),classic 1 CB,7,1398,4470.604,-1.000,-1.000,0.521,4470.604
+raw,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,7,1398,4479.250,11.938,0.583,0.375,4467.750
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,7,1398,7191.125,2775.562,122.125,123.521,4426.354
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent signal only,7,1396,4660.542,216.021,0.625,0.479,4447.750
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait (value already reached),7,1398,4472.917,12.063,0.500,0.375,4459.896
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,7,1396,4468.354,10.792,0.500,0.375,4457.604
+raw,sub,22 passes x ~200 us (big),MTL4 1 CB,7,1398,4443.687,-1.000,-1.000,0.375,4443.687
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,7,1398,4451.063,-1.000,-1.000,0.479,4451.063
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,7,1396,4431.229,12.292,0.521,0.521,4419.167
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,7,1397,5234.542,795.667,30.521,30.646,4431.271
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent signal only,7,1396,4668.667,223.396,0.625,0.542,4455.708
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),7,1398,4452.500,12.250,0.542,0.458,4440.500
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,7,1396,4442.063,12.333,0.625,0.521,4429.375
+raw,sub,22 passes x ~200 us (big),classic 1 CB,8,1398,4468.750,-1.000,-1.000,0.437,4468.750
+raw,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,8,1398,4480.375,11.208,0.479,0.375,4464.917
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,8,1398,7259.833,2864.542,121.833,120.792,4403.896
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent signal only,8,1398,4639.333,201.229,0.625,0.500,4429.208
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait (value already reached),8,1398,4445.125,10.958,0.479,0.375,4434.479
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,8,1398,4455.479,10.938,0.500,0.375,4445.792
+raw,sub,22 passes x ~200 us (big),MTL4 1 CB,8,1395,4471.229,-1.000,-1.000,0.479,4471.229
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,8,1396,4452.854,-1.000,-1.000,0.479,4452.854
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,8,1396,4472.417,12.687,0.542,0.542,4459.229
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,8,1398,5187.437,785.875,30.917,31.146,4401.854
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent signal only,8,1396,4646.229,221.417,0.625,0.688,4432.792
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),8,1396,4416.104,11.583,0.521,0.500,4403.771
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,8,1398,4467.188,12.750,0.583,0.542,4453.812
+raw,sub,22 passes x ~200 us (big),classic 1 CB,9,1398,4434.229,-1.000,-1.000,0.458,4434.229
+raw,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,9,1398,4462.146,10.583,0.500,0.375,4450.667
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,9,1398,7086.583,2668.188,118.625,119.958,4402.396
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent signal only,9,1398,4663.563,211.667,0.625,0.458,4449.542
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait (value already reached),9,1398,4467.542,10.979,0.500,0.375,4456.125
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,9,1398,4456.187,11.563,0.542,0.375,4444.375
+raw,sub,22 passes x ~200 us (big),MTL4 1 CB,9,1398,4471.687,-1.000,-1.000,0.438,4471.687
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,9,1398,4406.896,-1.000,-1.000,0.417,4406.896
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,9,1398,4443.687,12.500,0.583,0.354,4431.062
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,9,1397,5197.458,805.542,31.583,29.458,4400.500
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent signal only,9,1398,4650.708,216.271,0.625,0.563,4445.292
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),9,1398,4451.646,12.937,0.563,0.500,4438.771
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,9,1398,4452.417,13.542,0.500,0.500,4437.500
+raw,sub,22 passes x ~20 us (small),classic 1 CB,0,1398,442.104,-1.000,-1.000,0.375,442.104
+raw,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,0,1398,454.312,8.937,0.333,0.333,445.354
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,0,1398,2978.583,2511.354,112.292,108.354,457.229
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent signal only,0,1398,965.625,519.646,10.813,0.375,444.938
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait (value already reached),0,1381,455.750,8.750,0.375,0.375,445.021
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,0,1398,456.042,9.875,0.375,0.375,445.417
+raw,sub,22 passes x ~20 us (small),MTL4 1 CB,0,1398,442.500,-1.000,-1.000,0.375,442.500
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,0,1398,447.438,-1.000,-1.000,0.313,447.438
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,0,1398,452.104,7.917,0.333,0.354,441.875
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,0,1398,1660.375,1215.958,29.271,25.708,440.875
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent signal only,0,1398,919.000,476.792,9.333,8.979,441.208
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),0,1398,447.979,7.146,0.354,0.313,438.979
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,0,1398,447.104,6.979,0.333,0.333,439.312
+raw,sub,22 passes x ~20 us (small),classic 1 CB,1,1398,442.750,-1.000,-1.000,0.417,442.750
+raw,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,1,1398,460.854,13.604,0.375,0.333,446.792
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,1,1398,2970.271,2471.083,109.687,107.667,460.000
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent signal only,1,1398,914.937,469.000,10.188,6.375,443.958
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait (value already reached),1,1398,456.271,8.708,0.375,0.375,444.938
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,1,1398,453.750,7.625,0.375,0.292,445.563
+raw,sub,22 passes x ~20 us (small),MTL4 1 CB,1,1398,438.563,-1.000,-1.000,0.417,438.563
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,1,1398,451.604,-1.000,-1.000,0.333,451.604
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,1,1398,450.271,7.188,0.333,0.375,442.083
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,1,1398,1671.583,1229.583,28.979,26.042,443.146
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent signal only,1,1398,923.333,479.375,8.562,10.396,441.062
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),1,1398,451.062,8.854,0.375,0.354,439.437
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,1,1398,447.438,7.458,0.333,0.313,438.833
+raw,sub,22 passes x ~20 us (small),classic 1 CB,2,1398,443.063,-1.000,-1.000,0.375,443.063
+raw,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,2,1398,457.354,9.833,0.375,0.333,444.896
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,2,1398,2943.750,2478.917,110.354,98.812,458.458
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent signal only,2,1398,1005.146,542.083,11.813,0.375,445.063
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait (value already reached),2,1398,455.313,8.479,0.375,0.333,444.958
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,2,1398,452.979,7.896,0.375,0.375,444.667
+raw,sub,22 passes x ~20 us (small),MTL4 1 CB,2,1398,439.979,-1.000,-1.000,0.375,439.979
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,2,1398,446.646,-1.000,-1.000,0.292,446.646
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,2,1398,447.646,7.208,0.375,0.375,440.188
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,2,1398,1659.833,1219.833,30.792,25.896,441.708
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent signal only,2,1391,939.000,501.021,11.062,13.271,438.875
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),2,1398,450.937,7.229,0.333,0.333,440.708
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,2,1398,447.729,7.229,0.333,0.354,439.229
+raw,sub,22 passes x ~20 us (small),classic 1 CB,3,1398,441.937,-1.000,-1.000,0.375,441.937
+raw,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,3,1398,454.333,7.667,0.375,0.375,444.187
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,3,1398,2762.271,2245.687,108.938,108.167,464.354
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent signal only,3,1398,936.312,491.125,10.812,10.625,445.771
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait (value already reached),3,1398,456.458,9.979,0.375,0.375,445.229
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,3,1398,456.438,9.188,0.375,0.333,445.229
+raw,sub,22 passes x ~20 us (small),MTL4 1 CB,3,1398,437.875,-1.000,-1.000,0.375,437.875
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,3,1398,452.583,-1.000,-1.000,0.333,452.583
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,3,1398,450.792,8.437,0.375,0.292,441.875
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,3,1398,1669.563,1227.271,30.750,25.917,446.292
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent signal only,3,1398,924.125,482.354,10.063,12.396,441.292
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),3,1398,449.000,7.458,0.375,0.333,439.750
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,3,1398,445.896,7.021,0.333,0.292,438.875
+raw,sub,22 passes x ~20 us (small),classic 1 CB,4,1398,441.646,-1.000,-1.000,0.375,441.646
+raw,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,4,1398,457.479,10.562,0.375,0.375,445.646
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,4,1398,2778.312,2308.042,108.833,109.000,457.167
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent signal only,4,1398,931.750,489.000,11.500,12.625,444.417
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait (value already reached),4,1398,457.229,9.125,0.375,0.333,445.937
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,4,1398,456.750,10.604,0.375,0.375,446.146
+raw,sub,22 passes x ~20 us (small),MTL4 1 CB,4,1398,440.063,-1.000,-1.000,0.375,440.063
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,4,1398,451.521,-1.000,-1.000,0.313,451.521
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,4,1398,448.812,7.375,0.333,0.333,440.958
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,4,1398,1649.583,1211.958,28.708,25.854,442.687
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent signal only,4,1398,928.792,484.563,11.563,9.313,440.625
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),4,1398,446.667,7.208,0.354,0.375,439.417
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,4,1398,448.354,8.354,0.333,0.354,439.229
+raw,sub,22 passes x ~20 us (small),classic 1 CB,5,1398,444.000,-1.000,-1.000,0.375,444.000
+raw,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,5,1398,454.354,7.875,0.375,0.333,446.479
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,5,1398,2841.104,2383.729,108.062,109.562,456.667
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent signal only,5,1398,920.146,474.917,10.729,0.479,442.688
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait (value already reached),5,1398,454.354,8.521,0.375,0.375,444.896
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,5,1398,453.875,7.896,0.375,0.354,444.646
+raw,sub,22 passes x ~20 us (small),MTL4 1 CB,5,1398,440.167,-1.000,-1.000,0.396,440.167
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,5,1398,449.542,-1.000,-1.000,0.354,449.542
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,5,1383,448.354,7.479,0.333,0.333,439.042
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,5,1398,1655.667,1217.229,29.521,25.896,444.000
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent signal only,5,1398,1000.292,520.771,8.229,8.875,443.021
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),5,1398,448.063,7.208,0.333,0.354,439.667
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,5,1398,448.875,7.542,0.333,0.375,439.083
+raw,sub,22 passes x ~20 us (small),classic 1 CB,6,1398,440.687,-1.000,-1.000,0.375,440.687
+raw,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,6,1398,454.187,7.604,0.333,0.354,445.146
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,6,1398,2866.833,2416.563,108.896,109.500,479.875
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent signal only,6,1398,916.917,465.125,10.437,2.375,444.521
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait (value already reached),6,1398,457.000,9.667,0.375,0.375,445.333
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,6,1398,454.187,8.083,0.354,0.375,444.521
+raw,sub,22 passes x ~20 us (small),MTL4 1 CB,6,1398,440.062,-1.000,-1.000,0.396,440.062
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,6,1398,448.000,-1.000,-1.000,0.354,448.000
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,6,1398,449.417,7.083,0.333,0.354,439.354
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,6,1398,1645.875,1202.167,28.833,26.208,442.813
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent signal only,6,1398,916.250,474.750,9.792,8.229,441.875
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),6,1398,446.021,7.063,0.333,0.333,438.771
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,6,1398,450.917,11.208,0.375,0.292,439.292
+raw,sub,22 passes x ~20 us (small),classic 1 CB,7,1398,440.771,-1.000,-1.000,0.375,440.771
+raw,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,7,1398,461.583,10.688,0.375,0.333,445.333
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,7,1398,2940.333,2472.312,109.396,108.563,472.979
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent signal only,7,1398,894.563,448.083,10.792,13.271,444.854
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait (value already reached),7,1398,457.729,10.771,0.375,0.313,445.708
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,7,1398,455.146,8.479,0.375,0.375,445.667
+raw,sub,22 passes x ~20 us (small),MTL4 1 CB,7,1398,439.812,-1.000,-1.000,0.375,439.812
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,7,1398,449.000,-1.000,-1.000,0.333,449.000
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,7,1398,450.479,7.354,0.333,0.333,443.062
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,7,1398,1648.833,1209.292,28.437,26.938,441.896
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent signal only,7,1398,908.375,470.792,10.479,5.417,439.271
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),7,1398,456.958,12.292,0.375,0.375,440.354
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,7,1398,447.667,7.208,0.333,0.313,438.937
+raw,sub,22 passes x ~20 us (small),classic 1 CB,8,1398,444.042,-1.000,-1.000,0.375,444.042
+raw,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,8,1398,455.813,10.208,0.375,0.333,445.000
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,8,1398,2734.104,2256.375,107.833,111.063,463.000
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent signal only,8,1398,960.188,494.604,9.688,9.896,445.896
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait (value already reached),8,1398,454.229,8.917,0.375,0.333,444.396
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,8,1398,456.625,8.042,0.375,0.375,446.292
+raw,sub,22 passes x ~20 us (small),MTL4 1 CB,8,1398,437.875,-1.000,-1.000,0.375,437.875
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,8,1398,450.458,-1.000,-1.000,0.375,450.458
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,8,1398,450.208,7.292,0.333,0.333,442.563
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,8,1398,1667.521,1222.375,28.417,25.583,443.000
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent signal only,8,1398,950.667,498.479,9.729,10.750,439.729
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),8,1398,455.229,11.083,0.375,0.333,440.021
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,8,1398,447.083,7.021,0.333,0.333,439.063
+raw,sub,22 passes x ~20 us (small),classic 1 CB,9,1398,442.354,-1.000,-1.000,0.375,442.354
+raw,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,9,1398,453.812,8.542,0.375,0.333,444.646
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,9,1398,2784.854,2292.729,108.562,105.646,494.667
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent signal only,9,1398,945.458,476.333,11.500,5.875,446.708
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait (value already reached),9,1398,455.688,8.396,0.375,0.375,444.229
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,9,1398,452.437,8.167,0.375,0.333,444.208
+raw,sub,22 passes x ~20 us (small),MTL4 1 CB,9,1398,438.625,-1.000,-1.000,0.375,438.625
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,9,1398,450.062,-1.000,-1.000,0.333,450.062
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,9,1398,449.104,7.875,0.333,0.313,439.521
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,9,1398,1636.875,1192.458,27.979,26.083,444.042
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent signal only,9,1398,916.875,476.708,9.292,12.271,441.250
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),9,1398,446.521,7.063,0.333,0.333,438.917
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,9,1398,450.313,7.292,0.333,0.354,438.958
+sum,sub,22 passes x ~200 us (big),classic 1 CB,10,MHz=1398,frame_us=4455.58,Mcycles=6.2289,ratio_vs_classic 1 CB=1.000,gap_sum_us=-1.00,gap_med_us=-1.00,inter_frame_us=0.40,busy_sum_us=4455.58,check=ok
+sum,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,10,MHz=1398,frame_us=4460.55,Mcycles=6.2359,ratio_vs_classic 1 CB=1.002,gap_sum_us=11.21,gap_med_us=0.51,inter_frame_us=0.38,busy_sum_us=4445.67,check=ok
+sum,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,10,MHz=1398,frame_us=7240.10,Mcycles=10.1217,ratio_vs_classic 1 CB=1.624,gap_sum_us=2816.17,gap_med_us=121.73,inter_frame_us=120.05,busy_sum_us=4408.06,check=ok
+sum,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent signal only,10,MHz=1396,frame_us=4659.61,Mcycles=6.5048,ratio_vs_classic 1 CB=1.045,gap_sum_us=207.46,gap_med_us=0.62,inter_frame_us=0.52,busy_sum_us=4448.65,check=ok
+sum,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait (value already reached),10,MHz=1398,frame_us=4460.58,Mcycles=6.2359,ratio_vs_classic 1 CB=1.001,gap_sum_us=11.69,gap_med_us=0.50,inter_frame_us=0.38,busy_sum_us=4449.78,check=ok
+sum,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,10,MHz=1398,frame_us=4461.87,Mcycles=6.2377,ratio_vs_classic 1 CB=1.003,gap_sum_us=11.04,gap_med_us=0.50,inter_frame_us=0.38,busy_sum_us=4447.82,check=ok
+sum,sub,22 passes x ~200 us (big),MTL4 1 CB,10,MHz=1396,frame_us=4457.34,Mcycles=6.2225,ratio_vs_classic 1 CB=1.000,gap_sum_us=-1.00,gap_med_us=-1.00,inter_frame_us=0.42,busy_sum_us=4457.34,check=ok
+sum,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,10,MHz=1396,frame_us=4452.24,Mcycles=6.2153,ratio_vs_classic 1 CB=0.999,gap_sum_us=-1.00,gap_med_us=-1.00,inter_frame_us=0.48,busy_sum_us=4452.24,check=ok
+sum,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,10,MHz=1396,frame_us=4452.34,Mcycles=6.2155,ratio_vs_classic 1 CB=1.000,gap_sum_us=12.13,gap_med_us=0.56,inter_frame_us=0.50,busy_sum_us=4439.61,check=ok
+sum,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,10,MHz=1397,frame_us=5205.25,Mcycles=7.2717,ratio_vs_classic 1 CB=1.171,gap_sum_us=798.22,gap_med_us=30.82,inter_frame_us=29.79,busy_sum_us=4402.54,check=ok
+sum,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent signal only,10,MHz=1396,frame_us=4648.17,Mcycles=6.4888,ratio_vs_classic 1 CB=1.044,gap_sum_us=213.43,gap_med_us=0.62,inter_frame_us=0.62,busy_sum_us=4439.68,check=ok
+sum,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),10,MHz=1397,frame_us=4453.07,Mcycles=6.2209,ratio_vs_classic 1 CB=1.001,gap_sum_us=12.19,gap_med_us=0.58,inter_frame_us=0.50,busy_sum_us=4440.59,check=ok
+sum,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,10,MHz=1396,frame_us=4454.48,Mcycles=6.2185,ratio_vs_classic 1 CB=1.001,gap_sum_us=11.93,gap_med_us=0.56,inter_frame_us=0.50,busy_sum_us=4443.44,check=ok
+sum,sub,22 passes x ~20 us (small),classic 1 CB,10,MHz=1398,frame_us=442.23,Mcycles=0.6182,ratio_vs_classic 1 CB=1.000,gap_sum_us=-1.00,gap_med_us=-1.00,inter_frame_us=0.38,busy_sum_us=442.23,check=ok
+sum,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,10,MHz=1398,frame_us=455.08,Mcycles=0.6362,ratio_vs_classic 1 CB=1.029,gap_sum_us=9.38,gap_med_us=0.38,inter_frame_us=0.33,busy_sum_us=445.24,check=ok
+sum,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,10,MHz=1398,frame_us=2853.97,Mcycles=3.9898,ratio_vs_classic 1 CB=6.452,gap_sum_us=2400.15,gap_med_us=108.92,inter_frame_us=108.46,busy_sum_us=461.50,check=ok
+sum,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent signal only,10,MHz=1398,frame_us=934.03,Mcycles=1.3058,ratio_vs_classic 1 CB=2.114,gap_sum_us=482.67,gap_med_us=10.80,inter_frame_us=6.12,busy_sum_us=444.90,check=ok
+sum,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait (value already reached),10,MHz=1398,frame_us=456.01,Mcycles=0.6375,ratio_vs_classic 1 CB=1.031,gap_sum_us=8.83,gap_med_us=0.38,inter_frame_us=0.38,busy_sum_us=444.99,check=ok
+sum,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,10,MHz=1398,frame_us=454.67,Mcycles=0.6356,ratio_vs_classic 1 CB=1.029,gap_sum_us=8.12,gap_med_us=0.38,inter_frame_us=0.38,busy_sum_us=445.32,check=ok
+sum,sub,22 passes x ~20 us (small),MTL4 1 CB,10,MHz=1398,frame_us=439.90,Mcycles=0.6150,ratio_vs_classic 1 CB=0.992,gap_sum_us=-1.00,gap_med_us=-1.00,inter_frame_us=0.38,busy_sum_us=439.90,check=ok
+sum,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,10,MHz=1398,frame_us=449.80,Mcycles=0.6288,ratio_vs_classic 1 CB=1.017,gap_sum_us=-1.00,gap_med_us=-1.00,inter_frame_us=0.33,busy_sum_us=449.80,check=ok
+sum,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,10,MHz=1398,frame_us=449.81,Mcycles=0.6288,ratio_vs_classic 1 CB=1.017,gap_sum_us=7.36,gap_med_us=0.33,inter_frame_us=0.33,busy_sum_us=441.42,check=ok
+sum,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,10,MHz=1398,frame_us=1657.75,Mcycles=2.3175,ratio_vs_classic 1 CB=3.744,gap_sum_us=1216.59,gap_med_us=28.91,inter_frame_us=25.91,busy_sum_us=442.91,check=ok
+sum,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent signal only,10,MHz=1398,frame_us=923.73,Mcycles=1.2914,ratio_vs_classic 1 CB=2.088,gap_sum_us=480.86,gap_med_us=9.76,inter_frame_us=9.85,busy_sum_us=441.13,check=ok
+sum,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait (value already reached),10,MHz=1398,frame_us=448.53,Mcycles=0.6270,ratio_vs_classic 1 CB=1.015,gap_sum_us=7.22,gap_med_us=0.35,inter_frame_us=0.33,busy_sum_us=439.55,check=ok
+sum,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,10,MHz=1398,frame_us=447.70,Mcycles=0.6259,ratio_vs_classic 1 CB=1.011,gap_sum_us=7.26,gap_med_us=0.33,inter_frame_us=0.33,busy_sum_us=439.07,check=ok

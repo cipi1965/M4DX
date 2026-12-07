@@ -1,0 +1,872 @@
+info,device,Apple M5 Max,rounds=10,reps=15,heat_ms=2.0
+raw,copies,b2b 512x256B private,classic blit tracked,0,1620,65.792,61.375
+raw,copies,b2b 512x256B private,classic blit untracked,0,1620,66.375,64.292
+raw,copies,b2b 512x256B private,MTL4 compute copy,0,1620,61.042,58.500
+raw,copies,b2b 512x256B private,MTL4 compute copy + barrier each,0,1620,674.125,605.708
+raw,copies,b2b 512x256B private,classic blit tracked,1,1620,68.167,64.542
+raw,copies,b2b 512x256B private,classic blit untracked,1,1620,66.917,63.000
+raw,copies,b2b 512x256B private,MTL4 compute copy,1,1620,60.917,55.917
+raw,copies,b2b 512x256B private,MTL4 compute copy + barrier each,1,1620,626.000,603.625
+raw,copies,b2b 512x256B private,classic blit tracked,2,1620,65.667,58.375
+raw,copies,b2b 512x256B private,classic blit untracked,2,1620,67.375,62.875
+raw,copies,b2b 512x256B private,MTL4 compute copy,2,1620,61.250,53.667
+raw,copies,b2b 512x256B private,MTL4 compute copy + barrier each,2,1620,667.042,600.625
+raw,copies,b2b 512x256B private,classic blit tracked,3,1620,65.375,58.333
+raw,copies,b2b 512x256B private,classic blit untracked,3,1620,64.333,59.542
+raw,copies,b2b 512x256B private,MTL4 compute copy,3,1620,60.583,54.625
+raw,copies,b2b 512x256B private,MTL4 compute copy + barrier each,3,1620,680.833,585.417
+raw,copies,b2b 512x256B private,classic blit tracked,4,1620,68.167,59.250
+raw,copies,b2b 512x256B private,classic blit untracked,4,1620,66.250,59.625
+raw,copies,b2b 512x256B private,MTL4 compute copy,4,1620,61.000,52.625
+raw,copies,b2b 512x256B private,MTL4 compute copy + barrier each,4,1620,620.417,605.750
+raw,copies,b2b 512x256B private,classic blit tracked,5,1620,65.792,58.417
+raw,copies,b2b 512x256B private,classic blit untracked,5,1620,65.500,59.458
+raw,copies,b2b 512x256B private,MTL4 compute copy,5,1620,58.417,53.875
+raw,copies,b2b 512x256B private,MTL4 compute copy + barrier each,5,1620,623.125,590.917
+raw,copies,b2b 512x256B private,classic blit tracked,6,1620,66.750,62.792
+raw,copies,b2b 512x256B private,classic blit untracked,6,1620,64.583,59.042
+raw,copies,b2b 512x256B private,MTL4 compute copy,6,1620,61.375,60.042
+raw,copies,b2b 512x256B private,MTL4 compute copy + barrier each,6,1620,684.333,605.208
+raw,copies,b2b 512x256B private,classic blit tracked,7,1620,63.667,55.875
+raw,copies,b2b 512x256B private,classic blit untracked,7,1620,65.250,60.042
+raw,copies,b2b 512x256B private,MTL4 compute copy,7,1620,58.875,53.625
+raw,copies,b2b 512x256B private,MTL4 compute copy + barrier each,7,1620,637.208,580.958
+raw,copies,b2b 512x256B private,classic blit tracked,8,1620,63.375,59.167
+raw,copies,b2b 512x256B private,classic blit untracked,8,1620,67.667,63.375
+raw,copies,b2b 512x256B private,MTL4 compute copy,8,1620,61.292,55.875
+raw,copies,b2b 512x256B private,MTL4 compute copy + barrier each,8,1620,656.667,608.792
+raw,copies,b2b 512x256B private,classic blit tracked,9,1620,65.625,56.125
+raw,copies,b2b 512x256B private,classic blit untracked,9,1620,66.000,55.625
+raw,copies,b2b 512x256B private,MTL4 compute copy,9,1620,61.208,58.500
+raw,copies,b2b 512x256B private,MTL4 compute copy + barrier each,9,1620,659.375,607.167
+sum,copies,b2b 512x256B private,classic blit tracked,10,MHz=1620,gpu_us=65.73,Mcycles=0.1065,ratio_vs_classic blit tracked=1.000,min_us=58.79,check=ok
+sum,copies,b2b 512x256B private,classic blit untracked,10,MHz=1620,gpu_us=66.13,Mcycles=0.1071,ratio_vs_classic blit tracked=1.001,min_us=59.83,check=ok
+sum,copies,b2b 512x256B private,MTL4 compute copy,10,MHz=1620,gpu_us=61.02,Mcycles=0.0989,ratio_vs_classic blit tracked=0.926,min_us=55.25,check=ok
+sum,copies,b2b 512x256B private,MTL4 compute copy + barrier each,10,MHz=1620,gpu_us=658.02,Mcycles=1.0660,ratio_vs_classic blit tracked=10.103,min_us=604.42,check=ok
+raw,copies,b2b 4x16MB private,classic blit tracked,0,1620,243.500,236.875
+raw,copies,b2b 4x16MB private,classic blit untracked,0,1620,242.292,232.917
+raw,copies,b2b 4x16MB private,MTL4 compute copy,0,1620,248.500,233.625
+raw,copies,b2b 4x16MB private,MTL4 compute copy + barrier each,0,1620,243.542,235.667
+raw,copies,b2b 4x16MB private,classic blit tracked,1,1620,240.000,235.208
+raw,copies,b2b 4x16MB private,classic blit untracked,1,1620,241.667,235.500
+raw,copies,b2b 4x16MB private,MTL4 compute copy,1,1620,240.667,233.125
+raw,copies,b2b 4x16MB private,MTL4 compute copy + barrier each,1,1605,243.292,240.125
+raw,copies,b2b 4x16MB private,classic blit tracked,2,1601,239.833,224.500
+raw,copies,b2b 4x16MB private,classic blit untracked,2,1620,243.042,232.875
+raw,copies,b2b 4x16MB private,MTL4 compute copy,2,1620,242.125,234.500
+raw,copies,b2b 4x16MB private,MTL4 compute copy + barrier each,2,1620,244.375,236.958
+raw,copies,b2b 4x16MB private,classic blit tracked,3,1620,241.542,234.292
+raw,copies,b2b 4x16MB private,classic blit untracked,3,1620,241.125,233.792
+raw,copies,b2b 4x16MB private,MTL4 compute copy,3,1620,242.000,236.417
+raw,copies,b2b 4x16MB private,MTL4 compute copy + barrier each,3,1611,246.500,236.542
+raw,copies,b2b 4x16MB private,classic blit tracked,4,1600,243.708,236.917
+raw,copies,b2b 4x16MB private,classic blit untracked,4,1620,241.125,233.750
+raw,copies,b2b 4x16MB private,MTL4 compute copy,4,1620,240.792,233.250
+raw,copies,b2b 4x16MB private,MTL4 compute copy + barrier each,4,1620,261.125,241.875
+raw,copies,b2b 4x16MB private,classic blit tracked,5,1620,240.792,234.583
+raw,copies,b2b 4x16MB private,classic blit untracked,5,1620,241.542,236.000
+raw,copies,b2b 4x16MB private,MTL4 compute copy,5,1620,242.250,233.375
+raw,copies,b2b 4x16MB private,MTL4 compute copy + barrier each,5,1614,244.417,226.875
+raw,copies,b2b 4x16MB private,classic blit tracked,6,1611,241.250,220.667
+raw,copies,b2b 4x16MB private,classic blit untracked,6,1620,240.917,232.250
+raw,copies,b2b 4x16MB private,MTL4 compute copy,6,1620,242.917,235.000
+raw,copies,b2b 4x16MB private,MTL4 compute copy + barrier each,6,1620,245.917,238.750
+raw,copies,b2b 4x16MB private,classic blit tracked,7,1620,242.000,232.250
+raw,copies,b2b 4x16MB private,classic blit untracked,7,1620,240.250,232.000
+raw,copies,b2b 4x16MB private,MTL4 compute copy,7,1620,245.750,227.792
+raw,copies,b2b 4x16MB private,MTL4 compute copy + barrier each,7,1620,245.417,238.500
+raw,copies,b2b 4x16MB private,classic blit tracked,8,1605,241.333,219.917
+raw,copies,b2b 4x16MB private,classic blit untracked,8,1620,244.917,234.500
+raw,copies,b2b 4x16MB private,MTL4 compute copy,8,1620,241.375,233.167
+raw,copies,b2b 4x16MB private,MTL4 compute copy + barrier each,8,1620,248.000,239.250
+raw,copies,b2b 4x16MB private,classic blit tracked,9,1620,243.875,236.750
+raw,copies,b2b 4x16MB private,classic blit untracked,9,1620,243.375,233.875
+raw,copies,b2b 4x16MB private,MTL4 compute copy,9,1620,243.000,235.750
+raw,copies,b2b 4x16MB private,MTL4 compute copy + barrier each,9,1590,246.125,238.375
+sum,copies,b2b 4x16MB private,classic blit tracked,10,MHz=1620,gpu_us=241.44,Mcycles=0.3911,ratio_vs_classic blit tracked=1.000,min_us=234.44,check=ok
+sum,copies,b2b 4x16MB private,classic blit untracked,10,MHz=1620,gpu_us=241.60,Mcycles=0.3914,ratio_vs_classic blit tracked=0.998,min_us=233.77,check=ok
+sum,copies,b2b 4x16MB private,MTL4 compute copy,10,MHz=1620,gpu_us=242.19,Mcycles=0.3923,ratio_vs_classic blit tracked=1.004,min_us=233.50,check=ok
+sum,copies,b2b 4x16MB private,MTL4 compute copy + barrier each,10,MHz=1620,gpu_us=245.67,Mcycles=0.3980,ratio_vs_classic blit tracked=1.017,min_us=238.44,check=ok
+raw,copies,b2b 4x16MB shared->private (upload),classic blit tracked,0,1620,240.250,233.500
+raw,copies,b2b 4x16MB shared->private (upload),classic blit untracked,0,1620,241.917,236.375
+raw,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy,0,1620,241.875,234.000
+raw,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy + barrier each,0,1620,242.625,234.000
+raw,copies,b2b 4x16MB shared->private (upload),classic blit tracked,1,1620,240.875,233.375
+raw,copies,b2b 4x16MB shared->private (upload),classic blit untracked,1,1620,241.125,232.792
+raw,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy,1,1620,240.542,231.625
+raw,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy + barrier each,1,1614,240.875,234.042
+raw,copies,b2b 4x16MB shared->private (upload),classic blit tracked,2,1608,243.500,234.375
+raw,copies,b2b 4x16MB shared->private (upload),classic blit untracked,2,1620,244.542,233.250
+raw,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy,2,1620,241.500,233.083
+raw,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy + barrier each,2,1620,243.125,233.333
+raw,copies,b2b 4x16MB shared->private (upload),classic blit tracked,3,1620,242.542,234.375
+raw,copies,b2b 4x16MB shared->private (upload),classic blit untracked,3,1620,244.625,236.417
+raw,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy,3,1620,241.000,235.500
+raw,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy + barrier each,3,1614,243.833,233.250
+raw,copies,b2b 4x16MB shared->private (upload),classic blit tracked,4,1620,240.667,229.458
+raw,copies,b2b 4x16MB shared->private (upload),classic blit untracked,4,1620,242.250,236.167
+raw,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy,4,1620,245.500,232.625
+raw,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy + barrier each,4,1620,247.625,238.375
+raw,copies,b2b 4x16MB shared->private (upload),classic blit tracked,5,1620,250.958,239.750
+raw,copies,b2b 4x16MB shared->private (upload),classic blit untracked,5,1620,246.500,243.875
+raw,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy,5,1620,245.750,239.083
+raw,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy + barrier each,5,1605,249.250,236.000
+raw,copies,b2b 4x16MB shared->private (upload),classic blit tracked,6,1591,250.375,240.000
+raw,copies,b2b 4x16MB shared->private (upload),classic blit untracked,6,1620,251.042,236.875
+raw,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy,6,1620,246.875,236.333
+raw,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy + barrier each,6,1620,250.250,236.917
+raw,copies,b2b 4x16MB shared->private (upload),classic blit tracked,7,1620,252.375,234.417
+raw,copies,b2b 4x16MB shared->private (upload),classic blit untracked,7,1620,246.375,233.375
+raw,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy,7,1620,250.458,236.833
+raw,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy + barrier each,7,1615,248.375,237.167
+raw,copies,b2b 4x16MB shared->private (upload),classic blit tracked,8,1604,243.708,230.667
+raw,copies,b2b 4x16MB shared->private (upload),classic blit untracked,8,1619,244.750,234.625
+raw,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy,8,1620,244.625,230.375
+raw,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy + barrier each,8,1620,245.000,235.375
+raw,copies,b2b 4x16MB shared->private (upload),classic blit tracked,9,1620,241.750,235.000
+raw,copies,b2b 4x16MB shared->private (upload),classic blit untracked,9,1620,244.750,236.625
+raw,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy,9,1620,243.458,237.000
+raw,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy + barrier each,9,1614,250.667,236.583
+sum,copies,b2b 4x16MB shared->private (upload),classic blit tracked,10,MHz=1620,gpu_us=243.02,Mcycles=0.3937,ratio_vs_classic blit tracked=1.000,min_us=234.37,check=ok
+sum,copies,b2b 4x16MB shared->private (upload),classic blit untracked,10,MHz=1620,gpu_us=244.69,Mcycles=0.3964,ratio_vs_classic blit tracked=1.004,min_us=236.27,check=ok
+sum,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy,10,MHz=1620,gpu_us=244.04,Mcycles=0.3953,ratio_vs_classic blit tracked=0.996,min_us=234.75,check=ok
+sum,copies,b2b 4x16MB shared->private (upload),MTL4 compute copy + barrier each,10,MHz=1617,gpu_us=246.31,Mcycles=0.3984,ratio_vs_classic blit tracked=1.003,min_us=235.69,check=ok
+raw,copies,b2t 64 tiles 128x128 rgba8,classic blit tracked,0,1620,126.167,118.958
+raw,copies,b2t 64 tiles 128x128 rgba8,classic blit untracked,0,1620,129.375,122.750
+raw,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy,0,1620,132.750,125.625
+raw,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy + barrier each,0,1620,134.750,128.083
+raw,copies,b2t 64 tiles 128x128 rgba8,classic blit tracked,1,1620,133.125,123.875
+raw,copies,b2t 64 tiles 128x128 rgba8,classic blit untracked,1,1620,128.000,120.167
+raw,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy,1,1620,131.958,124.875
+raw,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy + barrier each,1,1620,135.333,129.375
+raw,copies,b2t 64 tiles 128x128 rgba8,classic blit tracked,2,1620,133.000,124.625
+raw,copies,b2t 64 tiles 128x128 rgba8,classic blit untracked,2,1620,133.708,132.708
+raw,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy,2,1620,135.333,127.250
+raw,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy + barrier each,2,1620,134.917,127.792
+raw,copies,b2t 64 tiles 128x128 rgba8,classic blit tracked,3,1620,135.167,132.625
+raw,copies,b2t 64 tiles 128x128 rgba8,classic blit untracked,3,1620,132.625,124.000
+raw,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy,3,1620,134.625,129.250
+raw,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy + barrier each,3,1620,135.042,130.375
+raw,copies,b2t 64 tiles 128x128 rgba8,classic blit tracked,4,1620,134.750,127.125
+raw,copies,b2t 64 tiles 128x128 rgba8,classic blit untracked,4,1620,135.292,126.292
+raw,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy,4,1620,131.833,122.625
+raw,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy + barrier each,4,1620,133.667,132.250
+raw,copies,b2t 64 tiles 128x128 rgba8,classic blit tracked,5,1620,134.375,132.458
+raw,copies,b2t 64 tiles 128x128 rgba8,classic blit untracked,5,1620,134.083,132.208
+raw,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy,5,1620,134.958,131.042
+raw,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy + barrier each,5,1620,133.500,132.792
+raw,copies,b2t 64 tiles 128x128 rgba8,classic blit tracked,6,1620,135.125,132.500
+raw,copies,b2t 64 tiles 128x128 rgba8,classic blit untracked,6,1620,133.542,132.250
+raw,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy,6,1620,134.167,132.042
+raw,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy + barrier each,6,1620,133.667,132.958
+raw,copies,b2t 64 tiles 128x128 rgba8,classic blit tracked,7,1620,134.875,131.417
+raw,copies,b2t 64 tiles 128x128 rgba8,classic blit untracked,7,1620,134.375,131.917
+raw,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy,7,1620,135.500,131.083
+raw,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy + barrier each,7,1620,134.875,131.417
+raw,copies,b2t 64 tiles 128x128 rgba8,classic blit tracked,8,1620,127.458,118.875
+raw,copies,b2t 64 tiles 128x128 rgba8,classic blit untracked,8,1620,130.750,120.625
+raw,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy,8,1620,133.500,122.875
+raw,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy + barrier each,8,1620,130.750,121.542
+raw,copies,b2t 64 tiles 128x128 rgba8,classic blit tracked,9,1620,129.375,123.458
+raw,copies,b2t 64 tiles 128x128 rgba8,classic blit untracked,9,1620,134.500,121.958
+raw,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy,9,1620,132.458,123.375
+raw,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy + barrier each,9,1620,129.875,124.875
+sum,copies,b2t 64 tiles 128x128 rgba8,classic blit tracked,10,MHz=1620,gpu_us=133.75,Mcycles=0.2167,ratio_vs_classic blit tracked=1.000,min_us=125.87,check=ok
+sum,copies,b2t 64 tiles 128x128 rgba8,classic blit untracked,10,MHz=1620,gpu_us=133.63,Mcycles=0.2165,ratio_vs_classic blit tracked=1.001,min_us=125.15,check=ok
+sum,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy,10,MHz=1620,gpu_us=133.83,Mcycles=0.2168,ratio_vs_classic blit tracked=1.004,min_us=126.44,check=ok
+sum,copies,b2t 64 tiles 128x128 rgba8,MTL4 compute copy + barrier each,10,MHz=1620,gpu_us=134.21,Mcycles=0.2174,ratio_vs_classic blit tracked=1.002,min_us=129.87,check=ok
+raw,copies,b2t 4096x4096 rgba8,classic blit tracked,0,1620,244.833,236.625
+raw,copies,b2t 4096x4096 rgba8,classic blit untracked,0,1620,248.125,239.333
+raw,copies,b2t 4096x4096 rgba8,MTL4 compute copy,0,1620,249.125,244.250
+raw,copies,b2t 4096x4096 rgba8,MTL4 compute copy + barrier each,0,1620,249.333,240.375
+raw,copies,b2t 4096x4096 rgba8,classic blit tracked,1,1620,246.125,235.958
+raw,copies,b2t 4096x4096 rgba8,classic blit untracked,1,1620,246.542,238.667
+raw,copies,b2t 4096x4096 rgba8,MTL4 compute copy,1,1620,249.500,240.625
+raw,copies,b2t 4096x4096 rgba8,MTL4 compute copy + barrier each,1,1604,247.125,239.292
+raw,copies,b2t 4096x4096 rgba8,classic blit tracked,2,1592,246.875,236.750
+raw,copies,b2t 4096x4096 rgba8,classic blit untracked,2,1620,247.500,237.833
+raw,copies,b2t 4096x4096 rgba8,MTL4 compute copy,2,1620,247.000,238.417
+raw,copies,b2t 4096x4096 rgba8,MTL4 compute copy + barrier each,2,1620,250.167,238.000
+raw,copies,b2t 4096x4096 rgba8,classic blit tracked,3,1620,249.208,238.250
+raw,copies,b2t 4096x4096 rgba8,classic blit untracked,3,1620,246.667,238.500
+raw,copies,b2t 4096x4096 rgba8,MTL4 compute copy,3,1620,246.333,242.500
+raw,copies,b2t 4096x4096 rgba8,MTL4 compute copy + barrier each,3,1609,245.792,237.167
+raw,copies,b2t 4096x4096 rgba8,classic blit tracked,4,1595,246.333,235.500
+raw,copies,b2t 4096x4096 rgba8,classic blit untracked,4,1620,246.500,236.542
+raw,copies,b2t 4096x4096 rgba8,MTL4 compute copy,4,1620,247.292,239.708
+raw,copies,b2t 4096x4096 rgba8,MTL4 compute copy + barrier each,4,1620,246.375,241.625
+raw,copies,b2t 4096x4096 rgba8,classic blit tracked,5,1620,246.708,240.000
+raw,copies,b2t 4096x4096 rgba8,classic blit untracked,5,1620,246.833,241.625
+raw,copies,b2t 4096x4096 rgba8,MTL4 compute copy,5,1620,251.833,243.333
+raw,copies,b2t 4096x4096 rgba8,MTL4 compute copy + barrier each,5,1613,246.833,240.500
+raw,copies,b2t 4096x4096 rgba8,classic blit tracked,6,1599,247.625,239.750
+raw,copies,b2t 4096x4096 rgba8,classic blit untracked,6,1620,246.042,239.500
+raw,copies,b2t 4096x4096 rgba8,MTL4 compute copy,6,1620,247.083,242.667
+raw,copies,b2t 4096x4096 rgba8,MTL4 compute copy + barrier each,6,1620,247.292,241.625
+raw,copies,b2t 4096x4096 rgba8,classic blit tracked,7,1620,248.458,240.000
+raw,copies,b2t 4096x4096 rgba8,classic blit untracked,7,1620,247.208,242.917
+raw,copies,b2t 4096x4096 rgba8,MTL4 compute copy,7,1620,251.500,242.000
+raw,copies,b2t 4096x4096 rgba8,MTL4 compute copy + barrier each,7,1611,247.083,240.333
+raw,copies,b2t 4096x4096 rgba8,classic blit tracked,8,1595,250.625,240.500
+raw,copies,b2t 4096x4096 rgba8,classic blit untracked,8,1620,248.708,241.042
+raw,copies,b2t 4096x4096 rgba8,MTL4 compute copy,8,1620,249.625,243.625
+raw,copies,b2t 4096x4096 rgba8,MTL4 compute copy + barrier each,8,1620,252.542,243.708
+raw,copies,b2t 4096x4096 rgba8,classic blit tracked,9,1620,244.458,242.500
+raw,copies,b2t 4096x4096 rgba8,classic blit untracked,9,1620,247.125,241.125
+raw,copies,b2t 4096x4096 rgba8,MTL4 compute copy,9,1620,247.083,244.708
+raw,copies,b2t 4096x4096 rgba8,MTL4 compute copy + barrier each,9,1609,248.750,241.958
+sum,copies,b2t 4096x4096 rgba8,classic blit tracked,10,MHz=1620,gpu_us=246.79,Mcycles=0.3998,ratio_vs_classic blit tracked=1.000,min_us=239.00,check=ok
+sum,copies,b2t 4096x4096 rgba8,classic blit untracked,10,MHz=1620,gpu_us=246.98,Mcycles=0.4001,ratio_vs_classic blit tracked=1.001,min_us=239.42,check=ok
+sum,copies,b2t 4096x4096 rgba8,MTL4 compute copy,10,MHz=1620,gpu_us=248.21,Mcycles=0.4021,ratio_vs_classic blit tracked=1.007,min_us=242.58,check=ok
+sum,copies,b2t 4096x4096 rgba8,MTL4 compute copy + barrier each,10,MHz=1616,gpu_us=247.21,Mcycles=0.3996,ratio_vs_classic blit tracked=1.002,min_us=240.44,check=ok
+raw,copies,t2t 2048x2048 rgba16f whole,classic blit tracked,0,1620,116.792,112.875
+raw,copies,t2t 2048x2048 rgba16f whole,classic blit untracked,0,1620,115.875,111.958
+raw,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy,0,1620,116.292,113.125
+raw,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy + barrier each,0,1620,115.083,110.458
+raw,copies,t2t 2048x2048 rgba16f whole,classic blit tracked,1,1620,115.625,110.792
+raw,copies,t2t 2048x2048 rgba16f whole,classic blit untracked,1,1620,114.375,112.625
+raw,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy,1,1620,115.833,112.917
+raw,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy + barrier each,1,1620,115.417,113.750
+raw,copies,t2t 2048x2048 rgba16f whole,classic blit tracked,2,1610,115.875,101.875
+raw,copies,t2t 2048x2048 rgba16f whole,classic blit untracked,2,1620,115.917,113.833
+raw,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy,2,1620,115.500,111.750
+raw,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy + barrier each,2,1620,115.000,110.583
+raw,copies,t2t 2048x2048 rgba16f whole,classic blit tracked,3,1620,115.750,111.958
+raw,copies,t2t 2048x2048 rgba16f whole,classic blit untracked,3,1620,117.792,112.125
+raw,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy,3,1620,115.500,111.250
+raw,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy + barrier each,3,1610,117.417,109.000
+raw,copies,t2t 2048x2048 rgba16f whole,classic blit tracked,4,1613,116.208,104.250
+raw,copies,t2t 2048x2048 rgba16f whole,classic blit untracked,4,1620,114.875,107.750
+raw,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy,4,1620,115.542,113.250
+raw,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy + barrier each,4,1620,114.750,110.750
+raw,copies,t2t 2048x2048 rgba16f whole,classic blit tracked,5,1620,116.917,105.375
+raw,copies,t2t 2048x2048 rgba16f whole,classic blit untracked,5,1620,115.042,103.125
+raw,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy,5,1620,116.167,104.708
+raw,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy + barrier each,5,1614,115.000,106.375
+raw,copies,t2t 2048x2048 rgba16f whole,classic blit tracked,6,1607,116.750,104.333
+raw,copies,t2t 2048x2048 rgba16f whole,classic blit untracked,6,1620,118.875,107.000
+raw,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy,6,1620,117.958,105.542
+raw,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy + barrier each,6,1620,115.917,103.750
+raw,copies,t2t 2048x2048 rgba16f whole,classic blit tracked,7,1620,114.708,103.375
+raw,copies,t2t 2048x2048 rgba16f whole,classic blit untracked,7,1620,114.750,104.125
+raw,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy,7,1620,117.000,105.375
+raw,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy + barrier each,7,1620,115.000,100.167
+raw,copies,t2t 2048x2048 rgba16f whole,classic blit tracked,8,1609,115.375,105.417
+raw,copies,t2t 2048x2048 rgba16f whole,classic blit untracked,8,1620,116.708,107.375
+raw,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy,8,1620,114.750,108.000
+raw,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy + barrier each,8,1620,114.667,106.375
+raw,copies,t2t 2048x2048 rgba16f whole,classic blit tracked,9,1620,116.083,105.625
+raw,copies,t2t 2048x2048 rgba16f whole,classic blit untracked,9,1620,116.292,106.958
+raw,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy,9,1620,114.625,108.417
+raw,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy + barrier each,9,1612,116.125,104.250
+sum,copies,t2t 2048x2048 rgba16f whole,classic blit tracked,10,MHz=1620,gpu_us=115.98,Mcycles=0.1879,ratio_vs_classic blit tracked=1.000,min_us=105.40,check=ok
+sum,copies,t2t 2048x2048 rgba16f whole,classic blit untracked,10,MHz=1620,gpu_us=115.90,Mcycles=0.1878,ratio_vs_classic blit tracked=1.000,min_us=107.56,check=ok
+sum,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy,10,MHz=1620,gpu_us=115.69,Mcycles=0.1874,ratio_vs_classic blit tracked=0.996,min_us=109.83,check=ok
+sum,copies,t2t 2048x2048 rgba16f whole,MTL4 compute copy + barrier each,10,MHz=1620,gpu_us=115.04,Mcycles=0.1864,ratio_vs_classic blit tracked=0.993,min_us=107.69,check=ok
+raw,copies,t2t 64 regions 128x128 rgba8,classic blit tracked,0,1620,145.250,140.625
+raw,copies,t2t 64 regions 128x128 rgba8,classic blit untracked,0,1620,145.417,141.833
+raw,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy,0,1620,147.208,142.875
+raw,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy + barrier each,0,1620,147.750,144.125
+raw,copies,t2t 64 regions 128x128 rgba8,classic blit tracked,1,1620,143.583,139.208
+raw,copies,t2t 64 regions 128x128 rgba8,classic blit untracked,1,1620,139.375,134.875
+raw,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy,1,1620,141.750,137.250
+raw,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy + barrier each,1,1620,144.958,137.083
+raw,copies,t2t 64 regions 128x128 rgba8,classic blit tracked,2,1620,145.167,134.750
+raw,copies,t2t 64 regions 128x128 rgba8,classic blit untracked,2,1620,144.500,138.000
+raw,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy,2,1620,147.542,137.292
+raw,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy + barrier each,2,1620,146.167,141.750
+raw,copies,t2t 64 regions 128x128 rgba8,classic blit tracked,3,1620,144.833,137.250
+raw,copies,t2t 64 regions 128x128 rgba8,classic blit untracked,3,1620,143.208,133.875
+raw,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy,3,1620,144.958,141.542
+raw,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy + barrier each,3,1620,146.875,138.750
+raw,copies,t2t 64 regions 128x128 rgba8,classic blit tracked,4,1620,145.375,137.958
+raw,copies,t2t 64 regions 128x128 rgba8,classic blit untracked,4,1620,146.917,140.292
+raw,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy,4,1620,146.625,143.792
+raw,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy + barrier each,4,1620,145.125,139.542
+raw,copies,t2t 64 regions 128x128 rgba8,classic blit tracked,5,1620,144.333,137.333
+raw,copies,t2t 64 regions 128x128 rgba8,classic blit untracked,5,1620,144.708,138.042
+raw,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy,5,1620,144.875,136.875
+raw,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy + barrier each,5,1620,147.292,142.333
+raw,copies,t2t 64 regions 128x128 rgba8,classic blit tracked,6,1620,140.125,135.750
+raw,copies,t2t 64 regions 128x128 rgba8,classic blit untracked,6,1620,147.417,139.875
+raw,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy,6,1620,145.292,139.375
+raw,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy + barrier each,6,1620,147.375,139.208
+raw,copies,t2t 64 regions 128x128 rgba8,classic blit tracked,7,1620,143.958,136.375
+raw,copies,t2t 64 regions 128x128 rgba8,classic blit untracked,7,1620,143.875,140.708
+raw,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy,7,1620,146.292,143.083
+raw,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy + barrier each,7,1620,144.625,138.875
+raw,copies,t2t 64 regions 128x128 rgba8,classic blit tracked,8,1620,145.583,134.792
+raw,copies,t2t 64 regions 128x128 rgba8,classic blit untracked,8,1620,145.042,139.625
+raw,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy,8,1620,146.875,143.375
+raw,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy + barrier each,8,1620,146.250,143.625
+raw,copies,t2t 64 regions 128x128 rgba8,classic blit tracked,9,1620,144.750,139.500
+raw,copies,t2t 64 regions 128x128 rgba8,classic blit untracked,9,1620,138.250,133.750
+raw,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy,9,1620,139.625,136.375
+raw,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy + barrier each,9,1620,145.000,134.542
+sum,copies,t2t 64 regions 128x128 rgba8,classic blit tracked,10,MHz=1620,gpu_us=144.79,Mcycles=0.2346,ratio_vs_classic blit tracked=1.000,min_us=137.29,check=ok
+sum,copies,t2t 64 regions 128x128 rgba8,classic blit untracked,10,MHz=1620,gpu_us=144.60,Mcycles=0.2343,ratio_vs_classic blit tracked=0.998,min_us=138.83,check=ok
+sum,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy,10,MHz=1620,gpu_us=145.79,Mcycles=0.2362,ratio_vs_classic blit tracked=1.009,min_us=140.46,check=ok
+sum,copies,t2t 64 regions 128x128 rgba8,MTL4 compute copy + barrier each,10,MHz=1620,gpu_us=146.21,Mcycles=0.2369,ratio_vs_classic blit tracked=1.008,min_us=139.37,check=ok
+raw,copies,fill 256x4KB,classic blit tracked,0,1620,33.083,32.250
+raw,copies,fill 256x4KB,classic blit untracked,0,1620,33.000,32.375
+raw,copies,fill 256x4KB,MTL4 compute copy,0,1620,32.958,32.667
+raw,copies,fill 256x4KB,MTL4 compute copy + barrier each,0,1620,236.250,231.083
+raw,copies,fill 256x4KB,classic blit tracked,1,1620,31.083,26.750
+raw,copies,fill 256x4KB,classic blit untracked,1,1620,31.917,30.000
+raw,copies,fill 256x4KB,MTL4 compute copy,1,1620,32.750,29.792
+raw,copies,fill 256x4KB,MTL4 compute copy + barrier each,1,1620,240.125,233.750
+raw,copies,fill 256x4KB,classic blit tracked,2,1620,35.833,28.750
+raw,copies,fill 256x4KB,classic blit untracked,2,1620,32.250,28.375
+raw,copies,fill 256x4KB,MTL4 compute copy,2,1620,33.958,31.375
+raw,copies,fill 256x4KB,MTL4 compute copy + barrier each,2,1620,239.500,234.875
+raw,copies,fill 256x4KB,classic blit tracked,3,1620,33.000,32.292
+raw,copies,fill 256x4KB,classic blit untracked,3,1620,32.875,32.250
+raw,copies,fill 256x4KB,MTL4 compute copy,3,1620,33.250,32.708
+raw,copies,fill 256x4KB,MTL4 compute copy + barrier each,3,1620,241.500,232.083
+raw,copies,fill 256x4KB,classic blit tracked,4,1620,32.667,32.250
+raw,copies,fill 256x4KB,classic blit untracked,4,1620,32.750,32.292
+raw,copies,fill 256x4KB,MTL4 compute copy,4,1620,33.042,32.708
+raw,copies,fill 256x4KB,MTL4 compute copy + barrier each,4,1620,241.833,233.875
+raw,copies,fill 256x4KB,classic blit tracked,5,1620,33.000,32.333
+raw,copies,fill 256x4KB,classic blit untracked,5,1620,32.875,32.292
+raw,copies,fill 256x4KB,MTL4 compute copy,5,1620,33.125,32.750
+raw,copies,fill 256x4KB,MTL4 compute copy + barrier each,5,1620,237.250,233.958
+raw,copies,fill 256x4KB,classic blit tracked,6,1620,32.958,31.500
+raw,copies,fill 256x4KB,classic blit untracked,6,1620,32.958,32.167
+raw,copies,fill 256x4KB,MTL4 compute copy,6,1620,33.083,32.667
+raw,copies,fill 256x4KB,MTL4 compute copy + barrier each,6,1620,238.125,234.750
+raw,copies,fill 256x4KB,classic blit tracked,7,1620,33.250,32.292
+raw,copies,fill 256x4KB,classic blit untracked,7,1620,32.875,32.375
+raw,copies,fill 256x4KB,MTL4 compute copy,7,1620,33.125,32.667
+raw,copies,fill 256x4KB,MTL4 compute copy + barrier each,7,1620,237.667,229.167
+raw,copies,fill 256x4KB,classic blit tracked,8,1620,32.875,29.125
+raw,copies,fill 256x4KB,classic blit untracked,8,1620,33.250,32.292
+raw,copies,fill 256x4KB,MTL4 compute copy,8,1620,33.000,32.708
+raw,copies,fill 256x4KB,MTL4 compute copy + barrier each,8,1620,241.708,234.125
+raw,copies,fill 256x4KB,classic blit tracked,9,1620,32.875,32.375
+raw,copies,fill 256x4KB,classic blit untracked,9,1620,33.000,31.125
+raw,copies,fill 256x4KB,MTL4 compute copy,9,1620,32.875,27.417
+raw,copies,fill 256x4KB,MTL4 compute copy + barrier each,9,1614,237.417,234.250
+sum,copies,fill 256x4KB,classic blit tracked,10,MHz=1620,gpu_us=32.98,Mcycles=0.0534,ratio_vs_classic blit tracked=1.000,min_us=32.25,check=ok
+sum,copies,fill 256x4KB,classic blit untracked,10,MHz=1620,gpu_us=32.88,Mcycles=0.0533,ratio_vs_classic blit tracked=0.999,min_us=32.27,check=ok
+sum,copies,fill 256x4KB,MTL4 compute copy,10,MHz=1620,gpu_us=33.06,Mcycles=0.0536,ratio_vs_classic blit tracked=1.004,min_us=32.67,check=ok
+sum,copies,fill 256x4KB,MTL4 compute copy + barrier each,10,MHz=1620,gpu_us=238.81,Mcycles=0.3869,ratio_vs_classic blit tracked=7.223,min_us=233.92,check=ok
+raw,copies,fill 64MB,classic blit tracked,0,1620,92.500,90.458
+raw,copies,fill 64MB,classic blit untracked,0,1620,94.250,89.917
+raw,copies,fill 64MB,MTL4 compute copy,0,1620,92.625,90.875
+raw,copies,fill 64MB,MTL4 compute copy + barrier each,0,1620,94.875,89.750
+raw,copies,fill 64MB,classic blit tracked,1,1620,92.417,88.375
+raw,copies,fill 64MB,classic blit untracked,1,1620,91.625,89.958
+raw,copies,fill 64MB,MTL4 compute copy,1,1620,92.000,90.250
+raw,copies,fill 64MB,MTL4 compute copy + barrier each,1,1611,92.875,78.000
+raw,copies,fill 64MB,classic blit tracked,2,1620,91.833,77.125
+raw,copies,fill 64MB,classic blit untracked,2,1620,92.167,90.583
+raw,copies,fill 64MB,MTL4 compute copy,2,1620,93.750,90.875
+raw,copies,fill 64MB,MTL4 compute copy + barrier each,2,1620,92.792,90.000
+raw,copies,fill 64MB,classic blit tracked,3,1620,94.583,91.125
+raw,copies,fill 64MB,classic blit untracked,3,1620,95.250,88.000
+raw,copies,fill 64MB,MTL4 compute copy,3,1620,91.875,89.917
+raw,copies,fill 64MB,MTL4 compute copy + barrier each,3,1610,94.000,80.000
+raw,copies,fill 64MB,classic blit tracked,4,1582,91.833,90.250
+raw,copies,fill 64MB,classic blit untracked,4,1620,91.875,90.000
+raw,copies,fill 64MB,MTL4 compute copy,4,1620,93.125,90.333
+raw,copies,fill 64MB,MTL4 compute copy + barrier each,4,1620,93.000,90.875
+raw,copies,fill 64MB,classic blit tracked,5,1620,92.375,88.250
+raw,copies,fill 64MB,classic blit untracked,5,1620,91.375,77.667
+raw,copies,fill 64MB,MTL4 compute copy,5,1620,93.417,91.125
+raw,copies,fill 64MB,MTL4 compute copy + barrier each,5,1610,91.750,79.500
+raw,copies,fill 64MB,classic blit tracked,6,1594,94.000,89.958
+raw,copies,fill 64MB,classic blit untracked,6,1620,91.708,90.500
+raw,copies,fill 64MB,MTL4 compute copy,6,1620,92.000,89.375
+raw,copies,fill 64MB,MTL4 compute copy + barrier each,6,1620,94.292,90.125
+raw,copies,fill 64MB,classic blit tracked,7,1620,92.000,89.208
+raw,copies,fill 64MB,classic blit untracked,7,1620,93.500,90.875
+raw,copies,fill 64MB,MTL4 compute copy,7,1620,91.958,90.333
+raw,copies,fill 64MB,MTL4 compute copy + barrier each,7,1611,92.250,80.042
+raw,copies,fill 64MB,classic blit tracked,8,1613,91.375,80.708
+raw,copies,fill 64MB,classic blit untracked,8,1620,91.458,78.750
+raw,copies,fill 64MB,MTL4 compute copy,8,1620,92.167,78.208
+raw,copies,fill 64MB,MTL4 compute copy + barrier each,8,1620,92.625,78.333
+raw,copies,fill 64MB,classic blit tracked,9,1620,92.500,77.750
+raw,copies,fill 64MB,classic blit untracked,9,1620,90.250,79.000
+raw,copies,fill 64MB,MTL4 compute copy,9,1620,91.083,74.292
+raw,copies,fill 64MB,MTL4 compute copy + barrier each,9,1612,85.958,74.583
+sum,copies,fill 64MB,classic blit tracked,10,MHz=1620,gpu_us=92.40,Mcycles=0.1497,ratio_vs_classic blit tracked=1.000,min_us=88.79,check=ok
+sum,copies,fill 64MB,classic blit untracked,10,MHz=1620,gpu_us=91.79,Mcycles=0.1487,ratio_vs_classic blit tracked=1.001,min_us=89.94,check=ok
+sum,copies,fill 64MB,MTL4 compute copy,10,MHz=1620,gpu_us=92.08,Mcycles=0.1492,ratio_vs_classic blit tracked=1.000,min_us=90.29,check=ok
+sum,copies,fill 64MB,MTL4 compute copy + barrier each,10,MHz=1616,gpu_us=92.83,Mcycles=0.1500,ratio_vs_classic blit tracked=1.004,min_us=80.02,check=ok
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit tracked,0,1620,244.125,232.833
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit untracked,0,1620,245.375,236.042
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy,0,1620,246.708,234.167
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy + barrier each,0,1612,264.000,253.500
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit tracked,1,1620,242.792,230.750
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit untracked,1,1620,245.583,232.250
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy,1,1620,246.750,233.375
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy + barrier each,1,1620,267.208,256.958
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit tracked,2,1613,243.875,231.208
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit untracked,2,1620,243.625,232.125
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy,2,1620,244.250,232.625
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy + barrier each,2,1620,264.500,253.958
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit tracked,3,1620,244.375,230.708
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit untracked,3,1620,242.708,233.375
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy,3,1620,243.125,232.250
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy + barrier each,3,1620,264.417,255.125
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit tracked,4,1603,244.792,230.625
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit untracked,4,1620,243.583,233.750
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy,4,1620,249.042,232.833
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy + barrier each,4,1620,265.167,255.833
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit tracked,5,1620,243.542,233.333
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit untracked,5,1620,246.500,232.625
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy,5,1620,246.167,234.500
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy + barrier each,5,1612,264.625,255.250
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit tracked,6,1595,243.417,231.625
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit untracked,6,1620,243.000,233.292
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy,6,1620,243.958,235.333
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy + barrier each,6,1620,264.875,255.833
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit tracked,7,1620,247.167,236.250
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit untracked,7,1620,245.750,234.542
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy,7,1620,244.875,235.542
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy + barrier each,7,1611,265.625,256.667
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit tracked,8,1611,245.375,235.000
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit untracked,8,1620,244.750,234.208
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy,8,1620,245.792,234.333
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy + barrier each,8,1620,266.333,255.625
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit tracked,9,1620,243.667,233.833
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit untracked,9,1620,244.875,234.333
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy,9,1620,248.958,235.250
+raw,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy + barrier each,9,1614,265.125,257.625
+sum,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit tracked,10,MHz=1620,gpu_us=244.00,Mcycles=0.3953,ratio_vs_classic blit tracked=1.000,min_us=232.23,check=ok
+sum,copies,b2t 16x1024x1024 rgba8 (2 encoders),classic blit untracked,10,MHz=1620,gpu_us=244.81,Mcycles=0.3966,ratio_vs_classic blit tracked=0.999,min_us=233.56,check=ok
+sum,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy,10,MHz=1620,gpu_us=245.98,Mcycles=0.3985,ratio_vs_classic blit tracked=1.006,min_us=234.25,check=ok
+sum,copies,b2t 16x1024x1024 rgba8 (2 encoders),MTL4 compute copy + barrier each,10,MHz=1620,gpu_us=265.00,Mcycles=0.4293,ratio_vs_classic blit tracked=1.085,min_us=255.73,check=ok
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit tracked,0,1620,244.458,232.708
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit untracked,0,1620,245.958,233.792
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy,0,1620,245.125,234.667
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy + barrier each,0,1620,264.500,258.708
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit tracked,1,1620,246.042,232.417
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit untracked,1,1620,245.417,235.125
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy,1,1620,244.625,236.125
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy + barrier each,1,1612,265.667,255.375
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit tracked,2,1604,245.792,232.292
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit untracked,2,1620,249.250,233.000
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy,2,1620,245.750,237.000
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy + barrier each,2,1620,267.125,257.167
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit tracked,3,1620,242.583,231.500
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit untracked,3,1620,248.375,233.792
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy,3,1620,244.375,233.500
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy + barrier each,3,1612,267.583,253.625
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit tracked,4,1592,245.375,232.875
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit untracked,4,1620,243.000,234.375
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy,4,1620,244.167,236.292
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy + barrier each,4,1620,266.958,257.500
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit tracked,5,1620,243.208,230.167
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit untracked,5,1620,245.500,233.042
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy,5,1620,246.292,237.083
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy + barrier each,5,1611,266.708,257.333
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit tracked,6,1605,243.875,232.875
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit untracked,6,1620,244.292,234.875
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy,6,1620,243.625,234.625
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy + barrier each,6,1620,267.208,255.292
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit tracked,7,1620,243.917,237.833
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit untracked,7,1620,245.500,232.375
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy,7,1620,245.333,232.792
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy + barrier each,7,1611,264.417,255.500
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit tracked,8,1610,242.667,236.875
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit untracked,8,1620,241.417,238.125
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy,8,1620,245.542,238.250
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy + barrier each,8,1620,263.125,260.375
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit tracked,9,1620,242.375,235.500
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit untracked,9,1620,245.667,236.167
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy,9,1620,244.833,237.792
+raw,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy + barrier each,9,1613,264.792,258.708
+sum,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit tracked,10,MHz=1620,gpu_us=243.90,Mcycles=0.3951,ratio_vs_classic blit tracked=1.000,min_us=232.79,check=ok
+sum,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,classic blit untracked,10,MHz=1620,gpu_us=245.50,Mcycles=0.3977,ratio_vs_classic blit tracked=1.006,min_us=234.08,check=ok
+sum,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy,10,MHz=1620,gpu_us=244.98,Mcycles=0.3969,ratio_vs_classic blit tracked=1.004,min_us=236.21,check=ok
+sum,copies,b2t 16x1024x1024 rgba8 + optimizeContentsForGPUAccess,MTL4 compute copy + barrier each,10,MHz=1617,gpu_us=266.19,Mcycles=0.4303,ratio_vs_classic blit tracked=1.087,min_us=257.25,check=ok
+info,ts,stage_boundary=1,dispatch_boundary=0,blit_boundary=0,ts_freq=24000000
+info,ts,gpu_ticks_per_s=1000009757,cpu_ticks_per_s=1000009757
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic none,0,1620,4494.125,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),0,1620,4494.708,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),0,1620,4494.771,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),0,1620,4528.312,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,0,1620,4450.167,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),0,1620,4460.479,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),0,1620,4456.771,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),0,1620,4484.000,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,0,1620,4510.896,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,0,1620,4984.896,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),0,1620,5059.750,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic none,1,1620,4494.125,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),1,1620,4491.563,19.792,1.000,14.666
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),1,1620,4493.667,0.000,4100833252387.268,14.666
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),1,1620,4529.000,0.000,4022403857813.036,14.667
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,1,1620,4452.375,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),1,1620,4449.375,8.458,1.000,14.500
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),1,1620,4448.750,12.208,1.000,14.500
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),1,1620,4845.792,3.333,1.000,13.125
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,1,1620,4509.375,0.000,0.995,12.792
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,1,1620,4988.000,0.000,0.996,12.833
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),1,1620,5062.812,0.000,0.995,12.833
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic none,2,1620,4492.375,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),2,1620,4492.500,11.250,1.000,14.667
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),2,1620,4493.167,0.000,4047853710019.860,14.667
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),2,1620,4529.000,0.000,4066406346515.842,14.666
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,2,1620,4451.292,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),2,1620,4454.000,3.375,1.000,14.500
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),2,1620,4449.833,1.500,1.000,14.500
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),2,1620,4496.646,1.083,1.000,12.312
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,2,1620,4505.500,0.000,0.995,12.208
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,2,1620,4985.229,0.000,0.995,12.833
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),2,1620,5027.437,0.000,0.994,12.917
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic none,3,1620,4491.458,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),3,1620,4489.875,2.583,1.000,14.666
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),3,1620,4494.417,0.000,4052411069435.023,14.708
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),3,1620,4530.354,0.000,4063495136243.093,14.667
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,3,1620,4450.875,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),3,1620,4451.083,2.708,1.000,14.542
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),3,1620,4451.521,1.208,1.000,14.500
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),3,1620,4481.667,1.333,1.000,12.708
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,3,1620,4513.437,0.000,0.994,12.250
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,3,1620,5010.000,0.000,0.996,12.833
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),3,1620,5037.333,0.000,0.995,12.875
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic none,4,1620,4492.104,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),4,1620,4491.646,2.667,1.000,14.666
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),4,1620,4493.771,0.000,4062488371498.280,14.667
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),4,1620,4529.729,0.000,4062264713791.144,14.667
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,4,1620,4451.042,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),4,1620,4450.583,3.208,1.000,14.500
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),4,1620,4448.625,1.417,1.000,14.542
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),4,1620,4482.771,1.417,1.000,13.146
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,4,1620,4512.229,0.000,0.995,12.812
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,4,1617,4982.979,0.000,0.995,12.875
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),4,1620,5031.000,0.000,0.995,12.917
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic none,5,1620,4490.146,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),5,1620,4491.687,2.417,1.000,14.666
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),5,1620,4489.375,0.000,4060103975081.005,14.667
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),5,1620,4529.167,0.000,4064166589977.278,14.666
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,5,1620,4452.500,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),5,1620,4450.229,4.333,1.000,14.458
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),5,1620,4450.854,1.333,1.000,14.542
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),5,1620,4496.500,1.500,1.000,12.417
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,5,1620,4494.625,0.000,0.994,12.500
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,5,1620,5024.917,0.000,0.997,13.042
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),5,1620,5027.937,0.000,0.994,12.917
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic none,6,1620,4491.771,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),6,1620,4490.333,8.125,1.000,14.666
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),6,1620,4491.667,0.000,4110122611372.679,14.625
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),6,1620,4528.021,0.000,4029139599213.916,14.667
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,6,1620,4448.812,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),6,1620,4447.479,5.417,1.000,14.500
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),6,1620,4448.375,1.750,1.000,14.500
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),6,1620,4490.146,1.917,1.000,13.083
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,6,1620,4511.875,0.000,0.994,12.417
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,6,1620,4984.667,0.000,0.996,12.833
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),6,1620,5026.750,0.000,0.995,12.917
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic none,7,1620,4669.250,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),7,1620,4658.583,2.292,1.000,14.667
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),7,1620,4669.813,0.000,4051891833798.235,14.667
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),7,1620,4709.521,0.000,4061705677152.305,14.667
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,7,1620,4483.250,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),7,1620,4447.479,3.958,1.000,14.500
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),7,1620,4449.771,1.792,1.000,14.542
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),7,1620,4489.458,1.083,1.000,12.292
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,7,1620,4511.396,0.000,0.994,12.958
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,7,1618,5000.292,0.000,0.995,12.833
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),7,1620,5036.542,0.000,0.995,12.875
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic none,8,1620,4658.437,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),8,1620,4667.625,2.875,1.000,14.667
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),8,1620,4675.771,0.000,3934955632370.254,14.667
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),8,1620,4697.375,0.000,4055863690295.007,14.667
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,8,1620,4637.396,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),8,1620,4632.500,4.583,1.000,14.500
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),8,1620,4636.000,2.833,1.000,14.500
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),8,1620,4678.375,3.917,1.000,13.042
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,8,1620,4617.271,0.000,0.994,12.583
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,8,1620,5268.542,0.000,0.994,12.917
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),8,1617,5332.917,0.000,0.971,13.021
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic none,9,1620,4671.167,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),9,1620,4657.417,3.125,1.000,14.625
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),9,1620,4673.167,0.000,3952485537695.207,14.708
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),9,1620,4712.375,0.000,3898331873408.137,14.667
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,9,1620,4628.500,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),9,1620,4623.000,3.667,1.000,14.500
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),9,1620,4628.729,3.208,1.000,14.458
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),9,1620,4667.938,2.167,1.000,12.375
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,9,1620,4676.375,0.000,0.995,12.250
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,9,1618,5246.500,0.000,0.996,12.875
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),9,1620,5332.542,0.000,0.995,12.875
+sum,ts,300 passes / 22 CBs / 600 timestamps,classic none,10,MHz=1620,frame_us=4493.25,Mcycles=7.2791,ratio_vs_classic none=1.000,cpu_resolve_us=0.00,stampspan_over_framespan=0.00,pass_us_from_stamps=0.00,check=ok
+sum,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),10,MHz=1620,frame_us=4492.09,Mcycles=7.2772,ratio_vs_classic none=1.000,cpu_resolve_us=2.77,stampspan_over_framespan=1.00,pass_us_from_stamps=14.67,check=ok
+sum,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),10,MHz=1620,frame_us=4494.09,Mcycles=7.2804,ratio_vs_classic none=1.000,cpu_resolve_us=0.00,stampspan_over_framespan=4052151451616.63,pass_us_from_stamps=14.67,check=FAIL
+sum,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),10,MHz=1620,frame_us=4529.45,Mcycles=7.3377,ratio_vs_classic none=1.008,cpu_resolve_us=0.00,stampspan_over_framespan=4058784683723.66,pass_us_from_stamps=14.67,check=FAIL
+sum,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,10,MHz=1620,frame_us=4451.83,Mcycles=7.2120,ratio_vs_classic none=0.991,cpu_resolve_us=0.00,stampspan_over_framespan=0.00,pass_us_from_stamps=0.00,check=ok
+sum,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),10,MHz=1620,frame_us=4450.83,Mcycles=7.2103,ratio_vs_classic none=0.991,cpu_resolve_us=3.81,stampspan_over_framespan=1.00,pass_us_from_stamps=14.50,check=ok
+sum,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),10,MHz=1620,frame_us=4450.34,Mcycles=7.2096,ratio_vs_classic none=0.991,cpu_resolve_us=1.62,stampspan_over_framespan=1.00,pass_us_from_stamps=14.50,check=ok
+sum,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),10,MHz=1620,frame_us=4493.32,Mcycles=7.2792,ratio_vs_classic none=0.999,cpu_resolve_us=1.46,stampspan_over_framespan=1.00,pass_us_from_stamps=12.56,check=ok
+sum,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,10,MHz=1620,frame_us=4511.64,Mcycles=7.3088,ratio_vs_classic none=1.003,cpu_resolve_us=0.00,stampspan_over_framespan=0.99,pass_us_from_stamps=12.46,check=ok
+sum,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,10,MHz=1620,frame_us=4994.15,Mcycles=8.0905,ratio_vs_classic none=1.110,cpu_resolve_us=0.00,stampspan_over_framespan=1.00,pass_us_from_stamps=12.83,check=ok
+sum,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),10,MHz=1620,frame_us=5036.94,Mcycles=8.1598,ratio_vs_classic none=1.121,cpu_resolve_us=0.00,stampspan_over_framespan=0.99,pass_us_from_stamps=12.90,check=ok
+raw,sub,22 passes x ~200 us (big),classic 1 CB,0,1620,4511.042,-1.000,-1.000,0.375,4511.042
+raw,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,0,1620,4518.583,9.854,0.438,0.375,4508.667
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,0,1620,7054.604,2547.958,122.917,125.583,4466.417
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,0,1620,4518.167,9.583,0.417,0.375,4509.500
+raw,sub,22 passes x ~200 us (big),MTL4 1 CB,0,1620,4490.146,-1.000,-1.000,0.396,4490.146
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,0,1620,4539.438,-1.000,-1.000,0.479,4539.438
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,0,1620,4481.938,9.104,0.417,0.438,4472.833
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,0,1620,4951.854,460.417,20.583,20.396,4480.875
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,0,1620,4506.417,9.771,0.438,0.458,4497.250
+raw,sub,22 passes x ~200 us (big),classic 1 CB,1,1620,4515.437,-1.000,-1.000,0.375,4515.437
+raw,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,1,1620,4550.000,10.250,0.500,0.417,4535.896
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,1,1620,7094.646,2656.583,123.375,127.396,4445.979
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,1,1620,4518.854,9.854,0.458,0.396,4510.062
+raw,sub,22 passes x ~200 us (big),MTL4 1 CB,1,1620,4514.792,-1.000,-1.000,0.375,4514.792
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,1,1620,4488.896,-1.000,-1.000,0.479,4488.896
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,1,1620,4558.667,17.937,0.458,0.396,4534.937
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,1,1620,4938.542,452.271,20.542,20.146,4466.167
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,1,1620,4519.208,9.562,0.417,0.479,4509.938
+raw,sub,22 passes x ~200 us (big),classic 1 CB,2,1620,4528.250,-1.000,-1.000,0.375,4528.250
+raw,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,2,1620,4459.875,9.375,0.458,0.375,4450.917
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,2,1620,7125.271,2644.396,124.750,124.333,4453.750
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,2,1620,4520.250,10.292,0.458,0.375,4511.542
+raw,sub,22 passes x ~200 us (big),MTL4 1 CB,2,1620,4474.917,-1.000,-1.000,0.417,4474.917
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,2,1620,4540.271,-1.000,-1.000,0.417,4540.271
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,2,1620,4538.583,10.521,0.458,0.458,4529.438
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,2,1620,4964.708,466.146,20.458,20.042,4479.125
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,2,1620,4514.354,9.542,0.458,0.500,4503.583
+raw,sub,22 passes x ~200 us (big),classic 1 CB,3,1620,4459.896,-1.000,-1.000,0.375,4459.896
+raw,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,3,1620,4526.313,12.438,0.458,0.375,4510.750
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,3,1620,6939.500,2485.792,118.854,122.979,4441.875
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,3,1620,4521.896,9.167,0.417,0.375,4512.604
+raw,sub,22 passes x ~200 us (big),MTL4 1 CB,3,1620,4505.979,-1.000,-1.000,0.375,4505.979
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,3,1620,4558.479,-1.000,-1.000,0.458,4558.479
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,3,1620,4530.292,10.167,0.458,0.458,4521.083
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,3,1620,4931.875,454.875,20.562,20.104,4465.458
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,3,1620,4531.625,14.417,0.438,0.479,4507.458
+raw,sub,22 passes x ~200 us (big),classic 1 CB,4,1620,4469.313,-1.000,-1.000,0.375,4469.313
+raw,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,4,1620,4521.125,10.167,0.458,0.375,4511.896
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,4,1620,7021.604,2560.875,122.562,120.438,4453.125
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,4,1620,4472.917,10.542,0.438,0.375,4463.167
+raw,sub,22 passes x ~200 us (big),MTL4 1 CB,4,1620,4530.333,-1.000,-1.000,0.396,4530.333
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,4,1620,4495.750,-1.000,-1.000,0.479,4495.750
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,4,1620,4401.271,8.146,0.375,0.375,4393.208
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,4,1620,4828.604,434.021,20.625,20.396,4393.437
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,4,1620,4399.750,7.854,0.375,0.375,4392.167
+raw,sub,22 passes x ~200 us (big),classic 1 CB,5,1620,4402.229,-1.000,-1.000,0.375,4402.229
+raw,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,5,1620,4405.938,8.292,0.375,0.375,4397.854
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,5,1620,7191.333,2779.042,128.396,125.562,4401.146
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,5,1620,4404.729,7.979,0.375,0.375,4396.271
+raw,sub,22 passes x ~200 us (big),MTL4 1 CB,5,1620,4397.187,-1.000,-1.000,0.375,4397.187
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,5,1620,4402.437,-1.000,-1.000,0.375,4402.437
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,5,1620,4401.125,8.292,0.375,0.396,4392.833
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,5,1620,4836.229,440.000,21.146,21.167,4395.292
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,5,1620,4400.646,7.854,0.375,0.375,4392.771
+raw,sub,22 passes x ~200 us (big),classic 1 CB,6,1620,4400.708,-1.000,-1.000,0.375,4400.708
+raw,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,6,1620,4405.438,8.229,0.375,0.375,4397.229
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,6,1620,7166.208,2765.563,127.125,126.500,4400.146
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,6,1620,4405.646,8.146,0.375,0.375,4397.583
+raw,sub,22 passes x ~200 us (big),MTL4 1 CB,6,1620,4398.250,-1.000,-1.000,0.375,4398.250
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,6,1620,4400.875,-1.000,-1.000,0.417,4400.875
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,6,1620,4401.875,8.333,0.375,0.375,4393.354
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,6,1620,4835.771,442.229,21.312,20.792,4395.792
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,6,1620,4402.313,8.604,0.375,0.417,4394.063
+raw,sub,22 passes x ~200 us (big),classic 1 CB,7,1620,4401.563,-1.000,-1.000,0.375,4401.563
+raw,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,7,1620,4406.917,8.667,0.375,0.375,4397.792
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,7,1620,7165.687,2743.042,126.667,125.979,4399.729
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,7,1620,4405.042,8.104,0.375,0.375,4396.813
+raw,sub,22 passes x ~200 us (big),MTL4 1 CB,7,1620,4397.500,-1.000,-1.000,0.375,4397.500
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,7,1620,4402.750,-1.000,-1.000,0.375,4402.750
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,7,1620,4402.438,8.208,0.375,0.417,4393.917
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,7,1620,4844.813,445.083,21.375,20.750,4394.646
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,7,1620,4402.375,8.396,0.375,0.417,4393.917
+raw,sub,22 passes x ~200 us (big),classic 1 CB,8,1620,4402.500,-1.000,-1.000,0.375,4402.500
+raw,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,8,1620,4404.896,8.187,0.375,0.375,4397.542
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,8,1620,7123.625,2719.229,126.229,124.604,4400.250
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,8,1620,4406.083,8.417,0.375,0.375,4398.312
+raw,sub,22 passes x ~200 us (big),MTL4 1 CB,8,1620,4401.000,-1.000,-1.000,0.458,4401.000
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,8,1620,4403.125,-1.000,-1.000,0.396,4403.125
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,8,1620,4402.917,8.396,0.375,0.437,4394.271
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,8,1620,4835.063,438.583,20.625,20.521,4395.083
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,8,1620,4403.083,8.521,0.375,0.396,4394.417
+raw,sub,22 passes x ~200 us (big),classic 1 CB,9,1620,4401.708,-1.000,-1.000,0.417,4401.708
+raw,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,9,1620,4405.833,8.437,0.375,0.375,4397.604
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,9,1620,7098.188,2694.417,123.375,121.000,4399.604
+raw,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,9,1620,4413.479,8.917,0.417,0.396,4404.687
+raw,sub,22 passes x ~200 us (big),MTL4 1 CB,9,1620,4436.229,-1.000,-1.000,0.417,4436.229
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,9,1620,4442.250,-1.000,-1.000,0.375,4442.250
+raw,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,9,1620,4425.938,8.750,0.417,0.375,4417.229
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,9,1620,4830.063,436.771,20.542,20.833,4394.458
+raw,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,9,1620,4402.396,8.542,0.375,0.375,4394.042
+sum,sub,22 passes x ~200 us (big),classic 1 CB,10,MHz=1620,frame_us=4431.20,Mcycles=7.1785,ratio_vs_classic 1 CB=1.000,gap_sum_us=-1.00,gap_med_us=-1.00,inter_frame_us=0.38,busy_sum_us=4431.20,check=ok
+sum,sub,22 passes x ~200 us (big),classic 22 CBs, 22 commits,10,MHz=1620,frame_us=4433.40,Mcycles=7.1821,ratio_vs_classic 1 CB=1.001,gap_sum_us=9.02,gap_med_us=0.41,inter_frame_us=0.38,busy_sum_us=4424.39,check=ok
+sum,sub,22 passes x ~200 us (big),classic 22 CBs + MTLSharedEvent wait/signal each,10,MHz=1620,frame_us=7110.91,Mcycles=11.5197,ratio_vs_classic 1 CB=1.593,gap_sum_us=2675.50,gap_med_us=124.06,inter_frame_us=125.08,busy_sum_us=4421.51,check=ok
+sum,sub,22 passes x ~200 us (big),classic 22 CBs + MTLEvent wait/signal each,10,MHz=1620,frame_us=4443.20,Mcycles=7.1980,ratio_vs_classic 1 CB=1.001,gap_sum_us=9.04,gap_med_us=0.42,inter_frame_us=0.38,busy_sum_us=4433.93,check=ok
+sum,sub,22 passes x ~200 us (big),MTL4 1 CB,10,MHz=1620,frame_us=4455.57,Mcycles=7.2180,ratio_vs_classic 1 CB=1.000,gap_sum_us=-1.00,gap_med_us=-1.00,inter_frame_us=0.39,busy_sum_us=4455.57,check=ok
+sum,sub,22 passes x ~200 us (big),MTL4 22 CBs, 1 commit:count:22,10,MHz=1620,frame_us=4465.57,Mcycles=7.2342,ratio_vs_classic 1 CB=1.001,gap_sum_us=-1.00,gap_med_us=-1.00,inter_frame_us=0.42,busy_sum_us=4465.57,check=ok
+sum,sub,22 passes x ~200 us (big),MTL4 22 CBs, 22 commits,10,MHz=1620,frame_us=4414.43,Mcycles=7.1514,ratio_vs_classic 1 CB=1.000,gap_sum_us=8.57,gap_med_us=0.40,inter_frame_us=0.41,busy_sum_us=4405.75,check=ok
+sum,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLSharedEvent wait/signal each,10,MHz=1620,frame_us=4840.52,Mcycles=7.8416,ratio_vs_classic 1 CB=1.098,gap_sum_us=443.66,gap_med_us=20.60,inter_frame_us=20.46,busy_sum_us=4395.54,check=ok
+sum,sub,22 passes x ~200 us (big),MTL4 22 commits + queue MTLEvent wait/signal each,10,MHz=1620,frame_us=4402.74,Mcycles=7.1324,ratio_vs_classic 1 CB=1.000,gap_sum_us=8.57,gap_med_us=0.38,inter_frame_us=0.42,busy_sum_us=4394.24,check=ok
+raw,sub,22 passes x ~20 us (small),classic 1 CB,0,1620,440.312,-1.000,-1.000,0.375,440.312
+raw,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,0,1620,444.312,7.813,0.375,0.375,436.479
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,0,1620,3459.229,3019.771,136.521,132.625,439.854
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,0,1620,444.354,7.729,0.375,0.375,436.729
+raw,sub,22 passes x ~20 us (small),MTL4 1 CB,0,1620,438.062,-1.000,-1.000,0.375,438.062
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,0,1620,440.979,-1.000,-1.000,0.375,440.979
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,0,1620,441.125,8.042,0.375,0.375,433.208
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,0,1620,919.771,485.542,21.333,20.625,433.938
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,0,1620,441.458,8.021,0.375,0.375,433.396
+raw,sub,22 passes x ~20 us (small),classic 1 CB,1,1620,440.833,-1.000,-1.000,0.375,440.833
+raw,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,1,1620,444.750,7.896,0.375,0.375,436.813
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,1,1620,3359.646,2896.271,134.958,135.250,440.271
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,1,1620,443.875,7.583,0.375,0.375,436.354
+raw,sub,22 passes x ~20 us (small),MTL4 1 CB,1,1620,437.708,-1.000,-1.000,0.375,437.708
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,1,1620,441.042,-1.000,-1.000,0.375,441.042
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,1,1620,441.625,8.062,0.375,0.375,433.604
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,1,1620,921.917,487.646,21.625,21.125,433.958
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,1,1620,441.167,7.938,0.375,0.375,433.104
+raw,sub,22 passes x ~20 us (small),classic 1 CB,2,1620,440.875,-1.000,-1.000,0.375,440.875
+raw,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,2,1620,444.833,8.021,0.375,0.375,436.708
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,2,1620,3440.542,3001.000,137.417,139.500,439.896
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,2,1620,444.437,7.937,0.375,0.375,436.563
+raw,sub,22 passes x ~20 us (small),MTL4 1 CB,2,1620,437.792,-1.000,-1.000,0.375,437.792
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,2,1620,441.042,-1.000,-1.000,0.375,441.042
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,2,1620,440.646,7.708,0.375,0.375,432.938
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,2,1620,932.229,497.917,22.167,21.896,433.833
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,2,1620,441.042,8.062,0.375,0.375,432.958
+raw,sub,22 passes x ~20 us (small),classic 1 CB,3,1620,440.479,-1.000,-1.000,0.375,440.479
+raw,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,3,1620,444.146,7.854,0.375,0.375,436.250
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,3,1620,3322.750,2883.187,132.833,135.854,439.521
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,3,1620,444.417,7.854,0.375,0.375,436.354
+raw,sub,22 passes x ~20 us (small),MTL4 1 CB,3,1620,437.583,-1.000,-1.000,0.375,437.583
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,3,1620,440.438,-1.000,-1.000,0.375,440.438
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,3,1620,440.937,7.729,0.375,0.375,432.979
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,3,1620,888.542,454.687,20.479,20.875,433.708
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,3,1620,441.937,8.167,0.375,0.375,433.812
+raw,sub,22 passes x ~20 us (small),classic 1 CB,4,1620,441.021,-1.000,-1.000,0.375,441.021
+raw,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,4,1620,444.417,7.833,0.375,0.375,436.437
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,4,1620,3263.979,2823.958,131.042,130.250,439.938
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,4,1620,443.938,7.479,0.375,0.375,436.437
+raw,sub,22 passes x ~20 us (small),MTL4 1 CB,4,1620,437.688,-1.000,-1.000,0.375,437.688
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,4,1620,441.042,-1.000,-1.000,0.375,441.042
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,4,1620,440.937,7.896,0.375,0.375,433.000
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,4,1620,899.500,464.937,20.500,20.000,434.125
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,4,1620,440.833,7.875,0.375,0.375,432.958
+raw,sub,22 passes x ~20 us (small),classic 1 CB,5,1620,440.813,-1.000,-1.000,0.375,440.813
+raw,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,5,1620,445.000,8.000,0.375,0.375,436.896
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,5,1620,3468.333,3027.437,137.708,140.500,440.062
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,5,1620,444.500,7.917,0.375,0.375,436.604
+raw,sub,22 passes x ~20 us (small),MTL4 1 CB,5,1620,438.000,-1.000,-1.000,0.375,438.000
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,5,1620,441.375,-1.000,-1.000,0.375,441.375
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,5,1620,441.042,7.937,0.375,0.375,433.063
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,5,1620,916.458,482.479,21.063,20.958,434.062
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,5,1620,441.271,7.958,0.375,0.375,433.167
+raw,sub,22 passes x ~20 us (small),classic 1 CB,6,1620,440.292,-1.000,-1.000,0.375,440.292
+raw,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,6,1620,443.958,7.875,0.375,0.375,436.229
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,6,1620,3261.479,2822.562,130.271,130.396,439.271
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,6,1620,443.813,7.688,0.375,0.375,436.229
+raw,sub,22 passes x ~20 us (small),MTL4 1 CB,6,1620,437.771,-1.000,-1.000,0.375,437.771
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,6,1620,440.479,-1.000,-1.000,0.375,440.479
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,6,1620,440.896,7.938,0.375,0.375,433.042
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,6,1620,914.729,477.896,21.104,21.354,433.812
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,6,1620,440.708,7.792,0.375,0.375,432.917
+raw,sub,22 passes x ~20 us (small),classic 1 CB,7,1620,440.771,-1.000,-1.000,0.375,440.771
+raw,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,7,1620,444.250,8.000,0.375,0.375,436.313
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,7,1620,3498.396,3058.729,139.354,133.958,439.938
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,7,1620,444.375,7.917,0.375,0.375,436.458
+raw,sub,22 passes x ~20 us (small),MTL4 1 CB,7,1620,437.917,-1.000,-1.000,0.375,437.917
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,7,1620,440.854,-1.000,-1.000,0.375,440.854
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,7,1620,440.521,7.542,0.375,0.375,432.833
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,7,1620,910.833,477.646,20.896,21.438,433.500
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,7,1620,440.292,7.625,0.375,0.375,432.729
+raw,sub,22 passes x ~20 us (small),classic 1 CB,8,1620,441.333,-1.000,-1.000,0.375,441.333
+raw,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,8,1620,444.375,7.958,0.375,0.375,436.375
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,8,1620,3527.812,3088.500,138.438,141.667,439.750
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,8,1620,444.521,7.896,0.375,0.375,436.583
+raw,sub,22 passes x ~20 us (small),MTL4 1 CB,8,1620,438.000,-1.000,-1.000,0.375,438.000
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,8,1620,441.750,-1.000,-1.000,0.375,441.750
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,8,1620,441.208,8.042,0.375,0.375,433.125
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,8,1620,912.979,479.375,21.354,21.625,434.000
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,8,1620,441.083,7.917,0.375,0.375,433.229
+raw,sub,22 passes x ~20 us (small),classic 1 CB,9,1620,441.187,-1.000,-1.000,0.375,441.187
+raw,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,9,1620,444.563,7.979,0.375,0.375,436.500
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,9,1620,3386.313,2946.979,135.813,136.625,439.604
+raw,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,9,1620,444.708,8.062,0.375,0.375,436.521
+raw,sub,22 passes x ~20 us (small),MTL4 1 CB,9,1620,438.000,-1.000,-1.000,0.375,438.000
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,9,1620,441.292,-1.000,-1.000,0.375,441.292
+raw,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,9,1620,441.167,8.042,0.375,0.375,433.104
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,9,1620,896.771,463.646,20.625,20.063,433.896
+raw,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,9,1620,441.458,8.167,0.375,0.375,433.250
+sum,sub,22 passes x ~20 us (small),classic 1 CB,10,MHz=1620,frame_us=440.82,Mcycles=0.7141,ratio_vs_classic 1 CB=1.000,gap_sum_us=-1.00,gap_med_us=-1.00,inter_frame_us=0.38,busy_sum_us=440.82,check=ok
+sum,sub,22 passes x ~20 us (small),classic 22 CBs, 22 commits,10,MHz=1620,frame_us=444.40,Mcycles=0.7199,ratio_vs_classic 1 CB=1.008,gap_sum_us=7.93,gap_med_us=0.38,inter_frame_us=0.38,busy_sum_us=436.46,check=ok
+sum,sub,22 passes x ~20 us (small),classic 22 CBs + MTLSharedEvent wait/signal each,10,MHz=1620,frame_us=3413.43,Mcycles=5.5298,ratio_vs_classic 1 CB=7.740,gap_sum_us=2973.99,gap_med_us=136.17,inter_frame_us=135.55,busy_sum_us=439.88,check=ok
+sum,sub,22 passes x ~20 us (small),classic 22 CBs + MTLEvent wait/signal each,10,MHz=1620,frame_us=444.40,Mcycles=0.7199,ratio_vs_classic 1 CB=1.008,gap_sum_us=7.87,gap_med_us=0.38,inter_frame_us=0.38,busy_sum_us=436.49,check=ok
+sum,sub,22 passes x ~20 us (small),MTL4 1 CB,10,MHz=1620,frame_us=437.85,Mcycles=0.7093,ratio_vs_classic 1 CB=0.993,gap_sum_us=-1.00,gap_med_us=-1.00,inter_frame_us=0.38,busy_sum_us=437.85,check=ok
+sum,sub,22 passes x ~20 us (small),MTL4 22 CBs, 1 commit:count:22,10,MHz=1620,frame_us=441.04,Mcycles=0.7145,ratio_vs_classic 1 CB=1.000,gap_sum_us=-1.00,gap_med_us=-1.00,inter_frame_us=0.38,busy_sum_us=441.04,check=ok
+sum,sub,22 passes x ~20 us (small),MTL4 22 CBs, 22 commits,10,MHz=1620,frame_us=440.99,Mcycles=0.7144,ratio_vs_classic 1 CB=1.000,gap_sum_us=7.94,gap_med_us=0.38,inter_frame_us=0.38,busy_sum_us=433.05,check=ok
+sum,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLSharedEvent wait/signal each,10,MHz=1620,frame_us=913.85,Mcycles=1.4804,ratio_vs_classic 1 CB=2.073,gap_sum_us=478.64,gap_med_us=21.08,inter_frame_us=21.04,busy_sum_us=433.92,check=ok
+sum,sub,22 passes x ~20 us (small),MTL4 22 commits + queue MTLEvent wait/signal each,10,MHz=1620,frame_us=441.12,Mcycles=0.7146,ratio_vs_classic 1 CB=1.001,gap_sum_us=7.95,gap_med_us=0.38,inter_frame_us=0.38,busy_sum_us=433.14,check=ok
+raw,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLSharedEvent,0,1620,131.958,130.583,274.542
+raw,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLSharedEvent,0,1620,32.375,29.292,71.833
+raw,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLSharedEvent,0,1620,28.750,128.000,166.375
+raw,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLEvent,0,1620,1.250,0.375,13.083
+raw,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLEvent,0,1620,0.708,0.375,13.292
+raw,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLEvent,0,1620,0.708,0.375,12.750
+raw,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLSharedEvent,1,1620,132.708,117.750,262.375
+raw,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLSharedEvent,1,1620,29.500,29.542,67.875
+raw,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLSharedEvent,1,1620,27.333,134.708,175.542
+raw,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLEvent,1,1620,0.458,0.375,11.167
+raw,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLEvent,1,1620,0.417,0.417,11.250
+raw,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLEvent,1,1620,7.250,0.375,18.125
+raw,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLSharedEvent,2,1620,135.500,112.625,258.167
+raw,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLSharedEvent,2,1620,30.000,29.000,68.500
+raw,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLSharedEvent,2,1620,28.250,127.792,165.875
+raw,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLEvent,2,1620,0.792,0.375,10.833
+raw,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLEvent,2,1620,0.750,0.375,10.792
+raw,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLEvent,2,1620,0.750,0.375,10.750
+raw,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLSharedEvent,3,1620,126.917,114.875,255.958
+raw,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLSharedEvent,3,1620,31.125,28.667,68.625
+raw,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLSharedEvent,3,1620,32.333,134.375,180.208
+raw,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLEvent,3,1620,0.750,0.417,11.750
+raw,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLEvent,3,1620,0.583,0.375,10.958
+raw,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLEvent,3,1620,2.042,0.375,12.375
+raw,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLSharedEvent,4,1620,127.375,126.125,273.500
+raw,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLSharedEvent,4,1620,29.750,28.250,68.208
+raw,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLSharedEvent,4,1620,27.458,120.625,157.292
+raw,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLEvent,4,1620,0.875,0.375,10.875
+raw,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLEvent,4,1620,0.458,0.375,10.625
+raw,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLEvent,4,1620,0.750,0.375,11.000
+raw,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLSharedEvent,5,1620,129.875,114.583,277.542
+raw,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLSharedEvent,5,1620,31.500,30.958,72.583
+raw,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLSharedEvent,5,1620,26.667,129.333,165.500
+raw,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLEvent,5,1620,0.667,0.375,10.625
+raw,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLEvent,5,1620,0.500,0.375,10.625
+raw,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLEvent,5,1620,0.750,0.375,10.583
+raw,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLSharedEvent,6,1620,129.375,119.292,260.375
+raw,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLSharedEvent,6,1620,27.250,30.375,66.958
+raw,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLSharedEvent,6,1620,27.000,125.750,163.333
+raw,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLEvent,6,1620,0.625,0.375,10.958
+raw,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLEvent,6,1620,0.750,0.375,10.750
+raw,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLEvent,6,1620,0.875,0.417,10.875
+raw,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLSharedEvent,7,1620,130.125,115.250,251.750
+raw,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLSharedEvent,7,1620,29.250,29.125,69.625
+raw,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLSharedEvent,7,1620,28.750,129.750,168.250
+raw,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLEvent,7,1620,0.750,0.375,11.125
+raw,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLEvent,7,1620,0.500,0.417,10.708
+raw,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLEvent,7,1620,0.958,0.375,11.083
+raw,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLSharedEvent,8,1620,128.625,117.750,262.042
+raw,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLSharedEvent,8,1620,29.167,28.875,68.042
+raw,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLSharedEvent,8,1620,26.000,126.875,162.875
+raw,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLEvent,8,1620,0.792,0.375,11.000
+raw,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLEvent,8,1620,0.542,0.375,10.583
+raw,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLEvent,8,1620,0.875,0.375,10.750
+raw,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLSharedEvent,9,1620,122.875,119.625,250.083
+raw,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLSharedEvent,9,1620,29.917,29.333,68.875
+raw,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLSharedEvent,9,1620,29.625,124.708,168.667
+raw,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLEvent,9,1620,0.625,0.375,11.750
+raw,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLEvent,9,1620,0.542,0.375,10.500
+raw,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLEvent,9,1620,0.792,0.375,11.333
+sum,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLSharedEvent,10,MHz=1620,hop1_gap_us=129.62,Mcycles=0.2100,ratio_vs_classic->classic(q2)->classic, MTLSharedEvent=1.000,hop2_gap_us=117.75,span_us=261.21,check=ok
+sum,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLSharedEvent,10,MHz=1620,hop1_gap_us=29.83,Mcycles=0.0483,ratio_vs_classic->classic(q2)->classic, MTLSharedEvent=0.230,hop2_gap_us=29.21,span_us=68.56,check=ok
+sum,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLSharedEvent,10,MHz=1620,hop1_gap_us=27.85,Mcycles=0.0451,ratio_vs_classic->classic(q2)->classic, MTLSharedEvent=0.212,hop2_gap_us=127.90,span_us=166.12,check=ok
+sum,xq,3-step copy chain over 2 queues via events,classic->classic(q2)->classic, MTLEvent,10,MHz=1620,hop1_gap_us=0.75,Mcycles=0.0012,ratio_vs_classic->classic(q2)->classic, MTLSharedEvent=0.006,hop2_gap_us=0.38,span_us=11.06,check=ok
+sum,xq,3-step copy chain over 2 queues via events,MTL4->MTL4(q2)->MTL4, MTLEvent,10,MHz=1620,hop1_gap_us=0.54,Mcycles=0.0009,ratio_vs_classic->classic(q2)->classic, MTLSharedEvent=0.004,hop2_gap_us=0.38,span_us=10.73,check=ok
+sum,xq,3-step copy chain over 2 queues via events,classic->MTL4->classic, MTLEvent,10,MHz=1620,hop1_gap_us=0.83,Mcycles=0.0013,ratio_vs_classic->classic(q2)->classic, MTLSharedEvent=0.007,hop2_gap_us=0.38,span_us=11.04,check=ok
