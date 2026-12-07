@@ -71,6 +71,29 @@ total with a solid score near 0 is usually animation, but look at the worst fram
 `popcheck.py --strips NAME_popK.png...` re-scores saved worst-frame strips (both scores). The top-right HUD corner is ignored.
 The 6 worst frames are saved as `NAME_popK.png` (previous | this | next).
 
+## popscan: pops, flicker and fades as events
+```sh
+tools/popcheck/popscan.py ~/popcheck/m4dx_still.mkv ~/popcheck/d3dm_still.mkv --json ev.json --strips strips/
+tools/popcheck/popscan.py ~/popcheck/m4dx_walk.mkv     # walk clips (name contains _walk, or --walk)
+```
+popcheck counts only one-frame pops (A-B-A). On the M2 Pro the canyon wall in HZD hides at once and fades back in
+over ~8 frames, several times a second, in every M4DX run (#m4dx 2026-12-07). popcheck called most of those runs
+clean. popscan finds any region that leaves its usual look abruptly and comes back, for 1 frame or many, and groups it
+into events with a frame range, seconds into the clip, a box and an area. Animation, swinging arms, smoke and clouds
+are filtered out by three tests (abrupt edge, quiet surroundings, same change throughout; details in the header).
+Walk clips use optical flow to compare each frame with its warped neighbours.
+
+One line per clip: `verdict=POPS|minor|clean major=N events=N pops=N fades=N affected=N ...`. **POPS** means at
+least one event of 40+ tiles (about 50x50 px at 1512 wide); **minor** means only events of 10-39 tiles. `--strips`
+saves before | worst | after strips of the largest events with the box drawn, plus a heat map: check them before
+calling a result.
+
+Calibration (M2 Pro, macOS 27.0, canyon save): D3DMetal 3.0 clips score 0 major events, still and walk. Synthetic
+pops injected into D3DMetal clips (`popscan_selftest.py CLEAN_CLIP...`) measure recall: objects of 64 px and up that
+pop or hide and fade back are found 102 of 102 times. Slow dissolves with no abrupt edge are found half the time,
+and objects under ~25 px are below the floor. Re-run the self-test after changing a threshold (`POPSCAN_*`, see the
+header).
+
 ## Reading the numbers
 - Use the **still** clip. With the camera moving, ordinary motion counts too, and D3DMetal scores high as well.
 - Pops are intermittent: run **at least 3 interleaved runs** per config (A, B, A, B, ...). One run proves nothing.
