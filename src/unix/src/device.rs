@@ -46,9 +46,9 @@ pub struct Device {
     /// MSC's tessellator lookup tables (build.rs), uploaded on the first tessellated draw.
     tessellator_tables: std::sync::OnceLock<Option<Mtl<ProtocolObject<dyn MTLBuffer>>>>,
     /// Every queue's GPU timeline with the last value it has submitted (Queue::create).
-    timelines: Mutex<Vec<(Mtl<ProtocolObject<dyn MTLSharedEvent>>, std::sync::Arc<std::sync::atomic::AtomicU64>)>>,
+    timelines: Mutex<Vec<(std::sync::Arc<crate::gpuevent::Timeline>, std::sync::Arc<std::sync::atomic::AtomicU64>)>>,
     /// Released resources the GPU may still use, each with the (timeline, value) pairs to wait for.
-    graveyard: Mutex<Vec<(Parked, Vec<(Mtl<ProtocolObject<dyn MTLSharedEvent>>, u64)>)>>,
+    graveyard: Mutex<Vec<(Parked, Vec<(std::sync::Arc<crate::gpuevent::Timeline>, u64)>)>>,
 }
 
 /// A released handle's object waiting for the GPU. Handles are already used from any thread.
@@ -107,12 +107,12 @@ impl Device {
     }
 
     /// Registers a queue's timeline; the queue stores each submitted value in the returned counter.
-    pub fn register_timeline(&self, timeline: &Retained<ProtocolObject<dyn MTLSharedEvent>>) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+    pub fn register_timeline(&self, timeline: &std::sync::Arc<crate::gpuevent::Timeline>) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
         let submitted = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut t = self.timelines.lock().unwrap();
         // Queues that are gone (only this list holds their counter) have nothing left to wait for.
         t.retain(|(_, s)| std::sync::Arc::strong_count(s) > 1);
-        t.push((Mtl(timeline.clone()), submitted.clone()));
+        t.push((timeline.clone(), submitted.clone()));
         submitted
     }
 
@@ -128,12 +128,12 @@ impl Device {
             .unwrap()
             .iter()
             .map(|(e, s)| (e, s.load(Ordering::Acquire)))
-            .filter(|(e, v)| e.signaledValue() < *v)
-            .map(|(e, v)| (Mtl(e.0.clone()), v))
+            .filter(|(e, v)| e.value() < *v)
+            .map(|(e, v)| (e.clone(), v))
             .collect();
         let done = {
             let mut g = self.graveyard.lock().unwrap();
-            let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *g).into_iter().partition(|(_, w)| w.iter().all(|(e, v)| e.signaledValue() >= *v));
+            let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *g).into_iter().partition(|(_, w)| w.iter().all(|(e, v)| e.value() >= *v));
             *g = keep;
             if !waits.is_empty() {
                 g.push((Parked(obj), waits));
@@ -159,7 +159,7 @@ impl Device {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let done = parked.iter().all(|(_, waits)| {
             waits.iter().all(|(e, v)| {
-                while e.signaledValue() < *v {
+                while e.value() < *v {
                     if std::time::Instant::now() >= deadline {
                         return false;
                     }
@@ -183,7 +183,7 @@ impl Device {
             if g.is_empty() {
                 return;
             }
-            let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *g).into_iter().partition(|(_, w)| w.iter().all(|(e, v)| e.signaledValue() >= *v));
+            let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *g).into_iter().partition(|(_, w)| w.iter().all(|(e, v)| e.value() >= *v));
             *g = keep;
             done
         };
@@ -585,13 +585,37 @@ pub struct Fence {
     device: Mtl<ProtocolObject<dyn MTLDevice>>,
 }
 
-struct FenceState {
+pub struct FenceState {
     event: Mtl<ProtocolObject<dyn MTLSharedEvent>>,
     /// Values of GPU signals queued against `event` (pruned as they complete).
     pending: Vec<u64>,
     /// Values with a waiter wake (FENCE_NOTIFY) pending on `event`, one entry per request (pruned
     /// as they're reached), so a rewind can move them to the fresh event.
     watches: Vec<u64>,
+    /// M4DX_GPU_EVENT (crate::gpuevent): the fence's non-shared event for queue Waits. A CPU Signal starts a
+    /// fresh one.
+    gpu: Option<GpuEvent>,
+    /// M4DX_GPU_EVENT: values queues will forward into `event` once their timeline gets there, one entry each.
+    fwd: Vec<u64>,
+    /// M4DX_GPU_EVENT: values of queue Waits encoded on `event` before it had them (pruned as it gets them).
+    gpu_waits: Vec<u64>,
+    /// M4DX_GPU_EVENT: events a rewind replaced while forwards were outstanding. Forwards set them too, and
+    /// the last one takes them to u64::MAX (as the old event's pending GPU signals do without the flag).
+    retired: Vec<Mtl<ProtocolObject<dyn MTLSharedEvent>>>,
+}
+
+/// M4DX_GPU_EVENT: a fence's non-shared event. Only one queue (`owner`) signals it, so its signals land in
+/// that queue's order: a value other queues or the CPU set reaches the fence through the forward to the
+/// shared event alone. If a GPU event took signals from two queues, one released through a forward could
+/// land after a higher one and lower it under a Wait (vkd3d test_fence_ping_pong_deadlock_stress).
+struct GpuEvent {
+    ev: Mtl<ProtocolObject<dyn MTLEvent>>,
+    /// Values of the GPU signals the owner issued on it (pruned once the shared event has them).
+    promised: Vec<u64>,
+    /// The queue (address) that signals it.
+    owner: usize,
+    /// Another queue signalled the fence too: no new Waits on this event.
+    multi: bool,
 }
 
 /// The process-wide wake count of the PE side's fence-event thread (FENCE_NOTIFY / FENCE_NOTIFY_WAIT).
@@ -680,7 +704,8 @@ impl Fence {
         let event = device.mtl.newSharedEvent()?;
         FENCES_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         event.setSignaledValue(initial);
-        Some(Fence { state: std::sync::Arc::new(Mutex::new(FenceState { event: Mtl(event), pending: Vec::new(), watches: Vec::new() })), device: Mtl(device.mtl.0.clone()) })
+        let st = FenceState { event: Mtl(event), pending: Vec::new(), watches: Vec::new(), gpu: None, fwd: Vec::new(), gpu_waits: Vec::new(), retired: Vec::new() };
+        Some(Fence { state: std::sync::Arc::new(Mutex::new(st)), device: Mtl(device.mtl.0.clone()) })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, FenceState> {
@@ -708,7 +733,115 @@ impl Fence {
     /// of at least `value` against it: a GPU wait for `value` then ends when that queue's earlier work does.
     pub fn gpu_promised(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) -> bool {
         let st = self.lock();
-        std::ptr::eq(&*st.event.0, event) && st.pending.iter().any(|&v| v >= value)
+        std::ptr::eq(&*st.event.0, event) && (st.pending.iter().any(|&v| v >= value) || st.gpu.as_ref().is_some_and(|g| g.promised.iter().any(|&v| v >= value)))
+    }
+
+    /// M4DX_GPU_EVENT: queue `queue` was asked to signal `value` (the Signal call, before its thread encodes it).
+    /// Returns the GPU event the encode must signal if the queue owns it (Queue Waits may use it from now on).
+    pub fn gpu_promise(&self, value: u64, queue: usize) -> Option<Mtl<ProtocolObject<dyn MTLEvent>>> {
+        let mut st = self.lock();
+        let r = Self::gpu_event_locked(&mut st, &self.device, value, queue);
+        drop(st);
+        gate_wake();
+        r
+    }
+
+    /// The fence's GPU event (made with `queue` as its owner if there is none) with `value` recorded as promised,
+    /// if `queue` owns it; otherwise the event is marked multi-queue and None.
+    fn gpu_event_locked(st: &mut FenceState, device: &ProtocolObject<dyn MTLDevice>, value: u64, queue: usize) -> Option<Mtl<ProtocolObject<dyn MTLEvent>>> {
+        let done = st.event.signaledValue();
+        if st.gpu.is_none() {
+            st.gpu = Some(GpuEvent { ev: Mtl(device.newEvent()?), promised: Vec::new(), owner: queue, multi: false });
+        }
+        let g = st.gpu.as_mut()?;
+        if g.owner != queue {
+            g.multi = true;
+            return None;
+        }
+        g.promised.retain(|&v| v > done);
+        g.promised.push(value);
+        Some(Mtl(g.ev.0.clone()))
+    }
+
+    /// M4DX_GPU_EVENT: the GPU events queue `queue` signals `value` on when it encodes the Signal: `promised` (from
+    /// `gpu_promise` at the call) and the fence's current GPU event if the queue owns it and it is another one (a
+    /// CPU Signal replaced it since). Empty: the Signal only forwards.
+    pub fn gpu_signal_events(&self, value: u64, promised: Option<Mtl<ProtocolObject<dyn MTLEvent>>>, queue: usize) -> Vec<Mtl<ProtocolObject<dyn MTLEvent>>> {
+        let mut st = self.lock();
+        let cur = Self::gpu_event_locked(&mut st, &self.device, value, queue);
+        drop(st);
+        gate_wake();
+        let mut v: Vec<Mtl<ProtocolObject<dyn MTLEvent>>> = promised.into_iter().collect();
+        if let Some(c) = cur {
+            if !v.iter().any(|p| std::ptr::eq(&*p.0, &*c.0)) {
+                v.push(c);
+            }
+        }
+        v
+    }
+
+    /// M4DX_GPU_EVENT: the GPU event to wait on for `value` instead of `event` (the fence's shared event when
+    /// the Wait was called): Some when `event` is still current and hasn't reached the value, and the owner of the
+    /// GPU event (the only queue that signalled the fence since the last CPU Signal) was asked to signal at least
+    /// the value. None: wait on `event` (reached, or the CPU, another queue or a forward gets it there).
+    pub fn gpu_wait_event(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) -> Option<Mtl<ProtocolObject<dyn MTLEvent>>> {
+        let st = self.lock();
+        if !std::ptr::eq(&*st.event.0, event) || st.event.signaledValue() >= value {
+            return None;
+        }
+        let g = st.gpu.as_ref()?;
+        (!g.multi && g.promised.iter().any(|&v| v >= value)).then(|| Mtl(g.ev.0.clone()))
+    }
+
+    /// M4DX_GPU_EVENT: a queue Wait for `value` was encoded on the shared event `event`.
+    pub fn note_shared_wait(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+        let mut st = self.lock();
+        if std::ptr::eq(&*st.event.0, event) && st.event.signaledValue() < value {
+            st.gpu_waits.push(value);
+        }
+    }
+
+    /// M4DX_GPU_EVENT: whether a queue Signal should also signal the shared event on the GPU (as without the flag):
+    /// a queue Wait on it hasn't been satisfied yet, or more than one queue signals the fence.
+    pub fn shared_signal_wanted(&self) -> bool {
+        let mut st = self.lock();
+        let done = st.event.signaledValue();
+        st.gpu_waits.retain(|&v| v > done);
+        !st.gpu_waits.is_empty() || st.gpu.as_ref().is_some_and(|g| g.multi)
+    }
+
+    /// M4DX_GPU_EVENT: a queue will forward `value` into the shared event (`forward_landed`).
+    pub fn forward_target(&self, value: u64) -> crate::gpuevent::FenceTarget {
+        self.lock().fwd.push(value);
+        self.state.clone()
+    }
+
+    /// M4DX_GPU_EVENT: the queue's timeline passed the commit a GPU Signal of `value` followed: the fence has
+    /// the value now, as a GPU signal of the shared event would have set it (also after a rewind).
+    pub fn forward_landed(state: &crate::gpuevent::FenceTarget, value: u64) {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = st.fwd.iter().position(|&v| v == value) {
+            st.fwd.swap_remove(i);
+        }
+        if st.event.signaledValue() < value {
+            st.event.setSignaledValue(value);
+        }
+        for r in &st.retired {
+            if r.signaledValue() < value {
+                r.setSignaledValue(value);
+            }
+        }
+        if st.fwd.is_empty() {
+            for r in std::mem::take(&mut st.retired) {
+                r.setSignaledValue(u64::MAX);
+            }
+        }
+        let done = st.event.signaledValue();
+        if let Some(g) = st.gpu.as_mut() {
+            g.promised.retain(|&v| v > done);
+        }
+        drop(st);
+        gate_wake();
     }
 
     /// FENCE_NOTIFY: wake the fence-event thread when the fence reaches `value`.
@@ -739,6 +872,9 @@ impl Fence {
 
     fn cpu_signal_inner(&self, value: u64) {
         let mut st = self.lock();
+        // M4DX_GPU_EVENT: the CPU can't signal the GPU event, so new Waits must not count on it; the owner's
+        // Signals already asked for still signal it (they hold it), for the Waits encoded on it.
+        st.gpu = None;
         if value >= st.event.signaledValue() {
             st.event.setSignaledValue(value);
             return;
@@ -746,6 +882,7 @@ impl Fence {
         let Some(fresh) = self.device.newSharedEvent() else { return };
         fresh.setSignaledValue(value);
         let old = std::mem::replace(&mut st.event, Mtl(fresh));
+        st.gpu_waits.clear();
         let done = old.signaledValue();
         let mut pending = std::mem::take(&mut st.pending);
         pending.retain(|&v| v > done);
@@ -755,9 +892,16 @@ impl Fence {
         for &v in &st.watches {
             watch(&st.event, v);
         }
+        // M4DX_GPU_EVENT: forwards still to land set the old event too, and the last one releases it.
+        let keep_old = pending.is_empty() && !st.fwd.is_empty();
+        if keep_old {
+            st.retired.push(Mtl(old.0.clone()));
+        }
         drop(st);
         let Some(&last) = pending.iter().max() else {
-            old.setSignaledValue(u64::MAX);
+            if !keep_old {
+                old.setSignaledValue(u64::MAX);
+            }
             return;
         };
         for v in pending {

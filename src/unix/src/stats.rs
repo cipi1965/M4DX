@@ -125,7 +125,15 @@ pub const TS_NEXT: usize = 65;
 pub const TS_TAIL: usize = 66;
 // ts_kept (count only): of ts_inline, stamps in M4DX_ENC_FOLD's ExecuteCommandLists encoder, which stayed open.
 pub const TS_KEPT: usize = 67;
-const N_SLOTS: usize = 68;
+// Events the app's queues encode (count only): shared_signals / shared_waits (MTLSharedEvent: the queue timeline
+// after a commit, fence Signals and Waits), and with M4DX_GPU_EVENT=1 gpu_event_signals / gpu_event_waits (the
+// fences' non-shared MTLEvents) and gpu_event_empty_commits (a Signal right after a Wait; crate::gpuevent).
+pub const SHARED_SIGNALS: usize = 68;
+pub const SHARED_WAITS: usize = 69;
+pub const GPU_EVENT_SIGNALS: usize = 70;
+pub const GPU_EVENT_WAITS: usize = 71;
+pub const GPU_EVENT_EMPTY_COMMITS: usize = 72;
+const N_SLOTS: usize = 73;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -134,7 +142,8 @@ const NAMES: [&str; N_SLOTS] = [
     "pso_deferred", "pso_defer_wait", "stage_memo_hit",
     "present_drain", "drawable_wait", "present_thread", "ts_cpu_jobs", "ts_materialized", "submit_thread_cpu", "queue_par_cpu",
     "gpu_errors", "wait_gated", "wait_check_bad", "wait_long", "wait_unpromised", "ts_spec_miss", "inpass_uav", "inpass_split",
-    "ts_at_compute", "ts_at_render", "ts_at_carry", "ts_at_none", "ts_inline", "ts_next", "ts_tail", "ts_kept"];
+    "ts_at_compute", "ts_at_render", "ts_at_carry", "ts_at_none", "ts_inline", "ts_next", "ts_tail", "ts_kept",
+    "shared_signals", "shared_waits", "gpu_event_signals", "gpu_event_waits", "gpu_event_empty_commits"];
 
 struct Slot {
     n: AtomicU64,
