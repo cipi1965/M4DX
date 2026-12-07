@@ -20,9 +20,9 @@ Branch `fix-gpuevent` from main 98dcb4b. Opt-in: `M4DX_GPU_EVENT=1`; off, the qu
 - With `M4DX_GPU_EVENT=1`: **0 shared-event signals per frame** in steady state. The CPU learns about commits from
   their feedback handlers, fences get their values through a CPU forward, and Waits between M4DX's own
   queues use each fence's non-shared `MTLEvent` (22.0 signals per frame, free).
-- **M2 Pro, hzd4 replay, interleaved:** GPU busy and Mcycles/frame **−1.3 % to −3.0 % vs main** (paired medians of
-  two sessions, 22 and 10 rounds; e.g. 14.03 → 13.89 ms and 19.44 → 19.25 Mcycles, clock 1385–1387 MHz in every
-  arm). Flag off = main (+0.2 to +0.35 %).
+- **M2 Pro, hzd4 replay, 44 interleaved rounds in three sessions:** GPU busy **−1.5 %** and Mcycles **−1.7 %** per
+  frame vs main (pooled paired medians, IQR −2.8 to −0.3 %; ~0.2 ms of ~13.9 ms; below main in 36 of 44), clock
+  1382–1387 MHz in every arm. Per session −3.0 %, −1.3 %, −1.6 %. Flag off = main within noise.
 - **M5 Max:** no change (signals are free there), as expected.
 - Correctness: hzd3/hzd4 images within replay noise; all 49 run-tests pass on and off (fenceevents, synctest,
   copysynctest, readbacktest, longwait-gate, tsordertest, timestamptest, latency, presentorder …); vkd3d on = off =
@@ -119,18 +119,33 @@ its Waits are already reached, so the one-owner rule and the shared-signal fallb
 (ms/frame; Mcycles/frame.) Flag off vs main: +0.35 % (A), +0.16 % (B), i.e. equal. On was below main in 9 of 10
 rounds in A and 18 of 22 in B. The first version gave −2.58 % busy / −2.69 % Mcycles in another 10 rounds.
 
-FILL_4ARM
+Session C (12 rounds, after the M2 Pro had run the Hellblade live series) put the second (v2) and final (v3)
+binaries side by side with main and the final one off. Busy ms/frame: main 13.725, v2 on 13.621, v3 on 13.649, v3 off
+13.902 (Mcycles 19.02 / 18.87 / 18.91 / 19.26). Paired vs main: v2 on −0.44 %, v3 on −1.62 % [IQR −2.87, +0.56],
+v3 off +1.14 %; v3 on vs v2 on −1.52 % [IQR −1.76, +0.77]. Since v2 and v3 send the same GPU work, the spread between
+sessions and between the two equal arms (~1–1.5 %) is this machine's noise level.
 
-0.13–0.32 ms/frame for 50 signals is 3–6 µs each, below the bench's 10–23 µs per signal (one CB per signal there).
-The replay's span doesn't move (+0.8 % A, +1.6 % B, within its noise): the replayer is CPU-bound (~20 ms of CPU per
+**Pooled over the 44 rounds** (A, B and C's v3 on, each paired with its own main and off run): on vs main busy
+**−1.51 %** [IQR −2.79, −0.30], Mcycles **−1.70 %** [IQR −2.85, −0.35], below main in 36 of 44; on vs off busy
+−1.90 % [IQR −3.23, −1.04], 37 of 44. Per-run numbers: bench/results/fix-gpuevent-m2pro-hzd4.csv.
+
+~0.2 ms/frame (0.13–0.32 per session) for 50 signals is ~4 µs each, below the bench's 10–23 µs per signal (one CB per signal there).
+The replay's span doesn't move (+0.3 to +1.7 % per session, within its noise): the replayer is CPU-bound (~20 ms of CPU per
 frame on the M2 Pro), so the GPU idle that goes away shows only in busy time. The flag-on CPU time per frame was
 +0.9 % / +1.8 % (forward bookkeeping and the feedback-handler timeline; not profiled).
 
 ## M5 Max: hzd4 replay A/B (control)
 
-Same arms and command, 8 rounds, `vkd3d_running=0` for every run.
+Same arms and command (final version, before the rebase), 8 rounds. Another agent's vkd3d run started during
+rounds 1 and 5 (all three arms of each); their clocks stayed within 10 %, so they are kept.
 
-FILL_M5
+| arm | busy ms/frame | MHz | Mcycles/frame |
+|---|---|---|---|
+| main | 4.731 | 1602 | 7.53 |
+| flag off | 4.725 | 1602 | 7.54 |
+| flag on | 4.755 | 1612 | 7.60 |
+
+Paired: off vs main −0.08 % busy; on vs main −0.39 % busy [IQR −1.29, +0.53], −0.33 % Mcycles: no change.
 
 ## Correctness
 
