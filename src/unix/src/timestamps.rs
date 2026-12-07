@@ -295,6 +295,7 @@ impl Timestamps {
         if !runs.is_empty() {
             // The resolves have to see the writes: an encoder that waits for all earlier work on
             // the queue and then updates the fence the resolves wait for.
+            crate::stats::enc_open(cb as *const _ as *const u8 as usize, "ts_resolve");
             let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
             enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Dispatch, MTL4VisibilityOptions::Device);
             enc.updateFence_afterEncoderStages(written, MTLStages::Dispatch);
@@ -314,6 +315,7 @@ impl Timestamps {
                 };
             }
         }
+        crate::stats::enc_open(cb as *const _ as *const u8 as usize, "ts_copy");
         let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
         if runs.is_empty() {
             enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Blit, MTL4VisibilityOptions::Device);
