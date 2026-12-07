@@ -178,6 +178,11 @@ fn hold_stages(render: bool) -> MTLStages {
     if render { MTLStages::Vertex | MTLStages::Fragment | MTLStages::Object | MTLStages::Mesh | MTLStages::Tile } else { MTLStages::Dispatch | MTLStages::Blit }
 }
 
+/// Metal writes at most 4 encoder-level timestamps per encoder; later ones stay unwritten (M5 Max and M2 Pro,
+/// research/fix_tsinline.md). The next encoder takes the deferred stamps and may get one more at its end
+/// (`write_in`), so at most 3 wait: a 4th first sends them to an encoder of their own (`settle`).
+const MAX_DEFER: usize = 3;
+
 /// A stamp deferred to the next encoder: (command buffer, slot, counter heap owner).
 struct Deferred {
     cb: usize,
@@ -439,6 +444,9 @@ impl Timestamps {
     /// M4DX_TS_INLINE=1 with no encoder open on `cb`: the stamp goes at the start of the next encoder begun
     /// on this thread (`at_encoder_start`), or into an encoder of its own if none comes first (`settle`).
     pub fn defer(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, dst: &Arc<Buffer>, offset: u64) -> Result<(), &'static str> {
+        if DEFER.with(|d| d.borrow().len()) >= MAX_DEFER {
+            settle(cb);
+        }
         let slot = self.next.fetch_add(1, Ordering::Relaxed) % SLOTS;
         DEFER.with(|d| d.borrow_mut().push(Deferred { cb: key(cb), slot, ts: self }));
         self.wrote(cb, slot, dst, offset).map(|_| ())
