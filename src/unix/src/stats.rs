@@ -91,14 +91,26 @@ pub const TS_MATERIALIZED: usize = 49;
 // chunks (queue_par_chunks): their CPU cost without the time preempted or waiting.
 pub const SUBMIT_THREAD_CPU: usize = 50;
 pub const QUEUE_PAR_CPU: usize = 51;
-const N_SLOTS: usize = 52;
+// research/gpu_wait_contention.md. gpu_errors: commits whose feedback reported an error (count only).
+// wait_gated: M4DX_WAIT_GATE queue Waits held on the queue's thread until the fence value was signalled or
+// promised by an encoded GPU signal (time = how long). wait_check_bad / wait_long (M4DX_WAIT_CHECK, count only):
+// queue Waits the GPU went past with the fence below the value, and Waits that took over 1 s on the GPU.
+pub const GPU_ERRORS: usize = 52;
+pub const WAIT_GATED: usize = 53;
+pub const WAIT_CHECK_BAD: usize = 54;
+pub const WAIT_LONG: usize = 55;
+// wait_unpromised (M4DX_WAIT_CHECK, count only): Waits encoded on the GPU for a value neither reached nor promised by
+// an encoded GPU signal (only the CPU or a later Signal resolves them).
+pub const WAIT_UNPROMISED: usize = 56;
+const N_SLOTS: usize = 57;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
     "pso_variant", "pso_dedupe", "pso_archive", "pso_archive_miss", "pso_archive_store", "encode_close", "encode_async", "ecl_wait", "submit_thread", "queue_drain", "pass_carried", "queue_chunks",
     "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss", "ts_resolves", "ts_deferred_copies", "queue_wait", "wait_skipped",
     "pso_deferred", "pso_defer_wait", "stage_memo_hit",
-    "present_drain", "drawable_wait", "present_thread", "ts_cpu_jobs", "ts_materialized", "submit_thread_cpu", "queue_par_cpu"];
+    "present_drain", "drawable_wait", "present_thread", "ts_cpu_jobs", "ts_materialized", "submit_thread_cpu", "queue_par_cpu",
+    "gpu_errors", "wait_gated", "wait_check_bad", "wait_long", "wait_unpromised"];
 
 struct Slot {
     n: AtomicU64,

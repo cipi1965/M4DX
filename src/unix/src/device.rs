@@ -598,6 +598,37 @@ fn wake_waiter() {
     WAKE_CV.notify_all();
 }
 
+/// M4DX_WAIT_GATE: the wake count of queue threads holding an ID3D12CommandQueue::Wait on the CPU
+/// (crate::queue::gate_wait). Bumped when a fence is signalled from the CPU, when a GPU signal is encoded,
+/// and when a watched value is reached.
+static GATE_SEQ: Mutex<u64> = Mutex::new(0);
+static GATE_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+pub(crate) fn gate_seq() -> u64 {
+    *GATE_SEQ.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn gate_wake() {
+    if crate::queue::wait_gate() {
+        *GATE_SEQ.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        GATE_CV.notify_all();
+    }
+}
+
+/// Blocks until the gate wake count differs from `seen` or `timeout` passes.
+pub(crate) fn gate_wait_change(seen: u64, timeout: std::time::Duration) {
+    let g = GATE_SEQ.lock().unwrap_or_else(|e| e.into_inner());
+    if *g == seen {
+        let _ = GATE_CV.wait_timeout(g, timeout);
+    }
+}
+
+/// Bumps the gate wake count once `event` reaches `value`.
+pub(crate) fn gate_watch(event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+    let block = block2::RcBlock::new(|_ev: std::ptr::NonNull<ProtocolObject<dyn MTLSharedEvent>>, _value: u64| gate_wake());
+    unsafe { event.notifyListener_atValue_block(&fence_listener().0, value, block2::RcBlock::as_ptr(&block)) };
+}
+
 /// Wakes the fence-event thread once `event` reaches `value` (at once if it already has).
 fn watch(event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
     let block = block2::RcBlock::new(|_ev: std::ptr::NonNull<ProtocolObject<dyn MTLSharedEvent>>, _value: u64| wake_waiter());
@@ -625,14 +656,24 @@ pub fn wait_waiter_wake(seen: u64, timeout_ms: u32) -> (u64, bool) {
 }
 
 /// Listener for forwarding GPU signals across a fence rewind (see Fence::cpu_signal).
-fn fence_listener() -> &'static Mtl<MTLSharedEventListener> {
+pub(crate) fn fence_listener() -> &'static Mtl<MTLSharedEventListener> {
     static L: std::sync::OnceLock<Mtl<MTLSharedEventListener>> = std::sync::OnceLock::new();
     L.get_or_init(|| Mtl(MTLSharedEventListener::new()))
+}
+
+/// ID3D12Fences alive (each holds one MTLSharedEvent; M4DX_WAIT_CHECK's census).
+pub static FENCES_LIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        FENCES_LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl Fence {
     pub fn create(device: &Device, initial: u64) -> Option<Fence> {
         let event = device.mtl.newSharedEvent()?;
+        FENCES_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         event.setSignaledValue(initial);
         Some(Fence { state: std::sync::Arc::new(Mutex::new(FenceState { event: Mtl(event), pending: Vec::new(), watches: Vec::new() })), device: Mtl(device.mtl.0.clone()) })
     }
@@ -654,6 +695,15 @@ impl Fence {
             st.pending.retain(|&v| v > done);
             st.pending.push(value);
         }
+        drop(st);
+        gate_wake();
+    }
+
+    /// M4DX_WAIT_GATE: whether `event` is still the fence's event and a queue has already encoded a GPU signal
+    /// of at least `value` against it: a GPU wait for `value` then ends when that queue's earlier work does.
+    pub fn gpu_promised(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) -> bool {
+        let st = self.lock();
+        std::ptr::eq(&*st.event.0, event) && st.pending.iter().any(|&v| v >= value)
     }
 
     /// FENCE_NOTIFY: wake the fence-event thread when the fence reaches `value`.
@@ -678,6 +728,11 @@ impl Fence {
     /// fence's value, also after a rewind: vkd3d-proton test_fence_pending_signal_cpu_rewind);
     /// after the last one, the old event goes to u64::MAX so GPU work still waiting on it can't hang.
     pub fn cpu_signal(&self, value: u64) {
+        self.cpu_signal_inner(value);
+        gate_wake();
+    }
+
+    fn cpu_signal_inner(&self, value: u64) {
         let mut st = self.lock();
         if value >= st.event.signaledValue() {
             st.event.setSignaledValue(value);
