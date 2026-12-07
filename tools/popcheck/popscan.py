@@ -12,8 +12,9 @@
 #   in a frame when that difference is above a threshold that grows with the tile's own frame-to-frame noise. An
 #   out-run of a tile counts only when (1) it starts or ends abruptly: within 1-2 rendered frames the tile changes
 #   by at least half the run's peak difference, (2) the tile is quiet around that jump (the jump is >= 4x the tile's
-#   median change in the 12 frames before or after), and (3) runs longer than one frame change the same pixels the
-#   same way throughout (cosine >= 0.8 against the peak frame). A pop, a forced hide (HZD hides at once and fades
+#   median change in the 12 frames before or after), (3) runs longer than one frame change the same pixels the
+#   same way throughout (cosine >= 0.8 against the peak frame), and (4) runs of 4+ frames hold: their median
+#   frame-to-frame change inside is at most a third of the edge jump. A pop, a forced hide (HZD hides at once and fades
 #   back in over ~8 frames) or a flicker passes all three; an idle animation, a swinging arm, drifting smoke or
 #   clouds fail at least one. Counted runs are joined into events (8-connected per frame, linked between
 #   consecutive frames when they overlap). Events whose tiles travel across the screen are "moving", events
@@ -57,6 +58,7 @@ COH_DISSOLVE = float(os.environ.get("POPSCAN_COH_DISSOLVE", "0.9"))  # gradual r
 DISSOLVE = os.environ.get("POPSCAN_DISSOLVE", "0") != "0"
 CTX = 12                                                 # frames of context each side for the quiet test
 QUIET = float(os.environ.get("POPSCAN_QUIET", "4"))      # jump must be this many x the context's median change
+HOLD = float(os.environ.get("POPSCAN_HOLD", "3"))        # edge jump >= HOLD x the run's median inner change
 GLOBAL_FRAC = 0.4                                            # an event covering this much of the screen is global
 WALK_SPAN = int(os.environ.get("POPSCAN_WALK_SPAN", "6"))
 WALK_T = float(os.environ.get("POPSCAN_WALK_T", "30"))       # per-pixel threshold in walk mode
@@ -69,8 +71,25 @@ def decode(path, width=1512):
     if w != width:
         h = int(round(h * width / w / 2)) * 2
         w = width
-    p = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-i", path, "-vf", f"scale={w}:{h}", "-f", "rawvideo",
-                          "-pix_fmt", "gray", "-"], stdout=subprocess.PIPE)
+    # Frame times come from the stream (showinfo's pts_time), not from counting at 60 fps: an avfoundation
+    # recording can have a fine time base, and a default (cfr) decode then duplicates frames by the thousand
+    # (Mac mini, #m4dx 2026-12-08: fps=2.1 and t1_s=166 on 10 s clips). passthrough keeps one output per input.
+    p = subprocess.Popen(["ffmpeg", "-hide_banner", "-nostats", "-loglevel", "info", "-i", path, "-fps_mode",
+                          "passthrough", "-vf", f"scale={w}:{h},showinfo", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    times = []
+
+    def read_err():
+        for ln in p.stderr:
+            i = ln.find(b"pts_time:")
+            if i >= 0:
+                try:
+                    times.append(float(ln[i + 9:].split()[0]))
+                except ValueError:
+                    pass
+    import threading
+    th_ = threading.Thread(target=read_err, daemon=True)
+    th_.start()
     keep, total, src = [], 0, []
     while True:
         buf = p.stdout.read(w * h)
@@ -82,7 +101,12 @@ def decode(path, width=1512):
             keep.append(f)
             src.append(total - 1)
     p.wait()
-    decode.src = src                                      # recording frame (60 fps) of each rendered frame
+    th_.join(5)
+    if len(times) < total:                                # no timestamps: assume a 60 fps recording
+        times = [i / 60.0 for i in range(total)]
+    t0 = times[0] if times else 0.0
+    decode.times = [times[i] - t0 for i in src]          # seconds into the clip of each rendered frame
+    decode.duration = (times[total - 1] - t0 + 1 / 60.0) if total else 0.0
     return np.stack(keep) if keep else np.zeros((0, h, w), np.uint8), total
 
 
@@ -220,6 +244,11 @@ def abrupt_runs(keep, aux):
                 cin = float(np.median(J[max(1, s0 - CTX): s0 - 1, y, x])) if s0 - 1 > max(1, s0 - CTX) else 0
                 cout = float(np.median(J[e0 + 3: e0 + 3 + CTX, y, x])) if e0 + 3 < n else 0
                 ok = (jin >= ABRUPT * peak and jin >= QUIET * cin) or (jout >= ABRUPT * peak and jout >= QUIET * cout)
+                if ok and e0 - s0 >= 3:
+                    # Hold-then-return: inside a pop or a hide the tile holds (or fades steadily); an animation
+                    # (Aloy's idle at 720p on the M4, #m4dx 2026-12-08) keeps changing shape during the run.
+                    hold = float(np.median(J[s0 + 2: e0, y, x])) if e0 > s0 + 2 else 0
+                    ok = hold * HOLD <= max(jin, jout)
                 if e0 > s0:                                   # longer than one frame: same change throughout
                     c = coherence(aux, s0, e0, y, x)
                     ok = (ok and c >= COH) or (DISSOLVE and c >= COH_DISSOLVE)
@@ -403,11 +432,11 @@ def main():
             print(f"{name:24} verdict=void frames={len(F)}")
             continue
         s, ev, out, R = analyse(F, walk)
-        dur = total / 60.0
+        dur = decode.duration
         print(line(name, s, len(F) / dur if dur else None) + (" mode=walk" if walk else ""), flush=True)
-        for e in ev:                                      # seconds into the clip (60 fps recording)
-            e["t0_s"] = round(decode.src[e["start"]] / 60.0, 3)
-            e["t1_s"] = round(decode.src[e["end"]] / 60.0, 3)
+        for e in ev:                                      # seconds into the clip
+            e["t0_s"] = round(decode.times[e["start"]], 3)
+            e["t1_s"] = round(decode.times[e["end"]], 3)
         allres[name] = {"summary": s, "mode": "walk" if walk else "still", "events": ev}
         if a.strips:
             os.makedirs(a.strips, exist_ok=True)
