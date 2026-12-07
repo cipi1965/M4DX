@@ -21,6 +21,7 @@ pub mod dxilconv;
 pub mod encode_pool;
 pub mod formats;
 pub mod gpufreq;
+pub mod gpuevent;
 pub mod gsemu;
 pub mod handles;
 pub mod idle;
@@ -342,7 +343,9 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
         // A value below the fence's current one is a rewind, decided now as without the thread; it runs
         // here once the queue's earlier operations have.
         if encode_pool::deferred_submit() && !capture::on() && p.value >= f.event().signaledValue() {
-            q.enqueue(queue::DeferredOp::Signal(f, p.value));
+            // M4DX_GPU_EVENT: promised on the fence's GPU event now, so a Wait on another queue can wait there.
+            let promised = if gpuevent::on() { f.gpu_promise(p.value) } else { None };
+            q.enqueue(queue::DeferredOp::Signal(f, p.value, promised));
             return STATUS_SUCCESS;
         }
         let mut st = q.lock(); // keep ordering with submissions

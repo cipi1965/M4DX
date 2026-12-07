@@ -50,7 +50,8 @@ struct DeferredState {
 pub enum DeferredOp {
     /// The streams of one ExecuteCommandLists call (copied: the app may reset its lists right away).
     Submit(Vec<Vec<u8>>),
-    Signal(Arc<crate::device::Fence>, u64),
+    /// With M4DX_GPU_EVENT, the fence's GPU event the call promised the signal on (Fence::gpu_promise).
+    Signal(Arc<crate::device::Fence>, u64, Option<Mtl<ProtocolObject<dyn MTLEvent>>>),
     /// M4DX_WAIT_GATE=1: ID3D12CommandQueue::Wait on the fence's event at the call, held on the queue's thread
     /// until the value is signalled or promised (`gate_wait`), then encoded.
     Wait(Arc<crate::device::Fence>, Mtl<ProtocolObject<dyn MTLSharedEvent>>, u64),
@@ -64,6 +65,10 @@ unsafe impl Send for DeferredOp {}
 pub struct QueueState {
     /// GPU timeline of this queue: value N is signalled after the Nth commit completes.
     timeline: Mtl<ProtocolObject<dyn MTLSharedEvent>>,
+    /// The timeline as the CPU sees it (`timeline` itself, or with M4DX_GPU_EVENT the commit feedback handlers).
+    tl: Arc<crate::gpuevent::Timeline>,
+    /// M4DX_GPU_EVENT: a queue Wait was encoded after the last commit.
+    waited: bool,
     next_value: u64,
     /// next_value as the device sees it, for deferred resource release (Device::release_after_gpu).
     submitted: Arc<std::sync::atomic::AtomicU64>,
@@ -227,14 +232,15 @@ impl Queue {
         let mtl = device.mtl.newMTL4CommandQueue()?;
         mtl.addResidencySet(&device.residency);
         let timeline = device.mtl.newSharedEvent()?;
-        let submitted = device.register_timeline(&timeline);
+        let tl = crate::gpuevent::Timeline::new(&timeline);
+        let submitted = device.register_timeline(&tl);
         Some(Queue {
             device: device.clone(),
             mtl: Mtl(mtl),
             enc: Encoder::create(device)?,
             deferred: Arc::new(Deferred::default()),
             idle: Default::default(),
-            state: Mutex::new(QueueState { timeline: Mtl(timeline), next_value: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new(), wait_probe: None }),
+            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, next_value: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new(), wait_probe: None }),
         })
     }
 
@@ -333,12 +339,12 @@ impl Queue {
                     eprintln!("m4dx: submit: {e}");
                 }
             }
-            DeferredOp::Signal(f, v) => {
+            DeferredOp::Signal(f, v, promised) => {
                 crate::idle::mark(crate::idle::QT_SIGNAL);
                 // The rewind check ran at the call (queue_signal): the GPU may have passed `v` since, through
                 // another queue's later signal, and that must not turn this one into a CPU rewind.
                 let mut st = self.lock_now();
-                self.signal_gpu(&mut st, &f, v);
+                self.signal_gpu(&mut st, &f, v, promised);
             }
             DeferredOp::Wait(f, ev, v) => {
                 crate::idle::mark(crate::idle::QT_SIGNAL);
@@ -362,6 +368,18 @@ impl Queue {
     /// The GPU side of ID3D12CommandQueue::Wait: later commits on this queue start after `event` (`f`'s current
     /// event) reaches `value`. Call with the queue state locked.
     pub fn wait_gpu(&self, st: &mut QueueState, f: &crate::device::Fence, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+        if crate::gpuevent::on() {
+            st.waited = true;
+            // A GPU signal of the value was issued on the fence's GPU event: wait there (free on Apple8).
+            if let Some(ev) = f.gpu_wait_event(event, value) {
+                crate::stats::count(crate::stats::GPU_EVENT_WAITS, 1);
+                crate::passlog::line(|| format!("Wg {value}"));
+                self.mtl.waitForEvent_value(&ev, value);
+                return;
+            }
+            crate::passlog::line(|| format!("Ws {value} {}", event.signaledValue()));
+        }
+        crate::stats::count(crate::stats::SHARED_WAITS, 1);
         self.mtl.waitForEvent_value(ProtocolObject::from_ref(event), value);
         if wait_check() {
             self.wait_check(st, f, event, value);
@@ -439,21 +457,41 @@ impl Queue {
             f.cpu_signal(value);
             return;
         }
-        self.signal_gpu(st, f, value);
+        self.signal_gpu(st, f, value, None);
     }
 
-    /// The GPU-side part of `signal_locked`.
-    fn signal_gpu(&self, st: &mut QueueState, f: &crate::device::Fence, value: u64) {
-        let ev = f.event();
+    /// The GPU-side part of `signal_locked`. `promised`: M4DX_GPU_EVENT, the GPU event the call promised it on.
+    fn signal_gpu(&self, st: &mut QueueState, f: &crate::device::Fence, value: u64, promised: Option<Mtl<ProtocolObject<dyn MTLEvent>>>) {
         self.flush_for_signal(st);
+        if crate::gpuevent::on() {
+            // The forward's commit must come after a Wait encoded since the last one.
+            if st.waited {
+                crate::passlog::line(|| "Ge".to_string());
+                if let Some(cb) = self.begin(st) {
+                    self.end_and_commit(st, &cb);
+                    crate::stats::count(crate::stats::GPU_EVENT_EMPTY_COMMITS, 1);
+                }
+            }
+            let evs = f.gpu_signal_events(value, promised);
+            if !evs.is_empty() {
+                for ev in &evs {
+                    self.mtl.signalEvent_value(ev, value);
+                }
+                crate::stats::count(crate::stats::GPU_EVENT_SIGNALS, evs.len() as u64);
+                st.tl.forward(st.next_value, f.forward_target(value), value);
+                return;
+            }
+        }
+        let ev = f.event();
         self.mtl.signalEvent_value(ProtocolObject::from_ref(&*ev), value);
+        crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
         f.note_gpu_signal(&ev, value);
     }
 
     /// Starts a command buffer on a free allocator. Call with the queue state locked.
     pub fn begin(&self, st: &mut QueueState) -> Option<Retained<ProtocolObject<dyn MTL4CommandBuffer>>> {
         self.device.commit_residency();
-        let done = st.timeline.signaledValue();
+        let done = st.tl.value();
         let idx = match st.allocators.iter().position(|(_, retire)| *retire <= done) {
             Some(i) => i,
             None => {
@@ -515,7 +553,7 @@ impl Queue {
         if list_sync_full() || barrier_mode() == 2 {
             return false;
         }
-        !(ecl_idle_skip() && st.timeline.signaledValue() >= st.next_value)
+        !(ecl_idle_skip() && st.tl.value() >= st.next_value)
     }
 
     /// Ends and commits a command buffer started with `begin`, then advances the timeline.
@@ -541,10 +579,17 @@ impl Queue {
         let _probe = crate::idle::scope(crate::idle::COMMIT);
         // M4DX_TS_MODE=cpu: CPU jobs and timestamp values of these command buffers, done at completion.
         let ts_batches = crate::timestamps::committed(cbs, &st.timeline, st.next_value + 1);
+        // M4DX_GPU_EVENT: the feedback handler advances the CPU's view of the timeline (no shared-event signal).
+        let tl = crate::gpuevent::on().then(|| (st.tl.clone(), st.next_value + 1));
+        let gpu_event = tl.is_some();
         let handler = block2::RcBlock::new(move |fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
             static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if let Some(b) = &ts_batches {
                 crate::timestamps::completed(b);
+            }
+            // After the timestamp jobs: a fence forwarded here has them written.
+            if let Some((t, v)) = &tl {
+                t.complete(*v);
             }
             let fb = unsafe { fb.as_ref() };
             crate::stats::gpu_span(fb.GPUStartTime(), fb.GPUEndTime());
@@ -569,7 +614,11 @@ impl Queue {
         }
         crate::stats::count(crate::stats::COMMITS, 1);
         st.next_value += 1;
-        self.mtl.signalEvent_value(ProtocolObject::from_ref(&*st.timeline.0), st.next_value);
+        if !gpu_event {
+            self.mtl.signalEvent_value(ProtocolObject::from_ref(&*st.timeline.0), st.next_value);
+            crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
+        }
+        st.waited = false;
         st.submitted.store(st.next_value, std::sync::atomic::Ordering::Release);
         self.device.reap_released();
     }
@@ -581,7 +630,7 @@ impl Queue {
         crate::stats::count(crate::stats::PARALLEL, 1);
         let mut st = self.lock_now();
         self.device.commit_residency();
-        let done = st.timeline.signaledValue();
+        let done = st.tl.value();
         let window = (done, st.next_value + 1);
         let mut ctxs: Vec<EncodeContext> = Vec::with_capacity(streams.len());
         while ctxs.len() < streams.len() {
@@ -640,7 +689,7 @@ impl Queue {
     /// one. Either way the call is encoded as `submit_now` would encode it.
     fn submit_chunks(&self, streams: &[&[u8]], starts: &[usize]) -> Result<(), &'static str> {
         let mut st = self.lock_now();
-        let done = st.timeline.signaledValue();
+        let done = st.tl.value();
         st.inflight.retain(|(_, v)| *v > done);
         crate::passlog::line(|| format!("S {:x} {}", self as *const _ as usize, COMMIT_TAG.load(std::sync::atomic::Ordering::Relaxed)));
         self.device.commit_residency();
@@ -818,11 +867,11 @@ impl Queue {
     /// Blocks until everything committed so far has completed.
     /// (timeline value the GPU passed, value of the last commit).
     pub(crate) fn timeline_values(&self, st: &QueueState) -> (u64, u64) {
-        (st.timeline.signaledValue(), st.next_value)
+        (st.tl.value(), st.next_value)
     }
 
     pub fn wait_idle(&self, st: &QueueState) -> bool {
-        st.timeline.waitUntilSignaledValue_timeoutMS(st.next_value, 5000)
+        st.tl.wait(st.next_value, 5000)
     }
 
     pub fn submit(self: &Arc<Self>, lists: &[wire::m4dx_cmd_list]) -> Result<(), &'static str> {
@@ -872,7 +921,7 @@ impl Queue {
             });
         }
         let mut st = self.lock_now();
-        let done = st.timeline.signaledValue();
+        let done = st.tl.value();
         st.inflight.retain(|(_, v)| *v > done);
         let mut cb: Option<Retained<ProtocolObject<dyn MTL4CommandBuffer>>> = None;
         // Command buffers of consecutive lists encoded at Close, committed together with one commit.
@@ -1613,7 +1662,7 @@ struct QueueSink<'a> {
 
 impl Sink for QueueSink<'_> {
     fn window(&self) -> (u64, u64) {
-        (self.st.timeline.signaledValue(), self.st.next_value + 1)
+        (self.st.tl.value(), self.st.next_value + 1)
     }
     fn split(&mut self, cur: &ProtocolObject<dyn MTL4CommandBuffer>, wait: bool) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
         self.q.end_and_commit(self.st, cur);
