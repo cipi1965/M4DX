@@ -348,7 +348,19 @@ impl Swapchain {
             // Stereo: the drawable is two eyes wide; each half gets the eye image (2D in both eyes until a
             // stereo mode makes the two differ).
             let (dw, dh) = (back.width as f64, back.height as f64);
+            // M4DX_STEREO=sbs: the right half shows the back buffer's right-eye twin once it exists.
+            let right = if crate::stereo_sbs::active() {
+                crate::stereo_sbs::on_present();
+                crate::stereo_sbs::twin_of(back)
+            } else {
+                None
+            };
             for e in 0..eyes {
+                if e == 1 {
+                    if let Some(r) = &right {
+                        unsafe { ps.table.setTexture_atIndex(r.mtl.gpuResourceID(), 0) };
+                    }
+                }
                 enc.setViewport(MTLViewport { originX: e as f64 * dw, originY: 0.0, width: dw, height: dh, znear: 0.0, zfar: 1.0 });
                 unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
             }
@@ -389,6 +401,10 @@ impl Swapchain {
 }
 
 fn make_back_buffers(device: &Arc<crate::device::Device>, w: u32, h: u32, dxgi_format: u32, count: u32) -> Result<Vec<Arc<Texture>>, &'static str> {
+    // M4DX_STEREO=sbs: the back buffer is one eye, a camera size for the right eye's twins.
+    if crate::stereo_sbs::enabled() {
+        crate::stereo_sbs::set_eye(w, h);
+    }
     (0..count)
         .map(|_| {
             Texture::create(device, w.max(1), h.max(1), dxgi_format, crate::wire::M4DX_TEXTURE_RENDER_TARGET, 1, 1)

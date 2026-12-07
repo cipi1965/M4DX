@@ -62,7 +62,7 @@ pub fn set_output(p: &wire::m4dx_stereo_output_params) {
         return;
     }
     EYES.store(2, Ordering::Relaxed);
-    let todo = if m == Mode::Sbs { " (not implemented yet: 2D in both eyes)" } else { "" };
+    let todo = if m == Mode::Sbs { " (right eye: every camera pass again, research/stereo.md section 4)" } else { "" };
     eprintln!("m4dx: stereo: {m:?}, side-by-side output two eyes wide{todo}");
 }
 

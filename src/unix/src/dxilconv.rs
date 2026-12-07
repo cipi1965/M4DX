@@ -12,6 +12,7 @@ type ConvertFn = unsafe extern "C" fn(*const c_void, u32, *mut *mut c_void, *mut
 type FreeFn = unsafe extern "C" fn(*mut c_void);
 type TypedPadFn = unsafe extern "C" fn(*const c_void, u32, *mut *mut c_void, *mut u32, *mut u32, *mut *mut c_char) -> i32;
 type CapsFn = unsafe extern "C" fn() -> u32;
+type SetStereoFn = unsafe extern "C" fn(*const f32);
 type RewriteFn =
     unsafe extern "C" fn(*const c_void, u32, u32, *const u32, u32, *mut *mut c_void, *mut u32, *mut u32, *mut u32, *mut *mut c_char) -> i32;
 
@@ -21,6 +22,7 @@ struct DxilConv {
     free: FreeFn,
     typed_pad: Option<TypedPadFn>,
     rewrite: Option<RewriteFn>,
+    set_stereo: Option<SetStereoFn>,
     /// The rewrites this build has (`m4dx_dxil_rewrite_caps`; older builds: the first four).
     caps: u32,
     path: PathBuf,
@@ -57,11 +59,12 @@ fn get() -> Result<&'static DxilConv, &'static str> {
                     let free = *lib.get::<FreeFn>(b"m4dx_dxilconv_free\0").map_err(|e| e.to_string())?;
                     let typed_pad = lib.get::<TypedPadFn>(b"m4dx_dxil_typed_pad\0").ok().map(|f| *f);
                     let rewrite = lib.get::<RewriteFn>(b"m4dx_dxil_rewrite\0").ok().map(|f| *f);
+                    let set_stereo = lib.get::<SetStereoFn>(b"m4dx_dxil_set_stereo\0").ok().map(|f| *f);
                     let caps = match lib.get::<CapsFn>(b"m4dx_dxil_rewrite_caps\0") {
                         Ok(f) => f(),
                         Err(_) => rw::TYPED_PAD | rw::VIEW_ID | rw::CALC_LOD | rw::RAW_BOUNDS,
                     };
-                    return Ok(DxilConv { _lib: lib, convert, free, typed_pad, rewrite, caps, path: path.clone() });
+                    return Ok(DxilConv { _lib: lib, convert, free, typed_pad, rewrite, set_stereo, caps, path: path.clone() });
                 },
                 Err(e) => last = format!("{}: {e}", path.display()),
             }
@@ -180,6 +183,10 @@ pub mod rw {
     /// semantics: MSC 4.0b3 miscompiles them under GS/tessellation emulation (wrong value in the
     /// HS, AIR Metal can't load in the DS, a Metal compiler crash in the GS). Runs last.
     pub const STAGE_IO_SV: u32 = 1 << 24;
+    /// M4DX_STEREO=sbs right-eye variants only (never in `ALL`): SV_Position.x of the last stage before
+    /// the rasterizer gets the eye's disparity, x += w * K * clamp(1 - zpd / w, -pop, 1) (0 where w == 1),
+    /// its parameters set per thread with `set_stereo`.
+    pub const STEREO_SHIFT: u32 = 1 << 25;
     pub const ALL: u32 = TYPED_PAD
         | VIEW_ID
         | CALC_LOD
@@ -249,6 +256,20 @@ pub fn rewrite_flags() -> u32 {
         // M4DX_DEVICE_CUSTOM_BORDER).
         f & c.caps
     })
+}
+
+/// True when the loaded dxilconv has the stereo shift rewrite (rw::STEREO_SHIFT).
+pub fn has_stereo() -> bool {
+    get().is_ok_and(|c| c.rewrite.is_some() && c.set_stereo.is_some() && c.caps & rw::STEREO_SHIFT != 0)
+}
+
+/// The {K, zpd, pop, knee} of rw::STEREO_SHIFT for the next `rewrite` on this thread.
+pub fn set_stereo(p: [f32; 4]) {
+    if let Ok(c) = get() {
+        if let Some(f) = c.set_stereo {
+            unsafe { f(p.as_ptr()) };
+        }
+    }
 }
 
 /// True when shaders bound typed buffer accesses by the descriptor's element count, so the PE side

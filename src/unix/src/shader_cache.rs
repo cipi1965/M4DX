@@ -92,6 +92,9 @@ pub fn key_pre(code: &[u8], root_sig_hash: u64, rewrite_flags: u32, roots: &[[u3
         h.field(&v.map_or(u64::MAX, |t| t as u64).to_le_bytes());
     }
     h.field(&root_sig_hash.to_le_bytes());
+    if let Some(s) = o.stereo {
+        h.field(&s.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
+    }
     // The bytecode through SipHash (pso_cache::library_id): byte-wise FNV-128 over ~20 KB per shader
     // was a third of a warm PSO creation.
     h.field(&crate::pso_cache::library_id(code, "").to_le_bytes());

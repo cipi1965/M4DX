@@ -699,6 +699,19 @@ fn shader_hash(code: &[u8]) -> u64 {
     code.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
 }
 
+thread_local! {
+    /// M4DX_STEREO=sbs: `Pipeline::create` makes a right-eye variant (its vertex shader shifted).
+    static STEREO_VS: std::cell::Cell<Option<[f32; 4]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` (a `Pipeline::create`) with the vertex shader's stereo shift `p` (stereo_sbs.rs).
+pub fn with_stereo_vs<R>(p: [f32; 4], f: impl FnOnce() -> R) -> R {
+    STEREO_VS.set(Some(p));
+    let r = f();
+    STEREO_VS.set(None);
+    r
+}
+
 fn convert(device: &Device, code: &[u8], rootsig: Option<&RootSig>, int_rt_mask: u8, dual_source: bool) -> Result<Arc<Stage>, String> {
     convert_with(device, code, rootsig, &msc::Options { int_rt_mask, dual_source, ..Default::default() })
 }
@@ -736,6 +749,9 @@ fn convert_rewritten(code: &[u8], rootsig: Option<&RootSig>, opts: &msc::Options
     // need the root signature (root descriptors have no size to check against).
     let original = code;
     let rewritten;
+    if let Some(s) = opts.stereo {
+        crate::dxilconv::set_stereo(s);
+    }
     let code = if flags != 0 {
         match crate::stats::timed(crate::stats::SHADER_REWRITE, || crate::dxilconv::rewrite(code, flags, roots)) {
             Ok(Some((p, applied))) => {
@@ -802,6 +818,12 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     match opts.rt_samples {
         Some(n) if flags & crate::dxilconv::rw::RT_SAMPLES != 0 => flags |= crate::dxilconv::rw::rt_samples(n),
         _ => flags &= !crate::dxilconv::rw::RT_SAMPLES,
+    }
+    if opts.stereo.is_some() {
+        if !crate::dxilconv::has_stereo() {
+            return Err("this dxilconv has no STEREO_SHIFT rewrite".into());
+        }
+        flags |= crate::dxilconv::rw::STEREO_SHIFT;
     }
     let pre_key = if crate::pso_cache::enabled() && opts.stage_in.is_none() {
         crate::shader_cache::key_pre(code, rootsig.map_or(0, |r| r.ir.1), flags, &roots, opts)
@@ -1260,7 +1282,13 @@ impl Pipeline {
             device,
             vs_code,
             rootsig.as_deref(),
-            &msc::Options { emulation, stage_in: layout.as_ref().map(|l| &*l.0), cull_to_clip: cull_in(vs_code), ..Default::default() },
+            &msc::Options {
+                emulation,
+                stage_in: layout.as_ref().map(|l| &*l.0),
+                cull_to_clip: cull_in(vs_code),
+                stereo: if emulated { None } else { STEREO_VS.get() },
+                ..Default::default()
+            },
         )?;
         let int_rt_mask = (0..(p.rt_count as usize).min(8))
             .filter(|&i| mtl_format(p.rt_formats[i]).is_some_and(|f| crate::formats::component_kind(f) != 'f'))
@@ -1273,7 +1301,7 @@ impl Pipeline {
             let samples = p.sample_count.clamp(1, 32);
             let all = if samples >= 32 { u32::MAX } else { (1u32 << samples) - 1 };
             let sample_mask = if p.sample_mask & all != all { Some(p.sample_mask) } else { None };
-            let o = msc::Options { int_rt_mask, dual_source, emulation, stage_in: None, sample_mask, rt_samples: Some(samples), cull_to_clip: false, no_cache: false };
+            let o = msc::Options { int_rt_mask, dual_source, emulation, stage_in: None, sample_mask, rt_samples: Some(samples), cull_to_clip: false, no_cache: false, stereo: None };
             match convert_with(device, ps_code, rootsig.as_deref(), &o) {
                 // MSC only forces dual-source blending on shaders writing SV_Target0/1. D3D12 also
                 // accepts a PS writing more targets when only RT 0 is bound (vkd3d

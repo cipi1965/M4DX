@@ -74,6 +74,10 @@ pub unsafe fn release(h: u64) {
 /// Same as `release`.
 pub(crate) unsafe fn release_now(h: u64) {
     let obj = *unsafe { Box::from_raw(h as *mut Object) };
+    // M4DX_STEREO=sbs: the right eye's twins and pipeline variants go with their originals.
+    if crate::stereo_sbs::enabled() {
+        crate::stereo_sbs::on_release(h, &obj);
+    }
     // M4DX_UAV_RESOURCE: the handle no longer names a resource.
     if crate::uavres::registry_on() {
         match &obj {

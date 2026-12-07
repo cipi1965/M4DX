@@ -921,6 +921,14 @@ impl Queue {
     /// `one_cb` (M4DX_ENCODE_ASYNC=queue): the start-of-call barrier goes into the lists' command buffer
     /// instead of one of its own, so a call is one command buffer and one commit.
     fn submit_now(&self, lists: &[wire::m4dx_cmd_list], one_cb: bool) -> Result<(), &'static str> {
+        // M4DX_STEREO=sbs: the right eye's lists follow the call's own (stereo_sbs.rs).
+        let sbs;
+        let lists = if crate::stereo_sbs::active() {
+            sbs = crate::stereo_sbs::extend(self, lists);
+            sbs.as_ref().map_or(lists, |e| &e.lists[..])
+        } else {
+            lists
+        };
         if crate::stereo::hooked() {
             return self.submit_stereo(lists, one_cb);
         }
