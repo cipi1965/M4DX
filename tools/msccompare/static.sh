@@ -63,7 +63,7 @@ for arm in msc4 msc3; do
     rc=$?
     while [ "$(replays)" != 0 ]; do sleep 1; done
     unlock
-    grep -qF "m4dx: MSC from M4DX_MSC_PATH: $msc/libmetalirconverter.dylib" "$o/replay.log" || die "$arm: converter not confirmed in $o/replay.log"
+    grep -qF "m4dx: msc: $msc/libmetalirconverter.dylib (" "$o/replay.log" || die "$arm: converter not confirmed in $o/replay.log"
     [ $rc = 0 ] || die "$arm: replay failed (rc=$rc), see $o/replay.log"
     echo "$arm: $(($(wc -l < "$o/dump/shaders.csv") - 1)) shaders, $(($(wc -l < "$o/dump/pipelines.csv") - 1)) pipelines"
 done

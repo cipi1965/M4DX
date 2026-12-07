@@ -86,8 +86,8 @@ run() {
     env M4DX_MSC_PATH="$msc" M4DX_SHADER_CACHE="$OUT/cache-$conv" $EXTRA_ENV "$@" > "$o.log" 2>&1
     local rc=$?
     while [ "$(replays)" != 0 ]; do sleep 1; done
-    # The arm must have loaded the converter it names (msc.rs logs M4DX_MSC_PATH loads once).
-    grep -qF "m4dx: MSC from M4DX_MSC_PATH: $msc/libmetalirconverter.dylib" "$o.log" || { echo "$name: converter not confirmed in $o.log" >&2; rc=97; }
+    # The arm must have loaded the converter it names (msc.rs logs the loaded dylib once).
+    grep -qF "m4dx: msc: $msc/libmetalirconverter.dylib (" "$o.log" || { echo "$name: converter not confirmed in $o.log" >&2; rc=97; }
     if grep -qE "fence value never reached|GPU fault|command buffer.*error|MSC error" "$o.log"; then
         echo "$name: errors in log (grep 'fence value never reached|GPU fault|MSC error' $o.log)" >&2
     fi
