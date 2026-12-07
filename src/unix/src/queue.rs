@@ -624,9 +624,9 @@ impl Queue {
                 }
                 std::mem::replace(&mut *g, ChunkState::Taken)
             };
-            let (ctx, res) = match taken {
-                ChunkState::Queued(ctx) => (ctx, None),
-                ChunkState::Done(ctx, res) => (ctx, Some(res)),
+            let (ctx, res, ts) = match taken {
+                ChunkState::Queued(ctx) => (ctx, None, None),
+                ChunkState::Done(ctx, res, ts) => (ctx, Some(res), ts),
                 ChunkState::Running | ChunkState::Taken => continue,
             };
             back.push(ctx);
@@ -637,8 +637,10 @@ impl Queue {
             let here = |q: &Queue, st: &mut QueueState, input: ChunkIn| {
                 q.encode_chunk_here(st, &streams[r.clone()], false, input.tail, ecl_at(input.undef, r.start), job.last)
             };
+            // M4DX_TS_MODE=cpu: the chunk's timestamp work applied in queue order, if it still holds.
+            let spec_ok = matches!(res, Some(Ok(_))) && !prev.carried && input == job.input && crate::timestamps::spec_apply(ts);
             err = match res {
-                Some(Ok((groups, log, out))) if !prev.carried && input == job.input => {
+                Some(Ok((groups, log, out))) if spec_ok => {
                     crate::stats::count(crate::stats::QUEUE_SPEC_HIT, 1);
                     if crate::passlog::on() {
                         crate::passlog::write(&log);
@@ -1044,7 +1046,8 @@ struct ChunkJob {
 enum ChunkState {
     Queued(EncodeContext),
     Running,
-    Done(EncodeContext, Result<(Vec<Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>>>, Vec<String>, ChunkOut), &'static str>),
+    /// With the chunk's M4DX_TS_MODE=cpu log (timestamps::spec_apply).
+    Done(EncodeContext, Result<(Vec<Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>>>, Vec<String>, ChunkOut), &'static str>, Option<crate::timestamps::SpecLog>),
     Taken,
 }
 
@@ -1065,8 +1068,10 @@ impl ChunkJob {
             }
         };
         let lists: Vec<&[u8]> = self.lists.iter().map(|&(p, n)| unsafe { std::slice::from_raw_parts(p as *const u8, n) }).collect();
+        crate::timestamps::spec_begin();
         let r = crate::stats::timed_cpu(crate::stats::QUEUE_PAR_CHUNKS, crate::stats::QUEUE_PAR_CPU, || ctx.encode_lists(&lists, self.window, self.input.tail.clone(), self.ecl.clone(), self.last));
-        *self.st.lock().unwrap_or_else(|e| e.into_inner()) = ChunkState::Done(ctx, r);
+        let ts = crate::timestamps::spec_take();
+        *self.st.lock().unwrap_or_else(|e| e.into_inner()) = ChunkState::Done(ctx, r, ts);
         self.cv.notify_all();
     }
 }
@@ -2550,7 +2555,9 @@ impl Encoder {
                     // materialized into it first (timestamps::cpu_copy).
                     if unpredicated && crate::timestamps::cpu_mode() {
                         let readback = h.flags as u32 & wire::M4DX_CMD_READBACK_DST != 0;
-                        match crate::timestamps::cpu_copy(cb, &s, c.src_offset, &d, c.dst_offset, c.size, readback)? {
+                        // Err(DEFERRED) on a helper thread: the queue thread encodes the chunk instead.
+                        let plan = crate::timestamps::cpu_copy(cb, &s, c.src_offset, &d, c.dst_offset, c.size, readback).inspect_err(|_| it.end_encoder())?;
+                        match plan {
                             crate::timestamps::CpuPlan::Copy => {}
                             crate::timestamps::CpuPlan::Materialize(m) => {
                                 it.end_encoder();

@@ -91,14 +91,17 @@ pub const TS_MATERIALIZED: usize = 49;
 // chunks (queue_par_chunks): their CPU cost without the time preempted or waiting.
 pub const SUBMIT_THREAD_CPU: usize = 50;
 pub const QUEUE_PAR_CPU: usize = 51;
-const N_SLOTS: usize = 52;
+// M4DX_TS_MODE=cpu with M4DX_QUEUE_THREADS > 1: helper chunks encoded again because a timestamp read in
+// them saw other owed entries than in queue order (timestamps::spec_apply; count only).
+pub const TS_SPEC_MISS: usize = 52;
+const N_SLOTS: usize = 53;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
     "pso_variant", "pso_dedupe", "pso_archive", "pso_archive_miss", "pso_archive_store", "encode_close", "encode_async", "ecl_wait", "submit_thread", "queue_drain", "pass_carried", "queue_chunks",
     "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss", "ts_resolves", "ts_deferred_copies", "queue_wait", "wait_skipped",
     "pso_deferred", "pso_defer_wait", "stage_memo_hit",
-    "present_drain", "drawable_wait", "present_thread", "ts_cpu_jobs", "ts_materialized", "submit_thread_cpu", "queue_par_cpu"];
+    "present_drain", "drawable_wait", "present_thread", "ts_cpu_jobs", "ts_materialized", "submit_thread_cpu", "queue_par_cpu", "ts_spec_miss"];
 
 struct Slot {
     n: AtomicU64,
