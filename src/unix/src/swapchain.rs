@@ -159,6 +159,10 @@ struct PresentState {
     table: Mtl<ProtocolObject<dyn MTL4ArgumentTable>>,
     display_sync: bool,
     frame: u64,
+    /// M4DX_PRESENT_TRACE=1: presented-handler statistics.
+    trace: Option<crate::pacing::Trace>,
+    /// Holds SyncInterval >= 1 to refresh / n when the display doesn't (pacing.rs; None: M4DX_PRESENT_PACE=0).
+    pacer: Option<crate::pacing::Pacer>,
     drawable_format: MTLPixelFormat,
     /// M4DX_PRESENT_VERIFY=1: what each present showed, read back once its command buffer completed.
     verify: Option<Verify>,
@@ -242,9 +246,11 @@ impl Swapchain {
         layer.setPixelFormat(dfmt);
         layer.setFramebufferOnly(true);
         layer.setDrawableSize(CGSize { width: (w * crate::stereo::eyes()) as f64, height: h as f64 });
-        layer.setMaximumDrawableCount(3);
+        layer.setMaximumDrawableCount(crate::pacing::drawable_count());
         layer.setDisplaySyncEnabled(true);
         view.layer_configured();
+        // M4DX_LAYER_COMMIT=1 (opt-in): also flush on the macdrv path (pacing.rs).
+        crate::pacing::commit();
         queue.mtl.addResidencySet(&layer.residencySet());
 
         let pq = if present_mode() != PresentMode::Old {
@@ -279,6 +285,8 @@ impl Swapchain {
                 table: Mtl(table),
                 display_sync: true,
                 frame: 0,
+                trace: crate::pacing::Trace::new(),
+                pacer: crate::pacing::Pacer::new(),
                 drawable_format: dfmt,
                 verify: if present_verify() { Verify::new(device, pq.as_ref().is_some_and(|p| p.mail.is_some())) } else { None },
                 reproject: None,
@@ -311,6 +319,8 @@ impl Swapchain {
                 table: Mtl(table),
                 display_sync: true,
                 frame: 0,
+                trace: None,
+                pacer: None,
                 drawable_format: dfmt,
                 verify: None,
                 reproject: None,
@@ -451,6 +461,13 @@ impl Swapchain {
             }
         }
         let mut job = take_newest(pq, mail, None);
+        // Pacing (pacing.rs) holds this thread, and through `shown` the app's queue, as the display would.
+        let (paced_ms, t0) = {
+            let mut ps = self.present.lock().unwrap();
+            let si = job.as_ref().map_or(0, |j| j.sync_interval);
+            let paced_ms = ps.pacer.as_mut().map_or(0.0, |p| p.pace(si) * 1000.0);
+            (paced_ms, ps.trace.is_some().then(std::time::Instant::now))
+        };
         let drawable = {
             let _probe = crate::idle::scope(crate::idle::NEXT_DRAWABLE);
             crate::stats::timed(crate::stats::DRAWABLE_WAIT, || {
@@ -459,12 +476,14 @@ impl Swapchain {
                 let want_sync = job.as_ref().is_none_or(|j| j.sync_interval > 0) || !allow_tearing();
                 if ps.display_sync != want_sync {
                     layer.setDisplaySyncEnabled(want_sync);
+                    crate::pacing::commit();
                     ps.display_sync = want_sync;
                 }
                 drop(ps);
                 layer.nextDrawable()
             })
         };
+        let wait_ms = t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         // Frames that completed while the thread waited for the drawable replace a SyncInterval-0 frame.
         job = take_newest(pq, mail, job);
         let Some(job) = job else { return };
@@ -503,6 +522,9 @@ impl Swapchain {
         if present_log() {
             log_presented(as_drawable);
         }
+        if let Some(t) = ps.trace.as_mut() {
+            t.on_present(layer, as_drawable, wait_ms, paced_ms);
+        }
         drawable.present();
         release(&mut st);
         let (done, last) = q.timeline_values(&st);
@@ -522,12 +544,16 @@ impl Swapchain {
         let want_sync = sync_interval > 0 || !allow_tearing();
         if ps.display_sync != want_sync {
             layer.setDisplaySyncEnabled(want_sync);
+            crate::pacing::commit();
             ps.display_sync = want_sync;
         }
+        let paced_ms = ps.pacer.as_mut().map_or(0.0, |p| p.pace(sync_interval) * 1000.0);
+        let t0 = ps.trace.is_some().then(std::time::Instant::now);
         let drawable = {
             let _probe = crate::idle::scope(crate::idle::NEXT_DRAWABLE);
             crate::stats::timed(crate::stats::DRAWABLE_WAIT, || layer.nextDrawable()).ok_or("no drawable")?
         };
+        let wait_ms = t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         let as_drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
 
         let mut st = if on_queue_thread {
@@ -590,6 +616,9 @@ impl Swapchain {
         q.mtl.signalDrawable(as_drawable);
         if present_log() {
             log_presented(as_drawable);
+        }
+        if let Some(t) = ps.trace.as_mut() {
+            t.on_present(layer, as_drawable, wait_ms, paced_ms);
         }
         drawable.present();
         if let Some((ev, n)) = shown {
@@ -836,6 +865,10 @@ impl Swapchain {
         }
         if let Some(layer) = &self.layer {
             layer.setDrawableSize(CGSize { width: (w * crate::stereo::eyes()) as f64, height: h as f64 });
+            crate::pacing::commit();
+            if crate::pacing::trace_on() {
+                crate::pacing::report_props(layer, &format!("after ResizeBuffers({w}x{h})"), true);
+            }
         }
         // M4DX_HDR (`touched` is never set without it): an HDR colour space whose drawable format is gone
         // (ResizeBuffers to 8-bit, or between RGB10A2 and RGBA16F) falls back to SDR, as dxgi.dll does; and the
