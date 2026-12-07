@@ -1,0 +1,135 @@
+info,device,Apple M5 Max,rounds=10,reps=15,heat_ms=2.0
+info,ts,stage_boundary=1,dispatch_boundary=0,blit_boundary=0,ts_freq=24000000
+info,ts,gpu_ticks_per_s=1000007520,cpu_ticks_per_s=1000007520
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic none,0,1620,4484.563,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),0,1620,4406.208,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),0,1620,4469.729,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),0,1620,4505.271,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,0,1620,4395.646,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),0,1620,4387.063,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),0,1620,4455.250,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 own encoder per stamp: queue barrier + writeTimestamp Precise (CPU resolve),0,1620,4408.854,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),0,1620,4466.687,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,0,1620,4510.167,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,0,1620,5474.229,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),0,1617,5497.521,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic none,1,1620,4409.771,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),1,1620,4475.958,32.750,1.000,14.084
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),1,1620,4498.521,0.000,4271975022642.726,14.042
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),1,1620,4471.479,0.000,4047224668131.281,14.083
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,1,1620,4425.063,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),1,1620,4442.625,11.000,1.000,13.917
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),1,1620,4374.000,14.250,1.000,13.958
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 own encoder per stamp: queue barrier + writeTimestamp Precise (CPU resolve),1,1620,4455.833,2.333,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),1,1620,4618.083,2.667,1.000,12.271
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,1,1620,4638.542,0.000,0.995,12.375
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,1,1620,5446.417,0.000,0.996,12.333
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),1,1620,5525.792,0.000,0.995,12.375
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic none,2,1620,4443.542,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),2,1620,4449.792,5.000,1.000,14.083
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),2,1620,4469.667,0.000,4079671373305.228,14.125
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),2,1620,4518.562,0.000,4052077280309.967,14.125
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,2,1620,4406.375,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),2,1620,4445.729,4.083,1.000,13.917
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),2,1620,4372.146,1.708,1.000,13.917
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 own encoder per stamp: queue barrier + writeTimestamp Precise (CPU resolve),2,1620,4388.917,1.375,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),2,1620,4483.292,2.375,1.000,11.917
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,2,1620,4562.479,0.000,0.994,12.375
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,2,1620,5467.688,0.000,0.996,12.375
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),2,1618,5518.042,0.000,0.995,12.333
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic none,3,1620,4407.688,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),3,1620,4412.771,3.000,1.000,14.084
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),3,1620,4458.875,0.000,4270285567149.285,14.083
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),3,1620,4545.333,0.000,4042162215074.297,14.084
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,3,1620,4374.750,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),3,1620,4467.604,4.333,1.000,13.958
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),3,1620,4384.771,3.333,1.000,13.958
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 own encoder per stamp: queue barrier + writeTimestamp Precise (CPU resolve),3,1620,4389.563,2.667,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),3,1617,4486.563,2.500,1.000,12.417
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,3,1620,4670.854,0.000,0.995,12.375
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,3,1618,5334.479,0.000,0.996,12.292
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),3,1620,5505.479,0.000,0.995,12.292
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic none,4,1620,4421.083,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),4,1620,4415.854,3.542,1.000,14.084
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),4,1620,4469.271,0.000,4100833252484.058,14.084
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),4,1620,4448.000,0.000,4225816176107.349,14.084
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,4,1620,4389.437,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),4,1620,4412.500,4.042,1.000,13.958
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),4,1620,4414.271,1.208,1.000,14.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 own encoder per stamp: queue barrier + writeTimestamp Precise (CPU resolve),4,1620,4383.958,3.417,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),4,1620,4660.042,2.125,1.000,11.792
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,4,1620,4541.792,0.000,0.994,12.375
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,4,1620,5479.542,0.000,0.996,12.333
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),4,1620,5539.646,0.000,0.996,12.333
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic none,5,1620,4412.646,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),5,1620,4487.479,2.667,1.000,14.083
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),5,1620,4466.750,0.000,4258374036358.467,14.084
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),5,1620,4459.417,0.000,4009362785893.821,14.125
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,5,1620,4459.875,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),5,1620,4405.042,3.250,1.000,13.958
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),5,1620,4378.646,2.750,1.000,13.958
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 own encoder per stamp: queue barrier + writeTimestamp Precise (CPU resolve),5,1620,4450.979,2.500,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),5,1620,4652.167,1.292,1.000,12.229
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,5,1620,4635.938,0.000,0.993,11.917
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,5,1618,5476.167,0.000,0.996,12.333
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),5,1620,5541.250,0.000,0.996,12.292
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic none,6,1620,4451.750,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),6,1620,4433.604,2.958,1.000,14.042
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),6,1620,4437.896,0.000,4044451663627.157,14.125
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),6,1620,4501.312,0.000,4070518998033.300,14.042
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,6,1620,4375.833,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),6,1620,4453.708,4.125,1.000,13.917
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),6,1620,4366.938,2.167,1.000,13.958
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 own encoder per stamp: queue barrier + writeTimestamp Precise (CPU resolve),6,1620,4403.250,1.542,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),6,1620,4533.583,1.917,1.000,11.771
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,6,1620,4536.583,0.000,0.995,12.167
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,6,1620,5490.167,0.000,0.994,12.333
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),6,1618,5579.771,0.000,0.996,12.292
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic none,7,1620,4436.000,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),7,1620,4417.521,2.875,1.000,14.125
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),7,1620,4479.167,0.000,4057499242754.436,14.083
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),7,1620,4529.250,0.000,4217483131383.682,14.125
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,7,1620,4375.542,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),7,1620,4438.833,3.542,1.000,13.917
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),7,1620,4381.375,1.667,1.000,13.958
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 own encoder per stamp: queue barrier + writeTimestamp Precise (CPU resolve),7,1620,4382.771,3.458,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),7,1617,4636.979,2.292,1.000,12.333
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,7,1617,4710.292,0.000,0.996,12.458
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,7,1618,5464.000,0.000,0.996,12.292
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),7,1620,5978.938,0.000,0.996,12.458
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic none,8,1620,4419.896,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),8,1620,4447.875,3.000,1.000,14.084
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),8,1620,4491.708,0.000,4123098821757.959,14.083
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),8,1620,4469.417,0.000,4220136491091.693,14.084
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,8,1620,4372.250,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),8,1620,4426.583,4.292,1.000,13.917
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),8,1620,4377.146,1.333,1.000,13.958
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 own encoder per stamp: queue barrier + writeTimestamp Precise (CPU resolve),8,1620,4395.875,2.042,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),8,1620,4671.354,2.458,1.000,11.958
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,8,1620,4518.813,0.000,0.995,12.229
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,8,1620,5462.146,0.000,0.996,12.333
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),8,1617,5538.167,0.000,0.995,12.333
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic none,9,1620,4533.813,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),9,1620,4544.229,3.167,1.000,14.084
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),9,1620,4519.208,0.000,4270985922124.606,14.042
+raw,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),9,1620,4504.938,0.000,4117385335974.435,14.083
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,9,1620,4463.813,0.000,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),9,1620,4531.188,3.833,1.000,13.958
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),9,1620,4551.708,2.583,1.000,13.917
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 own encoder per stamp: queue barrier + writeTimestamp Precise (CPU resolve),9,1620,4565.542,2.583,0.000,0.000
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),9,1617,4965.646,1.417,1.000,12.167
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,9,1620,4927.125,0.000,0.995,12.292
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,9,1618,5812.438,0.000,0.996,12.333
+raw,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),9,1620,5661.938,0.000,0.996,12.292
+sum,ts,300 passes / 22 CBs / 600 timestamps,classic none,10,MHz=1620,frame_us=4428.54,Mcycles=7.1742,ratio_vs_classic none=1.000,cpu_resolve_us=0.00,stampspan_over_framespan=0.00,pass_us_from_stamps=0.00,check=ok
+sum,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary (CPU resolve),10,MHz=1620,frame_us=4440.74,Mcycles=7.1940,ratio_vs_classic none=1.001,cpu_resolve_us=3.00,stampspan_over_framespan=1.00,pass_us_from_stamps=14.08,check=ok
+sum,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + 1 GPU resolve (extra CB),10,MHz=1620,frame_us=4469.70,Mcycles=7.2409,ratio_vs_classic none=1.010,cpu_resolve_us=0.00,stampspan_over_framespan=4111966037121.01,pass_us_from_stamps=14.08,check=FAIL
+sum,ts,300 passes / 22 CBs / 600 timestamps,classic stage-boundary + GPU resolve per CB (in the next CB),10,MHz=1620,frame_us=4503.12,Mcycles=7.2951,ratio_vs_classic none=1.011,cpu_resolve_us=0.00,stampspan_over_framespan=4061298139171.63,pass_us_from_stamps=14.08,check=FAIL
+sum,ts,300 passes / 22 CBs / 600 timestamps,MTL4 none,10,MHz=1620,frame_us=4392.54,Mcycles=7.1159,ratio_vs_classic none=0.990,cpu_resolve_us=0.00,stampspan_over_framespan=0.00,pass_us_from_stamps=0.00,check=ok
+sum,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Precise (CPU resolve),10,MHz=1620,frame_us=4440.73,Mcycles=7.1940,ratio_vs_classic none=1.000,cpu_resolve_us=4.06,stampspan_over_framespan=1.00,pass_us_from_stamps=13.92,check=ok
+sum,ts,300 passes / 22 CBs / 600 timestamps,MTL4 encoder writeTimestamp Relaxed (CPU resolve),10,MHz=1620,frame_us=4380.01,Mcycles=7.0956,ratio_vs_classic none=0.992,cpu_resolve_us=1.94,stampspan_over_framespan=1.00,pass_us_from_stamps=13.96,check=ok
+sum,ts,300 passes / 22 CBs / 600 timestamps,MTL4 own encoder per stamp: queue barrier + writeTimestamp Precise (CPU resolve),10,MHz=1620,frame_us=4399.56,Mcycles=7.1273,ratio_vs_classic none=0.993,cpu_resolve_us=2.42,stampspan_over_framespan=0.00,pass_us_from_stamps=0.00,check=FAIL
+sum,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB writeTimestampIntoHeap (CPU resolve),10,MHz=1620,frame_us=4627.53,Mcycles=7.4966,ratio_vs_classic none=1.046,cpu_resolve_us=2.21,stampspan_over_framespan=1.00,pass_us_from_stamps=12.06,check=ok
+sum,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + 1 GPU resolveCounterHeap,10,MHz=1620,frame_us=4599.21,Mcycles=7.4507,ratio_vs_classic none=1.039,cpu_resolve_us=0.00,stampspan_over_framespan=0.99,pass_us_from_stamps=12.33,check=ok
+sum,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB,10,MHz=1620,frame_us=5470.96,Mcycles=8.8630,ratio_vs_classic none=1.234,cpu_resolve_us=0.00,stampspan_over_framespan=1.00,pass_us_from_stamps=12.33,check=ok
+sum,ts,300 passes / 22 CBs / 600 timestamps,MTL4 CB stamps + GPU resolve per CB + copy (M4DX #224),10,MHz=1620,frame_us=5538.91,Mcycles=8.9730,ratio_vs_classic none=1.253,cpu_resolve_us=0.00,stampspan_over_framespan=1.00,pass_us_from_stamps=12.31,check=ok
