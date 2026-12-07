@@ -88,6 +88,10 @@ copies between formats in the window). 8,859 textures live:
 
 ## M4DX_TEX_USAGE_NARROW=1/2 (opt-in, off by default; level 1 is safe on HZD but gains nothing)
 
+> **Renumbered by research/fix_pfv.md (branch fix-pfv, supersedes #254).** The levels below are #254's. Now:
+> `1` = fully typed RT/DSV-only textures whose family no allowed view reinterprets (new, the safe level), `2` = this
+> section's level 1, `3` = this section's level 2 (misrenders HZD).
+
 Levels (2026-12-07): **1** narrows render-target-only and UAV-only colour textures, but keeps PFV on textures that
 are both RENDER_TARGET and UNORDERED_ACCESS. **2** narrows those too (this was `=1` in the first version and is
 the variant timed and broken below). The rest of this section applies to both levels.
