@@ -1,0 +1,454 @@
+# R,group,case,sync,round,classic_us,mtl4_us,classic_mhz,mtl4_mhz
+# S,group,case,sync,kept/rounds,classic_us,mtl4_us,classic_mhz,mtl4_mhz,classic_mcyc,mtl4_mcyc,ratio_mtl4/classic,verify
+R,ctl,compute ALU dispatch (timing parity),bar,0,503.62,503.94,1620,1620
+R,ctl,compute ALU dispatch (timing parity),bar,1,501.79,501.27,1620,1620
+R,ctl,compute ALU dispatch (timing parity),bar,2,502.00,501.75,1620,1620
+R,ctl,compute ALU dispatch (timing parity),bar,3,502.19,501.44,1620,1620
+R,ctl,compute ALU dispatch (timing parity),bar,4,501.81,501.73,1620,1620
+R,ctl,compute ALU dispatch (timing parity),bar,5,502.17,502.02,1620,1620
+R,ctl,compute ALU dispatch (timing parity),bar,6,501.67,501.73,1620,1620
+R,ctl,compute ALU dispatch (timing parity),bar,7,502.00,501.83,1620,1620
+R,ctl,compute ALU dispatch (timing parity),bar,8,502.15,501.90,1620,1620
+S,ctl,compute ALU dispatch (timing parity),bar,9/9,502.0,501.8,1620,1620,0.8132,0.8128,1.000,OK
+R,ctl,1 pass 64x64 rgba8 clear/dontcare,bar,0,6.90,6.25,1620,1620
+R,ctl,1 pass 64x64 rgba8 clear/dontcare,bar,1,7.15,6.38,1620,1620
+R,ctl,1 pass 64x64 rgba8 clear/dontcare,bar,2,6.67,6.08,1620,1620
+R,ctl,1 pass 64x64 rgba8 clear/dontcare,bar,3,7.50,6.08,1620,1620
+R,ctl,1 pass 64x64 rgba8 clear/dontcare,bar,4,6.90,6.25,1620,1620
+R,ctl,1 pass 64x64 rgba8 clear/dontcare,bar,5,7.81,6.19,1620,1620
+R,ctl,1 pass 64x64 rgba8 clear/dontcare,bar,6,7.02,6.33,1620,1620
+R,ctl,1 pass 64x64 rgba8 clear/dontcare,bar,7,7.19,6.19,1620,1620
+R,ctl,1 pass 64x64 rgba8 clear/dontcare,bar,8,6.98,6.10,1620,1620
+S,ctl,1 pass 64x64 rgba8 clear/dontcare,bar,9/9,7.0,6.2,1620,1620,0.0114,0.0100,0.892,OK
+R,ls,rgba16f merged: 1 pass, N draws,bar,0,50.63,50.67,1620,1620
+R,ls,rgba16f merged: 1 pass, N draws,bar,1,50.56,50.90,1620,1620
+R,ls,rgba16f merged: 1 pass, N draws,bar,2,50.60,50.65,1620,1620
+R,ls,rgba16f merged: 1 pass, N draws,bar,3,50.50,50.58,1620,1620
+R,ls,rgba16f merged: 1 pass, N draws,bar,4,50.94,50.81,1620,1620
+R,ls,rgba16f merged: 1 pass, N draws,bar,5,50.63,50.79,1620,1620
+R,ls,rgba16f merged: 1 pass, N draws,bar,6,50.56,50.56,1620,1620
+R,ls,rgba16f merged: 1 pass, N draws,bar,7,50.50,50.58,1620,1620
+R,ls,rgba16f merged: 1 pass, N draws,bar,8,50.67,50.75,1620,1620
+S,ls,rgba16f merged: 1 pass, N draws,bar,9/9,50.6,50.7,1620,1620,0.0820,0.0821,1.002,OK
+R,ls,rgba16f N passes load/store,bar,0,149.00,229.44,1620,1620
+R,ls,rgba16f N passes load/store,bar,1,148.54,228.60,1620,1620
+R,ls,rgba16f N passes load/store,bar,2,148.83,227.04,1620,1620
+R,ls,rgba16f N passes load/store,bar,3,148.02,227.54,1620,1620
+R,ls,rgba16f N passes load/store,bar,4,148.08,227.21,1620,1620
+R,ls,rgba16f N passes load/store,bar,5,148.15,227.04,1620,1620
+R,ls,rgba16f N passes load/store,bar,6,148.29,227.00,1620,1620
+R,ls,rgba16f N passes load/store,bar,7,148.25,226.98,1620,1620
+R,ls,rgba16f N passes load/store,bar,8,148.42,227.23,1620,1620
+S,ls,rgba16f N passes load/store,bar,9/9,148.3,227.2,1620,1620,0.2402,0.3681,1.533,OK
+R,ls,rgba16f N passes load/store,none,0,148.87,148.56,1620,1620
+R,ls,rgba16f N passes load/store,none,1,148.10,148.56,1620,1620
+R,ls,rgba16f N passes load/store,none,2,148.21,148.19,1620,1620
+R,ls,rgba16f N passes load/store,none,3,148.15,148.35,1620,1620
+R,ls,rgba16f N passes load/store,none,4,148.10,147.88,1620,1620
+R,ls,rgba16f N passes load/store,none,5,148.35,148.29,1620,1620
+R,ls,rgba16f N passes load/store,none,6,148.27,147.77,1612,1620
+R,ls,rgba16f N passes load/store,none,7,147.88,147.92,1620,1620
+R,ls,rgba16f N passes load/store,none,8,148.58,148.29,1620,1620
+S,ls,rgba16f N passes load/store,none,9/9,148.2,148.3,1620,1620,0.2400,0.2402,1.000,OK
+R,ls,rgba16f N passes load/store,ff,0,148.92,146.88,1620,1620
+R,ls,rgba16f N passes load/store,ff,1,148.42,148.40,1620,1620
+R,ls,rgba16f N passes load/store,ff,2,148.33,148.27,1620,1620
+R,ls,rgba16f N passes load/store,ff,3,148.81,148.48,1620,1620
+R,ls,rgba16f N passes load/store,ff,4,148.27,148.42,1620,1620
+R,ls,rgba16f N passes load/store,ff,5,148.60,148.33,1620,1620
+R,ls,rgba16f N passes load/store,ff,6,148.87,148.06,1620,1620
+R,ls,rgba16f N passes load/store,ff,7,148.65,147.87,1620,1620
+R,ls,rgba16f N passes load/store,ff,8,148.42,148.38,1620,1620
+S,ls,rgba16f N passes load/store,ff,9/9,148.6,148.3,1620,1620,0.2407,0.2403,0.998,OK
+R,ls,rgba16f N passes clear/store,bar,0,158.63,237.42,1620,1620
+R,ls,rgba16f N passes clear/store,bar,1,158.60,237.81,1620,1620
+R,ls,rgba16f N passes clear/store,bar,2,158.81,236.98,1620,1620
+R,ls,rgba16f N passes clear/store,bar,3,158.96,240.12,1620,1620
+R,ls,rgba16f N passes clear/store,bar,4,158.92,238.94,1620,1620
+R,ls,rgba16f N passes clear/store,bar,5,158.75,238.40,1620,1620
+R,ls,rgba16f N passes clear/store,bar,6,158.92,238.42,1620,1620
+R,ls,rgba16f N passes clear/store,bar,7,158.94,238.83,1620,1620
+R,ls,rgba16f N passes clear/store,bar,8,158.94,238.04,1620,1620
+S,ls,rgba16f N passes clear/store,bar,9/9,158.9,238.4,1620,1620,0.2574,0.3862,1.500,OK
+R,ls,rgba16f N passes dontcare/store,bar,0,146.38,225.48,1620,1620
+R,ls,rgba16f N passes dontcare/store,bar,1,146.52,226.50,1620,1620
+R,ls,rgba16f N passes dontcare/store,bar,2,146.37,225.50,1620,1620
+R,ls,rgba16f N passes dontcare/store,bar,3,146.62,225.37,1620,1620
+R,ls,rgba16f N passes dontcare/store,bar,4,146.60,225.85,1620,1620
+R,ls,rgba16f N passes dontcare/store,bar,5,146.15,225.73,1620,1620
+R,ls,rgba16f N passes dontcare/store,bar,6,146.54,225.96,1620,1620
+R,ls,rgba16f N passes dontcare/store,bar,7,146.48,224.92,1620,1620
+R,ls,rgba16f N passes dontcare/store,bar,8,146.12,224.81,1620,1620
+S,ls,rgba16f N passes dontcare/store,bar,9/9,146.5,225.5,1620,1620,0.2373,0.3653,1.541,OK
+R,ls,rgba16f N passes load/dontcare,bar,0,106.56,175.73,1620,1620
+R,ls,rgba16f N passes load/dontcare,bar,1,106.13,175.94,1620,1620
+R,ls,rgba16f N passes load/dontcare,bar,2,113.33,174.19,1620,1620
+R,ls,rgba16f N passes load/dontcare,bar,3,121.48,174.81,1620,1620
+R,ls,rgba16f N passes load/dontcare,bar,4,115.58,174.29,1620,1620
+R,ls,rgba16f N passes load/dontcare,bar,5,107.44,173.79,1620,1620
+R,ls,rgba16f N passes load/dontcare,bar,6,108.56,171.54,1620,1620
+R,ls,rgba16f N passes load/dontcare,bar,7,109.19,175.88,1620,1620
+R,ls,rgba16f N passes load/dontcare,bar,8,112.60,175.44,1620,1620
+S,ls,rgba16f N passes load/dontcare,bar,9/9,109.2,174.8,1620,1620,0.1769,0.2832,1.580,OK
+R,ls,rgba16f N passes clear/dontcare,bar,0,106.52,174.75,1620,1620
+R,ls,rgba16f N passes clear/dontcare,bar,1,107.06,176.33,1620,1620
+R,ls,rgba16f N passes clear/dontcare,bar,2,117.73,175.06,1620,1620
+R,ls,rgba16f N passes clear/dontcare,bar,3,112.19,175.31,1620,1620
+R,ls,rgba16f N passes clear/dontcare,bar,4,113.19,175.33,1620,1620
+R,ls,rgba16f N passes clear/dontcare,bar,5,107.27,175.37,1620,1620
+R,ls,rgba16f N passes clear/dontcare,bar,6,116.48,174.85,1620,1620
+R,ls,rgba16f N passes clear/dontcare,bar,7,111.19,175.81,1620,1620
+R,ls,rgba16f N passes clear/dontcare,bar,8,110.58,175.25,1620,1620
+S,ls,rgba16f N passes clear/dontcare,bar,9/9,111.2,175.3,1620,1620,0.1801,0.2840,1.581,OK
+R,ls,rgba16f N passes clear/dontcare,none,0,108.27,105.38,1620,1620
+R,ls,rgba16f N passes clear/dontcare,none,1,113.35,106.08,1620,1620
+R,ls,rgba16f N passes clear/dontcare,none,2,111.46,103.79,1620,1620
+R,ls,rgba16f N passes clear/dontcare,none,3,105.88,104.83,1620,1620
+R,ls,rgba16f N passes clear/dontcare,none,4,105.92,104.96,1620,1620
+R,ls,rgba16f N passes clear/dontcare,none,5,116.15,104.90,1620,1620
+R,ls,rgba16f N passes clear/dontcare,none,6,119.23,104.90,1620,1620
+R,ls,rgba16f N passes clear/dontcare,none,7,109.44,105.38,1620,1620
+R,ls,rgba16f N passes clear/dontcare,none,8,117.54,104.75,1620,1620
+S,ls,rgba16f N passes clear/dontcare,none,9/9,111.5,104.9,1620,1620,0.1806,0.1699,0.936,OK
+R,ls,rgba16f N passes clear/dontcare,ff,0,120.04,105.37,1620,1620
+R,ls,rgba16f N passes clear/dontcare,ff,1,113.75,105.25,1620,1620
+R,ls,rgba16f N passes clear/dontcare,ff,2,107.81,104.81,1620,1620
+R,ls,rgba16f N passes clear/dontcare,ff,3,106.25,104.67,1620,1620
+R,ls,rgba16f N passes clear/dontcare,ff,4,105.31,104.88,1620,1620
+R,ls,rgba16f N passes clear/dontcare,ff,5,106.15,104.62,1620,1620
+R,ls,rgba16f N passes clear/dontcare,ff,6,116.50,104.98,1620,1620
+R,ls,rgba16f N passes clear/dontcare,ff,7,117.35,105.04,1620,1620
+R,ls,rgba16f N passes clear/dontcare,ff,8,110.79,105.00,1620,1620
+S,ls,rgba16f N passes clear/dontcare,ff,9/9,110.8,105.0,1620,1620,0.1795,0.1701,0.948,OK
+R,ls,rgba16f N passes dontcare/dontcare,bar,0,106.92,170.50,1620,1620
+R,ls,rgba16f N passes dontcare/dontcare,bar,1,106.85,171.44,1620,1620
+R,ls,rgba16f N passes dontcare/dontcare,bar,2,111.35,169.21,1620,1620
+R,ls,rgba16f N passes dontcare/dontcare,bar,3,104.15,170.46,1620,1620
+R,ls,rgba16f N passes dontcare/dontcare,bar,4,113.83,169.87,1620,1620
+R,ls,rgba16f N passes dontcare/dontcare,bar,5,112.48,171.58,1620,1620
+R,ls,rgba16f N passes dontcare/dontcare,bar,6,118.44,171.69,1620,1620
+R,ls,rgba16f N passes dontcare/dontcare,bar,7,112.90,170.54,1620,1620
+R,ls,rgba16f N passes dontcare/dontcare,bar,8,123.98,172.12,1620,1620
+S,ls,rgba16f N passes dontcare/dontcare,bar,9/9,112.5,170.5,1620,1620,0.1822,0.2763,1.520,OK
+R,msaa,1x rgba16f+d32 clear/store (reference),bar,0,178.85,239.17,1610,1620
+R,msaa,1x rgba16f+d32 clear/store (reference),bar,1,177.73,238.56,1620,1620
+R,msaa,1x rgba16f+d32 clear/store (reference),bar,2,178.06,238.48,1620,1620
+R,msaa,1x rgba16f+d32 clear/store (reference),bar,3,177.75,239.04,1620,1620
+R,msaa,1x rgba16f+d32 clear/store (reference),bar,4,178.10,238.44,1620,1620
+R,msaa,1x rgba16f+d32 clear/store (reference),bar,5,178.23,239.00,1620,1620
+R,msaa,1x rgba16f+d32 clear/store (reference),bar,6,177.83,237.85,1620,1620
+R,msaa,1x rgba16f+d32 clear/store (reference),bar,7,178.98,239.23,1620,1620
+R,msaa,1x rgba16f+d32 clear/store (reference),bar,8,178.54,237.94,1620,1620
+S,msaa,1x rgba16f+d32 clear/store (reference),bar,9/9,178.1,238.6,1620,1620,0.2885,0.3865,1.339,OK
+R,msaa,4x rgba16f+d32 clear/resolve,bar,0,193.69,286.67,1620,1620
+R,msaa,4x rgba16f+d32 clear/resolve,bar,1,193.12,286.48,1620,1620
+R,msaa,4x rgba16f+d32 clear/resolve,bar,2,193.56,286.10,1620,1620
+R,msaa,4x rgba16f+d32 clear/resolve,bar,3,193.79,286.15,1620,1620
+R,msaa,4x rgba16f+d32 clear/resolve,bar,4,194.10,286.96,1620,1620
+R,msaa,4x rgba16f+d32 clear/resolve,bar,5,194.37,288.12,1620,1620
+R,msaa,4x rgba16f+d32 clear/resolve,bar,6,195.00,287.35,1620,1620
+R,msaa,4x rgba16f+d32 clear/resolve,bar,7,194.42,288.21,1620,1620
+R,msaa,4x rgba16f+d32 clear/resolve,bar,8,194.67,287.69,1620,1620
+S,msaa,4x rgba16f+d32 clear/resolve,bar,9/9,194.1,287.0,1620,1620,0.3144,0.4649,1.478,OK
+R,msaa,4x rgba16f+d32 clear/store+resolve,bar,0,699.88,779.58,1620,1620
+R,msaa,4x rgba16f+d32 clear/store+resolve,bar,1,699.96,781.77,1620,1620
+R,msaa,4x rgba16f+d32 clear/store+resolve,bar,2,700.31,781.17,1620,1620
+R,msaa,4x rgba16f+d32 clear/store+resolve,bar,3,702.00,781.42,1620,1620
+R,msaa,4x rgba16f+d32 clear/store+resolve,bar,4,700.06,780.29,1620,1620
+R,msaa,4x rgba16f+d32 clear/store+resolve,bar,5,699.88,779.77,1620,1620
+R,msaa,4x rgba16f+d32 clear/store+resolve,bar,6,700.38,779.58,1620,1620
+R,msaa,4x rgba16f+d32 clear/store+resolve,bar,7,699.81,780.31,1620,1620
+R,msaa,4x rgba16f+d32 clear/store+resolve,bar,8,700.35,780.56,1620,1620
+S,msaa,4x rgba16f+d32 clear/store+resolve,bar,9/9,700.1,780.3,1620,1620,1.1341,1.2641,1.115,OK
+R,msaa,4x rgba16f+d32 load/store (last resolves),bar,0,882.25,963.42,1620,1620
+R,msaa,4x rgba16f+d32 load/store (last resolves),bar,1,883.25,963.12,1620,1620
+R,msaa,4x rgba16f+d32 load/store (last resolves),bar,2,882.37,963.25,1620,1620
+R,msaa,4x rgba16f+d32 load/store (last resolves),bar,3,882.87,963.52,1620,1620
+R,msaa,4x rgba16f+d32 load/store (last resolves),bar,4,882.90,963.25,1620,1620
+R,msaa,4x rgba16f+d32 load/store (last resolves),bar,5,883.04,961.40,1620,1620
+R,msaa,4x rgba16f+d32 load/store (last resolves),bar,6,882.40,963.65,1620,1620
+R,msaa,4x rgba16f+d32 load/store (last resolves),bar,7,882.71,963.75,1620,1620
+R,msaa,4x rgba16f+d32 load/store (last resolves),bar,8,882.56,963.33,1620,1620
+S,msaa,4x rgba16f+d32 load/store (last resolves),bar,9/9,882.7,963.3,1620,1620,1.4300,1.5606,1.092,OK
+R,msaa,4x rgba16f+d32 memoryless clear/resolve,bar,0,185.96,277.35,1620,1620
+R,msaa,4x rgba16f+d32 memoryless clear/resolve,bar,1,185.58,279.63,1620,1620
+R,msaa,4x rgba16f+d32 memoryless clear/resolve,bar,2,185.96,278.54,1620,1620
+R,msaa,4x rgba16f+d32 memoryless clear/resolve,bar,3,185.40,278.62,1620,1620
+R,msaa,4x rgba16f+d32 memoryless clear/resolve,bar,4,185.75,279.21,1620,1620
+R,msaa,4x rgba16f+d32 memoryless clear/resolve,bar,5,185.40,279.62,1620,1620
+R,msaa,4x rgba16f+d32 memoryless clear/resolve,bar,6,186.17,279.48,1620,1620
+R,msaa,4x rgba16f+d32 memoryless clear/resolve,bar,7,185.63,279.23,1620,1620
+R,msaa,4x rgba16f+d32 memoryless clear/resolve,bar,8,186.02,278.06,1620,1620
+S,msaa,4x rgba16f+d32 memoryless clear/resolve,bar,9/9,185.8,279.2,1620,1620,0.3009,0.4523,1.503,OK
+R,ds,d32 only load/store,bar,0,319.42,381.46,1620,1620
+R,ds,d32 only load/store,bar,1,319.21,383.33,1620,1620
+R,ds,d32 only load/store,bar,2,318.58,381.50,1620,1620
+R,ds,d32 only load/store,bar,3,318.08,383.15,1620,1620
+R,ds,d32 only load/store,bar,4,319.04,381.81,1620,1620
+R,ds,d32 only load/store,bar,5,318.48,381.83,1620,1620
+R,ds,d32 only load/store,bar,6,319.08,381.67,1620,1620
+R,ds,d32 only load/store,bar,7,318.81,381.56,1620,1620
+R,ds,d32 only load/store,bar,8,319.21,380.79,1620,1620
+S,ds,d32 only load/store,bar,9/9,319.0,381.7,1620,1620,0.5168,0.6183,1.197,OK
+R,ds,d32 only clear/store,bar,0,116.79,176.48,1620,1620
+R,ds,d32 only clear/store,bar,1,116.37,177.77,1620,1620
+R,ds,d32 only clear/store,bar,2,116.60,176.46,1620,1620
+R,ds,d32 only clear/store,bar,3,116.71,177.92,1620,1620
+R,ds,d32 only clear/store,bar,4,115.75,177.56,1620,1620
+R,ds,d32 only clear/store,bar,5,117.08,178.31,1620,1620
+R,ds,d32 only clear/store,bar,6,120.35,176.85,1620,1620
+R,ds,d32 only clear/store,bar,7,115.88,178.46,1620,1620
+R,ds,d32 only clear/store,bar,8,117.50,176.94,1620,1620
+S,ds,d32 only clear/store,bar,9/9,116.7,177.6,1620,1620,0.1891,0.2877,1.523,OK
+R,ds,d32 only clear/dontcare,bar,0,102.79,132.10,1620,1620
+R,ds,d32 only clear/dontcare,bar,1,117.77,133.50,1620,1620
+R,ds,d32 only clear/dontcare,bar,2,104.10,132.98,1620,1620
+R,ds,d32 only clear/dontcare,bar,3,99.83,133.90,1620,1620
+R,ds,d32 only clear/dontcare,bar,4,99.00,132.81,1620,1620
+R,ds,d32 only clear/dontcare,bar,5,104.02,133.52,1620,1620
+R,ds,d32 only clear/dontcare,bar,6,114.10,133.67,1620,1620
+R,ds,d32 only clear/dontcare,bar,7,114.19,134.56,1620,1620
+R,ds,d32 only clear/dontcare,bar,8,119.69,132.62,1620,1620
+S,ds,d32 only clear/dontcare,bar,9/9,104.1,133.5,1620,1620,0.1686,0.2163,1.277,OK
+R,ds,rgba16f+d32 load/store,bar,0,325.62,387.21,1620,1620
+R,ds,rgba16f+d32 load/store,bar,1,326.17,387.19,1620,1620
+R,ds,rgba16f+d32 load/store,bar,2,325.75,386.38,1620,1620
+R,ds,rgba16f+d32 load/store,bar,3,325.81,387.56,1620,1620
+R,ds,rgba16f+d32 load/store,bar,4,326.37,386.13,1620,1620
+R,ds,rgba16f+d32 load/store,bar,5,325.77,387.81,1620,1620
+R,ds,rgba16f+d32 load/store,bar,6,326.17,386.73,1620,1620
+R,ds,rgba16f+d32 load/store,bar,7,325.92,387.19,1620,1620
+R,ds,rgba16f+d32 load/store,bar,8,325.77,387.00,1620,1620
+S,ds,rgba16f+d32 load/store,bar,9/9,325.8,387.2,1620,1620,0.5278,0.6272,1.188,OK
+R,ds,rgba16f+d32s8 clear/store,bar,0,179.31,240.31,1620,1620
+R,ds,rgba16f+d32s8 clear/store,bar,1,179.35,241.60,1620,1620
+R,ds,rgba16f+d32s8 clear/store,bar,2,179.90,240.04,1620,1620
+R,ds,rgba16f+d32s8 clear/store,bar,3,179.94,240.48,1620,1620
+R,ds,rgba16f+d32s8 clear/store,bar,4,179.17,239.90,1620,1620
+R,ds,rgba16f+d32s8 clear/store,bar,5,179.56,240.83,1620,1620
+R,ds,rgba16f+d32s8 clear/store,bar,6,179.90,239.75,1620,1620
+R,ds,rgba16f+d32s8 clear/store,bar,7,179.25,240.46,1620,1620
+R,ds,rgba16f+d32s8 clear/store,bar,8,179.25,239.75,1620,1620
+S,ds,rgba16f+d32s8 clear/store,bar,9/9,179.4,240.3,1620,1620,0.2906,0.3893,1.339,OK
+R,ds,rgba16f+d32s8 load/store,bar,0,383.56,444.21,1620,1620
+R,ds,rgba16f+d32s8 load/store,bar,1,383.21,445.79,1620,1620
+R,ds,rgba16f+d32s8 load/store,bar,2,386.08,444.48,1620,1620
+R,ds,rgba16f+d32s8 load/store,bar,3,383.15,445.08,1620,1620
+R,ds,rgba16f+d32s8 load/store,bar,4,383.25,444.92,1620,1620
+R,ds,rgba16f+d32s8 load/store,bar,5,384.12,444.58,1620,1620
+R,ds,rgba16f+d32s8 load/store,bar,6,384.23,445.50,1620,1620
+R,ds,rgba16f+d32s8 load/store,bar,7,383.13,443.98,1620,1620
+R,ds,rgba16f+d32s8 load/store,bar,8,383.56,444.83,1620,1620
+S,ds,rgba16f+d32s8 load/store,bar,9/9,383.6,444.8,1620,1620,0.6214,0.7206,1.159,OK
+R,gbuf,merged: 1 pass 512 draws,bar,0,78.48,78.54,1620,1620
+R,gbuf,merged: 1 pass 512 draws,bar,1,78.56,78.27,1620,1620
+R,gbuf,merged: 1 pass 512 draws,bar,2,78.42,78.21,1620,1620
+R,gbuf,merged: 1 pass 512 draws,bar,3,78.65,78.13,1620,1620
+R,gbuf,merged: 1 pass 512 draws,bar,4,78.44,78.06,1620,1620
+R,gbuf,merged: 1 pass 512 draws,bar,5,78.37,78.21,1620,1620
+R,gbuf,merged: 1 pass 512 draws,bar,6,78.88,78.94,1620,1620
+R,gbuf,merged: 1 pass 512 draws,bar,7,78.25,78.42,1620,1620
+R,gbuf,merged: 1 pass 512 draws,bar,8,78.48,78.17,1620,1620
+S,gbuf,merged: 1 pass 512 draws,bar,9/9,78.5,78.2,1620,1620,0.1271,0.1267,0.997,OK
+R,gbuf,16 passes load/store,bar,0,344.00,453.87,1620,1620
+R,gbuf,16 passes load/store,bar,1,344.13,453.92,1620,1620
+R,gbuf,16 passes load/store,bar,2,343.75,453.90,1620,1620
+R,gbuf,16 passes load/store,bar,3,343.96,454.35,1620,1620
+R,gbuf,16 passes load/store,bar,4,344.15,453.81,1620,1620
+R,gbuf,16 passes load/store,bar,5,343.81,454.19,1620,1620
+R,gbuf,16 passes load/store,bar,6,344.06,454.13,1620,1620
+R,gbuf,16 passes load/store,bar,7,343.81,454.08,1620,1620
+R,gbuf,16 passes load/store,bar,8,344.15,454.17,1620,1620
+S,gbuf,16 passes load/store,bar,9/9,344.0,454.1,1620,1620,0.5573,0.7356,1.320,OK
+R,gbuf,"22 lists: MTL4 suspend/resume 22 CBs; classic parallel encoder 22 subs",bar,0,64.69,78.35,1620,1620
+R,gbuf,"22 lists: MTL4 suspend/resume 22 CBs; classic parallel encoder 22 subs",bar,1,64.87,78.25,1620,1620
+R,gbuf,"22 lists: MTL4 suspend/resume 22 CBs; classic parallel encoder 22 subs",bar,2,65.04,78.23,1620,1620
+R,gbuf,"22 lists: MTL4 suspend/resume 22 CBs; classic parallel encoder 22 subs",bar,3,64.81,78.38,1620,1620
+R,gbuf,"22 lists: MTL4 suspend/resume 22 CBs; classic parallel encoder 22 subs",bar,4,65.00,78.69,1620,1620
+R,gbuf,"22 lists: MTL4 suspend/resume 22 CBs; classic parallel encoder 22 subs",bar,5,64.73,78.94,1620,1620
+R,gbuf,"22 lists: MTL4 suspend/resume 22 CBs; classic parallel encoder 22 subs",bar,6,64.87,78.31,1620,1620
+R,gbuf,"22 lists: MTL4 suspend/resume 22 CBs; classic parallel encoder 22 subs",bar,7,64.90,78.46,1620,1620
+R,gbuf,"22 lists: MTL4 suspend/resume 22 CBs; classic parallel encoder 22 subs",bar,8,64.73,78.06,1620,1620
+S,gbuf,"22 lists: MTL4 suspend/resume 22 CBs; classic parallel encoder 22 subs",bar,9/9,64.9,78.4,1620,1620,0.1051,0.1269,1.209,OK
+R,gbuf,22 passes load/store, 1 CB,bar,0,387.13,486.31,1620,1620
+R,gbuf,22 passes load/store, 1 CB,bar,1,387.52,486.75,1620,1620
+R,gbuf,22 passes load/store, 1 CB,bar,2,386.92,486.65,1620,1620
+R,gbuf,22 passes load/store, 1 CB,bar,3,386.40,486.42,1620,1620
+R,gbuf,22 passes load/store, 1 CB,bar,4,387.65,487.88,1620,1620
+R,gbuf,22 passes load/store, 1 CB,bar,5,386.90,486.35,1620,1620
+R,gbuf,22 passes load/store, 1 CB,bar,6,387.10,487.48,1620,1620
+R,gbuf,22 passes load/store, 1 CB,bar,7,387.25,487.04,1620,1620
+R,gbuf,22 passes load/store, 1 CB,bar,8,387.33,486.58,1620,1620
+S,gbuf,22 passes load/store, 1 CB,bar,9/9,387.1,486.6,1620,1620,0.6271,0.7884,1.258,OK
+R,gbuf,22 passes load/store, 22 CBs,bar,0,495.75,512.27,1620,1620
+R,gbuf,22 passes load/store, 22 CBs,bar,1,483.96,512.42,1620,1620
+R,gbuf,22 passes load/store, 22 CBs,bar,2,502.23,513.42,1620,1620
+R,gbuf,22 passes load/store, 22 CBs,bar,3,497.42,513.48,1620,1620
+R,gbuf,22 passes load/store, 22 CBs,bar,4,545.54,513.10,1620,1620
+R,gbuf,22 passes load/store, 22 CBs,bar,5,466.98,512.04,1620,1620
+R,gbuf,22 passes load/store, 22 CBs,bar,6,494.42,511.65,1620,1620
+R,gbuf,22 passes load/store, 22 CBs,bar,7,485.69,511.00,1620,1620
+R,gbuf,22 passes load/store, 22 CBs,bar,8,506.81,512.31,1620,1620
+S,gbuf,22 passes load/store, 22 CBs,bar,9/9,495.7,512.3,1620,1620,0.8031,0.8299,1.033,OK
+R,gbuf,22 passes load/store, 1 CB,none,0,348.83,348.83,1620,1620
+R,gbuf,22 passes load/store, 1 CB,none,1,350.40,348.79,1620,1620
+R,gbuf,22 passes load/store, 1 CB,none,2,348.65,349.31,1620,1620
+R,gbuf,22 passes load/store, 1 CB,none,3,348.73,348.52,1620,1620
+R,gbuf,22 passes load/store, 1 CB,none,4,348.85,349.06,1620,1620
+R,gbuf,22 passes load/store, 1 CB,none,5,348.58,348.87,1620,1620
+R,gbuf,22 passes load/store, 1 CB,none,6,348.81,349.23,1620,1620
+R,gbuf,22 passes load/store, 1 CB,none,7,348.87,349.06,1620,1620
+R,gbuf,22 passes load/store, 1 CB,none,8,348.69,348.65,1620,1620
+S,gbuf,22 passes load/store, 1 CB,none,9/9,348.8,348.9,1620,1620,0.5651,0.5652,1.001,RACE(mtl4 wrong)
+R,gbuf,22 passes load/store, 1 CB,ff,0,386.13,385.46,1620,1620
+R,gbuf,22 passes load/store, 1 CB,ff,1,386.12,386.58,1620,1620
+R,gbuf,22 passes load/store, 1 CB,ff,2,387.00,386.96,1620,1620
+R,gbuf,22 passes load/store, 1 CB,ff,3,387.31,387.25,1620,1620
+R,gbuf,22 passes load/store, 1 CB,ff,4,387.62,387.40,1620,1620
+R,gbuf,22 passes load/store, 1 CB,ff,5,387.08,387.42,1620,1620
+R,gbuf,22 passes load/store, 1 CB,ff,6,387.92,386.77,1620,1620
+R,gbuf,22 passes load/store, 1 CB,ff,7,387.10,387.52,1620,1620
+R,gbuf,22 passes load/store, 1 CB,ff,8,387.42,387.33,1620,1620
+S,gbuf,22 passes load/store, 1 CB,ff,9/9,387.1,387.3,1620,1620,0.6271,0.6273,1.000,OK
+R,mless,4x rgba16f+d32 private clear/dontcare (+rgba8 out),bar,0,240.88,324.35,1620,1620
+R,mless,4x rgba16f+d32 private clear/dontcare (+rgba8 out),bar,1,242.31,324.46,1620,1620
+R,mless,4x rgba16f+d32 private clear/dontcare (+rgba8 out),bar,2,241.69,323.81,1620,1620
+R,mless,4x rgba16f+d32 private clear/dontcare (+rgba8 out),bar,3,241.60,324.52,1620,1620
+R,mless,4x rgba16f+d32 private clear/dontcare (+rgba8 out),bar,4,242.56,323.25,1620,1620
+R,mless,4x rgba16f+d32 private clear/dontcare (+rgba8 out),bar,5,241.25,324.50,1620,1620
+R,mless,4x rgba16f+d32 private clear/dontcare (+rgba8 out),bar,6,245.25,323.81,1620,1620
+R,mless,4x rgba16f+d32 private clear/dontcare (+rgba8 out),bar,7,242.19,324.25,1620,1620
+R,mless,4x rgba16f+d32 private clear/dontcare (+rgba8 out),bar,8,241.60,324.00,1620,1620
+S,mless,4x rgba16f+d32 private clear/dontcare (+rgba8 out),bar,9/9,241.7,324.2,1620,1620,0.3915,0.5253,1.340,OK
+R,mless,4x rgba16f+d32 memoryless clear/dontcare (+rgba8 out),bar,0,201.65,283.46,1620,1620
+R,mless,4x rgba16f+d32 memoryless clear/dontcare (+rgba8 out),bar,1,201.85,281.71,1620,1620
+R,mless,4x rgba16f+d32 memoryless clear/dontcare (+rgba8 out),bar,2,201.71,282.98,1620,1620
+R,mless,4x rgba16f+d32 memoryless clear/dontcare (+rgba8 out),bar,3,202.13,283.77,1620,1620
+R,mless,4x rgba16f+d32 memoryless clear/dontcare (+rgba8 out),bar,4,201.44,282.15,1620,1620
+R,mless,4x rgba16f+d32 memoryless clear/dontcare (+rgba8 out),bar,5,201.48,283.77,1620,1620
+R,mless,4x rgba16f+d32 memoryless clear/dontcare (+rgba8 out),bar,6,200.96,283.83,1620,1620
+R,mless,4x rgba16f+d32 memoryless clear/dontcare (+rgba8 out),bar,7,201.81,282.50,1620,1620
+R,mless,4x rgba16f+d32 memoryless clear/dontcare (+rgba8 out),bar,8,200.46,282.77,1620,1620
+S,mless,4x rgba16f+d32 memoryless clear/dontcare (+rgba8 out),bar,9/9,201.6,283.0,1620,1620,0.3267,0.4584,1.404,OK
+R,pfv,rgba8 load/store gradient,bar,0,149.62,229.69,1620,1620
+R,pfv,rgba8 load/store gradient,bar,1,149.19,230.31,1620,1620
+R,pfv,rgba8 load/store gradient,bar,2,149.46,229.85,1620,1620
+R,pfv,rgba8 load/store gradient,bar,3,149.50,230.92,1620,1620
+R,pfv,rgba8 load/store gradient,bar,4,149.90,229.38,1620,1620
+R,pfv,rgba8 load/store gradient,bar,5,149.46,230.06,1620,1620
+R,pfv,rgba8 load/store gradient,bar,6,149.60,229.23,1620,1620
+R,pfv,rgba8 load/store gradient,bar,7,149.15,229.81,1620,1620
+R,pfv,rgba8 load/store gradient,bar,8,149.69,229.73,1620,1620
+S,pfv,rgba8 load/store gradient,bar,9/9,149.5,229.8,1620,1620,0.2422,0.3723,1.538,OK
+R,pfv,rgba16f load/store gradient,bar,0,149.21,229.79,1620,1620
+R,pfv,rgba16f load/store gradient,bar,1,149.19,230.69,1620,1620
+R,pfv,rgba16f load/store gradient,bar,2,149.19,229.98,1620,1620
+R,pfv,rgba16f load/store gradient,bar,3,149.04,229.88,1620,1620
+R,pfv,rgba16f load/store gradient,bar,4,149.38,229.73,1620,1620
+R,pfv,rgba16f load/store gradient,bar,5,149.06,230.10,1620,1620
+R,pfv,rgba16f load/store gradient,bar,6,148.75,229.02,1620,1620
+R,pfv,rgba16f load/store gradient,bar,7,149.33,229.94,1620,1620
+R,pfv,rgba16f load/store gradient,bar,8,149.38,229.52,1620,1620
+S,pfv,rgba16f load/store gradient,bar,9/9,149.2,229.9,1620,1620,0.2417,0.3724,1.540,OK
+R,pfv,rgba8 load/store gradient +PFV,bar,0,149.65,229.87,1620,1620
+R,pfv,rgba8 load/store gradient +PFV,bar,1,149.63,231.65,1620,1620
+R,pfv,rgba8 load/store gradient +PFV,bar,2,149.81,229.48,1620,1620
+R,pfv,rgba8 load/store gradient +PFV,bar,3,149.75,230.21,1620,1620
+R,pfv,rgba8 load/store gradient +PFV,bar,4,150.12,230.12,1620,1620
+R,pfv,rgba8 load/store gradient +PFV,bar,5,149.81,230.25,1620,1620
+R,pfv,rgba8 load/store gradient +PFV,bar,6,149.69,229.12,1620,1620
+R,pfv,rgba8 load/store gradient +PFV,bar,7,149.67,230.23,1620,1620
+R,pfv,rgba8 load/store gradient +PFV,bar,8,150.10,229.33,1620,1620
+S,pfv,rgba8 load/store gradient +PFV,bar,9/9,149.8,230.1,1620,1620,0.2426,0.3728,1.536,OK
+R,pfv,rgba16f load/store gradient +PFV,bar,0,255.56,334.35,1620,1620
+R,pfv,rgba16f load/store gradient +PFV,bar,1,255.08,335.15,1620,1620
+R,pfv,rgba16f load/store gradient +PFV,bar,2,256.04,335.37,1620,1620
+R,pfv,rgba16f load/store gradient +PFV,bar,3,255.23,336.12,1620,1620
+R,pfv,rgba16f load/store gradient +PFV,bar,4,256.31,335.06,1620,1620
+R,pfv,rgba16f load/store gradient +PFV,bar,5,255.35,335.38,1620,1620
+R,pfv,rgba16f load/store gradient +PFV,bar,6,255.56,334.08,1620,1620
+R,pfv,rgba16f load/store gradient +PFV,bar,7,255.79,335.92,1620,1620
+R,pfv,rgba16f load/store gradient +PFV,bar,8,255.31,334.90,1620,1620
+S,pfv,rgba16f load/store gradient +PFV,bar,9/9,255.6,335.1,1620,1620,0.4140,0.5429,1.312,OK
+R,pfv,rgba8 load/store noise,bar,0,152.12,232.69,1620,1620
+R,pfv,rgba8 load/store noise,bar,1,152.33,231.75,1620,1620
+R,pfv,rgba8 load/store noise,bar,2,152.42,232.04,1620,1620
+R,pfv,rgba8 load/store noise,bar,3,152.06,231.85,1620,1620
+R,pfv,rgba8 load/store noise,bar,4,152.02,232.06,1620,1620
+R,pfv,rgba8 load/store noise,bar,5,151.90,231.79,1620,1620
+R,pfv,rgba8 load/store noise,bar,6,152.52,232.15,1620,1620
+R,pfv,rgba8 load/store noise,bar,7,152.10,231.58,1620,1620
+R,pfv,rgba8 load/store noise,bar,8,151.96,231.27,1620,1620
+S,pfv,rgba8 load/store noise,bar,9/9,152.1,231.9,1620,1620,0.2464,0.3756,1.523,OK
+R,pfv,rgba16f load/store noise,bar,0,183.48,261.79,1620,1620
+R,pfv,rgba16f load/store noise,bar,1,183.56,264.40,1620,1620
+R,pfv,rgba16f load/store noise,bar,2,183.54,263.31,1620,1620
+R,pfv,rgba16f load/store noise,bar,3,183.81,263.56,1620,1620
+R,pfv,rgba16f load/store noise,bar,4,183.15,264.56,1620,1620
+R,pfv,rgba16f load/store noise,bar,5,183.12,264.10,1620,1620
+R,pfv,rgba16f load/store noise,bar,6,183.42,264.13,1620,1620
+R,pfv,rgba16f load/store noise,bar,7,183.92,263.81,1620,1620
+R,pfv,rgba16f load/store noise,bar,8,183.58,264.00,1620,1620
+S,pfv,rgba16f load/store noise,bar,9/9,183.5,264.0,1620,1620,0.2973,0.4277,1.438,OK
+R,pfv,rgba8 load/store noise +PFV,bar,0,151.88,231.40,1620,1620
+R,pfv,rgba8 load/store noise +PFV,bar,1,152.08,231.65,1620,1620
+R,pfv,rgba8 load/store noise +PFV,bar,2,152.10,231.50,1620,1620
+R,pfv,rgba8 load/store noise +PFV,bar,3,151.92,231.87,1620,1620
+R,pfv,rgba8 load/store noise +PFV,bar,4,151.79,231.54,1620,1620
+R,pfv,rgba8 load/store noise +PFV,bar,5,151.83,232.17,1620,1620
+R,pfv,rgba8 load/store noise +PFV,bar,6,152.31,231.83,1620,1620
+R,pfv,rgba8 load/store noise +PFV,bar,7,151.79,232.29,1620,1620
+R,pfv,rgba8 load/store noise +PFV,bar,8,152.12,231.58,1620,1620
+S,pfv,rgba8 load/store noise +PFV,bar,9/9,151.9,231.6,1620,1620,0.2461,0.3753,1.524,OK
+R,pfv,rgba16f load/store noise +PFV,bar,0,256.79,335.75,1620,1620
+R,pfv,rgba16f load/store noise +PFV,bar,1,257.04,336.19,1620,1620
+R,pfv,rgba16f load/store noise +PFV,bar,2,257.58,336.75,1620,1620
+R,pfv,rgba16f load/store noise +PFV,bar,3,256.25,336.15,1620,1620
+R,pfv,rgba16f load/store noise +PFV,bar,4,256.65,335.87,1620,1620
+R,pfv,rgba16f load/store noise +PFV,bar,5,256.35,337.04,1620,1620
+R,pfv,rgba16f load/store noise +PFV,bar,6,257.17,336.29,1620,1620
+R,pfv,rgba16f load/store noise +PFV,bar,7,256.83,335.90,1620,1620
+R,pfv,rgba16f load/store noise +PFV,bar,8,257.23,336.58,1620,1620
+S,pfv,rgba16f load/store noise +PFV,bar,9/9,256.8,336.2,1620,1620,0.4161,0.5446,1.308,OK
+R,pfv,gbuf 16 passes load/store +PFV,bar,0,438.90,545.56,1620,1620
+R,pfv,gbuf 16 passes load/store +PFV,bar,1,436.44,545.52,1620,1620
+R,pfv,gbuf 16 passes load/store +PFV,bar,2,434.44,561.19,1620,1620
+R,pfv,gbuf 16 passes load/store +PFV,bar,3,434.81,547.08,1620,1620
+R,pfv,gbuf 16 passes load/store +PFV,bar,4,436.48,556.67,1620,1620
+R,pfv,gbuf 16 passes load/store +PFV,bar,5,437.21,545.98,1620,1620
+R,pfv,gbuf 16 passes load/store +PFV,bar,6,435.37,545.94,1620,1620
+R,pfv,gbuf 16 passes load/store +PFV,bar,7,434.62,550.29,1620,1620
+R,pfv,gbuf 16 passes load/store +PFV,bar,8,440.31,546.50,1620,1620
+S,pfv,gbuf 16 passes load/store +PFV,bar,9/9,436.4,546.5,1620,1620,0.7070,0.8853,1.254,OK
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion none,bar,0,210.65,320.50,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion none,bar,1,210.08,320.90,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion none,bar,2,210.23,320.62,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion none,bar,3,210.42,321.08,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion none,bar,4,210.31,321.38,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion none,bar,5,210.77,320.65,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion none,bar,6,210.42,320.79,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion none,bar,7,210.44,321.35,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion none,bar,8,210.48,320.67,1620,1620
+S,occ,rgba16f+d32 N passes x 32 draws, occlusion none,bar,9/9,210.4,320.8,1620,1620,0.3409,0.5197,1.525,OK
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion counting, reset,bar,0,333.92,333.02,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion counting, reset,bar,1,334.42,333.44,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion counting, reset,bar,2,333.42,333.10,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion counting, reset,bar,3,334.60,332.60,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion counting, reset,bar,4,334.06,333.50,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion counting, reset,bar,5,333.90,333.02,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion counting, reset,bar,6,332.73,333.75,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion counting, reset,bar,7,333.65,333.10,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion counting, reset,bar,8,333.54,333.19,1620,1620
+S,occ,rgba16f+d32 N passes x 32 draws, occlusion counting, reset,bar,9/9,333.9,333.1,1620,1620,0.5409,0.5396,0.998,OK
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion counting, accumulate,bar,0,327.40,328.44,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion counting, accumulate,bar,1,327.25,328.23,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion counting, accumulate,bar,2,328.04,327.52,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion counting, accumulate,bar,3,327.81,328.27,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion counting, accumulate,bar,4,327.31,327.40,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion counting, accumulate,bar,5,328.40,327.58,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion counting, accumulate,bar,6,328.12,327.15,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion counting, accumulate,bar,7,327.25,327.94,1620,1620
+R,occ,rgba16f+d32 N passes x 32 draws, occlusion counting, accumulate,bar,8,327.71,327.65,1620,1620
+S,occ,rgba16f+d32 N passes x 32 draws, occlusion counting, accumulate,bar,9/9,327.7,327.6,1620,1620,0.5309,0.5308,1.000,OK
+M,mix,classic pass then MTL4 pass (shared event),OK
+M,mix,MTL4 pass then classic pass (shared event),OK
