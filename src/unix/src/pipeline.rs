@@ -214,6 +214,35 @@ struct RootSigSource {
 }
 
 impl RootSigSource {
+    /// M4DX_MSC_DUMP failures.csv: the root signature as `;`-separated entries, no commas.
+    /// Table `T<visibility>[<class><base>+<count> s<space> @<offset>|...]`, root constants
+    /// `K b<reg> s<space> n<values>`, root descriptors `<class><reg> s<space>`, static samplers
+    /// `S s<reg> s<space>`. count/offset -1 = unbounded/append.
+    fn describe(&self) -> String {
+        let n = |v: u32| if v == u32::MAX { "-1".to_string() } else { v.to_string() };
+        let mut out: Vec<String> = Vec::new();
+        for p in &self.params {
+            out.push(match p.type_ {
+                0 => {
+                    let r: Vec<String> = self
+                        .ranges
+                        .iter()
+                        .skip(p.first_range as usize)
+                        .take(p.range_count as usize)
+                        .map(|r| format!("{}{}+{} s{} @{} f{:x}", ["t", "u", "b", "s"].get(r.type_ as usize).unwrap_or(&"?"), r.base_register, n(r.count), r.space, n(r.offset), r.flags))
+                        .collect();
+                    format!("T{}[{}]", p.visibility, r.join("|"))
+                }
+                1 => format!("K b{} s{} n{}", p.shader_register, p.space, p.num_values),
+                t => format!("{}{} s{} v{}", ["", "", "b", "t", "u"].get(t as usize).unwrap_or(&"?"), p.shader_register, p.space, p.visibility),
+            });
+        }
+        for s in &self.samplers {
+            out.push(format!("S s{} s{}", s.shader_register, s.space));
+        }
+        out.join(";")
+    }
+
     /// D3D12 fails a PSO whose shader binds a sized array the root signature doesn't hold in one
     /// range, root descriptor or static sampler, even when neighbouring ranges cover the rest
     /// (vkd3d-proton test_descriptor_range_validation, test_static_sampler_dynamic_index).
@@ -307,7 +336,7 @@ fn border_ranges(r: &[wire::m4dx_root_range], v: &mut Vec<IRDescriptorRange1>) {
         let mut add = |ty, offset| {
             v.push(IRDescriptorRange1 {
                 RangeType: ty,
-                NumDescriptors: d.count,
+                NumDescriptors: msc::range_count(d.base_register, d.count),
                 BaseShaderRegister: d.base_register,
                 RegisterSpace: d.space + space,
                 Flags: d.flags as _,
@@ -371,7 +400,7 @@ impl RootSig {
                 for d in r {
                     v.push(IRDescriptorRange1 {
                         RangeType: d.type_ as _,
-                        NumDescriptors: d.count,
+                        NumDescriptors: msc::range_count(d.base_register, d.count),
                         BaseShaderRegister: d.base_register,
                         RegisterSpace: d.space,
                         Flags: d.flags as _,
@@ -673,6 +702,24 @@ fn convert(device: &Device, code: &[u8], rootsig: Option<&RootSig>, int_rt_mask:
 }
 
 /// DXBC -> DXIL, the DXIL rewrites and MSC (through its cache unless `opts.no_cache`).
+/// The shader's declared bindings for failures.csv: `<class><lower>-<upper> s<space>` joined by `;`.
+fn describe_bindings(b: &[crate::sig::Binding]) -> String {
+    use crate::sig::Class;
+    b.iter()
+        .map(|b| {
+            let c = match b.class {
+                Class::Srv => "t",
+                Class::Uav => "u",
+                Class::Cbv => "b",
+                Class::Sampler => "s",
+            };
+            let u = if b.upper == u32::MAX { "-1".to_string() } else { b.upper.to_string() };
+            format!("{c}{}-{u} s{}", b.lower, b.space)
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 fn convert_rewritten(code: &[u8], rootsig: Option<&RootSig>, opts: &msc::Options, flags: u32, roots: &[[u32; 3]], hash: u64) -> Result<msc::Converted, String> {
     // SM 4/5 (FXC) bytecode goes through dxilconv first; MSC only takes DXIL.
     let converted;
@@ -773,7 +820,11 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
             c
         }
         None => {
-            let c = convert_rewritten(code, rootsig, &msc::Options { no_cache: pre_key.is_some(), ..*opts }, flags, &roots, hash)?;
+            let c = convert_rewritten(code, rootsig, &msc::Options { no_cache: pre_key.is_some(), ..*opts }, flags, &roots, hash).inspect_err(|e| {
+                if crate::msc_dump::on() {
+                    crate::msc_dump::failure(hash, e, &rootsig.map_or(String::new(), |r| r.src.describe()), &crate::sig::bindings(code).map_or(String::new(), |b| describe_bindings(&b)));
+                }
+            })?;
             if let Some(k) = pre_key {
                 crate::shader_cache::store(k, &c);
             }

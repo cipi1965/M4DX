@@ -187,6 +187,23 @@ fn pre4_flags(flags: u32) -> u32 {
     kept
 }
 
+/// NumDescriptors of a root-signature descriptor range as handed to MSC. A pre-4.0 MSC rejects every
+/// shader resource in an unbounded range (UINT_MAX descriptors) whose base register isn't 0 ("Resource SRV
+/// in space 7 register 5 in shader IR is not referenced by the root signature" for HZD's `t4+UINT_MAX`
+/// tables; `s0+UINT_MAX` is accepted): its coverage test wraps at base + count. For it an unbounded range
+/// becomes `UINT_MAX - base` descriptors, the most that don't wrap. Layout-neutral: D3D12 only allows an
+/// unbounded range last in its table's offset order, and MSC doesn't bound table indices. 4.x: unchanged.
+pub fn range_count(base: u32, count: u32) -> u32 {
+    match get() {
+        Ok(m) if m.pre4 && count == u32::MAX && base > 0 => {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("m4dx: pre-4.0 MSC: unbounded descriptor ranges with a nonzero base register clamped to UINT_MAX - base"));
+            u32::MAX - base
+        }
+        _ => count,
+    }
+}
+
 /// Owns an IRRootSignature built from a descriptor; .1 hashes the descriptor (shader cache key).
 pub struct RootSignature(pub *mut IRRootSignature, pub u64);
 unsafe impl Send for RootSignature {}

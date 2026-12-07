@@ -10,6 +10,8 @@
 //!   identity replaced by its conversion variant, so it is equal for the same pipeline under two converters.
 //!   `stages` = `hash-variant` per stage joined by `+`. The last three are set for compute pipelines only
 //!   (`maxTotalThreadsPerThreadgroup`, `threadExecutionWidth`, `staticThreadgroupMemoryLength`).
+//! - `failures.csv`: `hash,error,rootsig,bindings` for each failed conversion: the error (commas made `;`),
+//!   the root signature (RootSigSource::describe) and the shader's declared bindings (`<class><lo>-<hi> s<space>`).
 //!
 //! `hash` is the FNV-1a 64 of the application's bytecode (the M4DX_SHADER_DUMP name); `variant` hashes the
 //! conversion inputs that don't depend on the converter (root signature, rewrite flags, options), so both
@@ -121,4 +123,21 @@ pub fn compute(pso_key: Option<u128>, ident: u128, stages: &str, p: &ProtocolObj
             p.staticThreadgroupMemoryLength()
         ),
     );
+}
+
+/// One failed conversion (once per shader hash, error and root signature).
+pub fn failure(hash: u64, error: &str, rootsig: &str, bindings: &str) {
+    if !on() {
+        return;
+    }
+    static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    let line = format!("{hash:016x},{},{rootsig},{bindings}", error.replace([',', '\n'], ";"));
+    let k = variant(&[line.as_bytes()]);
+    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if g.contains(&k) {
+        return;
+    }
+    g.push(k);
+    drop(g);
+    append("failures.csv", "hash,error,rootsig,bindings", &line);
 }
