@@ -69,11 +69,17 @@ Episodes seen (native watcher `waitrepro` every ~2 s, M4DX tests in a loop; HZD 
 The Mac mini (M4, macOS 27.0.1, CX 26.3, main 0ac6acf) shows the same: `fenceevents 50` passes 5/5 idle and fails
 5/5 (800/800 each) during live HZD gameplay. There it is constant rather than episodic.
 
-GPU load alone: see "External load" below.
+GPU load alone does not do it: see "External load" below.
 
 ## External load (gpuload, no Wine/M4DX)
 
-(pending: gpuload fragment / compute runs with probes)
+`bench/gpuload` in fragment mode (a full-screen 4K RGBA16F triangle with a long ALU loop, ~6.7 ms per command buffer
+on an idle GPU, 3 in flight) ran for 75 s at **100 % Device Utilization** (ioreg) with no command buffer errors.
+Every ~5 s during the run, these probes executed: native MTL4 (0 and 1 CBs behind the wait), native classic, and
+M4DX `fenceevents 50` in a test bottle. **15 of 15 rounds were clean** for each: early 0, PASS (0 failures). Heavy
+GPU load from a process that is neither Wine nor M4DX does not trigger the skipped waits. They are tied to the
+HZD-under-M4DX process. The Mac mini agrees: no failures during HZD on D3DMetal 3.0 at the same spot, failures
+during HZD on M4DX, clean right after HZD exits.
 
 ## Why "never with D3DMetal"
 
@@ -124,8 +130,11 @@ Tests (M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3):
   `M4DX_WAIT_GATE=1`: PASS (`wait_gated` 2).
 - vkd3d subset `-k 'fence|wait|queue|signal|timestamp|query'` (59 tests): off 55 pass / 1 fail / 2 crash, gate the
   same, with the same tests in each result.
-- No full vkd3d run: everything is off by default, and the only change on the default path is the error counter
-  and the `wait_gpu` wrapper.
+- Full vkd3d (`-j 6`, bottle m4dx-test-a1, `M4DX_WAIT_CHECK=1 M4DX_WAIT_GATE=1`): 562 pass, 28 fail, 4 crash,
+  5 timeout of 599. Baseline `pm/m166-off.csv` has 561 pass. The only differences are known flakes:
+  `test_sdk_configuration_set_sdk_path` (timeout → pass), `test_sdk_configuration1` (pass → timeout),
+  `test_root_signature_embedded` (crash → timeout) and `test_vs_instance_input_nonuniform_workarounds`
+  (fail → pass).
 
 ## Open
 
