@@ -65,9 +65,9 @@ a READBACK heap and only the CPU read it, and every way the app can learn that t
 - Write order: a later GPU write (copy, texture→buffer copy, WriteBufferImmediate) into READBACK bytes that a job
   still has to write takes those bytes from the job (byte mask), so the later write wins as recorded. A later job
   takes the bytes from an earlier one.
-- The owed map is looked up when a list is encoded. So cpu mode needs lists encoded in queue order: the default
-  `M4DX_ENCODE_ASYNC=queue`, `M4DX_QUEUE_THREADS` = 1 and no `M4DX_PARALLEL_ENCODE`. In any other configuration it falls
-  back to #224's per-command-buffer mode and logs a line.
+- The owed map is looked up when a list is encoded, so its changes have to be applied in queue order. cpu mode needs
+  the default `M4DX_ENCODE_ASYNC=queue` and no `M4DX_PARALLEL_ENCODE`; in any other configuration it falls back to
+  #224's per-command-buffer mode and logs a line. Until 2026-12-07 it also needed `M4DX_QUEUE_THREADS=1` (section 5).
 - Known limit: an entry stamped on one queue and resolved on another, where the reading list is encoded before the
   writing one (a GPU Wait on a fence signalled by work submitted later). The reader then sees the query heap's previous
   value. D3D12 allows this, but no known game does it. #224's mode has no such limit.
@@ -104,3 +104,54 @@ to the GPU resolve in the bench. timestamptest and tsordertest (which now also c
 READBACK and into CUSTOM + GPU copy) pass in every mode. So do vkd3d's `test_query_timestamp`,
 `test_query_timestamp_write_after_read`, `test_resolve_query_data_in_different_command_list`,
 `test_resolve_query_data_in_reordered_command_list` and `test_resolve_non_issued_query_data`.
+
+## 5. With `M4DX_QUEUE_THREADS` > 1 (2026-12-07)
+
+Until now cpu mode fell back to #224's per-command-buffer GPU resolve with the default `M4DX_QUEUE_THREADS=2`, so
+`M4DX_TS_MODE=cpu` alone did nothing (12 `resolveCounterHeap` calls per frame stayed). The reason: the owed map
+(which query heap entries hold a timestamp only in the counter heap) is looked up when a list is encoded, and a
+helper thread encodes later chunks of a call while the queue thread still encodes the earlier ones.
+
+Design (`timestamps.rs`, `spec_*`): a helper never changes the shared state. It records what its chunk does in a
+log of its own (`Op::Stamp`, `Op::Read` with the owed offsets it saw, `Op::Supersede` for GPU writes into buffers),
+and looks owed entries up in the shared state plus its own earlier stamps. When the queue thread commits the chunk
+(in queue order, before its command buffers), `spec_apply` first checks that each read sees the same owed offsets
+now that the chunks before it are in. If they're the same, the log is applied: jobs, batches and supersedes come
+out as with one encode thread. If not, the chunk is dropped and encoded again on the queue thread, the same way as a
+mispredicted start state (`ts_spec_miss` counts these). A helper read that would have to materialize, or any
+non-READBACK read of an owed entry, gives the chunk back the same way (DEFERRED). The rules of section 3 hold:
+values are written before the fence the app can see; a later GPU write into the same READBACK bytes wins; the
+cross-queue limit is unchanged. With `M4DX_TS_MODE` unset nothing changes (`spec_begin` does nothing).
+
+Tests: tsordertest gained cases H-K (20 calls of seven lists: a resolve in the list after the stamp, copy-then-resolve
+and resolve-then-copy into the same READBACK bytes, an entry stamped again and resolved into READBACK and CUSTOM +
+GPU copy). They pass with `M4DX_QUEUE_THREADS` 1/2/4 × `M4DX_TS_MODE` default/cpu/now × `M4DX_QUEUE_PAR_CHUNKS` 2/64.
+With QT=2 + cpu the test does hit `ts_spec_miss` (12–15 per run) and still passes. tools/run-tests.sh passes with
+`M4DX_TS_MODE=cpu`. Full Mac vkd3d with `M4DX_TS_MODE=cpu`: 563/599 against 561 for m166-off, and the only
+differences are the known flakes (sdk_configuration ×2 pass, root_signature_embedded crash → timeout).
+During live HZD runs on the same Mac, timestamptest, readbacktest and fenceevents fail on main too (GPU waits not
+honoured, no Metal error reported). Those runs were discarded.
+
+Results, hzd4 replay `--uav-barriers --no-images`, `M4DX_STATS=1 M4DX_STATS_GPUFREQ=1`, rounds D T O O T D, 8 rounds
+(16 runs per arm), one binary. D = defaults (QT=2), T = QT=2 + `M4DX_TS_MODE=cpu`, O = QT=1 + `M4DX_TS_MODE=cpu`.
+"Encode CPU" = `submit_thread_cpu` + `queue_par_cpu` per frame (frames 5–59). Ratios are per round vs D (median
+[min–max]); rounds whose GPU clock differed by > 10 % between arms are dropped. **M5 Max 40-core GPU, macOS 27.2.1,
+CrossOver 26.3.**
+
+| flags | arm | GPU busy ms | vs D | MHz | ts_resolves / frame | CPU jobs / frame | queue thread CPU ms | helper CPU ms | encode CPU vs D |
+|---|---|---|---|---|---|---|---|---|---|
+| `M4DX_RR_NARROW=1` (quiet) | D | 4.834 [4.816–4.909] | | 1603 | 12 | 0 | 2.98 | 1.06 | |
+| | T | **4.351** [4.325–4.381] | **−10.1 %** [−10.9..−9.4] (8/8) | 1599 | **0** | 14 | 2.83 | 1.00 | −3.4 % |
+| | O | 4.351 [4.324–4.384] | −10.1 % [−10.8..−9.7] (8/8) | 1601 | 0 | 14 | 2.88 | 0 | −29.6 % |
+| none (other agents' vkd3d running) | D | 5.159 [5.071–6.687] | | 1603 | 11 | 0 | 2.11 | 1.16 | |
+| | T | **4.695** [4.627–6.730] | **−8.3 %** [−15.8..−1.8] (6/8) | 1589 | **0** | 14 | 2.31 | 1.29 | +1.0 % |
+| | O | 4.696 [4.623–5.993] | −9.0 % [−15.1..+3.6] (8/8) | 1599 | 0 | 14 | 3.13 | 0 | −7.8 % |
+
+So with QT=2, cpu mode now gives the whole GPU saving that QT=1 gave, and hzd4 had no spec misses at all (every
+helper chunk's log applied). Images (hzd4, one image run per arm vs main 32ab3d4): every arm passes compare.py at the
+default tolerance. At tolerance 0 the same four frames (26, 27, 35, 36; ~1.5 % of pixels) differ in every arm,
+defaults included: that is the replay's usual nondeterminism (research/replay.md).
+
+Side finding: on hzd4 the QT=2 helpers don't shorten the queue thread (2.83–2.98 ms with helpers, 2.88 ms without
+them in the quiet batch), so QT=1 spends ~1 ms/frame less total CPU for the same GPU time. Whether that holds on the
+CPU-bound M2 Pro needs a live A/B there.

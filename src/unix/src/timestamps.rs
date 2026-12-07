@@ -33,9 +33,20 @@
 //! into the query heap in its own command buffer (`materialize`): from the CPU-resolved value once the
 //! writer completed, otherwise with a GPU resolve of the slot (the old cost, rare path). A later GPU write
 //! into READBACK bytes a job still has to write takes those bytes from the job (`supersede`), so the later
-//! write wins as recorded. The owed map is looked up at encode time, so it relies on lists being encoded
-//! in queue order: cpu mode is on only with the default `M4DX_ENCODE_ASYNC=queue`, `M4DX_QUEUE_THREADS`
-//! 1 and no `M4DX_PARALLEL_ENCODE` (otherwise the per-command-buffer mode, with a log line).
+//! write wins as recorded. The owed map is looked up at encode time, so it relies on lists being applied
+//! in queue order: cpu mode is on only with the default `M4DX_ENCODE_ASYNC=queue` and no
+//! `M4DX_PARALLEL_ENCODE` (otherwise the per-command-buffer mode, with a log line).
+//!
+//! With `M4DX_QUEUE_THREADS` > 1 the helper threads encode later chunks of a call while the queue thread
+//! still encodes earlier ones. A helper doesn't touch the shared state: it records what its chunk does
+//! (`Op`: stamps, ResolveQueryData reads with the owed entries it saw, GPU writes into buffers) in a log of
+//! its own (`spec_begin`/`spec_take`), and looks up owed entries in the shared state plus its own earlier
+//! stamps. The queue thread applies the log when it commits the chunk, in queue order (`spec_apply`):
+//! first it checks that every read sees the same owed entries now that the chunks before it are in, and
+//! if one doesn't, the chunk is dropped and encoded again on the queue thread (as a mispredicted start
+//! state is). A helper's read that would have to materialize gives the chunk back the same way
+//! (DEFERRED). So the jobs, batches and supersedes come out as with one encode thread.
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -104,11 +115,9 @@ pub fn cpu_mode() -> bool {
         if !std::env::var("M4DX_TS_MODE").is_ok_and(|v| v == "cpu") || resolve_now() {
             return false;
         }
-        let ordered = crate::encode_pool::mode() == crate::encode_pool::Mode::Queue
-            && crate::encode_pool::queue_threads() == 1
-            && !std::env::var("M4DX_PARALLEL_ENCODE").is_ok_and(|v| v == "1");
+        let ordered = crate::encode_pool::mode() == crate::encode_pool::Mode::Queue && !std::env::var("M4DX_PARALLEL_ENCODE").is_ok_and(|v| v == "1");
         if !ordered {
-            eprintln!("m4dx: M4DX_TS_MODE=cpu needs lists encoded in queue order (M4DX_ENCODE_ASYNC=queue, no M4DX_QUEUE_THREADS/M4DX_PARALLEL_ENCODE); timestamps resolve per command buffer");
+            eprintln!("m4dx: M4DX_TS_MODE=cpu needs the queue threads (M4DX_ENCODE_ASYNC=queue, no M4DX_PARALLEL_ENCODE); timestamps resolve per command buffer");
         }
         ordered
     })
@@ -244,17 +253,12 @@ impl Timestamps {
         let slot = self.next.fetch_add(1, Ordering::Relaxed) % SLOTS;
         unsafe { cb.writeTimestampIntoHeap_atIndex(&self.heap, slot) };
         if cpu_mode() {
-            let mut c = cpu_lock();
-            let batch = c.batch_of(key(cb));
-            let e = c.owed.entry(Arc::as_ptr(dst) as usize).or_insert_with(|| (Arc::downgrade(dst), BTreeMap::new()));
-            if !e.0.ptr_eq(&Arc::downgrade(dst)) {
-                *e = (Arc::downgrade(dst), BTreeMap::new());
+            let op = Op::Stamp { cb: key(cb), dst: dst.clone(), offset, slot, ts: self };
+            if let Some(Op::Stamp { cb, dst, offset, slot, ts }) = spec_push(op) {
+                let mut c = cpu_lock();
+                c.stamp(cb, &dst, offset, slot, ts);
+                c.update_live();
             }
-            let prev = e.1.insert(offset, Owed { slot, ts: self, batch, value: None });
-            if prev.is_none_or(|p| p.value.is_some()) {
-                c.unresolved += 1;
-            }
-            c.update_live();
             return Ok(false);
         }
         let item = Item::Stamp { slot, dst: dst.clone(), offset };
@@ -434,6 +438,60 @@ impl CpuState {
         b
     }
 
+    /// A timestamp written into `slot` in command buffer `cb` for the query heap entry at `dst` + `offset`.
+    fn stamp(&mut self, cb: usize, dst: &Arc<Buffer>, offset: u64, slot: usize, ts: *const Timestamps) {
+        let batch = self.batch_of(cb);
+        let e = self.owed.entry(Arc::as_ptr(dst) as usize).or_insert_with(|| (Arc::downgrade(dst), BTreeMap::new()));
+        if !e.0.ptr_eq(&Arc::downgrade(dst)) {
+            *e = (Arc::downgrade(dst), BTreeMap::new());
+        }
+        let prev = e.1.insert(offset, Owed { slot, ts, batch, value: None });
+        if prev.is_none_or(|p| p.value.is_some()) {
+            self.unresolved += 1;
+        }
+    }
+
+    /// The offsets of the owed entries of `src` that [src_offset, src_offset + size) touches, sorted;
+    /// with `local`'s (query heap address, offset) stamps counted as owed too.
+    fn hits(&self, local: &[(usize, u64)], src: &Arc<Buffer>, src_offset: u64, size: u64) -> Vec<u64> {
+        let k = Arc::as_ptr(src) as usize;
+        let end = src_offset.saturating_add(size);
+        let lo = src_offset.saturating_sub(7);
+        let mut hits: Vec<u64> = match self.owed.get(&k) {
+            Some((w, m)) if w.ptr_eq(&Arc::downgrade(src)) => m.range(lo..end).map(|(o, _)| *o).filter(|o| o + 8 > src_offset).collect(),
+            _ => Vec::new(),
+        };
+        let before = hits.len();
+        hits.extend(local.iter().filter(|(b, o)| *b == k && *o >= lo && *o < end && o + 8 > src_offset).map(|(_, o)| *o));
+        if hits.len() != before {
+            hits.sort_unstable();
+            hits.dedup();
+        }
+        hits
+    }
+
+    /// A ResolveQueryData into READBACK memory in command buffer `cb` whose owed entries are `hits`
+    /// (non-empty, inside the source range): a CPU job writes them once `cb` completed.
+    fn job(&mut self, cb: usize, src: &Arc<Buffer>, src_offset: u64, dst: &Arc<Buffer>, dst_offset: u64, size: u64, hits: &[u64]) {
+        let batch = self.batch_of(cb);
+        let m = &self.owed[&(Arc::as_ptr(src) as usize)].1;
+        let writes = hits
+            .iter()
+            .map(|o| {
+                let e = &m[o];
+                let src = match e.value {
+                    Some(v) => Src::Value(v),
+                    None => Src::Slot(e.slot, e.ts),
+                };
+                JobWrite { dst: dst.clone(), off: dst_offset + (o - src_offset), src, mask: 0xff }
+            })
+            .collect();
+        // This copy writes the whole destination range after the jobs recorded so far.
+        self.supersede(dst.gpu_va + dst_offset, size);
+        self.jobs.push(Job { batch, writes });
+        crate::stats::count(crate::stats::TS_DEFERRED_COPIES, 1);
+    }
+
     fn update_live(&self) {
         LIVE.store(self.jobs.len() + self.unresolved, Ordering::Release);
     }
@@ -579,7 +637,7 @@ pub fn drain() {
 /// GPU work about to write bytes [va, va + len) (a copy into a buffer): CPU jobs recorded earlier
 /// don't write those bytes any more.
 pub fn supersede(va: u64, len: u64) {
-    if !cpu_mode() || LIVE.load(Ordering::Acquire) == 0 {
+    if !cpu_mode() || spec_push(Op::Supersede { va, len }).is_none() || LIVE.load(Ordering::Acquire) == 0 {
         return;
     }
     let mut c = cpu_lock();
@@ -612,50 +670,48 @@ impl Materialize {
     }
 }
 
+/// The parts of [src_offset, src_offset + size) between the owed entries `hits` (aligned, inside the
+/// range), as (src offset, dst offset, size) copies.
+fn between(hits: &[u64], src_offset: u64, dst_offset: u64, size: u64) -> Vec<(u64, u64, u64)> {
+    let end = src_offset.saturating_add(size);
+    let mut gpu = Vec::new();
+    let mut at = src_offset;
+    for o in hits {
+        if *o > at {
+            gpu.push((at, dst_offset + (at - src_offset), o - at));
+        }
+        at = o + 8;
+    }
+    if end > at {
+        gpu.push((at, dst_offset + (at - src_offset), end - at));
+    }
+    gpu
+}
+
 /// ResolveQueryData from `src` (a query heap) in cpu mode. `readback`: the destination is a D3D12
 /// READBACK heap (CPU-visible, read only by the CPU).
 pub fn cpu_copy(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &Arc<Buffer>, src_offset: u64, dst: &Arc<Buffer>, dst_offset: u64, size: u64, readback: bool) -> Result<CpuPlan, &'static str> {
+    if let Some(plan) = spec_copy(cb, src, src_offset, dst, dst_offset, size, readback) {
+        return plan;
+    }
     let mut c = cpu_lock();
     let k = Arc::as_ptr(src) as usize;
-    let Some((w, m)) = c.owed.get(&k) else { return Ok(CpuPlan::Copy) };
+    let Some((w, _)) = c.owed.get(&k) else { return Ok(CpuPlan::Copy) };
     if !w.ptr_eq(&Arc::downgrade(src)) {
         c.owed.remove(&k);
         c.recount();
         return Ok(CpuPlan::Copy);
     }
     let end = src_offset.saturating_add(size);
-    let lo = src_offset.saturating_sub(7);
-    let hits: Vec<u64> = m.range(lo..end).map(|(o, _)| *o).filter(|o| o + 8 > src_offset).collect();
+    let hits = c.hits(&[], src, src_offset, size);
     if hits.is_empty() {
         return Ok(CpuPlan::Copy);
     }
     let aligned = hits.iter().all(|o| *o >= src_offset && o + 8 <= end);
     if readback && aligned && dst.cpu_ptr != 0 {
-        let batch = c.batch_of(key(cb));
-        let mut writes = Vec::with_capacity(hits.len());
-        let mut gpu = Vec::new();
-        let mut at = src_offset;
-        for o in &hits {
-            let e = &c.owed[&k].1[o];
-            if *o > at {
-                gpu.push((at, dst_offset + (at - src_offset), o - at));
-            }
-            let src = match e.value {
-                Some(v) => Src::Value(v),
-                None => Src::Slot(e.slot, e.ts),
-            };
-            writes.push(JobWrite { dst: dst.clone(), off: dst_offset + (o - src_offset), src, mask: 0xff });
-            at = o + 8;
-        }
-        if end > at {
-            gpu.push((at, dst_offset + (at - src_offset), end - at));
-        }
-        // This copy writes the whole destination range after the jobs recorded so far.
-        c.supersede(dst.gpu_va + dst_offset, size);
-        c.jobs.push(Job { batch, writes });
+        c.job(key(cb), src, src_offset, dst, dst_offset, size, &hits);
         c.update_live();
-        crate::stats::count(crate::stats::TS_DEFERRED_COPIES, 1);
-        return Ok(CpuPlan::Job(gpu));
+        return Ok(CpuPlan::Job(between(&hits, src_offset, dst_offset, size)));
     }
     // Materialize the owed entries into the query heap here.
     let map = &mut c.owed.get_mut(&k).unwrap().1;
@@ -681,4 +737,116 @@ pub fn cpu_copy(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &Arc<Buffer>, s
     c.unresolved -= cleared;
     c.update_live();
     Ok(CpuPlan::Materialize(Materialize { ts: ts_ptr, items }))
+}
+
+// ---- cpu mode on M4DX_QUEUE_THREADS helpers ------------------------------------------------------
+
+/// What a helper thread's chunk does to the cpu-mode state, in recording order (module comment).
+enum Op {
+    Stamp { cb: usize, dst: Arc<Buffer>, offset: u64, slot: usize, ts: *const Timestamps },
+    /// A ResolveQueryData that saw the owed entries `hits` in its source range: a CPU job if there are
+    /// any (only READBACK copies with aligned entries get here: others give the chunk back).
+    Read { cb: usize, src: Arc<Buffer>, src_offset: u64, dst: Arc<Buffer>, dst_offset: u64, size: u64, hits: Vec<u64> },
+    /// GPU work writing bytes [va, va + len).
+    Supersede { va: u64, len: u64 },
+}
+
+/// A helper chunk's log, for `spec_apply` when the queue thread commits the chunk.
+pub struct SpecLog(Vec<Op>);
+unsafe impl Send for SpecLog {}
+
+thread_local! {
+    static SPEC: RefCell<Option<Vec<Op>>> = const { RefCell::new(None) };
+}
+
+/// On a helper thread, before it encodes a chunk: cpu-mode state changes go to the chunk's log.
+pub fn spec_begin() {
+    if cpu_mode() {
+        SPEC.with(|s| *s.borrow_mut() = Some(Vec::new()));
+    }
+}
+
+/// After the chunk (whatever its result): its log, None outside cpu mode.
+pub fn spec_take() -> Option<SpecLog> {
+    SPEC.with(|s| s.borrow_mut().take()).map(SpecLog)
+}
+
+/// Appends `op` to this thread's chunk log, or hands it back when there is none (apply it now).
+fn spec_push(op: Op) -> Option<Op> {
+    SPEC.with(|s| match s.borrow_mut().as_mut() {
+        Some(v) => {
+            v.push(op);
+            None
+        }
+        None => Some(op),
+    })
+}
+
+/// `cpu_copy` on a helper thread (None elsewhere): the plan from the shared owed entries plus the
+/// chunk's own stamps, recorded for `spec_apply` to check. A read that would materialize returns
+/// DEFERRED, so the queue thread encodes the chunk itself.
+fn spec_copy(
+    cb: &ProtocolObject<dyn MTL4CommandBuffer>,
+    src: &Arc<Buffer>,
+    src_offset: u64,
+    dst: &Arc<Buffer>,
+    dst_offset: u64,
+    size: u64,
+    readback: bool,
+) -> Option<Result<CpuPlan, &'static str>> {
+    let local: Vec<(usize, u64)> = SPEC.with(|s| {
+        s.borrow().as_ref().map(|v| v.iter().filter_map(|op| if let Op::Stamp { dst, offset, .. } = op { Some((Arc::as_ptr(dst) as usize, *offset)) } else { None }).collect())
+    })?;
+    let hits = cpu_lock().hits(&local, src, src_offset, size);
+    let end = src_offset.saturating_add(size);
+    let plan = if hits.is_empty() {
+        CpuPlan::Copy
+    } else if readback && dst.cpu_ptr != 0 && hits.iter().all(|o| *o >= src_offset && o + 8 <= end) {
+        CpuPlan::Job(between(&hits, src_offset, dst_offset, size))
+    } else {
+        return Some(Err(crate::queue::DEFERRED));
+    };
+    spec_push(Op::Read { cb: key(cb), src: src.clone(), src_offset, dst: dst.clone(), dst_offset, size, hits });
+    Some(Ok(plan))
+}
+
+/// The queue thread commits a helper's chunk (in queue order, before its command buffers): applies
+/// its log. False (nothing applied): a read in it would see other owed entries now than when it was
+/// encoded (a chunk before it stamped or materialized them), so the chunk has to be encoded again.
+pub fn spec_apply(log: Option<SpecLog>) -> bool {
+    let Some(SpecLog(ops)) = log else { return true };
+    if ops.is_empty() {
+        return true;
+    }
+    let mut c = cpu_lock();
+    let mut local: Vec<(usize, u64)> = Vec::new();
+    for op in &ops {
+        match op {
+            Op::Stamp { dst, offset, .. } => local.push((Arc::as_ptr(dst) as usize, *offset)),
+            Op::Read { src, src_offset, size, hits, .. } => {
+                if c.hits(&local, src, *src_offset, *size) != *hits {
+                    crate::stats::count(crate::stats::TS_SPEC_MISS, 1);
+                    return false;
+                }
+            }
+            Op::Supersede { .. } => {}
+        }
+    }
+    for op in ops {
+        match op {
+            Op::Stamp { cb, dst, offset, slot, ts } => c.stamp(cb, &dst, offset, slot, ts),
+            Op::Read { cb, src, src_offset, dst, dst_offset, size, hits } => {
+                if !hits.is_empty() {
+                    c.job(cb, &src, src_offset, &dst, dst_offset, size, &hits);
+                }
+            }
+            Op::Supersede { va, len } => {
+                if !c.jobs.is_empty() {
+                    c.supersede(va, len);
+                }
+            }
+        }
+    }
+    c.update_live();
+    true
 }

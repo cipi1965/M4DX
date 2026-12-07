@@ -102,7 +102,10 @@ pub const WAIT_LONG: usize = 55;
 // wait_unpromised (M4DX_WAIT_CHECK, count only): Waits encoded on the GPU for a value neither reached nor promised by
 // an encoded GPU signal (only the CPU or a later Signal resolves them).
 pub const WAIT_UNPROMISED: usize = 56;
-const N_SLOTS: usize = 57;
+// M4DX_TS_MODE=cpu with M4DX_QUEUE_THREADS > 1: helper chunks encoded again because a timestamp read in
+// them saw other owed entries than in queue order (timestamps::spec_apply; count only).
+pub const TS_SPEC_MISS: usize = 57;
+const N_SLOTS: usize = 58;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -110,7 +113,7 @@ const NAMES: [&str; N_SLOTS] = [
     "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss", "ts_resolves", "ts_deferred_copies", "queue_wait", "wait_skipped",
     "pso_deferred", "pso_defer_wait", "stage_memo_hit",
     "present_drain", "drawable_wait", "present_thread", "ts_cpu_jobs", "ts_materialized", "submit_thread_cpu", "queue_par_cpu",
-    "gpu_errors", "wait_gated", "wait_check_bad", "wait_long", "wait_unpromised"];
+    "gpu_errors", "wait_gated", "wait_check_bad", "wait_long", "wait_unpromised", "ts_spec_miss"];
 
 struct Slot {
     n: AtomicU64,

@@ -16,6 +16,13 @@
  *  F. ResolveQueryData of t1 into the CUSTOM buffer, then a GPU copy of it into READBACK: t1.
  *  G. EndQuery in one list, ResolveQueryData of it in the next (READBACK, and CUSTOM + GPU copy): the
  *     same value, after t1.
+ * Then 20 times, one call of seven lists (with M4DX_QUEUE_THREADS > 1 the lists of a call are encoded in
+ * chunks on several threads and committed in order; M4DX_QUEUE_PAR_CHUNKS=64 cuts at every list):
+ *  H. EndQuery after a long list, ResolveQueryData of it into READBACK in the next list: after t1.
+ *  I. ResolveQueryData into READBACK, then a copy into the same bytes in a later list: the copy wins.
+ *  J. A copy into READBACK, then ResolveQueryData into the same bytes in a later list: the timestamp wins.
+ *  K. The entry of H written again after a dispatch, resolved into READBACK and into CUSTOM + GPU copy in
+ *     a later list: the same value, after H.
  * Usage: tsordertest.exe <dir with sync_write_cs.dxil>
  */
 #include <windows.h>
@@ -176,6 +183,70 @@ int main(int argc, char **argv)
     CHECK(readback->Map(0, nullptr, (void **)&r));
     UINT64 e0 = r[16], e1 = r[17], f_val = r[22], g_copy = r[23], g_rb = r[25];
     readback->Unmap(0, nullptr);
+    // H-K: readback[27..31], 20 calls of seven lists.
+    const int NH = 7;
+    ID3D12CommandAllocator *ha[NH];
+    ID3D12GraphicsCommandList2 *hl[NH];
+    for (int i = 0; i < NH; i++) {
+        CHECK(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void **)&ha[i]));
+        CHECK(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ha[i], nullptr, __uuidof(ID3D12GraphicsCommandList2), (void **)&hl[i]));
+        CHECK(hl[i]->Close());
+    }
+    auto dispatches = [&](ID3D12GraphicsCommandList2 *l, int n) {
+        l->SetComputeRootSignature(rs);
+        l->SetPipelineState(pso);
+        l->SetComputeRoot32BitConstant(0, 1, 0);
+        l->SetComputeRootUnorderedAccessView(1, uav->GetGPUVirtualAddress());
+        for (int i = 0; i < n; i++) {
+            l->Dispatch(1, 1, 1);
+            D3D12_RESOURCE_BARRIER ub = {};
+            ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            ub.UAV.pResource = uav;
+            l->ResourceBarrier(1, &ub);
+        }
+    };
+    int bad_h = 0;
+    for (int it = 0; it < 20 && !bad_h; it++) {
+        CHECK(readback->Map(0, nullptr, (void **)&z)); for (int i = 27; i < 32; i++) z[i] = 0; readback->Unmap(0, nullptr);
+        for (int i = 0; i < NH; i++) { CHECK(ha[i]->Reset()); CHECK(hl[i]->Reset(ha[i], nullptr)); }
+        dispatches(hl[0], 8); // each spins 4M iterations: hundreds would trip the GPU watchdog
+        hl[0]->EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, 6);
+        hl[1]->ResolveQueryData(qh, D3D12_QUERY_TYPE_TIMESTAMP, 6, 1, readback, 216);
+        hl[1]->ResolveQueryData(qh, D3D12_QUERY_TYPE_TIMESTAMP, 6, 1, readback, 224);
+        hl[2]->CopyBufferRegion(readback, 224, upload, 0, 8);
+        hl[2]->CopyBufferRegion(readback, 232, upload, 0, 8);
+        hl[3]->EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, 7);
+        hl[4]->ResolveQueryData(qh, D3D12_QUERY_TYPE_TIMESTAMP, 7, 1, readback, 232);
+        dispatches(hl[5], 1);
+        hl[5]->EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, 6);
+        hl[6]->ResolveQueryData(qh, D3D12_QUERY_TYPE_TIMESTAMP, 6, 1, readback, 240);
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        hl[6]->ResourceBarrier(1, &b);
+        hl[6]->ResolveQueryData(qh, D3D12_QUERY_TYPE_TIMESTAMP, 6, 1, cbuf, 16);
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        hl[6]->ResourceBarrier(1, &b);
+        hl[6]->CopyBufferRegion(readback, 248, cbuf, 16, 8);
+        for (int i = 0; i < NH; i++) CHECK(hl[i]->Close());
+        ID3D12CommandList *hls[NH];
+        for (int i = 0; i < NH; i++) hls[i] = hl[i];
+        queue->ExecuteCommandLists(NH, hls);
+        CHECK(queue->Signal(fence, 3 + it));
+        CHECK(fence->SetEventOnCompletion(3 + it, ev));
+        if (WaitForSingleObject(ev, 10000) != WAIT_OBJECT_0) { std::printf("FAIL: GPU timeout (H)\n"); return 1; }
+        CHECK(readback->Map(0, nullptr, (void **)&r));
+        UINT64 h = r[27], i_val = r[28], j = r[29], k = r[30], k_copy = r[31];
+        readback->Unmap(0, nullptr);
+        if (it == 0)
+            std::printf("H: %llu I: %016llx J: %llu K: %llu, GPU copy %llu\n", (unsigned long long)h, (unsigned long long)i_val,
+                        (unsigned long long)j, (unsigned long long)k, (unsigned long long)k_copy);
+        if (!(h > t1)) { std::printf("  H (call %d): a timestamp from the previous list resolved wrong: %llu\n", it, (unsigned long long)h); bad_h++; }
+        if (i_val != magic) { std::printf("  I (call %d): the resolve overwrote a copy in a later list\n", it); bad_h++; }
+        if (j == magic || j < h) { std::printf("  J (call %d): a copy in an earlier list won over the resolve: %llu\n", it, (unsigned long long)j); bad_h++; }
+        if (!(k > h) || k < j || k_copy != k) { std::printf("  K (call %d): the rewritten entry resolved wrong: %llu, copy %llu\n", it, (unsigned long long)k, (unsigned long long)k_copy); bad_h++; }
+    }
+
     std::printf("D: t0 %llu t1 %llu (calibration %llu..%llu)\n", (unsigned long long)t0, (unsigned long long)t1,
                 (unsigned long long)cal_gpu0, (unsigned long long)cal_gpu1);
     std::printf("A: custom %llu, GPU copy of it %llu\n", (unsigned long long)a_custom, (unsigned long long)a_copy);
@@ -191,7 +262,7 @@ int main(int argc, char **argv)
     if (!a_custom || a_copy != a_custom || a_custom < t1 || a_custom > cal_gpu1) { std::printf("  A: the GPU read of the CUSTOM buffer missed the timestamp\n"); bad++; }
     if (b_val != magic) { std::printf("  B: the deferred resolve overwrote the later copy\n"); bad++; }
     if ((UINT32)(c_val & 0xffffffffu) != imm) { std::printf("  C: the deferred resolve overwrote the later immediate write\n"); bad++; }
-    if (bad) { std::printf("FAIL\n"); return 1; }
+    if (bad || bad_h) { std::printf("FAIL\n"); return 1; }
     std::printf("PASS\n");
     return 0;
 }
