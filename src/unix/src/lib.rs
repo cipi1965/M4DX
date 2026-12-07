@@ -84,11 +84,23 @@ fn log(msg: &str) {
 }
 
 /// Casts the params pointer and runs `f`; null params are rejected.
+/// Every unix call runs in its own autorelease pool. The calling threads are the app's (Wine) threads, which never
+/// drain one: whatever Metal and Core Animation autorelease there (a synchronous Present's drawable and its objects)
+/// was otherwise kept until the thread exits. With HZD, which presents from ~14 long-lived job threads, that broke
+/// every MTL4CommandQueue waitForEvent in the system (other processes included) until HZD exited; a pool per call,
+/// or presenting from the queue thread (which has one per op), avoids it (research/gpu_wait_contention.md).
+/// M4DX_CALL_POOL=0: no pool (the old behaviour).
 fn with<T>(args: *mut c_void, f: impl FnOnce(&mut T) -> NTSTATUS) -> NTSTATUS {
     match unsafe { (args as *mut T).as_mut() } {
+        Some(p) if call_pool() => objc2::rc::autoreleasepool(|_| f(p)),
         Some(p) => f(p),
         None => STATUS_INVALID_PARAMETER,
     }
+}
+
+fn call_pool() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_CALL_POOL").map_or(true, |v| v.trim() != "0"))
 }
 
 fn copy_name(dst: &mut [core::ffi::c_char], name: &str) {
