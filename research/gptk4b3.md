@@ -207,6 +207,122 @@ run; Mcycles/frame = GPU busy ms per presented frame x gpu_clock MHz / 1000):
 the start and end screenshots. No crash, dialog, hang, GPU fault or "fence value never reached" in any log. Popcheck
 was not run for D's flags; they still need one before becoming defaults.
 
+## Round 4: popcheck + timing, M4DX 32ab3d4 flag combinations vs D3DMetal 4.0b3 (2026-12-07)
+
+**M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3**, AC power checked before and after every run (`pmset`).
+Disk had >= 140 GB free. M4DX is origin/main 32ab3d4, built and installed into m4dx-hzd before the first run, with
+one untimed warm-up run of C. Same save, start spot and method as rounds 2-3. Gameplay was confirmed by M4DX stats
+or HUD GPU time plus screenshots. All 23 measured runs were valid on the first try.
+
+| arm | what |
+|---|---|
+| B | D3DMetal 4.0b3 via the CX_ROOT clone (8 clone images mapped in every run, none from /Applications) |
+| C | M4DX defaults |
+| E | `M4DX_RR_NARROW=1 M4DX_PRESENT_ASYNC=1` |
+| F | `M4DX_QUEUE_THREADS=1 M4DX_TS_MODE=cpu` (popcheck only) |
+| G | `M4DX_QUEUE_THREADS=1 M4DX_TS_MODE=cpu M4DX_RR_NARROW=1 M4DX_PRESENT_ASYNC=1` (timing only) |
+
+M4DX arms ran with `M4DX_STATS=1 M4DX_STATS_GPUFREQ=1` and the Metal HUD log.
+
+### Part 1: popcheck (pop mode)
+
+V-sync on, standard ini, `M4DX_ALLOW_TEARING=0`. The clips are 10 s still + 8 s walking, recorded at 60 fps from
+the screen (crop 3456x2170 at y=64, scaled to 1512 wide) and scored with `tools/popcheck/popcheck.py` right after
+each run. The clips were then deleted; only the scores and the `_popK.png` strips were kept. Order: B1 C1 E1 F1 F2
+E2 C2 B2 C3 E3 F3.
+
+**Still clip** (the clip to read; walk clips score ~11-18 k tiles in every arm, D3DMetal included, from camera
+motion alone):
+
+| run | rendered fps | pop tiles total | frames >= 3 tiles | worst | solid total | solid worst |
+|---|---|---|---|---|---|---|
+| B1 4.0b3 | 48.4 | 297 | 32 | 10 | 4 | 1 |
+| B2 4.0b3 | 45.4 | 512 | 67 | 11 | 16 | 2 |
+| C1 | 47.8 | 87 | 5 | 4 | 11 | 2 |
+| C2 | 49.6 | 55 | 0 | 2 | 5 | 1 |
+| C3 | 50.5 | 104 | 8 | 6 | 19 | 3 |
+| E1 | 48.5 | 104 | 7 | 6 | 11 | 3 |
+| E2 | 50.5 | 94 | 10 | 6 | 14 | 2 |
+| E3 | 48.9 | 155 | 14 | 6 | 29 | 4 |
+| F1 | 50.5 | 125 | 8 | 5 | 14 | 2 |
+| F2 | 50.5 | 63 | 1 | 3 | 5 | 1 |
+| F3 | 52.0 | 172 | 17 | 6 | 34 | 4 |
+
+(Rendered fps is limited by the 60 fps screen capture plus the game's display sync, not by the backend.)
+
+- **No large pop and no missing large geometry in any arm.** The worst M4DX frame is 6 tiles, with a solid worst
+  of 4. D3DMetal 4.0b3 scores higher totals (297-512, mostly thin animation: solid 4-16).
+- The start and end screenshots of every arm show the same rocks, cliff face, log steps, trees and grass as 4.0b3 at
+  the same spot. The worst-frame strips of the highest-scoring M4DX runs (E3, F3) show only small foliage changes.
+- This start spot is a forest path, not the M2 Pro's canyon. The M2 Pro's vanishing canyon wall can't be checked
+  here, only that nothing large disappears at this spot with any flag set.
+
+### Part 2: timing (V-sync off, uncapped)
+
+`quiet.lock` was held, with no other replay, vkd3d run or build, and the in-game ini set to `Vsync = False`
+(restored afterwards). Order: BCEG GECB BCEG, 3 runs per arm, and each run measured 10 s still + 8 s walking.
+`bench/gpufreq` sampled the clock at 250 ms. The load average was ~10-13 (the game itself). The coordinator asked
+for a pause between blocks for another agent's build; it came after the last block, so there is no gap in this
+round.
+
+**Per run, still camera, HUD frame log:**
+
+| run | fps | p50 ms | p99 ms | HUD GPU ms | MHz |
+|---|---|---|---|---|---|
+| B1 | 134.1 | 6.98 | 10.56 | 7.24 | 1484 |
+| C1 | 134.2 | 7.14 | 12.15 | 7.18 | 1415 |
+| E1 | 132.7 | 7.03 | 12.69 | 6.67 | 1457 |
+| G1 | 144.9 | 6.38 | 12.92 | 6.12 | 1448 |
+| G2 | 146.4 | 6.38 | 10.44 | 6.02 | 1453 |
+| E2 | 141.5 | 6.67 | 10.18 | 6.43 | 1471 |
+| C2 | 138.1 | 6.92 | 12.62 | 6.96 | 1478 |
+| B2 | 137.8 | 6.92 | 12.78 | 7.19 | 1488 |
+| B3 | 135.2 | 6.92 | 12.78 | 7.13 | 1500 |
+| C3 | 132.6 | 7.25 | 10.97 | 7.20 | 1411 |
+| E3 | 132.6 | 6.92 | 16.48 | 6.69 | 1413 |
+| G3 | 139.3 | 6.60 | 12.01 | 6.37 | 1401 |
+
+**Medians per arm:**
+
+| arm | fps still | fps still+walk | p50 / p99 ms (still) | HUD GPU ms | MHz | Mcycles/frame |
+|---|---|---|---|---|---|---|
+| B 4.0b3 | 135.2 | 133.8 | 6.92 / 12.78 | 7.19 | 1488 | n/a |
+| C defaults | 134.2 | 134.9 | 7.14 / 12.15 | 7.18 | 1415 | 7.76 |
+| E RR_NARROW + PRESENT_ASYNC | 132.7 | 135.7 | 6.92 / 12.69 | 6.67 | 1457 | 7.56 |
+| G QT=1 + TS cpu + RR_NARROW + PRESENT_ASYNC | **144.9** | **146.4** | 6.38 / 12.01 | 6.12 | 1448 | **6.98** |
+
+Mcycles/frame is GPU busy ms per presented frame x gpu_clock MHz / 1000, from the M4DX_STATS windows of the
+measured 18 s (median per run, then across runs):
+- C: 7.71, 7.95, 7.76.
+- E: 7.67, 7.56, 7.42.
+- G: 6.98, 6.97, 7.11.
+
+**The flags are active.** Medians per 2 s stats window:
+
+| arm | `ts_resolves` | `ts_cpu_jobs` | `queue_par_chunks` |
+|---|---|---|---|
+| C | 2884-3045 | 0 | about 1050-1100 |
+| E | 3212-3378 | 0 | about 1050-1100 |
+| G | 0 | 3934-4104 | 0 |
+
+So in G the timestamps resolve on the CPU and the queue runs single-threaded.
+
+**Gaps:**
+- **G vs C: +8.0 % fps (still), +8.5 % (still+walk), -10 % Mcycles/frame, -15 % HUD GPU ms.** G is the fastest
+  arm in every block: block 1 by 8 %, block 2 by 3.5 %, block 3 by 3 %.
+- **G vs B (4.0b3): +7.2 % / +9.4 %.** Every G run beats every B run.
+- **E vs C:** -1.1 % / +0.6 %, within noise (E2 141.5 is the outlier). E's -2.6 % Mcycles/frame matches round 3,
+  where these two flags plus TS cpu cost the GPU -2.1 %. So most of G's gain comes from
+  `M4DX_QUEUE_THREADS=1 M4DX_TS_MODE=cpu`.
+- **C vs B:** -0.7 % / +0.8 %, a tie.
+- **Clock:** no run is more than 10 % from the others: median of all 12 is 1455 MHz, extremes G3 1401 (-3.7 %)
+  and B3 1500 (+3.1 %). As in earlier rounds, D3DMetal settles a few % higher. The whole round ran at lower
+  clocks (about 1400-1500 MHz) and lower fps (133-146) than round 3 (about 1500-1580 MHz, 147-152 fps), so compare
+  arms only within a round.
+- Every arm's fps rose in block 2 (a run-position effect). The interleaving cancels it.
+
+**Visual and stability:** no crash, dialog or hang in 24 runs. Every run reached gameplay at the start spot.
+
 ## Earlier attempt (invalid)
 
 The first series (#242) ran on battery, with other agents' vkd3d runs and builds loading the machine (load
