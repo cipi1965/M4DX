@@ -109,6 +109,119 @@ pub fn view_format(base: F, dxgi: u32) -> Option<F> {
     mtl_format(dxgi)
 }
 
+/// M4DX_TEX_USAGE_NARROW=<level>: MTLTextureUsagePixelFormatView (PFV) turns off lossless compression
+/// of colour textures on Apple GPUs (research/tex_compression.md); off (0) sets it on every texture.
+/// Each level narrows a superset of the one below:
+///
+/// - **1 (safe):** fully typed render-target or depth-stencil textures without UNORDERED_ACCESS, when
+///   no view D3D12 allows on them can be in another Metal format (`family_views_differ`). D3D12 lets
+///   a fully typed resource be viewed only in its own format (M4DX reports
+///   CastingFullyTypedFormatSupported and RelaxedFormatCasting as 0 and has no castable-format
+///   resource creation), except depth formats, whose colour/stencil plane formats come from the
+///   whole family: D24S8/D32S8 keep PFV (X32_Stencil8 stencil views), D32F/D16 don't need it (their
+///   colour-typed SRVs read the depth texture as is). sRGB views need no PFV.
+/// - **2:** also UAV-only colour textures (fully typed, or TYPELESS whose members differ only by sRGB:
+///   B8G8R8A8/X8, BC1/2/3/7). ClearUnorderedAccessViewUint through a packed alias then stages through
+///   a buffer (Encoder::clear_uav_staged); R9G9B9E5 keeps PFV (that path comes out shifted for it).
+/// - **3:** also textures that are both RENDER_TARGET and UNORDERED_ACCESS. Misrenders HZD: a 320x200
+///   RGBA16F RT+UAV history target is sampled by the very draw that renders to it, which works on
+///   uncompressed memory and races when the target is compressed (research/tex_compression.md).
+///
+/// TYPELESS depth textures and textures only written by copies (almost all BC, which Metal never
+/// compresses) keep PFV at every level. Fail-safes for what D3D12 doesn't allow but an app may do
+/// anyway: device::reinterpret_check (logs), cross-format copies through a buffer (Encoder copy).
+pub fn tex_usage_narrow() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("M4DX_TEX_USAGE_NARROW").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        Ok("3") => 3,
+        _ => 0,
+    })
+}
+
+/// The TYPELESS DXGI formats (resource formats whose views pick the type), including the partly
+/// typeless depth/stencil plane formats.
+pub fn is_typeless(dxgi: u32) -> bool {
+    matches!(dxgi, 1 | 5 | 9 | 15 | 19 | 21 | 22 | 23 | 27 | 33 | 39 | 44 | 46 | 47 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97)
+}
+
+/// The members of `dxgi`'s D3D12 format family (its TYPELESS group), `dxgi` alone if it has none.
+pub fn family(dxgi: u32) -> std::ops::RangeInclusive<u32> {
+    match dxgi {
+        1..=4 => 1..=4,
+        5..=8 => 5..=8,
+        9..=14 => 9..=14,
+        15..=18 => 15..=18,
+        19..=22 => 19..=22,
+        23..=25 => 23..=25,
+        27..=32 => 27..=32,
+        33..=38 => 33..=38,
+        39..=43 => 39..=43,
+        44..=47 => 44..=47,
+        48..=52 => 48..=52,
+        53..=59 => 53..=59,
+        60..=64 => 60..=64,
+        70..=72 => 70..=72,
+        73..=75 => 73..=75,
+        76..=78 => 76..=78,
+        79..=81 => 79..=81,
+        82..=84 => 82..=84,
+        94..=96 => 94..=96,
+        97..=99 => 97..=99,
+        _ => dxgi..=dxgi,
+    }
+}
+
+/// B8G8R8A8 (87, 90, 91) and B8G8R8X8 (88, 92, 93) aren't contiguous; `family` with these folded in.
+fn family_members(dxgi: u32) -> Vec<u32> {
+    match dxgi {
+        87 | 90 | 91 => vec![87, 90, 91],
+        88 | 92 | 93 => vec![88, 92, 93],
+        _ => family(dxgi).collect(),
+    }
+}
+
+/// Whether a view D3D12 allows on a resource of `dxgi` created as `base` can be in a Metal format
+/// other than `base` up to sRGB (so the texture needs PFV). Fully typed colour resources are viewed
+/// only in their own format; TYPELESS ones and depth formats in any member of their family.
+pub fn family_views_differ(dxgi: u32, base: F) -> bool {
+    let members = if is_typeless(dxgi) || is_depth(base) { family_members(dxgi) } else { vec![dxgi] };
+    members.into_iter().any(|m| view_format(base, m).is_some_and(|f| f != base && !srgb_only(f, base)))
+}
+
+/// Whether a texture created in `base` from DXGI format `dxgi` with M4DX_TEXTURE_* `flags` needs
+/// MTLTextureUsagePixelFormatView (always, unless M4DX_TEX_USAGE_NARROW is set).
+pub fn needs_format_view(dxgi: u32, base: F, flags: u32) -> bool {
+    use crate::wire::{M4DX_TEXTURE_DEPTH_STENCIL as DS, M4DX_TEXTURE_RENDER_TARGET as RT, M4DX_TEXTURE_UNORDERED as UAV};
+    let level = tex_usage_narrow();
+    let (rt, ds, uav) = (flags & RT != 0, flags & DS != 0, flags & UAV != 0);
+    if level == 0 || !(rt || ds || uav) {
+        return true;
+    }
+    if uav && (level < 2 || (rt && level < 3) || dxgi == 67) {
+        return true;
+    }
+    if is_typeless(dxgi) && (level < 2 || is_depth(base)) {
+        return true;
+    }
+    family_views_differ(dxgi, base)
+}
+
+/// The same format up to sRGB encoding: a view Metal allows without MTLTextureUsagePixelFormatView.
+pub fn srgb_only(a: F, b: F) -> bool {
+    let lin = |f: F| match f {
+        F::RGBA8Unorm_sRGB => F::RGBA8Unorm,
+        F::BGRA8Unorm_sRGB => F::BGRA8Unorm,
+        F::BC1_RGBA_sRGB => F::BC1_RGBA,
+        F::BC2_RGBA_sRGB => F::BC2_RGBA,
+        F::BC3_RGBA_sRGB => F::BC3_RGBA,
+        F::BC7_RGBAUnorm_sRGB => F::BC7_RGBAUnorm,
+        f => f,
+    };
+    lin(a) == lin(b)
+}
+
 /// CAMetalLayer only accepts a few formats; pick the drawable format for a DXGI back buffer format.
 pub fn drawable_format(dxgi: u32) -> F {
     match dxgi {
@@ -192,5 +305,31 @@ pub fn component_kind(f: F) -> char {
         | F::RGBA32Uint => 'u',
         F::R8Sint | F::R16Sint | F::R32Sint | F::RG8Sint | F::RG16Sint | F::RG32Sint | F::RGBA8Sint | F::RGBA16Sint | F::RGBA32Sint => 'i',
         _ => 'f',
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn family_views() {
+        // Fully typed colour: only its own format.
+        assert!(!family_views_differ(10, F::RGBA16Float));
+        assert!(!family_views_differ(29, F::RGBA8Unorm_sRGB));
+        assert!(!family_views_differ(26, F::RG11B10Float));
+        // TYPELESS: the whole family; sRGB-only families need no PFV.
+        assert!(family_views_differ(9, F::RGBA16Float));
+        assert!(family_views_differ(27, F::RGBA8Unorm));
+        assert!(!family_views_differ(90, F::BGRA8Unorm));
+        assert!(!family_views_differ(92, F::BGRA8Unorm));
+        assert!(!family_views_differ(97, F::BC7_RGBAUnorm));
+        assert!(family_views_differ(79, F::BC4_RUnorm));
+        // Depth: colour views read depth; stencil views need PFV.
+        assert!(!family_views_differ(40, F::Depth32Float));
+        assert!(!family_views_differ(55, F::Depth16Unorm));
+        assert!(family_views_differ(45, F::Depth32Float_Stencil8));
+        assert!(family_views_differ(20, F::Depth32Float_Stencil8));
+        assert!(!family_views_differ(39, F::Depth32Float));
     }
 }

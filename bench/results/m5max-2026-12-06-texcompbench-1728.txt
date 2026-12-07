@@ -1,0 +1,58 @@
+heapTextureSizeAndAlign (bytes) per usage, 1728x1117:
+  RGBA8     RT|R=8093696 +PFV=7962624 +SW=8093696 +PFV+SW=7962624 srgbview=8093696
+  RGBA16F   RT|R=15613952 +PFV=15482880 +SW=15613952 +PFV+SW=15482880
+  RG11B10F  RT|R=8093696 +PFV=7962624 +SW=8093696 +PFV+SW=7962624
+  D32F      RT|R=8093696 +PFV=8093696 +SW=8093696 +PFV+SW=8093696
+Apple M5 Max, 1728x1117, 200 reps, GPU clock over the run 1603 MHz (active 100%, at max 97%); GPU us per pass (median / min)
+format    contents  usage                  write               read   write vs    read vs
+RGBA8     gradient  RT|R           15.4 /   15.0      18.2 /   17.3      +0.0%      +0.0%
+RGBA8     gradient  +PFV           15.5 /   15.0      23.0 /   21.9      +0.4%     +26.5%
+RGBA8     gradient  +SW            15.4 /   15.0      18.3 /   17.4      -0.1%      +0.2%
+RGBA8     gradient  +PFV+SW        15.5 /   15.0      23.0 /   22.2      +0.1%     +26.5%
+RGBA8     gradient  srgbview       15.5 /   15.1      18.3 /   17.3      +0.4%      +0.2%
+RGBA8     noise     RT|R           21.5 /   21.0      27.9 /   26.7      +0.0%      +0.0%
+RGBA8     noise     +PFV           21.4 /   21.0      23.1 /   22.1      -0.2%     -17.3%
+RGBA8     noise     +SW            21.5 /   21.0      27.8 /   26.5      +0.0%      -0.4%
+RGBA8     noise     +PFV+SW        21.4 /   21.0      23.1 /   22.2      -0.4%     -17.3%
+RGBA8     noise     srgbview       21.4 /   21.0      27.7 /   26.5      -0.4%      -0.6%
+RGBA8     flat      RT|R           14.6 /   14.2      18.0 /   17.0      +0.0%      +0.0%
+RGBA8     flat      +PFV           14.6 /   14.1      23.1 /   22.0      +0.0%     +28.1%
+RGBA8     flat      +SW            14.6 /   14.2      18.1 /   17.0      +0.0%      +0.2%
+RGBA8     flat      +PFV+SW        14.6 /   14.2      23.1 /   22.0      +0.0%     +28.0%
+RGBA8     flat      srgbview       14.7 /   14.1      18.0 /   17.2      +0.3%      -0.0%
+RGBA16F   gradient  RT|R           15.4 /   14.9      25.1 /   23.8      +0.0%      +0.0%
+RGBA16F   gradient  +PFV           27.9 /   24.4      25.3 /   24.1     +81.7%      +0.6%
+RGBA16F   gradient  +SW            15.4 /   14.9      25.0 /   23.9      +0.0%      -0.4%
+RGBA16F   gradient  +PFV+SW        28.6 /   23.4      25.4 /   24.0     +85.9%      +1.3%
+RGBA16F   noise     RT|R           26.1 /   22.1      42.0 /   40.5      +0.0%      +0.0%
+RGBA16F   noise     +PFV           23.5 /   21.5      25.5 /   24.2     -10.0%     -39.4%
+RGBA16F   noise     +SW            25.9 /   22.6      41.7 /   40.3      -0.8%      -0.6%
+RGBA16F   noise     +PFV+SW        25.1 /   21.4      25.6 /   24.5      -4.1%     -39.2%
+RGBA16F   flat      RT|R           14.6 /   14.2      23.5 /   22.4      +0.0%      +0.0%
+RGBA16F   flat      +PFV           22.2 /   21.1      25.3 /   24.1     +51.6%      +7.8%
+RGBA16F   flat      +SW            14.6 /   14.1      23.5 /   22.3      +0.0%      -0.2%
+RGBA16F   flat      +PFV+SW        21.8 /   21.0      25.5 /   24.2     +49.3%      +8.3%
+RG11B10F  gradient  RT|R           15.3 /   14.9      18.3 /   17.4      +0.0%      +0.0%
+RG11B10F  gradient  +PFV           17.3 /   15.0      23.1 /   22.2     +12.8%     +26.5%
+RG11B10F  gradient  +SW            15.2 /   14.9      18.3 /   17.6      -0.3%      +0.0%
+RG11B10F  gradient  +PFV+SW        17.4 /   15.1      23.3 /   22.2     +13.6%     +27.6%
+RG11B10F  noise     RT|R           18.5 /   18.1      24.6 /   23.5      +0.0%      +0.0%
+RG11B10F  noise     +PFV           18.5 /   18.0      23.2 /   22.2      -0.2%      -5.9%
+RG11B10F  noise     +SW            18.5 /   18.1      24.8 /   23.8      +0.0%      +0.7%
+RG11B10F  noise     +PFV+SW        18.5 /   18.0      23.2 /   22.2      +0.0%      -5.8%
+RG11B10F  flat      RT|R           14.6 /   14.1      18.0 /   17.2      +0.0%      +0.0%
+RG11B10F  flat      +PFV           14.6 /   14.2      23.1 /   22.1      +0.0%     +28.5%
+RG11B10F  flat      +SW            14.6 /   14.3      18.0 /   17.1      -0.1%      -0.0%
+RG11B10F  flat      +PFV+SW        14.6 /   14.2      23.3 /   22.0      +0.3%     +29.2%
+D32F      gradient  RT|R           14.1 /   13.7      17.4 /   16.3      +0.0%      +0.0%
+D32F      gradient  +PFV           14.0 /   13.7      17.5 /   15.9      -0.1%      +0.8%
+D32F      gradient  +SW            14.0 /   13.7      17.6 /   16.0      -0.1%      +1.6%
+D32F      gradient  +PFV+SW        14.0 /   13.6      17.5 /   16.3      -0.1%      +0.8%
+D32F      noise     RT|R           42.8 /   42.4      19.0 /   17.3      +0.0%      +0.0%
+D32F      noise     +PFV           42.8 /   42.4      19.1 /   17.6      -0.1%      +0.7%
+D32F      noise     +SW            42.8 /   42.4      19.3 /   17.9      -0.1%      +1.3%
+D32F      noise     +PFV+SW        42.8 /   42.4      19.5 /   17.4      +0.0%      +2.4%
+D32F      flat      RT|R           14.0 /   13.6      14.0 /   13.0      +0.0%      +0.0%
+D32F      flat      +PFV           14.0 /   13.6      14.0 /   13.0      +0.0%      +0.0%
+D32F      flat      +SW            14.0 /   13.5      14.0 /   13.0      +0.0%      -0.3%
+D32F      flat      +PFV+SW        13.9 /   13.6      14.0 /   12.7      -0.1%      -0.3%
