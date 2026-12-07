@@ -50,6 +50,10 @@ check readbacktest  "$RUN" "$T/readbacktest.exe" "Z:$ROOT/tests/sync"
 check timestamptest-cb env M4DX_TS_MODE=cb "$RUN" "$T/timestamptest.exe" "Z:$ROOT/tests/sync"
 check tsordertest-cb  env M4DX_TS_MODE=cb "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
 check readbacktest-cb env M4DX_TS_MODE=cb "$RUN" "$T/readbacktest.exe" "Z:$ROOT/tests/sync"
+# M4DX_TS_INLINE=1: timestamps written inside encoders (timestamps.rs), with the CPU and the GPU resolve.
+check timestamptest-inline env M4DX_TS_INLINE=1 "$RUN" "$T/timestamptest.exe" "Z:$ROOT/tests/sync"
+check tsordertest-inline  env M4DX_TS_INLINE=1 "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
+check tsordertest-inline-cb env M4DX_TS_INLINE=1 M4DX_TS_MODE=cb "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
 check latencytest   "$RUN" "$T/latencytest.exe" "Z:$ROOT/tests/sync"
 check fenceevents   "$RUN" "$T/fenceevents.exe" 50
 check fenceevents-gate env M4DX_WAIT_GATE=1 M4DX_WAIT_CHECK=1 "$RUN" "$T/fenceevents.exe" 50

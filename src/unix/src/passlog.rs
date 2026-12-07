@@ -13,7 +13,10 @@
 //! <all|mip/slice/planes>` (a discard op), `N <attachment> <tex> <src> <MTLPixelFormat> <w>x<h> <mip>/<slice>`
 //! (a load became DontCare, before the pass's `R` line, where its load shows as `D`: src 1 DiscardResource,
 //! 2 aliasing), `O <attachment> <tex> <why>` (a store became DontCare: why 1 discarded
-//! later in the pass, 2 discarded after the pass with nothing in between).
+//! later in the pass, 2 discarded after the pass with nothing in between), `J b|i|k|d` (an EndQuery
+//! timestamp: at command-buffer level, inside the open encoder, inside it with the encoder kept open (M4DX_ENC_FOLD's
+//! ExecuteCommandLists encoder), or deferred to the next encoder: M4DX_TS_INLINE),
+//! `J n <count>` (deferred timestamps written at the start of this encoder), `J e <count>` (in an encoder of their own).
 use std::cell::RefCell;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
