@@ -229,7 +229,9 @@ unsafe extern "C" fn queue_create(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_queue_create_params| {
         let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
         let Some(q) = queue::Queue::create(&dev) else { return STATUS_NO_MEMORY };
-        p.queue = handles::into_handle(Object::Queue(Arc::new(q)));
+        let q = Arc::new(q);
+        queue_serial::register(&q, p.type_);
+        p.queue = handles::into_handle(Object::Queue(q));
         STATUS_SUCCESS
     })
 }
@@ -310,6 +312,59 @@ unsafe extern "C" fn swapchain_present(args: *mut c_void) -> NTSTATUS {
     })
 }
 
+/// M4DX_QUEUE_SERIAL (diagnostic, research/popping.md): before an ExecuteCommandLists call, wait on the CPU until
+/// the device's other queues have finished everything submitted to them, so queues never overlap on the GPU (as if
+/// all D3D12 queues were one). `=compute`: only for calls on COMPUTE queues (HZD's async culling); `=1`: every call.
+/// D3D12-legal (it only adds waiting); a Wait on another queue for a value this call's queue signals later makes
+/// that queue's idle wait time out after 5 s.
+mod queue_serial {
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    fn mode() -> u8 {
+        static V: OnceLock<u8> = OnceLock::new();
+        *V.get_or_init(|| match std::env::var("M4DX_QUEUE_SERIAL").as_deref() {
+            Ok("1") | Ok("all") => 2,
+            Ok("compute") => 1,
+            _ => 0,
+        })
+    }
+    struct W(Weak<crate::queue::Queue>, u32);
+    // Queues are used from any thread through their handles already (handles.rs); the registry only upgrades them.
+    unsafe impl Send for W {}
+    unsafe impl Sync for W {}
+    fn reg() -> &'static Mutex<Vec<W>> {
+        static R: OnceLock<Mutex<Vec<W>>> = OnceLock::new();
+        R.get_or_init(|| Mutex::new(Vec::new()))
+    }
+    pub fn register(q: &Arc<crate::queue::Queue>, kind: u32) {
+        if mode() != 0 {
+            let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
+            r.retain(|w| w.0.strong_count() > 0);
+            r.push(W(Arc::downgrade(q), kind));
+        }
+    }
+    pub fn before_submit(q: &Arc<crate::queue::Queue>) {
+        let m = mode();
+        if m == 0 {
+            return;
+        }
+        let (kind, others): (u32, Vec<Arc<crate::queue::Queue>>) = {
+            let r = reg().lock().unwrap_or_else(|e| e.into_inner());
+            let kind = r.iter().find(|w| std::ptr::eq(w.0.as_ptr(), Arc::as_ptr(q))).map_or(0, |e| e.1);
+            (kind, r.iter().filter_map(|w| w.0.upgrade()).filter(|o| !Arc::ptr_eq(o, q)).collect())
+        };
+        // D3D12_COMMAND_LIST_TYPE_COMPUTE = 2
+        if m == 1 && kind != 2 {
+            return;
+        }
+        crate::stats::timed(crate::stats::QUEUE_SERIAL_WAIT, || {
+            for o in others {
+                let st = o.lock();
+                o.wait_idle(&st);
+            }
+        });
+    }
+}
+
 unsafe extern "C" fn queue_submit(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_queue_submit_params| {
         let Some(q) = (unsafe { handles::queue(p.queue) }) else { return STATUS_INVALID_HANDLE };
@@ -319,6 +374,7 @@ unsafe extern "C" fn queue_submit(args: *mut c_void) -> NTSTATUS {
         } else {
             unsafe { std::slice::from_raw_parts(p.lists as *const wire::m4dx_cmd_list, p.count as usize) }
         };
+        queue_serial::before_submit(&q);
         match stats::timed(stats::SUBMIT, || q.submit(lists)) {
             Ok(()) => STATUS_SUCCESS,
             Err(e) => {
