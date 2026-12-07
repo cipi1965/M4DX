@@ -580,6 +580,12 @@ impl Replay {
                     warn(self, "swapchain without queue", String::new());
                     return;
                 };
+                // M4DX_STEREO set: captures don't record the PE side's stereo output call (v32), so the
+                // replay makes it here, with the back buffer as the eye (research/stereo.md).
+                if m4dxbridge::stereo::mode() != m4dxbridge::stereo::Mode::Off && m4dxbridge::stereo::eyes() == 1 {
+                    let o = m4dx_stereo_output_params { eyes: 2, hooks: 0, monitor_x: 0, monitor_y: 0, monitor_w: p.width * 2, monitor_h: p.height, eye_w: p.width, pad: 0 };
+                    m4dxbridge::stereo::set_output(&o);
+                }
                 match m4dxbridge::swapchain::Swapchain::create_offscreen(&q, p.width, p.height, p.dxgi_format, p.buffer_count) {
                     Ok(sc) => {
                         for (i, bb) in sc.back_buffers.lock().unwrap().iter().enumerate() {
@@ -822,6 +828,17 @@ impl Replay {
                 let path = self.out.join(format!("frame_{:03}.png", self.frame));
                 if let Err(e) = write_png(&path, w, h, &px) {
                     eprintln!("m4dx-replay: {}: {e}", path.display());
+                }
+            }
+            // M4DX_STEREO=sbs: the right eye too.
+            let twin = sc.back_buffers.lock().unwrap().get(index as usize).cloned().and_then(|bb| m4dxbridge::stereo_sbs::twin_of(&bb));
+            if let Some(t) = twin {
+                if let Some(px) = sc.queue.device.debug_read_image(&t) {
+                    let px: Vec<u8> = px.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+                    let path = self.out.join(format!("frame_{:03}_r.png", self.frame));
+                    if let Err(e) = write_png(&path, t.width, t.height, &px) {
+                        eprintln!("m4dx-replay: {}: {e}", path.display());
+                    }
                 }
             }
         }

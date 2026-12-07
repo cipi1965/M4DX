@@ -428,10 +428,10 @@ index 0000000..fd0f3f8
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
 new file mode 100644
-index 0000000..b9e33d6
+index 0000000..47a6715
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
-@@ -0,0 +1,1577 @@
+@@ -0,0 +1,1675 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -1056,6 +1056,94 @@ index 0000000..b9e33d6
 +        R->SetKind(to2D(R->GetKind()));
 +    if (resources)
 +      DM.ReEmitDxilResources();
++    return true;
++  }
++
++  // ---- stereo: per-eye clip-space x shift ------------------------------------------------------
++  // x' = x + w * d(w), d(w) = K * clamp(1 - zpd / w, -pop, 1) (or with knee > 0 a smooth roll-off
++  // K * pop * t / (knee - t) for t = 1 - zpd / w < 0): sfstereo's disparity model on the vertex's
++  // view depth w. d = 0 where w == 1 (full-screen and 2D draws) or w <= 0.
++  bool stereoShift(const float *p) {
++    const ShaderModel *SM = DM.GetShaderModel();
++    if (!SM->IsVS() && !SM->IsDS() && !SM->IsGS())
++      return false;
++    float K = p[0], zpd = p[1], pop = p[2], knee = p[3];
++    if (K == 0.0f)
++      return false;
++    int posId = -1;
++    for (auto &E : DM.GetOutputSignature().GetElements())
++      if (E->GetKind() == Semantic::Kind::Position && E->GetOutputStream() == 0)
++        posId = (int)E->GetID();
++    if (posId < 0)
++      return false;
++    std::vector<CallInst *> xs, ws;
++    for (CallInst *CI : callsOf(M, DXIL::OpCode::StoreOutput)) {
++      DxilInst_StoreOutput so(CI);
++      ConstantInt *id = dyn_cast<ConstantInt>(so.get_outputSigId());
++      ConstantInt *col = dyn_cast<ConstantInt>(so.get_colIndex());
++      if (!id || (int)id->getZExtValue() != posId)
++        continue;
++      if (!col) {
++        unsupported++;
++        return false;
++      }
++      if (col->getZExtValue() == 0)
++        xs.push_back(CI);
++      else if (col->getZExtValue() == 3)
++        ws.push_back(CI);
++    }
++    if (xs.size() != 1 || ws.size() != 1 || xs[0]->getParent()->getParent() != ws[0]->getParent()->getParent()) {
++      unsupported++;
++      return false;
++    }
++    CallInst *X = xs[0], *Wst = ws[0];
++    Function *F = X->getParent()->getParent();
++    DominatorTree DT;
++    DT.recalculate(*F);
++    // Insert at the later store: both stored values are available there.
++    CallInst *at;
++    if (X->getParent() == Wst->getParent()) {
++      at = X;
++      for (Instruction &I : *X->getParent()) {
++        if (&I == X) { at = Wst; break; }   // x first: the w store is later
++        if (&I == Wst) { at = X; break; }
++      }
++    } else if (DT.dominates(X->getParent(), Wst->getParent())) {
++      at = Wst;
++    } else if (DT.dominates(Wst->getParent(), X->getParent())) {
++      at = X;
++    } else {
++      unsupported++;
++      return false;
++    }
++    Value *x = DxilInst_StoreOutput(X).get_value();
++    Value *w = DxilInst_StoreOutput(Wst).get_value();
++    if (!x->getType()->isFloatTy() || !w->getType()->isFloatTy()) {
++      unsupported++;
++      return false;
++    }
++    IRBuilder<> B(at);
++    auto c = [&](float v) { return ConstantFP::get(f32(), v); };
++    Value *t = B.CreateFSub(c(1.0f), B.CreateFDiv(c(zpd), w));
++    Value *d;
++    Value *lin = B.CreateSelect(B.CreateFCmpOLT(t, c(1.0f)), t, c(1.0f));
++    if (knee > 0.0f) {
++      Value *roll = B.CreateFDiv(B.CreateFMul(c(pop), t), B.CreateFSub(c(knee), t));
++      d = B.CreateSelect(B.CreateFCmpOLT(t, c(0.0f)), roll, lin);
++    } else {
++      d = B.CreateSelect(B.CreateFCmpOLT(lin, c(-pop)), c(-pop), lin);
++    }
++    Value *valid = B.CreateAnd(B.CreateFCmpOGT(w, c(0.0f)), B.CreateFCmpONE(w, c(1.0f)));
++    d = B.CreateSelect(valid, B.CreateFMul(c(K), d), c(0.0f));
++    Value *nx = B.CreateFAdd(x, B.CreateFMul(d, w), "m4dx.stereo.x");
++    if (at == X) {
++      X->setArgOperand(DxilInst_StoreOutput::arg_value, nx);
++    } else {
++      CallInst *S = cast<CallInst>(X->clone());
++      S->insertBefore(at);
++      S->setArgOperand(DxilInst_StoreOutput::arg_value, nx);
++      X->eraseFromParent();
++    }
 +    return true;
 +  }
 +
@@ -1870,12 +1958,20 @@ index 0000000..b9e33d6
 +
 +} // namespace
 +
++// M4DX_REWRITE_STEREO_SHIFT parameters for the next m4dx_dxil_rewrite on this thread: K (NDC
++// disparity at infinity, signed by eye), zero-parallax distance, pop-out limit, knee.
++static thread_local float g_stereo[4] = {0, 0, 0, 0};
++extern "C" __attribute__((visibility("default"))) void m4dx_dxil_set_stereo(const float *p) {
++  for (int i = 0; i < 4; i++)
++    g_stereo[i] = p ? p[i] : 0.0f;
++}
++
 +extern "C" __attribute__((visibility("default"))) uint32_t m4dx_dxil_rewrite_caps() {
 +  return M4DX_REWRITE_TYPED_PAD | M4DX_REWRITE_VIEW_ID | M4DX_REWRITE_CALC_LOD |
 +         M4DX_REWRITE_RAW_BOUNDS | M4DX_REWRITE_RT_SAMPLES | M4DX_REWRITE_TEX1D_AS_2D |
 +         M4DX_REWRITE_CULL_TO_CLIP | M4DX_REWRITE_F16_RTZ | M4DX_REWRITE_MIN_LOD |
 +         M4DX_REWRITE_CUSTOM_BORDER | M4DX_REWRITE_TYPED_BOUNDS | M4DX_REWRITE_TYPED_UNTYPED |
-+         M4DX_REWRITE_HOIST_DERIVS | M4DX_REWRITE_STAGE_IO_SV;
++         M4DX_REWRITE_HOIST_DERIVS | M4DX_REWRITE_STAGE_IO_SV | M4DX_REWRITE_STEREO_SHIFT;
 +}
 +
 +/// Runs the rewrites selected by `flags` (M4DX_REWRITE_*) on a DXIL container.
@@ -1936,6 +2032,8 @@ index 0000000..b9e33d6
 +    done |= M4DX_REWRITE_TEX1D_AS_2D;
 +  if ((flags & M4DX_REWRITE_CULL_TO_CLIP) && X.cullToClip())
 +    done |= M4DX_REWRITE_CULL_TO_CLIP;
++  if ((flags & M4DX_REWRITE_STEREO_SHIFT) && X.stereoShift(g_stereo))
++    done |= M4DX_REWRITE_STEREO_SHIFT;
 +  if ((flags & M4DX_REWRITE_MIN_LOD) && X.viewMinLod())
 +    done |= M4DX_REWRITE_MIN_LOD;
 +  if ((flags & M4DX_REWRITE_CUSTOM_BORDER) && X.customBorder())
@@ -2011,10 +2109,10 @@ index 0000000..b9e33d6
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
 new file mode 100644
-index 0000000..f1ddf9f
+index 0000000..b6facd3
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,54 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3 (see m4dx_rewrite.cpp).
 +#pragma once
@@ -2045,6 +2143,7 @@ index 0000000..f1ddf9f
 +  M4DX_REWRITE_TYPED_UNTYPED = 1u << 21, // typed loads of raw/structured descriptors (m4dx_typed_pad.cpp)
 +  M4DX_REWRITE_HOIST_DERIVS = 1u << 22, // PS: ddx/ddy after an early return -> entry block
 +  M4DX_REWRITE_STAGE_IO_SV = 1u << 24, // HS/DS/GS SV_RenderTargetArrayIndex/SV_ViewportArrayIndex inputs -> arbitrary
++  M4DX_REWRITE_STEREO_SHIFT = 1u << 25, // stereo: per-eye clip-space x shift of SV_Position (m4dx_dxil_set_stereo)
 +};
 +// Register-space offset of the hidden resources of M4DX_REWRITE_CUSTOM_BORDER.
 +#define M4DX_BORDER_SPACE 0x20000000u
@@ -2059,6 +2158,10 @@ index 0000000..f1ddf9f
 +// The M4DX_REWRITE_* passes this build has (M4DX creates 1D textures as 2D only when the
 +// TEX1D_AS_2D pass is there).
 +extern "C" __attribute__((visibility("default"))) uint32_t m4dx_dxil_rewrite_caps();
++
++// Parameters of M4DX_REWRITE_STEREO_SHIFT for the next rewrite on the calling thread:
++// {K, zpd, pop, knee} (m4dx_rewrite.cpp, stereoShift).
++extern "C" __attribute__((visibility("default"))) void m4dx_dxil_set_stereo(const float *p);
 +
 +extern "C" __attribute__((visibility("default"))) int32_t
 +m4dx_dxil_rewrite(const void *in, uint32_t size, uint32_t flags, const uint32_t *root_descs,

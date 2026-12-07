@@ -35,9 +35,14 @@ pub fn rr_narrow() -> bool {
     *V.get_or_init(|| std::env::var("M4DX_RR_NARROW").is_ok_and(|v| v == "1"))
 }
 
-/// The registry is kept: `enabled()`, or M4DX_RR_NARROW.
+/// The registry is kept: `enabled()`, or M4DX_RR_NARROW, or M4DX_STEREO=sbs (descriptor heaps by address).
 pub fn registry_on() -> bool {
-    enabled() || rr_narrow()
+    enabled() || rr_narrow() || crate::stereo_sbs::enabled()
+}
+
+/// The one buffer containing `va` as (handle, start, end, cpu pointer).
+pub fn buffer_range(va: u64) -> Option<(u64, u64, u64, u64)> {
+    reg().read().unwrap().buffer_at(va)
 }
 
 /// Where a pipeline stage's UAV binding lives in the root arguments.

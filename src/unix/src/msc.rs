@@ -173,6 +173,9 @@ pub struct Options<'a> {
     pub cull_to_clip: bool,
     /// Bypass the MSC cache (pipeline.rs caches the result under its own, pre-rewrite key).
     pub no_cache: bool,
+    /// M4DX_STEREO=sbs right-eye vertex shaders: {K, zpd, pop, knee} of the clip-space x shift
+    /// (dxilconv::rw::STEREO_SHIFT). Not an MSC option.
+    pub stereo: Option<[f32; 4]>,
 }
 
 /// MSC compatibility flags: D3D12 semantics MSC only provides on request (see convert_inner).

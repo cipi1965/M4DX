@@ -40,6 +40,7 @@ pub mod so;
 pub mod stereo;
 pub mod stereo_cut;
 pub mod stereo_reproject;
+pub mod stereo_sbs;
 pub mod stats;
 pub mod swapchain;
 pub mod timestamps;
@@ -503,9 +504,14 @@ unsafe extern "C" fn pipeline_create_graphics(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_pipeline_create_graphics_params| {
         let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
         let rs = if p.rootsig != 0 { unsafe { handles::rootsig(p.rootsig) } } else { None };
+        let sbs_rs = stereo_sbs::enabled().then(|| rs.clone());
         match stats::timed(stats::PSO_GRAPHICS, || pipeline::Pipeline::create(&dev, p, rs)) {
             Ok(pl) => {
                 p.pipeline = handles::into_handle(Object::Pipeline(Arc::new(pl)));
+                // M4DX_STEREO=sbs: what the right eye's variant is made from.
+                if let Some(rs) = sbs_rs {
+                    stereo_sbs::note_pipeline(p.pipeline, &dev, p, rs);
+                }
                 STATUS_SUCCESS
             }
             Err(e) => {
@@ -550,6 +556,9 @@ unsafe extern "C" fn view_create(args: *mut c_void) -> NTSTATUS {
         p.resource_id = v.mtl.gpuResourceID().to_raw();
         p.view = handles::into_handle(Object::View(Arc::new(v)));
         uavres::add_id(p.resource_id, p.texture);
+        if stereo_sbs::enabled() {
+            stereo_sbs::note_view(&t, p.resource_id, fmt, p.first_mip, p.mip_count, p.first_slice, p.slice_count, p.view_type, p.swizzle);
+        }
         STATUS_SUCCESS
     })
 }

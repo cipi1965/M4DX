@@ -38,7 +38,8 @@ const ARROW: [&str; 19] = [
     "BWB..BWWB...", "BB...BWWB...", "B.....BWWB..", "......BWWB..", ".......BB...",
 ];
 
-fn source() -> String {
+/// `constant uint kArrow[19]`: the arrow as 2-bit codes per pixel (shared with stereo_sbs.rs's cursor).
+pub(crate) fn arrow_msl() -> String {
     let rows: Vec<String> = ARROW
         .iter()
         .map(|r| {
@@ -46,7 +47,11 @@ fn source() -> String {
             format!("{v:#x}u")
         })
         .collect();
-    MSL.replace("CURSOR_BITMAP", &format!("constant uint kArrow[19] = {{ {} }};", rows.join(", ")))
+    format!("constant uint kArrow[19] = {{ {} }};", rows.join(", "))
+}
+
+fn source() -> String {
+    MSL.replace("CURSOR_BITMAP", &arrow_msl())
 }
 
 #[repr(C)]
