@@ -1,6 +1,10 @@
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
 # Timestamp queries without `resolveCounterHeap`: `M4DX_TS_MODE=cpu` (2026-12-06)
 
+**Since 2026-12-07 cpu mode is the default** (Matteo, after the A/Bs on the M5 Max, M4 and M2 Pro; NOTES.md).
+`M4DX_TS_MODE=cb` restores #224's per-command-buffer GPU resolve and `=now` the resolve after each write. Where
+this note says "default" for an arm or a run before that date, it means #224's mode, now `=cb`.
+
 After #224 (one resolve per command buffer, READBACK `ResolveQueryData` deferred to the command buffer's end),
 HZD still makes 9 `resolveCounterHeap` calls per frame, one per command buffer that holds a timestamp. Each call
 idles the GPU for ~30–40 µs on the M5 Max and more on the M2 Pro/M4. With GPU timestamps disabled altogether
@@ -71,7 +75,8 @@ a READBACK heap and only the CPU read it, and every way the app can learn that t
 - Known limit: an entry stamped on one queue and resolved on another, where the reading list is encoded before the
   writing one (a GPU Wait on a fence signalled by work submitted later). The reader then sees the query heap's previous
   value. D3D12 allows this, but no known game does it. #224's mode has no such limit.
-- `M4DX_TS_MODE=now` is an alias of `M4DX_TS_RESOLVE=now`. The default (unset) is unchanged: #224.
+- `M4DX_TS_MODE=now` is an alias of `M4DX_TS_RESOLVE=now`. The default (unset) was #224 until 2026-12-07; it is
+  now cpu mode, and `M4DX_TS_MODE=cb` gives #224. Without the queue threads, unset falls back to #224 silently.
 
 ## 4. Results (hzd4 replay, B2 flags `M4DX_UAV_TRACK=1 M4DX_LIST_CARRY=1 M4DX_PRODUCER_NARROW=1`)
 
@@ -121,7 +126,8 @@ out as with one encode thread. If not, the chunk is dropped and encoded again on
 mispredicted start state (`ts_spec_miss` counts these). A helper read that would have to materialize, or any
 non-READBACK read of an owed entry, gives the chunk back the same way (DEFERRED). The rules of section 3 hold:
 values are written before the fence the app can see; a later GPU write into the same READBACK bytes wins; the
-cross-queue limit is unchanged. With `M4DX_TS_MODE` unset nothing changes (`spec_begin` does nothing).
+cross-queue limit is unchanged. With `M4DX_TS_MODE=cb` (unset before 2026-12-07) nothing changes (`spec_begin`
+does nothing).
 
 Tests: tsordertest gained cases H-K (20 calls of seven lists: a resolve in the list after the stamp, copy-then-resolve
 and resolve-then-copy into the same READBACK bytes, an entry stamped again and resolved into READBACK and CUSTOM +
