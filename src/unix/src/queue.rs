@@ -51,6 +51,9 @@ pub enum DeferredOp {
     /// The streams of one ExecuteCommandLists call (copied: the app may reset its lists right away).
     Submit(Vec<Vec<u8>>),
     Signal(Arc<crate::device::Fence>, u64),
+    /// M4DX_WAIT_GATE=1: ID3D12CommandQueue::Wait on the fence's event at the call, held on the queue's thread
+    /// until the value is signalled or promised (`gate_wait`), then encoded.
+    Wait(Arc<crate::device::Fence>, Mtl<ProtocolObject<dyn MTLSharedEvent>>, u64),
     /// M4DX_PRESENT_ASYNC=1: IDXGISwapChain::Present of this back buffer with this sync interval.
     Present(Arc<crate::swapchain::Swapchain>, Arc<crate::device::Texture>, u32),
 }
@@ -76,6 +79,8 @@ pub struct QueueState {
     /// call with as many lists was cut there, keyed by (lists, first list): a helper thread encodes the
     /// chunk from it (`ChunkIn`), and the chunk is committed only if the actual state matches.
     chunk_hist: std::collections::HashMap<(usize, usize), ChunkIn>,
+    /// M4DX_WAIT_CHECK=1: an event this queue signals right after each Wait, and its last value (`wait_check`).
+    wait_probe: Option<(Mtl<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
 }
 
 const UPLOAD_CHUNK: u64 = 1 << 20;
@@ -229,7 +234,7 @@ impl Queue {
             enc: Encoder::create(device)?,
             deferred: Arc::new(Deferred::default()),
             idle: Default::default(),
-            state: Mutex::new(QueueState { timeline: Mtl(timeline), next_value: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new() }),
+            state: Mutex::new(QueueState { timeline: Mtl(timeline), next_value: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new(), wait_probe: None }),
         })
     }
 
@@ -335,6 +340,12 @@ impl Queue {
                 let mut st = self.lock_now();
                 self.signal_gpu(&mut st, &f, v);
             }
+            DeferredOp::Wait(f, ev, v) => {
+                crate::idle::mark(crate::idle::QT_SIGNAL);
+                gate_wait(&f, &ev, v);
+                let mut st = self.lock_now();
+                self.wait_gpu(&mut st, &f, &ev, v);
+            }
             DeferredOp::Present(sc, back, sync_interval) => {
                 crate::idle::mark(crate::idle::QT_PRESENT);
                 if let Err(e) = crate::stats::timed(crate::stats::PRESENT_THREAD, || sc.present_now(&back, sync_interval, true)) {
@@ -346,6 +357,74 @@ impl Queue {
                 }
             }
         }
+    }
+
+    /// The GPU side of ID3D12CommandQueue::Wait: later commits on this queue start after `event` (`f`'s current
+    /// event) reaches `value`. Call with the queue state locked.
+    pub fn wait_gpu(&self, st: &mut QueueState, f: &crate::device::Fence, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+        self.mtl.waitForEvent_value(ProtocolObject::from_ref(event), value);
+        if wait_check() {
+            self.wait_check(st, f, event, value);
+        }
+    }
+
+    /// M4DX_WAIT_CHECK=1: signals this queue's probe event right after a Wait and, when the GPU gets there,
+    /// checks that the waited event has the value. Metal 4 lets a queue go past a waitForEvent that hasn't
+    /// resolved after ~4 s, and (seen with HZD under M4DX running) past every queue wait in the system for a while,
+    /// with no error (research/gpu_wait_contention.md). Outstanding waits are tracked for `wait_watchdog`.
+    fn wait_check(&self, st: &mut QueueState, f: &crate::device::Fence, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+        if st.wait_probe.is_none() {
+            let Some(e) = self.device.mtl.newSharedEvent() else { return };
+            st.wait_probe = Some((Mtl(e), 0));
+        }
+        let Some((probe, n)) = st.wait_probe.as_mut() else { return };
+        *n += 1;
+        self.mtl.signalEvent_value(ProtocolObject::from_ref(&**probe), *n);
+        // At encode time: already reached, promised by a GPU signal some queue has encoded, or neither (only the
+        // CPU or a Signal not issued yet can resolve it: the kind that can sit on the GPU for seconds).
+        let kind = if event.signaledValue() >= value {
+            0
+        } else if f.gpu_promised(event, value) {
+            1
+        } else {
+            crate::stats::count(crate::stats::WAIT_UNPROMISED, 1);
+            2
+        };
+        let waited = Mtl(event.retain());
+        let t = std::time::Instant::now();
+        let id = WAIT_ID.fetch_add(1, Relaxed);
+        {
+            let mut w = OUTSTANDING.lock().unwrap_or_else(|e| e.into_inner());
+            w.get_or_insert_with(|| {
+                let _ = std::thread::Builder::new().name("m4dx-waitcheck".into()).spawn(wait_watchdog);
+                Default::default()
+            })
+            .insert(id, Outstanding { t, value, kind, event: Mtl(event.retain()), warned: false });
+        }
+        let block = block2::RcBlock::new(move |_ev: NonNull<ProtocolObject<dyn MTLSharedEvent>>, _v: u64| {
+            static BAD: AtomicU64 = AtomicU64::new(0);
+            static LONG: AtomicU64 = AtomicU64::new(0);
+            if let Some(w) = OUTSTANDING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                w.remove(&id);
+            }
+            let got = waited.signaledValue();
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            let what = ["reached", "GPU-promised", "unpromised"][kind as usize];
+            if got < value {
+                crate::stats::count(crate::stats::WAIT_CHECK_BAD, 1);
+                let k = BAD.fetch_add(1, Relaxed) + 1;
+                if k <= 20 || k.is_power_of_two() {
+                    eprintln!("m4dx: wait check: the GPU went past a queue Wait for value {value} ({what} when encoded) after {ms:.0} ms with the fence at {got} ({k} so far)");
+                }
+            } else if ms > 1000.0 {
+                crate::stats::count(crate::stats::WAIT_LONG, 1);
+                let k = LONG.fetch_add(1, Relaxed) + 1;
+                if k <= 20 || k.is_power_of_two() {
+                    eprintln!("m4dx: wait check: a queue Wait for value {value} ({what} when encoded) took {ms:.0} ms on the GPU ({k} so far)");
+                }
+            }
+        });
+        unsafe { probe.notifyListener_atValue_block(&crate::device::fence_listener().0, *n, block2::RcBlock::as_ptr(&block)) };
     }
 
     /// ID3D12CommandQueue::Signal with the queue state locked.
@@ -473,8 +552,11 @@ impl Queue {
                 crate::idle::feedback(r, fb.GPUStartTime(), fb.GPUEndTime());
             }
             if let Some(e) = fb.error() {
-                if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
-                    eprintln!("m4dx: GPU error {}: {}", e.code(), e.localizedDescription());
+                crate::stats::count(crate::stats::GPU_ERRORS, 1);
+                // The first 20, then every power of two: a long run of failing commits stays visible.
+                let k = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if k <= 20 || k.is_power_of_two() {
+                    eprintln!("m4dx: GPU error {}: {} ({k} commits with errors so far)", e.code(), e.localizedDescription());
                 }
             }
             if let (Some((tag, n)), Some(hook)) = (timing, COMMIT_TIMING.get()) {
@@ -1493,6 +1575,14 @@ const TABLE_SLOTS: usize = 31;
 const UNKNOWN: u64 = u64::MAX;
 const NO_STRIDE: u64 = u64::MAX;
 
+/// M4DX_STATE_DIET=1 (opt-in; supersedes #129): render state the open render encoder already has
+/// (pipeline, depth-stencil, raster, depth bias, blend colour, stencil reference, viewports, scissors) is
+/// not set again (research/metal_call_diet.md). Off, prepare_draw makes every call as before.
+pub(crate) fn state_diet() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_STATE_DIET").is_ok_and(|v| v == "1"))
+}
+
 /// M4DX_BIND_DIET=1 (opt-in): argument-table writes of the value a slot already holds, re-binding
 /// the table to an encoder it is bound to, and root-argument uploads of the bytes the previous upload
 /// in the same command buffer had are left out (research/metal_call_diet.md). Metal reads the table's
@@ -2349,6 +2439,7 @@ impl Encoder {
                         crate::calls::n(crate::calls::K::OpState, 1);
                         let b = it.blend_factor;
                         e.setBlendColorRed_green_blue_alpha(b[0], b[1], b[2], b[3]);
+                        it.rshadow.blend = Some(b.map(f32::to_bits));
                     }
                 }
                 wire::M4DX_OP_SET_STENCIL_REF => {
@@ -2357,6 +2448,7 @@ impl Encoder {
                     if let Some(e) = &it.enc {
                         crate::calls::n(crate::calls::K::OpState, 1);
                         e.setStencilFrontReferenceValue_backReferenceValue(v, v);
+                        it.rshadow.stencil = Some((v, v));
                     }
                 }
                 wire::M4DX_OP_SET_STENCIL_REFS => {
@@ -2365,6 +2457,7 @@ impl Encoder {
                     if let Some(e) = &it.enc {
                         crate::calls::n(crate::calls::K::OpState, 1);
                         e.setStencilFrontReferenceValue_backReferenceValue(c.front, c.back);
+                        it.rshadow.stencil = Some((c.front, c.back));
                     }
                 }
                 wire::M4DX_OP_SET_DEPTH_BIAS => {
@@ -2374,6 +2467,7 @@ impl Encoder {
                     if let Some(e) = &it.enc {
                         crate::calls::n(crate::calls::K::OpState, 1);
                         e.setDepthBias_slopeScale_clamp(c.bias, c.slope, c.clamp);
+                        it.rshadow.bias = Some([c.bias.to_bits(), c.slope.to_bits(), c.clamp.to_bits()]);
                     }
                 }
                 wire::M4DX_OP_RESOLVE => {
@@ -3920,7 +4014,12 @@ impl Encoder {
             let f = unsafe { handles::texture(r.depth.texture) }?.mtl.pixelFormat();
             Some((v.state(&self.device, f)?, v.depth_stencil[ro].as_ref()))
         });
-        if crate::calls::on() {
+        // Render state, in the same order as always. M4DX_STATE_DIET=1 leaves out what the open render
+        // encoder has already (`rshadow`, reset when an encoder opens or a pass is continued); off, every
+        // call is made. M4DX_STATS_CALLS counts the sets of what is already set.
+        let sd = state_diet();
+        let track = sd || crate::calls::on();
+        {
             use crate::calls::{set, K};
             let (st, ds): (&ProtocolObject<dyn MTLRenderPipelineState>, Option<&ProtocolObject<dyn MTLDepthStencilState>>) = match &variant {
                 Some((s, d)) => (s, d.map(|d| &**d)),
@@ -3928,47 +4027,61 @@ impl Encoder {
             };
             let sh = &mut it.rshadow;
             let a = st as *const _ as *const () as usize;
-            set(K::RenderPso, sh.pso == a);
-            sh.pso = a;
+            let same = track && sh.pso == a;
+            set(K::RenderPso, same);
+            if !(same && sd) {
+                enc.setRenderPipelineState(st);
+            }
             if let Some(d) = ds {
                 let a = d as *const _ as *const () as usize;
-                set(K::Dss, sh.dss == a);
+                let same = track && sh.dss == a;
+                set(K::Dss, same);
+                if !(same && sd) {
+                    enc.setDepthStencilState(Some(d));
+                }
                 sh.dss = a;
             }
-            let r = Some((p.cull.0, p.front_ccw, p.fill.0, p.depth_clip));
-            for _ in 0..4 {
-                set(K::Raster, sh.raster == r);
+            let raster = Some((p.cull.0, p.front_ccw, p.fill.0));
+            let same_raster = track && sh.raster == raster;
+            for _ in 0..3 {
+                set(K::Raster, same_raster);
             }
-            sh.raster = r;
-            let b = Some([it.depth_bias.0.to_bits(), it.depth_bias.1.to_bits(), it.depth_bias.2.to_bits()]);
-            set(K::Bias, sh.bias == b);
-            sh.bias = b;
-            let b = Some(it.blend_factor.map(f32::to_bits));
-            set(K::Blend, sh.blend == b);
-            sh.blend = b;
-            set(K::Stencil, sh.stencil == Some(it.stencil_ref));
-            sh.stencil = Some(it.stencil_ref);
+            if !(same_raster && sd) {
+                enc.setCullMode(p.cull);
+                enc.setFrontFacingWinding(if p.front_ccw { MTLWinding::CounterClockwise } else { MTLWinding::Clockwise });
+                enc.setTriangleFillMode(p.fill);
+            }
+            let bias = it.depth_bias;
+            let bb = Some([bias.0.to_bits(), bias.1.to_bits(), bias.2.to_bits()]);
+            let same = track && sh.bias == bb;
+            set(K::Bias, same);
+            if !(same && sd) {
+                enc.setDepthBias_slopeScale_clamp(bias.0, bias.1, bias.2);
+            }
+            let clip = Some(p.depth_clip);
+            let same = track && sh.clip == clip;
+            set(K::Raster, same);
+            if !(same && sd) {
+                enc.setDepthClipMode(if p.depth_clip { MTLDepthClipMode::Clip } else { MTLDepthClipMode::Clamp });
+            }
+            let b = it.blend_factor;
+            let bl = Some(b.map(f32::to_bits));
+            let same = track && sh.blend == bl;
+            set(K::Blend, same);
+            if !(same && sd) {
+                enc.setBlendColorRed_green_blue_alpha(b[0], b[1], b[2], b[3]);
+            }
+            let same = track && sh.stencil == Some(it.stencil_ref);
+            set(K::Stencil, same);
+            if !(same && sd) {
+                enc.setStencilFrontReferenceValue_backReferenceValue(it.stencil_ref.0, it.stencil_ref.1);
+            }
+            (sh.pso, sh.raster, sh.bias, sh.clip, sh.blend, sh.stencil) = (a, raster, bb, clip, bl, Some(it.stencil_ref));
+            if sd {
+                // Keeps the pipeline (and its variants) alive, so `pso`/`dss` can't come back as another's.
+                sh.keep = Some(p.clone());
+            }
         }
-        if let Some((state, ds)) = &variant {
-            enc.setRenderPipelineState(state);
-            if let Some(ds) = ds {
-                enc.setDepthStencilState(Some(ds));
-            }
-        } else {
-            enc.setRenderPipelineState(base_state);
-            if let Some(ds) = &p.depth_stencil[ro] {
-                enc.setDepthStencilState(Some(ds));
-            }
-        }
-        enc.setCullMode(p.cull);
-        enc.setFrontFacingWinding(if p.front_ccw { MTLWinding::CounterClockwise } else { MTLWinding::Clockwise });
-        enc.setTriangleFillMode(p.fill);
-        let bias = it.depth_bias;
-        enc.setDepthBias_slopeScale_clamp(bias.0, bias.1, bias.2);
-        enc.setDepthClipMode(if p.depth_clip { MTLDepthClipMode::Clip } else { MTLDepthClipMode::Clamp });
-        let b = it.blend_factor;
-        enc.setBlendColorRed_green_blue_alpha(b[0], b[1], b[2], b[3]);
-        enc.setStencilFrontReferenceValue_backReferenceValue(it.stencil_ref.0, it.stencil_ref.1);
         // Viewports and scissor rects in stack arrays (no allocation per draw).
         if let Some(v) = &it.viewports {
             let n = v.count.clamp(1, 16) as usize;
@@ -3977,10 +4090,11 @@ impl Encoder {
                 let q = &v.vp[i];
                 *d = MTLViewport { originX: q.x as f64, originY: q.y as f64, width: q.w as f64, height: q.h as f64, znear: q.min_depth as f64, zfar: q.max_depth as f64 };
             }
-            if crate::calls::on() {
-                crate::calls::set(crate::calls::K::Viewports, same_bytes(&mut it.rshadow.viewports, &vps[..n]));
+            let same = track && same_bytes(&mut it.rshadow.viewports, &vps[..n]);
+            crate::calls::set(crate::calls::K::Viewports, same);
+            if !(same && sd) {
+                unsafe { enc.setViewports_count(std::ptr::NonNull::new(vps.as_mut_ptr()).unwrap(), n) };
             }
-            unsafe { enc.setViewports_count(std::ptr::NonNull::new(vps.as_mut_ptr()).unwrap(), n) };
         }
         // D3D12 always scissors; Metal rects must lie inside the render target.
         let (w, h) = (it.rt_size.0 as i64, it.rt_size.1 as i64);
@@ -4008,10 +4122,11 @@ impl Encoder {
             }
             None => 1,
         };
-        if crate::calls::on() {
-            crate::calls::set(crate::calls::K::Scissors, same_bytes(&mut it.rshadow.scissors, &rects[..n_rects]));
+        let same = track && same_bytes(&mut it.rshadow.scissors, &rects[..n_rects]);
+        crate::calls::set(crate::calls::K::Scissors, same);
+        if !(same && sd) {
+            unsafe { enc.setScissorRects_count(std::ptr::NonNull::new(rects.as_mut_ptr()).unwrap(), n_rects) };
         }
-        unsafe { enc.setScissorRects_count(std::ptr::NonNull::new(rects.as_mut_ptr()).unwrap(), n_rects) };
         crate::stats::lap(t_state, crate::stats::OP_DRAW_STATE);
         let t_bind = crate::stats::ops_enabled().then(std::time::Instant::now);
         let stages = if p.emu.is_some() {
@@ -4304,12 +4419,15 @@ struct RootUpload {
     retire: u64,
 }
 
-/// Render state set on the open render encoder (M4DX_STATS_CALLS census only; nothing is skipped).
+/// Render state set on the open render encoder (M4DX_STATE_DIET, M4DX_STATS_CALLS).
 #[derive(Default)]
 struct RenderShadow {
+    /// M4DX_STATE_DIET: the last pipeline drawn with, held so `pso`/`dss` (addresses) stay its own.
+    keep: Option<Arc<Pipeline>>,
     pso: usize,
     dss: usize,
-    raster: Option<(usize, bool, usize, bool)>,
+    raster: Option<(usize, bool, usize)>,
+    clip: Option<bool>,
     bias: Option<[u32; 3]>,
     blend: Option<[u32; 4]>,
     stencil: Option<(u32, u32)>,
@@ -5610,6 +5728,102 @@ fn uav_track() -> bool {
 
 /// M4DX_LIST_SYNC=1: every command list waits for all earlier work (no per-call barrier).
 /// `M4DX_ECL_IDLE=0`: the ExecuteCommandLists barrier even when the queue is idle (the old path).
+/// `M4DX_WAIT_GATE=1` (default off; needs M4DX_ENCODE_ASYNC=queue, the default): ID3D12CommandQueue::Wait goes to
+/// the queue's thread like Signal and ExecuteCommandLists, which holds it (and everything queued after it) on the CPU
+/// until the fence has the value or a queue has encoded a GPU signal of it, and only then encodes the GPU wait. A
+/// Metal 4 queue wait that hasn't resolved after ~4 s is dropped without an error (research/gpu_wait_contention.md),
+/// so GPU waits for values only the CPU (or a later Signal) will provide can't be left on the GPU. The app's thread
+/// no longer drains the queue at a Wait. Read once.
+pub(crate) fn wait_gate() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_WAIT_GATE").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// M4DX_WAIT_CHECK: queue Waits encoded on the GPU whose probe hasn't fired yet, by id.
+struct Outstanding {
+    t: std::time::Instant,
+    value: u64,
+    kind: u8,
+    event: Mtl<ProtocolObject<dyn MTLSharedEvent>>,
+    warned: bool,
+}
+static WAIT_ID: AtomicU64 = AtomicU64::new(0);
+static OUTSTANDING: Mutex<Option<std::collections::HashMap<u64, Outstanding>>> = Mutex::new(None);
+
+/// M4DX_WAIT_CHECK: every 250 ms, logs each queue Wait that has been outstanding on the GPU for 3 s (Metal 4 drops
+/// it at ~4 s); every 10 s a census: outstanding waits by kind and the oldest, live fences (one MTLSharedEvent
+/// each), waits encoded so far.
+fn wait_watchdog() {
+    let mut last = std::time::Instant::now();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let mut g = OUTSTANDING.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(w) = g.as_mut() else { continue };
+        let mut by_kind = [0u64; 3];
+        let mut oldest = 0f64;
+        for o in w.values_mut() {
+            let ms = o.t.elapsed().as_secs_f64() * 1e3;
+            by_kind[o.kind as usize] += 1;
+            oldest = oldest.max(ms);
+            if ms > 3000.0 && !o.warned {
+                o.warned = true;
+                eprintln!(
+                    "m4dx: wait check: a queue Wait for value {} ({} when encoded) has been outstanding on the GPU for {ms:.0} ms, fence at {} (Metal 4 drops it at ~4 s)",
+                    o.value,
+                    ["reached", "GPU-promised", "unpromised"][o.kind as usize],
+                    o.event.signaledValue()
+                );
+            }
+        }
+        if last.elapsed() >= std::time::Duration::from_secs(10) {
+            last = std::time::Instant::now();
+            eprintln!(
+                "m4dx: wait check: outstanding queue waits {} (reached {}, GPU-promised {}, unpromised {}), oldest {oldest:.0} ms; live fences {}; waits checked {}",
+                w.len(),
+                by_kind[0],
+                by_kind[1],
+                by_kind[2],
+                crate::device::FENCES_LIVE.load(Relaxed),
+                WAIT_ID.load(Relaxed)
+            );
+        }
+    }
+}
+
+/// `M4DX_WAIT_CHECK=1` (diagnostic, default off): `Queue::wait_check` after every queue Wait. Read once.
+pub(crate) fn wait_check() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_WAIT_CHECK").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// M4DX_WAIT_GATE: blocks the queue's thread until `ev` (the fence's event when the app called Wait, as the GPU wait
+/// without the gate would use) reaches `value`, or a GPU signal of at least `value` is encoded against it while it is
+/// still the fence's event. After a CPU rewind the old event goes to u64::MAX once its pending GPU signals land
+/// (`Fence::cpu_signal`), which ends the wait as it ends a GPU wait on it.
+fn gate_wait(f: &crate::device::Fence, ev: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+    let t = std::time::Instant::now();
+    let mut watched = false;
+    let mut warned = false;
+    loop {
+        let seq = crate::device::gate_seq();
+        if ev.signaledValue() >= value || f.gpu_promised(ev, value) {
+            if watched {
+                crate::stats::add_time(crate::stats::WAIT_GATED, t.elapsed().as_nanos() as u64);
+            }
+            return;
+        }
+        if !watched {
+            crate::device::gate_watch(ev, value);
+            watched = true;
+        }
+        if !warned && t.elapsed() > std::time::Duration::from_secs(3) {
+            warned = true;
+            eprintln!("m4dx: queue Wait for fence value {value} held on the CPU for over 3 s (the fence is at {})", ev.signaledValue());
+        }
+        crate::device::gate_wait_change(seq, std::time::Duration::from_millis(100));
+    }
+}
+
 fn ecl_idle_skip() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("M4DX_ECL_IDLE").is_ok_and(|v| v == "0"))
