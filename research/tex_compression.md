@@ -86,7 +86,11 @@ copies between formats in the window). 8,859 textures live:
   window (mostly 161 small R32_FLOAT UAVs and 67 RGBA16F RT+UAV). Irrelevant here: SW doesn't cost compression.
 - 129 of the 140 render targets are **placed** (in heaps), 11 committed.
 
-## M4DX_TEX_USAGE_NARROW=1 (opt-in, off by default; **not safe on HZD yet**)
+## M4DX_TEX_USAGE_NARROW=1/2 (opt-in, off by default; level 1 is safe on HZD but gains nothing)
+
+Levels (2026-12-07): **1** narrows render-target-only and UAV-only colour textures, but keeps PFV on textures that
+are both RENDER_TARGET and UNORDERED_ACCESS. **2** narrows those too (this was `=1` in the first version and is
+the variant timed and broken below). The rest of this section applies to both levels.
 
 What it does (`formats::needs_format_view`, `TexShape::descriptor`): render-target or UAV colour textures get PFV
 only when their DXGI format is TYPELESS with members that differ by more than sRGB. Depth formats keep it (stencil
@@ -131,7 +135,23 @@ GPU busy over frames 5-59:
 | arm | n | GPU busy ms [min-max] | vs off | paired median | MHz |
 |---|---|---|---|---|---|
 | off | 8 | 4.927 [4.818-5.098] | | | 1608 |
-| M4DX_TEX_USAGE_NARROW=1 | 7 (1 dropped, clock) | 4.807 [4.753-4.908] | **−2.0 %** | −1.8 % (6/7 faster) | 1608 |
+| narrow everything (now level 2) | 7 (1 dropped, clock) | 4.807 [4.753-4.908] | **−2.0 %** | −1.8 % (6/7 faster) | 1608 |
+
+Levels, 2026-12-07 (commit 5c52633): ABBA, 8 rounds × 3 arms (order rotated, reversed on odd rounds),
+`--no-images --dealias-rt`, same binary, no vkd3d during 23 of 24 runs (1 during l2 round 0), no rounds dropped:
+
+| arm | n | GPU busy ms [min-max] | vs off | paired median | MHz |
+|---|---|---|---|---|---|
+| off | 8 | 4.819 [4.807-4.825] | | | 1604 |
+| `M4DX_TEX_USAGE_NARROW=1` | 8 | 4.822 [4.795-4.851] | +0.06 % | +0.03 % (4/8 faster) | 1605 |
+| `M4DX_TEX_USAGE_NARROW=2` | 8 | 4.753 [4.738-4.827] | **−1.4 %** | −1.4 % (7/8 faster) | 1604 |
+
+**The whole gain is in the RT|UAV textures** (76 RGBA16F RT+UAV, the largest group in the census). Level 1, which
+keeps them uncompressed, is within noise of off. Level 2 reproduces the gain (−1.4 % here, −2.0 % in the first
+run, which had a slower and noisier off arm).
+
+Images, `--dealias-rt`, vs flag off with `--dealias-rt`: level 1, three runs: worst 0.0074 %, 0.0087 %, 0.0072 %
+(identical: replay noise). Level 2, one run: 32 of 60 frames over 1 %, worst 76 % (still broken, as below).
 
 **Images: broken.** With the flag, 30-45 of 60 frames differ in 20-76 % of pixels (a green cast over a large
 screen region, in streaks of 2-5 frames, which frames varies from run to run). Not fixed by `M4DX_BARRIERS=always`,
@@ -141,18 +161,23 @@ RENDER_TARGET|UNORDERED_ACCESS texture, single mip, placed at offset 0 of its he
 every other texture (all other RGBA16F RT+UAV ones, all RT-only, all UAV-only) leaves the images identical. Its
 per-frame pattern: transitioned RT→SRV at the start of the frame (read with last frame's contents: a history
 texture), later `SetRenderTargets` on it while still in the SRV state, then SRV→RT, one 4-vertex fullscreen draw,
-RT→SRV; never in a UAV state in the window. The likely cause is an access that only works on uncompressed memory
-(e.g. the draw sampling the texture it renders to, or a raw-memory alias), but the descriptor tables are bindless
-and I couldn't confirm which. `texcompbench fb` (a pass sampling its own attachment) behaves the same compressed or
-not, so a plain feedback loop isn't enough to explain it.
+RT→SRV; never in a UAV state in the window. A scan of the descriptor tables bound by the draws that render to it
+(capture walk, not committed) finds the texture itself as SRV t2 of that fullscreen draw's pixel shader: the draw
+samples the target it renders to. That works on uncompressed memory and races when the target is compressed. One
+gap: `texcompbench fb` (a pass sampling its own attachment) behaves the same compressed or not, so the exact
+condition (sample pattern, tile size, format) that makes the race visible isn't pinned down.
 
-Not shippable as is. Next steps, in order: find which shader reads that texture during the draw (passlog/xctrace
-on the replay with the texture's resource ID), then either detect that pattern (keep PFV on textures that are
-sampled while attached) or find a creation-time signal. The 2 % (and more at higher resolutions: RGBA16F
-writes are +82-160 % uncompressed) is worth it. Needs an M2 Pro/M4 A/B too: older GPUs may treat ShaderWrite as
+Level 2 is not shippable as is, and level 1 is safe but useless on HZD. RT|UAV isn't the creation-time signal:
+it covers the broken texture, but also the 76 RGBA16F RT+UAV textures that hold the gain. What could work, in order:
+(a) detect the feedback pattern at bind time (a draw whose descriptor tables reference one of its own colour
+attachments) and recreate or keep that texture with PFV. That needs a texture swap or a per-resource decision
+before the first frame, so it's hard after creation. (b) A per-game allowlist or denylist by size and format, e.g.
+narrow RT|UAV except 320×200. That is fragile, and only for an HZD profile. (c) Narrow only RT|UAV textures that
+are never in SRV and RT state in the same frame, decided on a second session from a cache. The 1.4-2 % (and more
+at higher resolutions: RGBA16F writes are +82-160 % uncompressed) is still worth it. Needs an M2 Pro/M4 A/B too: older GPUs may treat ShaderWrite as
 the article says (no compression with SW), which would shrink the gain to RT-only textures.
 
-### Conformance with the flag on (own bottle, merged with origin/main 32ab3d4)
+### Conformance with the flag on (own bottle, merged with origin/main 32ab3d4; run as the old `=1`, now level 2)
 
 `tools/run-tests.sh`: 42/42 PASS with and without the flag. Full Mac vkd3d-proton suite with
 `M4DX_TEX_USAGE_NARROW=1` (`-j 6`): **563 pass / 29 fail / 4 crash / 3 timeout of 599** vs pm/m166-off.csv 561; the
