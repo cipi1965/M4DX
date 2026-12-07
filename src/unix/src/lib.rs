@@ -357,9 +357,16 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
             passlog::line(|| format!("W- {:x} {:x} {}", p.queue, p.fence, p.value));
             return STATUS_SUCCESS;
         }
+        // M4DX_WAIT_GATE=1: queued like Signal; the queue's thread holds it until the value is signalled or
+        // promised by an encoded GPU signal (Metal 4 drops queue waits left unresolved for ~4 s).
+        if queue::wait_gate() && encode_pool::deferred_submit() && !capture::on() {
+            let ev = device::Mtl(f.event());
+            stats::timed(stats::QUEUE_WAIT, || q.enqueue(queue::DeferredOp::Wait(f, ev, p.value)));
+            return STATUS_SUCCESS;
+        }
         stats::timed(stats::QUEUE_WAIT, || {
-            let _st = q.lock();
-            q.mtl.waitForEvent_value(objc2::runtime::ProtocolObject::from_ref(&*f.event()), p.value);
+            let mut st = q.lock();
+            q.wait_gpu(&mut st, &f, &f.event(), p.value);
         });
         STATUS_SUCCESS
     })

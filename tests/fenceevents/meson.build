@@ -5,3 +5,9 @@ executable('fenceevents', 'fenceevents.cpp',
   install : true,
   install_dir : 'tests',
 )
+executable('longwait', 'longwait.cpp',
+  dependencies : m4dxbridge_dep,
+  link_args : ['-ld3d12'],
+  install : true,
+  install_dir : 'tests',
+)
