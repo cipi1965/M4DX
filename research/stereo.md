@@ -1,7 +1,7 @@
 # Stereo 3D in M4DX (`M4DX_STEREO`)
 
-Status: step 1 (groundwork) merged (#273). Step 2 (`reproject`, with the shared UI cut) on branch `stereo-reproject`, in
-review; step 3 (`sbs`) in progress in parallel (it reuses the UI cut, `stereo_cut.rs`). Owner: M5 Max
+Status: step 1 (groundwork) merged (#273). Step 2 (`reproject`, with the shared UI cut) merged (#275). Step 3 (`sbs`, "real
+3D") first version in review (branch `stereo-sbs`, #276): works on live HZD at 3840x1200 (section 4). Owner: M5 Max
 session (took over from s2 on 2026-12-07; s2's branch `stereo-groundwork` is superseded by `stereo-1`). Decision record: Matteo approved stereo inside M4DX behind an
 opt-in flag, off by default, separate PRs (Slack #m4dx, 2026-12-05 12:19). Gioele: two first-class modes, both optimized as far
 as they go; the user picks one per device, there is no automatic default.
@@ -12,7 +12,7 @@ as they go; the user picks one per device, there is no automatic default.
 |---|---|---|---|
 | unset / `0` | as today | none: no per-draw work, no pipeline or encoding change | mono |
 | `reproject` | the game once, per-eye size | one native compose pass at output size (~1 ms est.) | two eyes from colour + scene depth |
-| `sbs` | every 3D draw twice via Metal vertex amplification | up to ~2x shading, shared passes (shadows) once | two real views |
+| `sbs` | every camera pass again for the right eye, into per-eye twin textures (section 4) | 1.74x GPU on live HZD, shared passes (shadows) once | two real views |
 
 Both modes: any output size, side-by-side full (each eye = half the output width at the eye's own aspect), UI and cursor in
 both eyes at a flat depth (a UI seen by one eye only is unusable).
@@ -257,10 +257,124 @@ whole image (no mid-list snapshot).
 
 ## 4. `sbs` (step 3)
 
-Metal vertex amplification (amplification count 2, per-eye viewport into each half, per-eye clip-space x shift derived from
-the disparity model), applied only to scene draws before the UI cut. Per-eye handling of screen-space and temporal passes
-(each eye keeps its own history), shared work (shadow maps, compute passes not tied to the camera) kept single. Needs
-pipeline variants with amplification enabled: created only when the flag is on.
+Plan (before step 3): Metal vertex amplification (count 2, per-eye viewport, per-eye clip-space x shift), applied only to
+scene draws before the UI cut, per-eye screen-space and temporal passes, shared work kept single.
+
+### What was built instead, and why (branch `stereo-sbs`, src/unix/src/stereo_sbs.rs)
+
+**Amplification (option a) doesn't fit MSC 4.0b3.** The per-eye shift needs `[[amplification_id]]` in the vertex
+function. MSC has no option for it (its API and the 4.0b3 headers have none; `dx.op.viewID` is rejected), its vertex entry
+points have a fixed signature, and the separate stage-in function is a linked visible function, which can't take an
+entry-point attribute either. Without the id both amplified views get the same position (no parallax). And amplification
+only renders the *geometry* passes into two slices: every later full-screen, compute and temporal pass would have to read
+the slice of its own eye, i.e. every Texture2D SRV/UAV read of an eye-dependent texture in every later PS/CS rewritten to
+an array access with a per-eye slice, with the descriptor's texture type changed at run time. Which textures are
+eye-dependent is only known from descriptor contents at draw time, so the shaders can't be rewritten ahead of time.
+
+**RT layout: separate per-eye resources** (the 3D Vision "automatic" approach). A double-width target breaks every
+UV-sampled post pass (UVs from 0 to 1 cover both eyes, compute dispatches are sized for one eye); a 2-slice array has the
+per-eye sampling problem above. Separate per-eye textures need no shader change at all for the passes after the geometry:
+the right eye's passes simply see the right eye's textures through its own descriptors.
+
+**How (option b, at pass granularity):**
+- The left eye is the game's frame, untouched (byte-identical to mono). Every ExecuteCommandLists gets a right-eye copy of its
+  lists, appended after them (`extend`, called at the top of `Queue::submit_now`, one relaxed load when off).
+- **Twins**: every camera-sized texture gets a private twin of the same shape, made on first use by a right-eye list:
+  2D, private, at least 32x32, a render target or UAV (or the destination of a copy/resolve from a twin), with a camera
+  aspect. Camera aspects: the back buffer (the eye) and the depth target of every render pass with >= 64 draws that isn't
+  square (shadow maps are): HZD letterboxes a 16:10 render (1280x800 in hzd4) into a 1728x1117 window, so the eye's aspect
+  alone misses it. `M4DX_STEREO_CAMERA=WxH` adds one by hand. Texture views of twinned textures get twin views.
+- **Right-eye stream** (`right_stream`): render-target/depth attachments, clears, copies, resolves, barriers and discards
+  name the twins; the descriptor heap (SetDescriptorHeaps) and descriptor tables (SetGraphics/ComputeRootDescriptorTable)
+  point into a twin heap; queries and texture-to-buffer copies are dropped. Render passes that write no twin (shadow
+  cascades and other non-camera targets) are dropped too: their output is the same for both eyes. Dispatches all run again
+  (they may write twins through descriptors). A list that names no twin at all is dropped entirely.
+- **Twin descriptor heaps**: before the right-eye lists of a call, one compute dispatch per shader-visible heap they use
+  copies the heap (HZD: 2 heaps of 524,288 descriptors, 12 MB each) into its twin and replaces every texture or view
+  resource ID of a twinned texture by its twin's (binary search in a sorted table). The PE side writes descriptors with
+  memcpy, so there is no cheaper point to learn them.
+- **Shift**: passes with a twinned depth target draw with a pipeline variant whose vertex shader goes through a new DXIL
+  rewrite, `STEREO_SHIFT` (tools/dxilconv, m4dx_rewrite.cpp `stereoShift`): `x += w * K * clamp(1 - zpd / w, -pop, 1)`, 0 where
+  w == 1 (full-screen and 2D draws) or w <= 0. That is sfstereo's disparity model on the vertex's view depth w:
+  K = 2 * max_disp in NDC (max_disp 0.0162 of the eye width = orthostereo at 60.7 mm IPD), zpd 4 (view units; HZD: metres),
+  pop-out clamp 0.35 (`M4DX_STEREO_MAX_DISP`, `_ZPD`, `_POP`, `_KNEE`). Passes without a camera depth target (UI layer,
+  composites, post) keep the original pipelines, so the UI is drawn flat and identical in both eyes. Variants are compiled
+  on 4 background threads (`M4DX_STEREO_THREADS`) on first use; until one is ready its draws are unshifted.
+  `M4DX_STEREO_SYNC=1` compiles them at once (replays). GS/tessellation/stream-output pipelines get no variant yet.
+- **Present**: the right half shows the back buffer's twin.
+- **Asymmetric eyes**: the left eye is the game's camera, the right eye is offset by the whole disparity. That keeps
+  the left eye equal to mono (a free correctness check) and needs one variant per pipeline instead of two.
+- Replay: `m4dx-replay` with `M4DX_STEREO=sbs` makes the stereo-output call that captures don't record, and writes
+  `frame_NNN_r.png` for the right eye.
+
+### Pass classification (HZD, from the right-eye streams)
+
+`M4DX_STEREO_PASSES=2400` on live HZD (gameplay frame 2400, eye 1920x1200, render 1920x1200; full list in the run's
+`passes.txt`): 81 lists per frame, of which 25 also run for the right eye and 31 don't (no twin named: shadow and other
+non-camera work, compute lists). Per frame:
+
+| | count | what |
+|---|---|---|
+| render passes twice, right eye shifted | 23 | depth prepass, G-buffer MRT `[1920x1200 f29 f10 f35 f10 f28] depth f19`, the forward/transparent passes on the scene depth, half-res (960x600 depth f39) and quarter-res passes with their own depth |
+| render passes twice, flat (no camera depth) | 95 | lighting, post chain (half, quarter, 1/8, 1/16 res; bloom down to 60x37), tonemap `[1920x1200 f24]`, UI layer, final composite, the back buffer |
+| render passes once (shared target) | 27 | shadow cascades `depth 2048x2048 f39` (12) and `1024x1024 f39` (4), 256x256 probe/sky passes, 64x64 / 16x16 / 30x18 targets |
+| dispatches again (right eye) | 55 | compute in lists that touch camera targets |
+| dispatches once | 84 | compute in lists without twins |
+
+So the shared work the design wanted single (shadow maps, non-camera compute) stays single, temporal passes (TAA, motion
+blur, exposure) keep one history per eye through the twins, and full-screen passes run per eye on per-eye inputs.
+
+### Results
+
+All on M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3.
+
+**Live HZD on the virtual Beast display** ("M4DX Beast SBS (virtual 3840x1200)", 3840x1200@60, no
+`M4DX_STEREO_MIN_ASPECT10` needed): `M4DX_STEREO=sbs M4DX_STEREO_MONITOR_X=1728`, HZD settings Monitor 2, 1920x1200,
+Borderless, TAA, motion blur on (tools/hzd-settings otherwise). Log: `PE side: monitor 3840x1200 at 1728,0 looks 1920x1200
+to the game`; the game window is 3840x1200 at 1728,0, the game renders 1920x1200, each eye is 1920x1200.
+- Two real views: disparity measured by block matching between the halves of a gameplay screenshot (right eye minus
+  left): Aloy (~2 m) -11 px (in front of the screen plane), ground at ~4 m 0 px, far stairs/rocks +27 px (the limit at
+  infinity is 0.0162 x 1920 = 31 px), HUD text and icons 0 px (flat, the same in both eyes). No disocclusion haze: the
+  right eye is rendered, so what the left eye can't see is really there. Walking (W held): both eyes stay consistent, no
+  visible TAA ghosting or eye mixing in the screenshots.
+- GPU busy per presented frame (M4DX_STATS, gameplay, 2 s windows, vsync on, both at ~60 fps): **mono 6.04 ms, sbs
+  10.56 / 10.45 ms (two runs): 1.74x**, GPU clock ~1550 MHz in both. 375 MB of twin textures.
+- Right-eye pipeline variants compile in the background in the first seconds of gameplay (draws without a ready variant
+  are drawn unshifted meanwhile; one 2 s window of the second run had 87 presents).
+
+**hzd4 replay** (`M4DX_STEREO=sbs M4DX_STEREO_SYNC=1`, 1728x1117 eye, 1280x800 render): right-eye frames show parallax
+(frame 30: Aloy -10 px, stairs +13 px, HUD 0 px). GPU busy per frame, median of frames 6-59, ABBA x4, --no-images:
+mono 4.89-4.93 ms, sbs 8.78-8.83 ms (**1.79x**; round 1 discarded as warm-up; the mono arms ran ~15 % lower clock, so
+the ratio at equal clock is a little lower). Left eye vs mono images: worst frame 0.014 % of pixels changed (shared
+buffers such as culling results are written by the right eye last, see below).
+
+**Flag off** (`M4DX_STEREO` unset): hzd4 replay images vs main a9e74b2: worst frame 0.003 % changed (replay noise);
+full vkd3d-proton run (m4dx-test-a2, -j 6): 562 pass / 599 vs 561 for pm/m166-off.csv; the only differences are the known
+flakes (root_signature_embedded, sdk_configuration_creation/_set_sdk_path, sdk_configuration1); tools/run-tests.sh all
+pass. With the flag off nothing new runs per draw: per ExecuteCommandLists one more relaxed load (`stereo_sbs::active`),
+per resource/view/pipeline creation and handle release one cached mode check; shader-cache keys and pipelines unchanged.
+
+Proof screenshots (kept out of git, in the worktree's `scratch/`): live sbs still and walking at 3840x1200, live mono
+still, a second live sbs run, hzd4 replay frame 30 left and right eye.
+
+### Open issues (sbs)
+- **Buffers are shared between the eyes.** Only textures have twins. Compute that writes buffers (GPU culling, light
+  lists, histograms, particles) runs again for the right eye and overwrites the left eye's results, so later left-eye
+  work of the same frame reads right-eye data (a few-pixel shift in tiled data; GPU particles may simulate twice per
+  frame). Fix: twin the buffers that camera compute writes (needs the UAV bindings of each dispatch, uavres.rs).
+- **The twin descriptor heaps are rewritten before every call with right-eye lists** (one dispatch per heap, 12 MB
+  each): part of the 1.74x. Skipping unchanged heaps needs a dirty signal from the PE side.
+- **Compute queue**: the twin heap is shared by all queues; a remap on one queue can overlap right-eye work on another
+  (it writes the same values unless descriptors changed in between).
+- **Asymmetric eyes**: the left eye is the game's camera, the right eye carries the whole disparity. A symmetric split
+  (half each) needs a variant per eye.
+- **Full-screen sky/fog at infinity** drawn with w == 1 gets no disparity (it sits at the screen plane, behind which far
+  geometry has +31 px); not visible in the HZD frames checked, but expected in open sky scenes.
+- No variant (no parallax) for GS/tessellation/stream-output pipelines; the UI cut from the reproject branch
+  (`stereo_cut.rs`) isn't on origin yet, so the UI is kept flat by the rule "no camera depth target, no shift" instead.
+- The hardware cursor is still in one eye only (step 1 issue).
+- The new rewrite needs the dxilconv built from this branch's tools/dxilconv patch (`tools/dxilconv/build.sh`); with an
+  older one sbs runs with no parallax and logs why.
 
 ## Open questions for steps 2 and 3
 
@@ -268,17 +382,17 @@ Found while doing step 1 or raised in the review of s2's branch (M2 Pro supervis
 - **Pass classification**: deciding automatically which passes are "scene", "UI" and "final" (HZD: by the trace above;
   in general: the last depth-tested pass, the UI target that is cleared and drawn after it, the passes sampling both).
   Per game hints vs heuristics; what to do when the frame has no clean cut (UI drawn straight into the scene target).
-- **Render-target layout for two eyes** (undecided): two textures per eye-dependent target, a 2-slice array (needed by
+- **Render-target layout for two eyes** (decided for sbs: per-eye twin textures, section 4; was undecided): two textures per eye-dependent target, a 2-slice array (needed by
   vertex amplification with render-target-array-index), or one double-width texture with two viewports. Affects every
   screen-space pass, the copies and the descriptors the game writes.
-- **sbs and `SV_ViewID`**: MSC 4.0b3 rejects `dx.op.viewID`, so a per-eye clip-space shift can't come from the shader the
+- **sbs and `SV_ViewID`** (answered in section 4: the shift is injected by the DXIL rewrite, per-eye passes instead of amplification): MSC 4.0b3 rejects `dx.op.viewID`, so a per-eye clip-space shift can't come from the shader the
   game wrote. Options: inject it in our DXIL rewrite (the vertex shader's position output gets `x += eye * shift * w`), or a
   draw-twice fallback with a per-eye root constant/viewport. Which draws get it (scene only, before the cut).
 - **Depth for reproject** (sfstereo caveats): copy the depth after its clear and after the last scene pass, not at present
   (HZD reuses it); HZD's depth is not reversed-Z (near = 0); the render size is not the window size (1728x2234 here for an
   864x1117 eye, 1905x1237 for 1814x1178 on the M2 Pro, FSR sizes below the eye), so the depth is sampled with its own
   dimensions; R32G8X24 needs a depth-only view.
-- **Temporal passes in sbs**: TAA, motion blur, exposure: one history per eye, or shared (eye 2 reprojected).
+- **Temporal passes in sbs** (sbs: one history per eye through the twins): TAA, motion blur, exposure: one history per eye, or shared (eye 2 reprojected).
 - **UI and cursor**: UI flat in both eyes needs the cut above; the hardware cursor (macOS draws it once, over the real
   window) shows in one eye only; draw it ourselves in both eyes at present?
 - **Unhooked user32 calls** (above) and games that create their window before dxgi.dll is loaded.
