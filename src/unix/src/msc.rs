@@ -3,6 +3,12 @@
 //!
 //! The dylib is found via `$M4DX_MSC_PATH` (file or directory), then the development toolchain
 //! path, then MSC's default install location. A missing MSC is a clear error, not a load failure.
+//!
+//! `M4DX_MSC_PATH` is also how experiments load another MSC release (research/msc3_vs_msc4.md:
+//! `M4DX_MSC_PATH=~/Developer/toolchains/msc-3.0/lib`). When it is set, only that dylib is tried (an
+//! A/B arm must never fall back to the default converter silently), the path is logged once, and a
+//! pre-4.0 dylib gets the 4.0-only compatibility flags masked out (`compat_flags`). The bindings are
+//! generated from the 4.0b3 headers; MSC 3.0's dylib exports every function they declare.
 #![allow(non_upper_case_globals, non_camel_case_types, non_snake_case, dead_code, clippy::all)]
 
 use std::ffi::{CStr, c_char};
@@ -17,6 +23,8 @@ pub use ffi::*;
 pub struct Msc {
     lib: MscLib,
     pub path: PathBuf,
+    /// Loaded through `M4DX_MSC_PATH` and older than 4.0 (see `is_pre4`); always false otherwise.
+    pub pre4: bool,
 }
 // The MSC C API is documented as usable from multiple threads with separate compiler objects.
 unsafe impl Send for Msc {}
@@ -24,11 +32,33 @@ unsafe impl Sync for Msc {}
 
 static MSC: OnceLock<Result<Msc, String>> = OnceLock::new();
 
+/// `M4DX_MSC_PATH` as a dylib path (a directory means its libmetalirconverter.dylib).
+fn override_path() -> Option<PathBuf> {
+    let p = PathBuf::from(std::env::var_os("M4DX_MSC_PATH").filter(|v| !v.is_empty())?);
+    Some(if p.is_dir() { p.join("libmetalirconverter.dylib") } else { p })
+}
+
+/// Whether the dylib predates MSC 4.0. The C API has no version query and the functions M4DX calls are
+/// the same in 3.0 and 4.0b3, so this looks for a symbol only 4.0 exports
+/// (`IRCompilerSetNodeShaderDescriptorOverrides`; 3.0 has every other `IR*` C symbol of 4.0b3).
+/// `M4DX_MSC_PRE4=0|1` overrides the guess.
+fn is_pre4(path: &std::path::Path) -> bool {
+    if let Ok(v) = std::env::var("M4DX_MSC_PRE4") {
+        return v == "1";
+    }
+    // Already loaded by MscLib::new: this only takes another reference to the same image.
+    let Ok(lib) = (unsafe { libloading::Library::new(path) }) else {
+        return false;
+    };
+    let missing = unsafe { lib.get::<unsafe extern "C" fn()>(b"IRCompilerSetNodeShaderDescriptorOverrides\0") }.is_err();
+    missing
+}
+
 fn candidates() -> Vec<PathBuf> {
     let mut v = Vec::new();
-    if let Ok(p) = std::env::var("M4DX_MSC_PATH") {
-        let p = PathBuf::from(p);
-        v.push(if p.is_dir() { p.join("libmetalirconverter.dylib") } else { p });
+    if let Some(p) = override_path() {
+        // An explicit choice: no fallback to another converter.
+        return vec![p];
     }
     if let Ok(home) = std::env::var("HOME") {
         v.push(PathBuf::from(home).join("Developer/toolchains/msc-4.0b3/lib/libmetalirconverter.dylib"));
@@ -45,9 +75,19 @@ pub fn get() -> Result<&'static Msc, &'static str> {
                 continue;
             }
             match unsafe { MscLib::new(&path) } {
-                Ok(lib) => return Ok(Msc { lib, path }),
+                Ok(lib) => {
+                    let explicit = override_path().is_some();
+                    let pre4 = explicit && is_pre4(&path);
+                    if explicit {
+                        eprintln!("m4dx: MSC from M4DX_MSC_PATH: {} ({})", path.display(), if pre4 { "pre-4.0" } else { "4.x" });
+                    }
+                    return Ok(Msc { lib, path, pre4 });
+                }
                 Err(e) => last = format!("{}: {e}", path.display()),
             }
+        }
+        if let Some(p) = override_path().filter(|p| !p.exists()) {
+            last = format!("{}: no such file", p.display());
         }
         Err(format!("Metal Shader Converter not available ({last}); install MSC 4.0 or set M4DX_MSC_PATH"))
     })
@@ -121,12 +161,47 @@ pub struct Options<'a> {
 
 /// MSC compatibility flags: D3D12 semantics MSC only provides on request (see convert_inner).
 pub(crate) fn compat_flags() -> u32 {
-    std::env::var("M4DX_MSC_FLAGS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(
+    let flags = std::env::var("M4DX_MSC_FLAGS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(
         IRCompatibilityFlagBoundsCheck as u32
             | IRCompatibilityFlagTextureMinLODClamp as u32
             | IRCompatibilityFlagSamplerLODBias as u32
             | IRCompatibilityFlagDisableNanInfOptimization as u32,
-    )
+    );
+    match get() {
+        Ok(m) if m.pre4 => pre4_flags(flags),
+        _ => flags,
+    }
+}
+
+/// Flags 4.0 added, which a pre-4.0 MSC doesn't define: DisableNanInfOptimization (pre-4.0 never applies
+/// the NaN/Inf optimisation, so dropping it keeps the same semantics; MSC 4 user manual, "NaN/Inf
+/// optimization") and EnsureTGMemoryCoherency.
+const FLAGS_SINCE_4: u32 = IRCompatibilityFlagDisableNanInfOptimization as u32 | IRCompatibilityFlagEnsureTGMemoryCoherency as u32;
+
+fn pre4_flags(flags: u32) -> u32 {
+    let kept = flags & !FLAGS_SINCE_4;
+    if kept != flags {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| eprintln!("m4dx: pre-4.0 MSC: compatibility flags {flags:#x} -> {kept:#x} (4.0-only bits dropped)"));
+    }
+    kept
+}
+
+/// NumDescriptors of a root-signature descriptor range as handed to MSC. A pre-4.0 MSC rejects every
+/// shader resource in an unbounded range (UINT_MAX descriptors) whose base register isn't 0 ("Resource SRV
+/// in space 7 register 5 in shader IR is not referenced by the root signature" for HZD's `t4+UINT_MAX`
+/// tables; `s0+UINT_MAX` is accepted): its coverage test wraps at base + count. For it an unbounded range
+/// becomes `UINT_MAX - base` descriptors, the most that don't wrap. Layout-neutral: D3D12 only allows an
+/// unbounded range last in its table's offset order, and MSC doesn't bound table indices. 4.x: unchanged.
+pub fn range_count(base: u32, count: u32) -> u32 {
+    match get() {
+        Ok(m) if m.pre4 && count == u32::MAX && base > 0 => {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("m4dx: pre-4.0 MSC: unbounded descriptor ranges with a nonzero base register clamped to UINT_MAX - base"));
+            u32::MAX - base
+        }
+        _ => count,
+    }
 }
 
 /// Owns an IRRootSignature built from a descriptor; .1 hashes the descriptor (shader cache key).
