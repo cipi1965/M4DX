@@ -19,9 +19,13 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "m4dx/unixcalls.h"
+
 namespace {
 
-bool g_on;                 // M4DX_STEREO set and an SBS monitor found
+bool g_set;                // M4DX_STEREO set (anything but empty or 0)
+bool g_on;                 // and an SBS monitor found: the hooks are installed
+int g_hooks;               // user32 imports patched
 RECT g_mon;                // the SBS monitor (real coordinates)
 int g_vw;                  // one eye's width
 HMONITOR g_hmon;
@@ -323,13 +327,28 @@ int patch_iat(HMODULE mod, const char *dll, const char *fn, void *hook, void **o
 
 } // namespace
 
-/* Whether stereo output geometry is active: the swapchain makes the drawable two eyes wide. */
-extern "C" bool m4dx_stereo_active() { return g_on; }
+/* For M4DX_CALL_STEREO_OUTPUT (dxgi_main.cpp, before the first swapchain): false with M4DX_STEREO unset (no
+ * call is made); otherwise fills `p`, eyes = 2 only if the hooks are on, so that the unix side makes the
+ * drawable two eyes wide exactly when the game was told it is one eye wide. */
+extern "C" bool m4dx_stereo_output(m4dx_stereo_output_params *p)
+{
+    if (!g_set) return false;
+    *p = {};
+    p->eyes = g_on ? 2 : 1;
+    p->hooks = (uint32_t)g_hooks;
+    p->monitor_x = g_mon.left;
+    p->monitor_y = g_mon.top;
+    p->monitor_w = (uint32_t)(g_mon.right - g_mon.left);
+    p->monitor_h = (uint32_t)(g_mon.bottom - g_mon.top);
+    p->eye_w = (uint32_t)g_vw;
+    return true;
+}
 
 extern "C" void m4dx_stereo_init()
 {
     const char *v = std::getenv("M4DX_STEREO");
     if (!v || !*v || !std::strcmp(v, "0")) return;
+    g_set = true;
     EnumDisplayMonitors(nullptr, nullptr, find_mon, 0);
     if (!g_on) {
         slog("M4DX_STEREO=%s but no full side-by-side monitor (width/height >= %d/10): off", v, min_aspect10());
@@ -347,6 +366,7 @@ extern "C" void m4dx_stereo_init()
     H(MonitorFromRect) H(GetWindowRect) H(GetClientRect) H(SetWindowPos) H(CreateWindowExW) H(CreateWindowExA)
     H(GetCursorPos) H(GetWindowPlacement) H(SetWindowPlacement)
 #undef H
+    g_hooks = n;
     slog("%d user32 imports of the game patched", n);
 }
 

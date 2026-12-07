@@ -16,6 +16,8 @@
 #include "m4dx_private.h"
 #include "stubs_dxgi.h"
 
+extern "C" bool m4dx_stereo_output(m4dx_stereo_output_params *p); /* stereo_win.cpp */
+
 using namespace m4dx;
 
 namespace {
@@ -478,6 +480,13 @@ private:
         p.dxgi_format = d.Format;
         p.buffer_count = d.BufferCount ? d.BufferCount : 2;
         uq->Release();
+        // Stereo (M4DX_STEREO, src/dxgi/stereo_win.cpp): the unix side's drawable follows this DLL's decision.
+        // With M4DX_STEREO unset nothing is called.
+        static std::atomic<bool> stereo_told{ false };
+        if (!stereo_told.exchange(true)) {
+            m4dx_stereo_output_params sp;
+            if (m4dx_stereo_output(&sp)) call(M4DX_CALL_STEREO_OUTPUT, &sp);
+        }
         HRESULT hr = S_OK;
         std::vector<ID3D12Resource *> buffers;
         if (p.buffer_count > M4DX_MAX_BACK_BUFFERS || call(M4DX_CALL_SWAPCHAIN_CREATE, &p)) {

@@ -10,13 +10,13 @@
 //! It is the data for choosing the cut between the 3D scene and the UI, which both stereo modes need.
 use std::fmt::Write as _;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::wire;
 
 /// `M4DX_STEREO` (research/stereo.md): unset or 0 = off. `mono`, `reproject`, `sbs`: the output is full
-/// side by side, two eyes wide (the PE side makes the game see one eye, src/dxgi/stereo_win.cpp).
-/// Until the stereo modes exist, every mode shows the same 2D image in both eyes.
+/// side by side, two eyes wide, once the PE side has made the game see one eye (src/dxgi/stereo_win.cpp,
+/// M4DX_CALL_STEREO_OUTPUT). Until the stereo modes exist, every mode shows the same 2D image in both eyes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Off,
@@ -27,27 +27,42 @@ pub enum Mode {
 
 pub fn mode() -> Mode {
     static M: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    *M.get_or_init(|| {
-        let m = match std::env::var("M4DX_STEREO").as_deref() {
-            Err(_) | Ok("") | Ok("0") => Mode::Off,
-            Ok("reproject") => Mode::Reproject,
-            Ok("sbs") => Mode::Sbs,
-            Ok("mono") | Ok("1") => Mode::Mono,
-            Ok(v) => {
-                eprintln!("m4dx: stereo: unknown M4DX_STEREO={v} (mono, reproject, sbs): mono");
-                Mode::Mono
-            }
-        };
-        if m != Mode::Off {
-            eprintln!("m4dx: stereo: {m:?}, side-by-side output two eyes wide{}", if m == Mode::Mono { "" } else { " (not implemented yet: 2D in both eyes)" });
+    *M.get_or_init(|| match std::env::var("M4DX_STEREO").as_deref() {
+        Err(_) | Ok("") | Ok("0") => Mode::Off,
+        Ok("reproject") => Mode::Reproject,
+        Ok("sbs") => Mode::Sbs,
+        Ok("mono") | Ok("1") => Mode::Mono,
+        Ok(v) => {
+            eprintln!("m4dx: stereo: unknown M4DX_STEREO={v} (mono, reproject, sbs): mono");
+            Mode::Mono
         }
-        m
     })
 }
 
-/// Eyes side by side in the drawable: 2 in any stereo mode, else 1.
+/// Eyes side by side in the drawable. 1 until the PE side reports its stereo output geometry
+/// (`set_output`), which it only does with M4DX_STEREO set and an SBS monitor found: the drawable never
+/// gets wider than what the game was told. One relaxed load per present.
+static EYES: AtomicU32 = AtomicU32::new(1);
+
+#[inline]
 pub fn eyes() -> u32 {
-    if mode() == Mode::Off { 1 } else { 2 }
+    EYES.load(Ordering::Relaxed)
+}
+
+/// M4DX_CALL_STEREO_OUTPUT: dxgi.dll's user32 hooks are on (before its first swapchain).
+pub fn set_output(p: &wire::m4dx_stereo_output_params) {
+    let m = mode();
+    eprintln!(
+        "m4dx: stereo: PE side: monitor {}x{} at {},{} looks {}x{} to the game, {} user32 imports patched",
+        p.monitor_w, p.monitor_h, p.monitor_x, p.monitor_y, p.eye_w, p.monitor_h, p.hooks
+    );
+    if m == Mode::Off || p.eyes != 2 {
+        eprintln!("m4dx: stereo: unix side has M4DX_STEREO off (or eyes={}): output stays one eye wide", p.eyes);
+        return;
+    }
+    EYES.store(2, Ordering::Relaxed);
+    let todo = if m == Mode::Mono { "" } else { " (not implemented yet: 2D in both eyes)" };
+    eprintln!("m4dx: stereo: {m:?}, side-by-side output two eyes wide{todo}");
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);

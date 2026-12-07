@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 31u
+#define M4DX_WIRE_VERSION 32u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -51,6 +51,7 @@ enum m4dx_unix_call {
     M4DX_CALL_GPU_TIMESTAMP,
     M4DX_CALL_FENCE_NOTIFY,         /* wire v29 */
     M4DX_CALL_FENCE_NOTIFY_WAIT,    /* wire v29 */
+    M4DX_CALL_STEREO_OUTPUT,        /* wire v32 */
     M4DX_CALL_COUNT
 };
 
@@ -154,6 +155,20 @@ struct m4dx_swapchain_create_params {
     uint32_t buffer_count;      /* in: 1..M4DX_MAX_BACK_BUFFERS */
     uint64_t swapchain;         /* out */
     uint64_t back_buffers[M4DX_MAX_BACK_BUFFERS]; /* out: texture handles */
+};
+
+/* M4DX_CALL_STEREO_OUTPUT (wire v32; research/stereo.md): dxgi.dll tells the unix side that the stereo
+ * output geometry is on (M4DX_STEREO set and the user32 hooks installed for a side-by-side monitor), before
+ * its first swapchain. Only then are drawables `eyes` back buffers wide; without this call they stay one
+ * back buffer wide whatever M4DX_STEREO says, so the two sides cannot disagree. Never made with
+ * M4DX_STEREO unset. Not recorded by frame capture. */
+struct m4dx_stereo_output_params {
+    uint32_t eyes;              /* in: 2 */
+    uint32_t hooks;             /* in: user32 imports patched (for the log) */
+    int32_t monitor_x, monitor_y; /* in: the SBS monitor (real coordinates, for the log) */
+    uint32_t monitor_w, monitor_h;
+    uint32_t eye_w;             /* in: the width the game is told */
+    uint32_t pad;
 };
 
 /* M4DX_CALL_SWAPCHAIN_PRESENT: copies back buffer `index` to the next drawable and presents it. */
