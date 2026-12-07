@@ -186,7 +186,21 @@ lose nothing. That leaves `waitForDrawable` (also a queue wait) and the other pr
 explains the missing wall needs the M2 Pro with this fix. The M2 Pro round-3 arm D (with `PRESENT_ASYNC`) still
 lost the wall 1 time in 3, which suggests the wall has another cause as well.
 
+### Cost of the pool (M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3)
+
+`bench/poolcost.m`: an empty `objc_autoreleasePoolPush`/`Pop` pair costs **4.5 ns** on arm64 and **7.5 ns** under
+Rosetta (x86_64, like M4DX's unix side), median of 3 runs of 10M pairs. HZD makes a few hundred to ~2,000 unix
+calls per frame (~340 `GetCompletedValue`), so that is at most ~15 µs of CPU per frame. Whatever the calls
+autorelease is now freed at the end of each call instead of never; that work existed before too, it just never
+ran. The quiet live ABBA of #258 on the M5 Max: fps +0.6 %, Mcycles +0.3 %, `submit_thread_cpu` −5.6 %, i.e. no
+cost. A narrower pool (only around the object-creating calls) was prepared and dropped as unnecessary.
+
 ## Open
 
-- The exact leaked object, and a native reproducer of the episode (presenthop doesn't yet trigger it).
+- **Which leaked object triggers the episode**, and a native reproducer (presenthop doesn't trigger it yet). This
+  is what an Apple Feedback report would need: one process keeping some autoreleased Metal/Core Animation object
+  from a present alive makes Metal 4 queue waits in *other* processes pass unresolved, silently, while classic
+  waits keep working. Next step to pin it: in M4DX, with `M4DX_CALL_POOL=0`, pool and drain individual pieces of
+  `present_now` (nextDrawable, waitForDrawable, the present pass and its encoder, signalDrawable, `present`) one at
+  a time, live, until the episode stops, and then reproduce that object's lifetime in bench/presenthop.m.
 - M2 Pro / Mac mini: does the fix (or `M4DX_PRESENT_ASYNC=1`) remove the episodes there, and the missing wall?
