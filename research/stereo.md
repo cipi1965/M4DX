@@ -1,6 +1,7 @@
 # Stereo 3D in M4DX (`M4DX_STEREO`)
 
-Status: step 1 (groundwork) done, in review (branch `stereo-1`, "Stereo step 1" PR); steps 2-4 not started. Owner: M5 Max
+Status: step 1 (groundwork) merged (#273). Step 2 (`reproject`, with the shared UI cut) on branch `stereo-reproject`, in
+review; step 3 (`sbs`) in progress in parallel (it reuses the UI cut, `stereo_cut.rs`). Owner: M5 Max
 session (took over from s2 on 2026-12-07; s2's branch `stereo-groundwork` is superseded by `stereo-1`). Decision record: Matteo approved stereo inside M4DX behind an
 opt-in flag, off by default, separate PRs (Slack #m4dx, 2026-12-05 12:19). Gioele: two first-class modes, both optimized as far
 as they go; the user picks one per device, there is no automatic default.
@@ -147,11 +148,112 @@ sample (their SRVs), so that the scene/UI inputs of the back-buffer draw are fou
 
 ## 3. `reproject` (step 2)
 
-Native Metal compute + compose at present: scene colour + depth -> per-eye disparity (zero-parallax distance, pop-out knee as
+Plan as written before step 2 (what was built is in "Step 2 delivered" below): native Metal compute + compose at present: scene colour + depth -> per-eye disparity (zero-parallax distance, pop-out knee as
 in sfstereo) -> forward warp per eye, each eye shifted by half the disparity in opposite directions (halves the holes) ->
 hole fill (sfstereo tex_fill=3 clone as the baseline, plus a background history reprojected over a few frames) -> UI layer
 drawn flat on top in both eyes -> cursor. Later: a second depth layer (nearest + second-nearest surface from the depth pass)
 for real background behind near objects; sfstereo's Hellblade layered test cut the smear 75-97 % in motion.
+
+### Step 2 delivered: the UI cut and `M4DX_STEREO=reproject` (2026-12-07)
+
+**UI cut (`src/unix/src/stereo_cut.rs`, shared with `sbs`).** Runs only with the SBS output on and `reproject` (sbs turns
+it on when it ends its frames the same way). Every ExecuteCommandLists on the presenting queue is scanned (render passes
+with their targets, depth and draw counts; RTV/DSV clears with the depth clear value; copy/resolve destinations; textures
+made shader-readable), and at present the frame is analysed **by role, not by id**:
+- depth `D` = the depth attachment of the last depth-tested pass before the UI (aspect within 2 % of the back buffer,
+  at least half its width: render size, not window size);
+- UI layer `U` = a target with alpha, cleared after a depth-tested pass, then drawn into (2+ draws, no render-size depth)
+  before the first back-buffer pass; of several, the one drawn **last**;
+- scene `S` = of the textures made readable for the pass that consumes `U`, the largest colour target written between the
+  depth pass and the UI (ties: written last); fallback, the last colour target written before the UI;
+- no UI layer but a back buffer written in two lists: the back buffer after its first list (sfstereo's `ui_snap_bind`), and
+  the compose treats what differs from that snapshot as UI (sfstereo `hasScene=1`); no split at all: everything warped.
+- Depth reversed or not: from `D`'s clear value this frame (HZD clears to 1.0: not reversed), `M4DX_STEREO_DEPTH_REVERSED`
+  overrides.
+Frame N's roles are frame N+1's plan: the scene is copied after the list that writes it for the k-th time (k from frame
+N), the depth at the same point or, if frame N reused it before that, after the list with its m-th pass. The copy is a
+command buffer of its own between two halves of the ExecuteCommandLists call, split at that list boundary (barrier on all
+earlier queue work before the copy, and the next half's call barrier after). At present frame N+1 is analysed again and a
+snapshot is used only if that frame's roles say it was taken at the right place, so a change of roles costs one frame of
+2D, never a wrong image. The UI layer is not copied: it is sampled at present (checked unchanged since its last UI draw).
+
+HZD (M5 Max; Beast-size virtual display 3840x1200, eye 1920x1200 at native render size; also the built-in panel, eye 864x1117,
+render 1728x2234): every gameplay frame resolves to `layer`: scene 1920x1200 R10G10B10A2, depth
+1920x1200 D32S8 cut `WithScene`, not reversed, UI 1920x1200 RGBA16F (t117), both snapshots confirmed (`m4dx: stereo cut`
+log line). Correction to the step-1 reading of the trace (ids from a panel-run trace of this step, they differ per run): HZD draws its HUD **text** at eye size into an RGBA8 target
+(t119, 7 one-draw passes, each read back by the next) and then the whole UI (bars, icons, compass and that text) into the
+render-size RGBA16F layer (t117, 5 indexed draws); the composite reads `t114 t117 t115 t120 t121`. Picking the target with
+most draws (sfstereo's rule) took the text-only layer, and bars/icons tore; "drawn last" picks t117 and the whole HUD is flat.
+Menus and loading screens have no depth-tested pass: `none`, both eyes 2D.
+
+**Compose (`src/unix/src/stereo_reproject.rs` + `.metal`).** In the present command buffer: two compute kernels at eye size
+(temporal disparity from the depth snapshot, sampled with its own dimensions; per-eye background-side envelope), then one
+full-screen draw over the two-eye drawable: per-eye march + bisection (each eye shifted by half the disparity, in opposite
+directions), hole fill `tex_fill=3` (clone the background strip next to the silhouette), UI flat (where the UI layer's alpha
+is above `M4DX_STEREO_UI_THRESH` the pixel is the game's final image at the same place in both eyes; a shifted sample that
+would land on UI takes the scene snapshot instead, i.e. the background the UI hides), and the cursor. Ported from sfstereo's
+`sfs_hlsl.h`/`sfs12.c` (Gioele's code, credited in the shader header). The final image is the game's own back buffer, so
+colours and the game's UI composite are exact.
+
+Disparity model and settings (sfstereo's tuned defaults): `M4DX_STEREO_ZPD` zero-parallax distance (400 cm),
+`M4DX_STEREO_IPD` (63 mm) / `M4DX_STEREO_SCREEN_CM` (389 cm, virtual screen width) give the orthostereo maximum disparity
+IPD/width = 0.0162 of the eye width (31 px at 1920: a point at infinity is one IPD apart on the virtual screen),
+`M4DX_STEREO_DEPTH` scales it (percent), `M4DX_STEREO_MAX_DISP` sets it directly, `M4DX_STEREO_POPOUT` (0.35) and
+`M4DX_STEREO_KNEE` (1, smooth roll-off; 0 = hard clamp) limit pop-out, `M4DX_STEREO_NEAR_CM` (10). Others:
+`M4DX_STEREO_FILL` (3), `_ENVG` (16), `_EMA` (0.15), `_STEPS` (16), `_UI_THRESH` (2/255), `_SWAP`, `_CURSOR=0`,
+`_DEBUG=1|5|8` (disparity / UI alpha / snapshots). Full list in the module doc of stereo_reproject.rs.
+
+Convention (sfstereo's, verified): the left eye shows source `u + d/2`, the right eye `u - d/2`; `d > 0` behind the
+zero-parallax plane. So far content sits further right in the right eye than in the left (uncrossed, behind the screen) and
+near content further left in the right eye (crossed, in front: moved towards the centre of the SBS frame in both eyes).
+
+Cursor: macOS draws the real cursor in one eye; the compose draws an arrow at the same eye position in the other eye (both
+eyes when it can't tell). Position from `NSEvent.mouseLocation` and the Metal view's frame on screen (refreshed on the main
+thread every 30 presents); hidden when the game hides the cursor (`CGCursorIsVisible`).
+
+**Proof on live HZD** (M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3; virtual display "M4DX Beast SBS" 3840x1200@60,
+picked by the PE hooks from its 3.2:1 aspect with no override, game set to Monitor 2 at 1920x1200 Borderless: log
+`monitor 3840x1200 at 1728,0 looks 1920x1200 to the game`, back buffer and scene 1920x1200). Screenshots of that display only
+(`screencapture -D 2`), kept outside git (b1_game, b1_curR, cb1_quest crop, r3_game on the panel, ur1/um1_hud with the Metal
+HUD):
+- gameplay (`b1_game.png`): per-block shift of the right eye vs the left (block matching on gradients, 120 px blocks):
+  ground and Aloy in front of the 4 m plane -2..-8 px (crossed), distant background +18..+20 px (uncrossed), within the
+  31 px maximum; the HUD blocks 0;
+- HUD: on the bright HUD pixels of the quest text, health bar and compass, mean |left - right| = 0.00 (identical), the bow
+  icon 0.13 overall; with the text-only layer (first attempt) the bars and icons tore;
+- cursor (`b1_curR.png`, pause menu, cursor moved into the right eye): our arrow in the left eye at the same eye position
+  as the system cursor in the right eye;
+- built-in panel (`M4DX_STEREO_MIN_ASPECT10=0`, eye 864x1117, render 1728x2234 with the depth 2x the eye): same result
+  (HUD identical, ground -2..-8, background +16..+18 screenshot px).
+
+**Cost** (same session; HZD gameplay, still camera after Continue, M4DX_STATS windows over 30 s, ABBA):
+Uncapped (game V-sync off, `M4DX_ALLOW_TEARING=1`, `M4DX_STATS_GPUFREQ=1`), 3840x1200 output, 1920x1200 per eye; pairs
+whose median GPU clocks differ by more than 10 % are dropped (round 1: 1548 vs 1341 MHz):
+
+| round | mono fps | reproject fps | GPU MHz (mono / rep.) | GPU busy ms/frame (mono / rep.) | present cb GPU ms (mono / rep.) | snapshot copies ms/frame |
+|---|---|---|---|---|---|---|
+| 2 | 123.0 | 119.0 | 1329 / 1269 | 5.87 / 6.54 | 0.043 / 0.361 | 0.058 |
+| 3 | 140.9 | 138.0 | 1534 / 1475 | 5.52 / 5.88 | 0.040 / 0.323 | 0.059 |
+| 4 | 130.5 | 114.2 | 1346 / 1360 | 5.87 / 6.15 | 0.043 / 0.346 | 0.062 |
+
+V-sync on (as the game ships): 60.0 fps in both modes (2 rounds each), present cb 0.12 / 0.43-0.44 ms, snapshots
+0.063 ms/frame. **Cost of `reproject`: ~0.35 ms of GPU per frame** at 3840x1200 on the M5 Max (compose +0.28-0.32 ms over
+mono's two-eye present pass, snapshot copies of the 1920x1200 scene and depth +0.06 ms), measured directly per command
+buffer (`stereo_present_gpu`, `stereo_snap_gpu`: new M4DX_STATS slots, GPU start-end of those command buffers). The frame's
+GPU busy time moves by +0.3-0.7 ms (noise of a live scene). fps: -2..-12 % uncapped, but HZD here is not GPU bound (5.5-6.5 ms
+of GPU at 114-141 fps), so the fps column is mostly CPU and pacing noise. Metal HUD (round 1, clocks not matched): mono
+136.6 fps / GPU 6.95 ms, reproject 99.4 fps / GPU 7.90 ms.
+
+**Flag off** (same machine, build 8699c07 on main 91ab1af): queue submit does one relaxed load (`stereo::hooked`, shared by
+the trace and the cut, as before) and calls the unchanged submit path; the one-eye present is main's pass (moved into
+`present_pass`, same encoding). vkd3d full run 562/599 (baseline `m166-off.csv` 561; the only differences are the known
+flakes device_factory_create_device, root_signature_embedded, sdk_configuration_*), tools/run-tests.sh all PASS, hzd4 replay
+images vs a main 91ab1af build: 60 frames, worst 0.0018 % of pixels changed (replay-to-replay noise).
+
+Open: hole fill is sfstereo's single-layer clone (no background history or second depth layer yet); no motion test of
+the fill's shimmer on M4DX; the cursor copy is a drawn arrow, not the system cursor's image; sbs needs `end_frame` at its
+present before it turns the cut on; games whose UI is drawn into the back buffer inside one list fall back to warping the
+whole image (no mid-list snapshot).
 
 ## 4. `sbs` (step 3)
 

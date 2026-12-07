@@ -135,6 +135,15 @@ impl MetalView {
         }
     }
 
+    /// Stereo cursor: asks the main thread to store the view's frame on screen (points, bottom-left origin)
+    /// for `screen_rect`.
+    pub fn track_screen_rect(&self) {
+        match *self {
+            MetalView::Macdrv(v) => main_async(v as *mut c_void, store_rect_view),
+            MetalView::AppKit(ctx) => main_async(ctx as *mut c_void, store_rect_own),
+        }
+    }
+
     /// Re-fits the view to its superview on the main thread (window style/size changes after creation).
     pub fn refit(&self) {
         match *self {
@@ -293,6 +302,45 @@ extern "C" fn attach_own(ctx: *mut c_void) {
         if answers {
             let _: () = msg_send![win, windowDidDrawContent];
         }
+    }
+}
+
+/// The last frame stored by `track_screen_rect` (f32 bits: x, y, w, h); all zero until the first.
+static SCREEN_RECT: [std::sync::atomic::AtomicU32; 4] = [const { std::sync::atomic::AtomicU32::new(0) }; 4];
+
+pub fn screen_rect() -> Option<[f64; 4]> {
+    let r = SCREEN_RECT.each_ref().map(|a| f32::from_bits(a.load(std::sync::atomic::Ordering::Relaxed)) as f64);
+    (r[2] > 0.0 && r[3] > 0.0).then_some(r)
+}
+
+/// `dlsym(RTLD_DEFAULT, name)`.
+pub unsafe fn dlsym_default(name: &std::ffi::CStr) -> *mut c_void {
+    unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) }
+}
+
+unsafe fn store_rect(view: *mut AnyObject) {
+    unsafe {
+        let win: *mut AnyObject = msg_send![view, window];
+        if win.is_null() {
+            return;
+        }
+        let b: CGRect = msg_send![view, bounds];
+        let r: CGRect = msg_send![view, convertRect: b, toView: std::ptr::null_mut::<AnyObject>()];
+        let s: CGRect = msg_send![win, convertRectToScreen: r];
+        for (a, v) in SCREEN_RECT.iter().zip([s.origin.x, s.origin.y, s.size.width, s.size.height]) {
+            a.store((v as f32).to_bits(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+extern "C" fn store_rect_view(view: *mut c_void) {
+    unsafe { store_rect(view as *mut AnyObject) }
+}
+
+extern "C" fn store_rect_own(ctx: *mut c_void) {
+    let ctx = unsafe { &*(ctx as *const OwnView) };
+    if !ctx.view.is_null() {
+        unsafe { store_rect(ctx.view) }
     }
 }
 
