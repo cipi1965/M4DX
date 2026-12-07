@@ -121,7 +121,7 @@ impl Swapchain {
         layer.setDevice(Some(&device.mtl));
         layer.setPixelFormat(dfmt);
         layer.setFramebufferOnly(true);
-        layer.setDrawableSize(CGSize { width: w as f64, height: h as f64 });
+        layer.setDrawableSize(CGSize { width: (w * crate::stereo::eyes()) as f64, height: h as f64 });
         layer.setMaximumDrawableCount(3);
         layer.setDisplaySyncEnabled(true);
         view.layer_configured();
@@ -264,7 +264,18 @@ impl Swapchain {
         enc.setRenderPipelineState(&ps.pipeline);
         unsafe { ps.table.setTexture_atIndex(back.mtl.gpuResourceID(), 0) };
         enc.setArgumentTable_atStages(&ps.table, MTLRenderStages::Fragment);
-        unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
+        let eyes = crate::stereo::eyes();
+        if eyes == 1 {
+            unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
+        } else {
+            // Stereo: the drawable is two eyes wide; each half gets the eye image (2D in both eyes until a
+            // stereo mode makes the two differ).
+            let (dw, dh) = (back.width as f64, back.height as f64);
+            for e in 0..eyes {
+                enc.setViewport(MTLViewport { originX: e as f64 * dw, originY: 0.0, width: dw, height: dh, znear: 0.0, zfar: 1.0 });
+                unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
+            }
+        }
         enc.endEncoding();
         let slot = ps.verify.as_mut().map(|v| {
             let slot = (v.next as usize) % VERIFY_SLOTS;
@@ -298,6 +309,7 @@ impl Swapchain {
                 v.poll(d);
             }
         }
+        crate::stereo::on_present(&self.back_buffers);
         Ok(())
     }
 }
@@ -325,7 +337,7 @@ impl Swapchain {
             }
         }
         if let Some(layer) = &self.layer {
-            layer.setDrawableSize(CGSize { width: w as f64, height: h as f64 });
+            layer.setDrawableSize(CGSize { width: (w * crate::stereo::eyes()) as f64, height: h as f64 });
         }
         *self.back_buffers.lock().unwrap() = bufs.clone();
         Ok(bufs)

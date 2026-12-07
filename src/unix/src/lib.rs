@@ -36,6 +36,7 @@ pub mod resolve;
 pub mod shader_cache;
 pub mod sig;
 pub mod so;
+pub mod stereo;
 pub mod stats;
 pub mod swapchain;
 pub mod timestamps;
@@ -282,6 +283,14 @@ unsafe extern "C" fn swapchain_create(args: *mut c_void) -> NTSTATUS {
                 STATUS_UNSUCCESSFUL
             }
         }
+    })
+}
+
+/// Wire v32: the PE side's stereo output geometry is on (research/stereo.md, src/dxgi/stereo_win.cpp).
+unsafe extern "C" fn stereo_output(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_stereo_output_params| {
+        stereo::set_output(p);
+        STATUS_SUCCESS
     })
 }
 
@@ -646,15 +655,16 @@ pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] =
     entry::<0>, entry::<1>, entry::<2>, entry::<3>, entry::<4>, entry::<5>, entry::<6>, entry::<7>, entry::<8>, entry::<9>,
     entry::<10>, entry::<11>, entry::<12>, entry::<13>, entry::<14>, entry::<15>, entry::<16>, entry::<17>, entry::<18>,
     entry::<19>, entry::<20>, entry::<21>, entry::<22>, entry::<23>, entry::<24>, entry::<25>, entry::<26>, entry::<27>,
-    entry::<28>, entry::<29>, entry::<30>, entry::<31>,
+    entry::<28>, entry::<29>, entry::<30>, entry::<31>, entry::<32>,
 ];
 
 unsafe extern "C" fn entry<const ID: usize>(args: *mut c_void) -> NTSTATUS {
     if capture::on() {
         return capture::call(ID as u32, args, REAL[ID]);
     }
-    // M4DX_IDLE_PROBE: what each app thread is doing, for the GPU-idle attribution.
-    let _probe = idle::on().then(|| idle::call(ID as u32));
+    // M4DX_IDLE_PROBE: what each app thread is doing, for the GPU-idle attribution. Its states name calls
+    // 0..32 only; later calls (STEREO_OUTPUT, once per process) are not probed (ID is a constant here).
+    let _probe = (ID < 32 && idle::on()).then(|| idle::call(ID as u32));
     unsafe { REAL[ID](args) }
 }
 
@@ -693,6 +703,7 @@ pub static REAL: [UnixEntry; wire::M4DX_CALL_COUNT as usize] = [
     gpu_timestamp,
     fence_notify,
     fence_notify_wait,
+    stereo_output,
 ];
 
 // Wire v20, encode at Close (perf plan item A).
