@@ -1,0 +1,1057 @@
+test,arm,api,set,must,ok,M,round,us,mhz
+c64,"tracked, 1 serial encoder (automatic)",classic,0,1,1,55,0,104.047,1620
+c64,"tracked, encoder per dispatch (automatic)",classic,0,1,1,55,0,103.914,1620
+c64,"untracked, 1 serial encoder",classic,1,1,1,55,0,105.085,1620
+c64,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,55,0,115.497,1620
+c64,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,55,0,114.922,1620
+c64,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,55,0,563.841,1620
+c64,"untracked, concurrent, no barrier [floor]",classic,1,0,0,55,0,22.576,1620
+c64,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,55,0,103.991,1620
+c64,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,55,0,104.083,1620
+c64,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,55,0,104.344,1620
+c64,"1 encoder + encoder barrier All->All",mtl4,1,1,1,55,0,106.152,1620
+c64,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,55,0,105.440,1620
+c64,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,55,0,553.761,1620
+c64,"encoder per dispatch + producer barrier",mtl4,1,1,1,55,0,444.033,1620
+c64,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,55,0,443.413,1620
+c64,"1 encoder, no barrier [floor]",mtl4,1,0,0,55,0,22.802,1620
+c64,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,55,0,538.216,1620
+c64,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,55,1,293.329,1620
+c64,"1 encoder, no barrier [floor]",mtl4,1,0,0,55,1,22.670,1620
+c64,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,55,1,311.618,1620
+c64,"encoder per dispatch + producer barrier",mtl4,1,1,1,55,1,349.988,1620
+c64,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,55,1,355.005,1620
+c64,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,55,1,106.860,1620
+c64,"1 encoder + encoder barrier All->All",mtl4,1,1,1,55,1,107.738,1620
+c64,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,55,1,108.662,1620
+c64,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,55,1,106.958,1620
+c64,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,55,1,107.111,1620
+c64,"untracked, concurrent, no barrier [floor]",classic,1,0,0,55,1,22.902,1620
+c64,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,55,1,614.005,1620
+c64,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,55,1,117.634,1620
+c64,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,55,1,117.545,1620
+c64,"untracked, 1 serial encoder",classic,1,1,1,55,1,104.134,1620
+c64,"tracked, encoder per dispatch (automatic)",classic,0,1,1,55,1,104.180,1620
+c64,"tracked, 1 serial encoder (automatic)",classic,0,1,1,55,1,105.577,1620
+c64,"tracked, 1 serial encoder (automatic)",classic,0,1,1,55,2,105.235,1620
+c64,"tracked, encoder per dispatch (automatic)",classic,0,1,1,55,2,105.337,1620
+c64,"untracked, 1 serial encoder",classic,1,1,1,55,2,105.291,1620
+c64,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,55,2,115.373,1620
+c64,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,55,2,114.880,1620
+c64,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,55,2,341.467,1620
+c64,"untracked, concurrent, no barrier [floor]",classic,1,0,0,55,2,22.753,1620
+c64,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,55,2,109.951,1620
+c64,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,55,2,110.006,1620
+c64,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,55,2,110.611,1620
+c64,"1 encoder + encoder barrier All->All",mtl4,1,1,1,55,2,110.732,1620
+c64,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,55,2,108.978,1620
+c64,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,55,2,545.480,1620
+c64,"encoder per dispatch + producer barrier",mtl4,1,1,1,55,2,498.436,1620
+c64,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,55,2,510.742,1620
+c64,"1 encoder, no barrier [floor]",mtl4,1,0,0,55,2,22.701,1620
+c64,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,55,2,379.925,1620
+c64,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,55,3,306.141,1620
+c64,"1 encoder, no barrier [floor]",mtl4,1,0,0,55,3,22.876,1620
+c64,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,55,3,323.700,1620
+c64,"encoder per dispatch + producer barrier",mtl4,1,1,1,55,3,319.340,1620
+c64,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,55,3,307.991,1620
+c64,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,55,3,107.144,1620
+c64,"1 encoder + encoder barrier All->All",mtl4,1,1,1,55,3,107.599,1620
+c64,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,55,3,106.053,1620
+c64,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,55,3,106.163,1620
+c64,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,55,3,106.826,1620
+c64,"untracked, concurrent, no barrier [floor]",classic,1,0,0,55,3,22.731,1620
+c64,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,55,3,607.523,1620
+c64,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,55,3,117.016,1620
+c64,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,55,3,116.662,1620
+c64,"untracked, 1 serial encoder",classic,1,1,1,55,3,107.009,1620
+c64,"tracked, encoder per dispatch (automatic)",classic,0,1,1,55,3,106.132,1620
+c64,"tracked, 1 serial encoder (automatic)",classic,0,1,1,55,3,104.705,1620
+c64,"tracked, 1 serial encoder (automatic)",classic,0,1,1,55,4,105.236,1620
+c64,"tracked, encoder per dispatch (automatic)",classic,0,1,1,55,4,104.899,1620
+c64,"untracked, 1 serial encoder",classic,1,1,1,55,4,105.949,1620
+c64,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,55,4,117.723,1620
+c64,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,55,4,118.037,1620
+c64,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,55,4,329.278,1620
+c64,"untracked, concurrent, no barrier [floor]",classic,1,0,0,55,4,23.236,1620
+c64,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,55,4,105.866,1620
+c64,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,55,4,107.314,1620
+c64,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,55,4,107.511,1620
+c64,"1 encoder + encoder barrier All->All",mtl4,1,1,1,55,4,107.544,1620
+c64,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,55,4,106.922,1620
+c64,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,55,4,545.495,1620
+c64,"encoder per dispatch + producer barrier",mtl4,1,1,1,55,4,491.555,1620
+c64,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,55,4,465.465,1620
+c64,"1 encoder, no barrier [floor]",mtl4,1,0,0,55,4,22.786,1620
+c64,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,55,4,456.016,1620
+c64,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,55,5,314.723,1620
+c64,"1 encoder, no barrier [floor]",mtl4,1,0,0,55,5,22.794,1620
+c64,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,55,5,314.474,1620
+c64,"encoder per dispatch + producer barrier",mtl4,1,1,1,55,5,303.962,1620
+c64,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,55,5,314.726,1620
+c64,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,55,5,107.105,1620
+c64,"1 encoder + encoder barrier All->All",mtl4,1,1,1,55,5,106.083,1620
+c64,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,55,5,109.270,1620
+c64,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,55,5,107.076,1620
+c64,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,55,5,107.584,1620
+c64,"untracked, concurrent, no barrier [floor]",classic,1,0,0,55,5,22.781,1620
+c64,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,55,5,578.884,1620
+c64,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,55,5,117.523,1620
+c64,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,55,5,116.111,1620
+c64,"untracked, 1 serial encoder",classic,1,1,1,55,5,105.290,1620
+c64,"tracked, encoder per dispatch (automatic)",classic,0,1,1,55,5,105.691,1620
+c64,"tracked, 1 serial encoder (automatic)",classic,0,1,1,55,5,105.278,1620
+c64,"tracked, 1 serial encoder (automatic)",classic,0,1,1,55,6,105.506,1620
+c64,"tracked, encoder per dispatch (automatic)",classic,0,1,1,55,6,105.606,1620
+c64,"untracked, 1 serial encoder",classic,1,1,1,55,6,105.032,1620
+c64,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,55,6,115.164,1620
+c64,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,55,6,115.797,1620
+c64,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,55,6,313.998,1620
+c64,"untracked, concurrent, no barrier [floor]",classic,1,0,0,55,6,22.769,1620
+c64,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,55,6,106.332,1620
+c64,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,55,6,104.379,1620
+c64,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,55,6,105.418,1620
+c64,"1 encoder + encoder barrier All->All",mtl4,1,1,1,55,6,106.594,1620
+c64,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,55,6,107.439,1620
+c64,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,55,6,542.399,1620
+c64,"encoder per dispatch + producer barrier",mtl4,1,1,1,55,6,467.028,1620
+c64,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,55,6,454.384,1620
+c64,"1 encoder, no barrier [floor]",mtl4,1,0,0,55,6,22.728,1620
+c64,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,55,6,524.675,1620
+c64,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,55,7,305.072,1620
+c64,"1 encoder, no barrier [floor]",mtl4,1,0,0,55,7,22.866,1620
+c64,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,55,7,319.422,1620
+c64,"encoder per dispatch + producer barrier",mtl4,1,1,1,55,7,310.387,1620
+c64,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,55,7,312.372,1620
+c64,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,55,7,106.152,1620
+c64,"1 encoder + encoder barrier All->All",mtl4,1,1,1,55,7,105.363,1620
+c64,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,55,7,106.563,1620
+c64,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,55,7,107.760,1620
+c64,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,55,7,106.289,1620
+c64,"untracked, concurrent, no barrier [floor]",classic,1,0,0,55,7,22.805,1620
+c64,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,55,7,587.904,1620
+c64,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,55,7,115.741,1620
+c64,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,55,7,116.562,1620
+c64,"untracked, 1 serial encoder",classic,1,1,1,55,7,106.096,1620
+c64,"tracked, encoder per dispatch (automatic)",classic,0,1,1,55,7,104.499,1620
+c64,"tracked, 1 serial encoder (automatic)",classic,0,1,1,55,7,106.193,1620
+c64,"tracked, 1 serial encoder (automatic)",classic,0,1,1,55,8,105.618,1620
+c64,"tracked, encoder per dispatch (automatic)",classic,0,1,1,55,8,106.536,1620
+c64,"untracked, 1 serial encoder",classic,1,1,1,55,8,106.155,1620
+c64,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,55,8,117.598,1620
+c64,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,55,8,117.824,1620
+c64,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,55,8,321.020,1620
+c64,"untracked, concurrent, no barrier [floor]",classic,1,0,0,55,8,22.895,1620
+c64,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,55,8,107.306,1620
+c64,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,55,8,105.627,1620
+c64,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,55,8,106.419,1620
+c64,"1 encoder + encoder barrier All->All",mtl4,1,1,1,55,8,106.657,1620
+c64,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,55,8,106.769,1620
+c64,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,55,8,560.870,1620
+c64,"encoder per dispatch + producer barrier",mtl4,1,1,1,55,8,549.114,1620
+c64,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,55,8,516.961,1620
+c64,"1 encoder, no barrier [floor]",mtl4,1,0,0,55,8,22.721,1620
+c64,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,55,8,507.307,1620
+c64,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,55,9,312.293,1620
+c64,"1 encoder, no barrier [floor]",mtl4,1,0,0,55,9,22.789,1620
+c64,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,55,9,311.549,1620
+c64,"encoder per dispatch + producer barrier",mtl4,1,1,1,55,9,307.170,1620
+c64,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,55,9,321.713,1620
+c64,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,55,9,107.498,1620
+c64,"1 encoder + encoder barrier All->All",mtl4,1,1,1,55,9,105.862,1620
+c64,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,55,9,105.719,1620
+c64,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,55,9,106.049,1620
+c64,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,55,9,105.693,1620
+c64,"untracked, concurrent, no barrier [floor]",classic,1,0,0,55,9,22.741,1620
+c64,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,55,9,646.277,1620
+c64,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,55,9,118.269,1620
+c64,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,55,9,116.960,1620
+c64,"untracked, 1 serial encoder",classic,1,1,1,55,9,106.827,1620
+c64,"tracked, encoder per dispatch (automatic)",classic,0,1,1,55,9,105.955,1620
+c64,"tracked, 1 serial encoder (automatic)",classic,0,1,1,55,9,105.169,1620
+c64,"tracked, 1 serial encoder (automatic)",classic,0,1,1,55,10,105.434,1620
+c64,"tracked, encoder per dispatch (automatic)",classic,0,1,1,55,10,105.477,1620
+c64,"untracked, 1 serial encoder",classic,1,1,1,55,10,106.485,1620
+c64,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,55,10,115.722,1620
+c64,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,55,10,116.959,1620
+c64,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,55,10,338.373,1620
+c64,"untracked, concurrent, no barrier [floor]",classic,1,0,0,55,10,23.350,1620
+c64,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,55,10,106.986,1620
+c64,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,55,10,106.369,1620
+c64,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,55,10,104.758,1620
+c64,"1 encoder + encoder barrier All->All",mtl4,1,1,1,55,10,106.577,1620
+c64,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,55,10,105.569,1620
+c64,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,55,10,624.336,1620
+c64,"encoder per dispatch + producer barrier",mtl4,1,1,1,55,10,503.860,1620
+c64,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,55,10,490.233,1620
+c64,"1 encoder, no barrier [floor]",mtl4,1,0,0,55,10,22.825,1620
+c64,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,55,10,310.608,1620
+c8,"tracked, 1 serial encoder (automatic)",classic,0,1,1,10,0,790.271,1620
+c8,"tracked, encoder per dispatch (automatic)",classic,0,1,1,10,0,789.963,1620
+c8,"untracked, 1 serial encoder",classic,1,1,1,10,0,777.185,1620
+c8,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,10,0,791.256,1620
+c8,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,10,0,788.908,1620
+c8,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,10,0,784.904,1620
+c8,"untracked, concurrent, no barrier [floor]",classic,1,0,1,10,0,772.473,1620
+c8,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,10,0,790.212,1620
+c8,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,10,0,776.704,1620
+c8,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,10,0,786.410,1620
+c8,"1 encoder + encoder barrier All->All",mtl4,1,1,1,10,0,790.044,1620
+c8,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,10,0,788.702,1620
+c8,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,10,0,793.969,1620
+c8,"encoder per dispatch + producer barrier",mtl4,1,1,1,10,0,801.033,1620
+c8,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,10,0,808.602,1620
+c8,"1 encoder, no barrier [floor]",mtl4,1,0,1,10,0,760.506,1620
+c8,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,10,0,785.660,1620
+c8,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,10,1,781.665,1620
+c8,"1 encoder, no barrier [floor]",mtl4,1,0,1,10,1,760.833,1620
+c8,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,10,1,818.283,1620
+c8,"encoder per dispatch + producer barrier",mtl4,1,1,1,10,1,824.760,1620
+c8,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,10,1,793.429,1620
+c8,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,10,1,790.660,1620
+c8,"1 encoder + encoder barrier All->All",mtl4,1,1,1,10,1,795.638,1620
+c8,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,10,1,796.625,1620
+c8,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,10,1,778.373,1620
+c8,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,10,1,796.660,1620
+c8,"untracked, concurrent, no barrier [floor]",classic,1,0,1,10,1,765.769,1620
+c8,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,10,1,783.446,1620
+c8,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,10,1,798.450,1620
+c8,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,10,1,798.025,1620
+c8,"untracked, 1 serial encoder",classic,1,1,1,10,1,779.160,1620
+c8,"tracked, encoder per dispatch (automatic)",classic,0,1,1,10,1,796.394,1620
+c8,"tracked, 1 serial encoder (automatic)",classic,0,1,1,10,1,794.992,1620
+c8,"tracked, 1 serial encoder (automatic)",classic,0,1,1,10,2,790.098,1620
+c8,"tracked, encoder per dispatch (automatic)",classic,0,1,1,10,2,784.246,1620
+c8,"untracked, 1 serial encoder",classic,1,1,1,10,2,793.644,1620
+c8,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,10,2,788.294,1620
+c8,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,10,2,776.894,1620
+c8,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,10,2,803.356,1620
+c8,"untracked, concurrent, no barrier [floor]",classic,1,0,1,10,2,771.700,1620
+c8,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,10,2,776.306,1620
+c8,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,10,2,790.090,1620
+c8,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,10,2,790.498,1620
+c8,"1 encoder + encoder barrier All->All",mtl4,1,1,1,10,2,781.500,1620
+c8,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,10,2,792.417,1620
+c8,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,10,2,811.417,1620
+c8,"encoder per dispatch + producer barrier",mtl4,1,1,1,10,2,813.744,1620
+c8,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,10,2,802.631,1620
+c8,"1 encoder, no barrier [floor]",mtl4,1,0,1,10,2,773.167,1620
+c8,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,10,2,793.688,1620
+c8,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,10,3,788.021,1620
+c8,"1 encoder, no barrier [floor]",mtl4,1,0,1,10,3,779.627,1620
+c8,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,10,3,815.154,1620
+c8,"encoder per dispatch + producer barrier",mtl4,1,1,1,10,3,811.312,1620
+c8,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,10,3,808.502,1620
+c8,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,10,3,792.312,1620
+c8,"1 encoder + encoder barrier All->All",mtl4,1,1,1,10,3,789.742,1620
+c8,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,10,3,775.098,1620
+c8,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,10,3,790.013,1620
+c8,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,10,3,789.877,1620
+c8,"untracked, concurrent, no barrier [floor]",classic,1,0,1,10,3,756.306,1620
+c8,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,10,3,799.448,1620
+c8,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,10,3,794.502,1620
+c8,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,10,3,790.944,1620
+c8,"untracked, 1 serial encoder",classic,1,1,1,10,3,776.185,1620
+c8,"tracked, encoder per dispatch (automatic)",classic,0,1,1,10,3,790.502,1620
+c8,"tracked, 1 serial encoder (automatic)",classic,0,1,1,10,3,789.583,1620
+c8,"tracked, 1 serial encoder (automatic)",classic,0,1,1,10,4,775.931,1620
+c8,"tracked, encoder per dispatch (automatic)",classic,0,1,1,10,4,789.969,1620
+c8,"untracked, 1 serial encoder",classic,1,1,1,10,4,789.940,1620
+c8,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,10,4,778.598,1620
+c8,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,10,4,793.792,1620
+c8,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,10,4,801.665,1620
+c8,"untracked, concurrent, no barrier [floor]",classic,1,0,1,10,4,763.702,1620
+c8,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,10,4,782.804,1620
+c8,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,10,4,789.935,1620
+c8,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,10,4,789.746,1620
+c8,"1 encoder + encoder barrier All->All",mtl4,1,1,1,10,4,776.006,1620
+c8,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,10,4,776.025,1620
+c8,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,10,4,785.412,1620
+c8,"encoder per dispatch + producer barrier",mtl4,1,1,1,10,4,782.421,1620
+c8,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,10,4,787.740,1620
+c8,"1 encoder, no barrier [floor]",mtl4,1,0,1,10,4,753.125,1620
+c8,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,10,4,753.975,1620
+c8,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,10,5,754.008,1620
+c8,"1 encoder, no barrier [floor]",mtl4,1,0,1,10,5,753.448,1620
+c8,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,10,5,788.608,1620
+c8,"encoder per dispatch + producer barrier",mtl4,1,1,1,10,5,784.785,1620
+c8,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,10,5,795.142,1620
+c8,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,10,5,786.800,1620
+c8,"1 encoder + encoder barrier All->All",mtl4,1,1,1,10,5,793.662,1620
+c8,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,10,5,787.969,1620
+c8,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,10,5,785.867,1620
+c8,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,10,5,782.773,1620
+c8,"untracked, concurrent, no barrier [floor]",classic,1,0,1,10,5,768.427,1620
+c8,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,10,5,800.575,1620
+c8,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,10,5,785.765,1620
+c8,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,10,5,787.802,1620
+c8,"untracked, 1 serial encoder",classic,1,1,1,10,5,785.873,1620
+c8,"tracked, encoder per dispatch (automatic)",classic,0,1,1,10,5,782.246,1620
+c8,"tracked, 1 serial encoder (automatic)",classic,0,1,1,10,5,778.310,1620
+c8,"tracked, 1 serial encoder (automatic)",classic,0,1,1,10,6,775.075,1620
+c8,"tracked, encoder per dispatch (automatic)",classic,0,1,1,10,6,775.198,1620
+c8,"untracked, 1 serial encoder",classic,1,1,1,10,6,774.577,1620
+c8,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,10,6,776.348,1620
+c8,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,10,6,782.573,1620
+c8,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,10,6,788.335,1620
+c8,"untracked, concurrent, no barrier [floor]",classic,1,0,1,10,6,760.165,1620
+c8,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,10,6,778.556,1620
+c8,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,10,6,777.198,1620
+c8,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,10,6,774.919,1620
+c8,"1 encoder + encoder barrier All->All",mtl4,1,1,1,10,6,774.583,1620
+c8,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,10,6,775.042,1620
+c8,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,10,6,783.956,1620
+c8,"encoder per dispatch + producer barrier",mtl4,1,1,1,10,6,786.402,1620
+c8,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,10,6,784.004,1620
+c8,"1 encoder, no barrier [floor]",mtl4,1,0,1,10,6,757.856,1620
+c8,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,10,6,755.056,1620
+c8,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,10,7,767.235,1620
+c8,"1 encoder, no barrier [floor]",mtl4,1,0,1,10,7,754.390,1620
+c8,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,10,7,783.754,1620
+c8,"encoder per dispatch + producer barrier",mtl4,1,1,1,10,7,784.677,1620
+c8,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,10,7,783.627,1620
+c8,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,10,7,779.050,1620
+c8,"1 encoder + encoder barrier All->All",mtl4,1,1,1,10,7,776.742,1620
+c8,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,10,7,779.106,1620
+c8,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,10,7,782.000,1620
+c8,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,10,7,782.569,1620
+c8,"untracked, concurrent, no barrier [floor]",classic,1,0,1,10,7,762.810,1620
+c8,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,10,7,789.565,1620
+c8,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,10,7,781.033,1620
+c8,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,10,7,784.237,1620
+c8,"untracked, 1 serial encoder",classic,1,1,1,10,7,782.033,1620
+c8,"tracked, encoder per dispatch (automatic)",classic,0,1,1,10,7,778.967,1620
+c8,"tracked, 1 serial encoder (automatic)",classic,0,1,1,10,7,783.492,1620
+c8,"tracked, 1 serial encoder (automatic)",classic,0,1,1,10,8,779.631,1620
+c8,"tracked, encoder per dispatch (automatic)",classic,0,1,1,10,8,785.367,1620
+c8,"untracked, 1 serial encoder",classic,1,1,1,10,8,782.667,1620
+c8,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,10,8,781.275,1620
+c8,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,10,8,779.410,1620
+c8,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,10,8,788.744,1620
+c8,"untracked, concurrent, no barrier [floor]",classic,1,0,1,10,8,754.723,1620
+c8,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,10,8,784.523,1620
+c8,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,10,8,780.515,1620
+c8,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,10,8,782.758,1620
+c8,"1 encoder + encoder barrier All->All",mtl4,1,1,1,10,8,779.304,1620
+c8,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,10,8,782.158,1620
+c8,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,10,8,786.050,1620
+c8,"encoder per dispatch + producer barrier",mtl4,1,1,1,10,8,784.279,1620
+c8,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,10,8,783.715,1620
+c8,"1 encoder, no barrier [floor]",mtl4,1,0,1,10,8,756.377,1620
+c8,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,10,8,754.869,1620
+c8,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,10,9,755.062,1620
+c8,"1 encoder, no barrier [floor]",mtl4,1,0,1,10,9,759.604,1620
+c8,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,10,9,787.683,1620
+c8,"encoder per dispatch + producer barrier",mtl4,1,1,1,10,9,784.115,1620
+c8,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,10,9,785.110,1620
+c8,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,10,9,774.833,1620
+c8,"1 encoder + encoder barrier All->All",mtl4,1,1,1,10,9,780.817,1620
+c8,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,10,9,775.923,1620
+c8,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,10,9,777.465,1620
+c8,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,10,9,779.969,1620
+c8,"untracked, concurrent, no barrier [floor]",classic,1,0,1,10,9,751.167,1620
+c8,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,10,9,786.006,1620
+c8,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,10,9,781.852,1620
+c8,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,10,9,780.137,1620
+c8,"untracked, 1 serial encoder",classic,1,1,1,10,9,781.594,1620
+c8,"tracked, encoder per dispatch (automatic)",classic,0,1,1,10,9,782.154,1620
+c8,"tracked, 1 serial encoder (automatic)",classic,0,1,1,10,9,775.194,1620
+c8,"tracked, 1 serial encoder (automatic)",classic,0,1,1,10,10,775.165,1620
+c8,"tracked, encoder per dispatch (automatic)",classic,0,1,1,10,10,775.244,1620
+c8,"untracked, 1 serial encoder",classic,1,1,1,10,10,780.200,1620
+c8,"untracked, concurrent + memoryBarrierWithScope:Buffers",classic,1,1,1,10,10,781.496,1620
+c8,"untracked, concurrent + memoryBarrierWithResources",classic,1,1,1,10,10,777.758,1620
+c8,"untracked, encoder per dispatch + MTLFence",classic,1,1,1,10,10,787.931,1620
+c8,"untracked, concurrent, no barrier [floor]",classic,1,0,1,10,10,760.271,1620
+c8,"untracked, encoder per dispatch, no sync [floor]",classic,1,0,1,10,10,777.258,1620
+c8,"1 encoder + encoder barrier Dispatch->Dispatch",mtl4,1,1,1,10,10,780.738,1620
+c8,"1 encoder + encoder barrier Dispatch|Blit->Dispatch (M4DX app_continue)",mtl4,1,1,1,10,10,780.812,1620
+c8,"1 encoder + encoder barrier All->All",mtl4,1,1,1,10,10,774.948,1620
+c8,"1 encoder + encoder barrier + queue barrier (M4DX after a UAV barrier)",mtl4,1,1,1,10,10,771.869,1620
+c8,"encoder per dispatch + queue barrier (consumer)",mtl4,1,1,1,10,10,795.123,1620
+c8,"encoder per dispatch + producer barrier",mtl4,1,1,1,10,10,787.856,1620
+c8,"encoder per dispatch + MTL4 fence",mtl4,1,1,1,10,10,783.983,1620
+c8,"1 encoder, no barrier [floor]",mtl4,1,0,1,10,10,755.269,1620
+c8,"encoder per dispatch, no sync [floor]",mtl4,1,0,0,10,10,761.713,1620
+rr,"tracked (automatic)",classic,0,1,1,6,0,1289.500,1620
+rr,"untracked + MTLFence (wait before Fragment)",classic,1,1,1,6,0,1277.906,1620
+rr,"untracked + MTLFence (wait before Vertex)",classic,1,1,1,6,0,1322.319,1620
+rr,"untracked, no sync [floor]",classic,1,0,1,6,0,1279.722,1620
+rr,"queue barrier Fragment->Fragment (consumer)",mtl4,1,1,1,6,0,1276.941,1620
+rr,"queue barrier Fragment->Vertex|Fragment (consumer)",mtl4,1,1,1,6,0,1338.698,1620
+rr,"M4DX: consumer F->F + producer V|F->F",mtl4,1,1,1,6,0,1290.861,1620
+rr,"producer barrier F->F only",mtl4,1,1,1,6,0,1289.069,1620
+rr,"MTL4 fence (Fragment)",mtl4,1,1,1,6,0,1281.698,1620
+rr,"no sync [floor]",mtl4,1,0,0,6,0,1273.774,1620
+rr,"no sync [floor]",mtl4,1,0,0,6,1,1271.090,1620
+rr,"MTL4 fence (Fragment)",mtl4,1,1,1,6,1,1275.823,1620
+rr,"producer barrier F->F only",mtl4,1,1,1,6,1,1279.149,1620
+rr,"M4DX: consumer F->F + producer V|F->F",mtl4,1,1,1,6,1,1290.083,1620
+rr,"queue barrier Fragment->Vertex|Fragment (consumer)",mtl4,1,1,1,6,1,1325.274,1620
+rr,"queue barrier Fragment->Fragment (consumer)",mtl4,1,1,1,6,1,1284.858,1620
+rr,"untracked, no sync [floor]",classic,1,0,1,6,1,1288.389,1620
+rr,"untracked + MTLFence (wait before Vertex)",classic,1,1,1,6,1,1329.458,1620
+rr,"untracked + MTLFence (wait before Fragment)",classic,1,1,1,6,1,1301.854,1620
+rr,"tracked (automatic)",classic,0,1,1,6,1,1285.184,1620
+rr,"tracked (automatic)",classic,0,1,1,6,2,1282.823,1620
+rr,"untracked + MTLFence (wait before Fragment)",classic,1,1,1,6,2,1277.531,1620
+rr,"untracked + MTLFence (wait before Vertex)",classic,1,1,1,6,2,1332.174,1620
+rr,"untracked, no sync [floor]",classic,1,0,1,6,2,1297.729,1620
+rr,"queue barrier Fragment->Fragment (consumer)",mtl4,1,1,1,6,2,1283.698,1620
+rr,"queue barrier Fragment->Vertex|Fragment (consumer)",mtl4,1,1,1,6,2,1331.972,1620
+rr,"M4DX: consumer F->F + producer V|F->F",mtl4,1,1,1,6,2,1273.056,1620
+rr,"producer barrier F->F only",mtl4,1,1,1,6,2,1282.590,1620
+rr,"MTL4 fence (Fragment)",mtl4,1,1,1,6,2,1276.135,1620
+rr,"no sync [floor]",mtl4,1,0,0,6,2,1272.003,1620
+rr,"no sync [floor]",mtl4,1,0,0,6,3,1270.646,1620
+rr,"MTL4 fence (Fragment)",mtl4,1,1,1,6,3,1284.174,1620
+rr,"producer barrier F->F only",mtl4,1,1,1,6,3,1285.535,1620
+rr,"M4DX: consumer F->F + producer V|F->F",mtl4,1,1,1,6,3,1290.306,1620
+rr,"queue barrier Fragment->Vertex|Fragment (consumer)",mtl4,1,1,1,6,3,1325.458,1620
+rr,"queue barrier Fragment->Fragment (consumer)",mtl4,1,1,1,6,3,1284.177,1620
+rr,"untracked, no sync [floor]",classic,1,0,1,6,3,1279.201,1620
+rr,"untracked + MTLFence (wait before Vertex)",classic,1,1,1,6,3,1319.667,1620
+rr,"untracked + MTLFence (wait before Fragment)",classic,1,1,1,6,3,1277.208,1620
+rr,"tracked (automatic)",classic,0,1,1,6,3,1290.243,1620
+rr,"tracked (automatic)",classic,0,1,1,6,4,1270.781,1620
+rr,"untracked + MTLFence (wait before Fragment)",classic,1,1,1,6,4,1284.500,1620
+rr,"untracked + MTLFence (wait before Vertex)",classic,1,1,1,6,4,1326.854,1620
+rr,"untracked, no sync [floor]",classic,1,0,1,6,4,1302.601,1620
+rr,"queue barrier Fragment->Fragment (consumer)",mtl4,1,1,1,6,4,1299.722,1620
+rr,"queue barrier Fragment->Vertex|Fragment (consumer)",mtl4,1,1,1,6,4,1324.385,1620
+rr,"M4DX: consumer F->F + producer V|F->F",mtl4,1,1,1,6,4,1277.340,1620
+rr,"producer barrier F->F only",mtl4,1,1,1,6,4,1294.003,1620
+rr,"MTL4 fence (Fragment)",mtl4,1,1,1,6,4,1278.253,1620
+rr,"no sync [floor]",mtl4,1,0,0,6,4,1268.479,1620
+rr,"no sync [floor]",mtl4,1,0,0,6,5,1279.170,1620
+rr,"MTL4 fence (Fragment)",mtl4,1,1,1,6,5,1277.365,1620
+rr,"producer barrier F->F only",mtl4,1,1,1,6,5,1279.753,1620
+rr,"M4DX: consumer F->F + producer V|F->F",mtl4,1,1,1,6,5,1318.000,1620
+rr,"queue barrier Fragment->Vertex|Fragment (consumer)",mtl4,1,1,1,6,5,1324.028,1620
+rr,"queue barrier Fragment->Fragment (consumer)",mtl4,1,1,1,6,5,1292.878,1620
+rr,"untracked, no sync [floor]",classic,1,0,1,6,5,1278.295,1620
+rr,"untracked + MTLFence (wait before Vertex)",classic,1,1,1,6,5,1340.708,1620
+rr,"untracked + MTLFence (wait before Fragment)",classic,1,1,1,6,5,1276.372,1620
+rr,"tracked (automatic)",classic,0,1,1,6,5,1279.365,1620
+rr,"tracked (automatic)",classic,0,1,1,6,6,1276.444,1620
+rr,"untracked + MTLFence (wait before Fragment)",classic,1,1,1,6,6,1278.552,1620
+rr,"untracked + MTLFence (wait before Vertex)",classic,1,1,1,6,6,1316.500,1620
+rr,"untracked, no sync [floor]",classic,1,0,1,6,6,1279.760,1620
+rr,"queue barrier Fragment->Fragment (consumer)",mtl4,1,1,1,6,6,1282.688,1620
+rr,"queue barrier Fragment->Vertex|Fragment (consumer)",mtl4,1,1,1,6,6,1323.500,1620
+rr,"M4DX: consumer F->F + producer V|F->F",mtl4,1,1,1,6,6,1291.719,1620
+rr,"producer barrier F->F only",mtl4,1,1,1,6,6,1300.444,1620
+rr,"MTL4 fence (Fragment)",mtl4,1,1,1,6,6,1279.365,1620
+rr,"no sync [floor]",mtl4,1,0,0,6,6,1273.944,1620
+rr,"no sync [floor]",mtl4,1,0,0,6,7,1269.785,1620
+rr,"MTL4 fence (Fragment)",mtl4,1,1,1,6,7,1280.299,1620
+rr,"producer barrier F->F only",mtl4,1,1,1,6,7,1280.750,1620
+rr,"M4DX: consumer F->F + producer V|F->F",mtl4,1,1,1,6,7,1276.687,1620
+rr,"queue barrier Fragment->Vertex|Fragment (consumer)",mtl4,1,1,1,6,7,1322.361,1620
+rr,"queue barrier Fragment->Fragment (consumer)",mtl4,1,1,1,6,7,1287.490,1620
+rr,"untracked, no sync [floor]",classic,1,0,1,6,7,1288.375,1620
+rr,"untracked + MTLFence (wait before Vertex)",classic,1,1,1,6,7,1326.708,1620
+rr,"untracked + MTLFence (wait before Fragment)",classic,1,1,1,6,7,1282.347,1620
+rr,"tracked (automatic)",classic,0,1,1,6,7,1294.253,1620
+rr,"tracked (automatic)",classic,0,1,1,6,8,1282.097,1620
+rr,"untracked + MTLFence (wait before Fragment)",classic,1,1,1,6,8,1283.302,1620
+rr,"untracked + MTLFence (wait before Vertex)",classic,1,1,1,6,8,1322.490,1620
+rr,"untracked, no sync [floor]",classic,1,0,1,6,8,1277.181,1620
+rr,"queue barrier Fragment->Fragment (consumer)",mtl4,1,1,1,6,8,1279.233,1620
+rr,"queue barrier Fragment->Vertex|Fragment (consumer)",mtl4,1,1,1,6,8,1319.167,1620
+rr,"M4DX: consumer F->F + producer V|F->F",mtl4,1,1,1,6,8,1276.934,1620
+rr,"producer barrier F->F only",mtl4,1,1,1,6,8,1288.611,1620
+rr,"MTL4 fence (Fragment)",mtl4,1,1,1,6,8,1297.375,1620
+rr,"no sync [floor]",mtl4,1,0,0,6,8,1279.486,1620
+rr,"no sync [floor]",mtl4,1,0,0,6,9,1286.854,1620
+rr,"MTL4 fence (Fragment)",mtl4,1,1,1,6,9,1289.222,1620
+rr,"producer barrier F->F only",mtl4,1,1,1,6,9,1279.278,1620
+rr,"M4DX: consumer F->F + producer V|F->F",mtl4,1,1,1,6,9,1284.194,1620
+rr,"queue barrier Fragment->Vertex|Fragment (consumer)",mtl4,1,1,1,6,9,1326.903,1620
+rr,"queue barrier Fragment->Fragment (consumer)",mtl4,1,1,1,6,9,1277.615,1620
+rr,"untracked, no sync [floor]",classic,1,0,1,6,9,1282.569,1620
+rr,"untracked + MTLFence (wait before Vertex)",classic,1,1,1,6,9,1326.944,1620
+rr,"untracked + MTLFence (wait before Fragment)",classic,1,1,1,6,9,1290.788,1620
+rr,"tracked (automatic)",classic,0,1,1,6,9,1287.167,1620
+rr,"tracked (automatic)",classic,0,1,1,6,10,1283.385,1620
+rr,"untracked + MTLFence (wait before Fragment)",classic,1,1,1,6,10,1290.458,1620
+rr,"untracked + MTLFence (wait before Vertex)",classic,1,1,1,6,10,1326.264,1620
+rr,"untracked, no sync [floor]",classic,1,0,1,6,10,1294.125,1620
+rr,"queue barrier Fragment->Fragment (consumer)",mtl4,1,1,1,6,10,1278.253,1620
+rr,"queue barrier Fragment->Vertex|Fragment (consumer)",mtl4,1,1,1,6,10,1332.097,1620
+rr,"M4DX: consumer F->F + producer V|F->F",mtl4,1,1,1,6,10,1284.490,1620
+rr,"producer barrier F->F only",mtl4,1,1,1,6,10,1278.958,1620
+rr,"MTL4 fence (Fragment)",mtl4,1,1,1,6,10,1282.049,1620
+rr,"no sync [floor]",mtl4,1,0,0,6,10,1275.826,1620
+rcv,"tracked (automatic)",classic,0,1,1,51,0,147.844,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,51,0,148.017,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,51,0,81.403,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,51,0,147.215,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,51,0,148.460,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,51,0,148.298,1620
+rcv,"producer barriers only",mtl4,1,1,1,51,0,145.621,1620
+rcv,"MTL4 fences",mtl4,1,1,1,51,0,147.759,1620
+rcv,"no sync [floor]",mtl4,1,0,0,51,0,87.915,1620
+rcv,"no sync [floor]",mtl4,1,0,0,51,1,80.397,1620
+rcv,"MTL4 fences",mtl4,1,1,1,51,1,113.795,1620
+rcv,"producer barriers only",mtl4,1,1,1,51,1,116.309,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,51,1,104.951,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,51,1,108.297,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,51,1,107.415,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,51,1,91.422,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,51,1,142.152,1620
+rcv,"tracked (automatic)",classic,0,1,1,51,1,140.206,1620
+rcv,"tracked (automatic)",classic,0,1,1,51,2,141.703,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,51,2,142.801,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,51,2,90.201,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,51,2,113.718,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,51,2,110.907,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,51,2,112.170,1620
+rcv,"producer barriers only",mtl4,1,1,1,51,2,106.452,1620
+rcv,"MTL4 fences",mtl4,1,1,1,51,2,106.810,1620
+rcv,"no sync [floor]",mtl4,1,0,0,51,2,92.707,1620
+rcv,"no sync [floor]",mtl4,1,0,0,51,3,93.583,1620
+rcv,"MTL4 fences",mtl4,1,1,1,51,3,112.763,1620
+rcv,"producer barriers only",mtl4,1,1,1,51,3,110.195,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,51,3,107.198,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,51,3,107.539,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,51,3,109.297,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,51,3,100.926,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,51,3,112.205,1620
+rcv,"tracked (automatic)",classic,0,1,1,51,3,108.910,1620
+rcv,"tracked (automatic)",classic,0,1,1,51,4,114.249,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,51,4,113.412,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,51,4,87.901,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,51,4,113.346,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,51,4,115.488,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,51,4,118.695,1620
+rcv,"producer barriers only",mtl4,1,1,1,51,4,106.115,1620
+rcv,"MTL4 fences",mtl4,1,1,1,51,4,106.034,1620
+rcv,"no sync [floor]",mtl4,1,0,0,51,4,85.892,1620
+rcv,"no sync [floor]",mtl4,1,0,0,51,5,90.058,1620
+rcv,"MTL4 fences",mtl4,1,1,1,51,5,115.371,1620
+rcv,"producer barriers only",mtl4,1,1,1,51,5,112.682,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,51,5,106.898,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,51,5,110.185,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,51,5,109.804,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,51,5,93.384,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,51,5,113.302,1620
+rcv,"tracked (automatic)",classic,0,1,1,51,5,108.132,1620
+rcv,"tracked (automatic)",classic,0,1,1,51,6,108.638,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,51,6,109.926,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,51,6,92.810,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,51,6,114.839,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,51,6,111.618,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,51,6,109.362,1620
+rcv,"producer barriers only",mtl4,1,1,1,51,6,108.700,1620
+rcv,"MTL4 fences",mtl4,1,1,1,51,6,118.840,1620
+rcv,"no sync [floor]",mtl4,1,0,0,51,6,95.940,1620
+rcv,"no sync [floor]",mtl4,1,0,0,51,7,95.757,1620
+rcv,"MTL4 fences",mtl4,1,1,1,51,7,115.264,1620
+rcv,"producer barriers only",mtl4,1,1,1,51,7,110.987,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,51,7,106.898,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,51,7,116.888,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,51,7,112.860,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,51,7,93.927,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,51,7,114.971,1620
+rcv,"tracked (automatic)",classic,0,1,1,51,7,114.627,1620
+rcv,"tracked (automatic)",classic,0,1,1,51,8,108.829,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,51,8,112.179,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,51,8,91.338,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,51,8,109.768,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,51,8,112.540,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,51,8,113.909,1620
+rcv,"producer barriers only",mtl4,1,1,1,51,8,110.344,1620
+rcv,"MTL4 fences",mtl4,1,1,1,51,8,106.909,1620
+rcv,"no sync [floor]",mtl4,1,0,0,51,8,82.745,1620
+rcv,"no sync [floor]",mtl4,1,0,0,51,9,79.605,1620
+rcv,"MTL4 fences",mtl4,1,1,1,51,9,112.299,1620
+rcv,"producer barriers only",mtl4,1,1,1,51,9,108.424,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,51,9,112.721,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,51,9,113.335,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,51,9,112.402,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,51,9,88.314,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,51,9,147.325,1620
+rcv,"tracked (automatic)",classic,0,1,1,51,9,148.387,1620
+rcv,"tracked (automatic)",classic,0,1,1,51,10,146.654,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,51,10,141.819,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,51,10,96.642,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,51,10,108.076,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,51,10,106.816,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,51,10,106.420,1620
+rcv,"producer barriers only",mtl4,1,1,1,51,10,114.304,1620
+rcv,"MTL4 fences",mtl4,1,1,1,51,10,111.730,1620
+rcv,"no sync [floor]",mtl4,1,0,0,51,10,88.906,1620
+rcf,"tracked (automatic)",classic,0,1,1,84,0,106.705,1620
+rcf,"untracked + MTLFence (render waits before Fragment)",classic,1,1,1,84,0,104.561,1620
+rcf,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,84,0,148.107,1620
+rcf,"untracked, no sync [floor]",classic,1,0,0,84,0,84.610,1620
+rcf,"queue barriers (consumer; render waits Fragment)",mtl4,1,1,1,84,0,107.210,1620
+rcf,"queue barriers All->All (consumer)",mtl4,1,1,1,84,0,146.225,1620
+rcf,"M4DX: consumer + producer barriers",mtl4,1,1,1,84,0,102.780,1620
+rcf,"producer barriers only",mtl4,1,1,1,84,0,106.247,1620
+rcf,"MTL4 fences",mtl4,1,1,1,84,0,105.215,1620
+rcf,"no sync [floor]",mtl4,1,0,0,84,0,88.863,1620
+rcf,"no sync [floor]",mtl4,1,0,0,84,1,84.313,1620
+rcf,"MTL4 fences",mtl4,1,1,1,84,1,105.785,1620
+rcf,"producer barriers only",mtl4,1,1,1,84,1,104.080,1620
+rcf,"M4DX: consumer + producer barriers",mtl4,1,1,1,84,1,105.720,1620
+rcf,"queue barriers All->All (consumer)",mtl4,1,1,1,84,1,146.156,1620
+rcf,"queue barriers (consumer; render waits Fragment)",mtl4,1,1,1,84,1,104.455,1620
+rcf,"untracked, no sync [floor]",classic,1,0,0,84,1,90.472,1620
+rcf,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,84,1,147.897,1620
+rcf,"untracked + MTLFence (render waits before Fragment)",classic,1,1,1,84,1,106.864,1620
+rcf,"tracked (automatic)",classic,0,1,1,84,1,106.116,1620
+rcf,"tracked (automatic)",classic,0,1,1,84,2,106.241,1620
+rcf,"untracked + MTLFence (render waits before Fragment)",classic,1,1,1,84,2,104.902,1620
+rcf,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,84,2,143.830,1620
+rcf,"untracked, no sync [floor]",classic,1,0,0,84,2,96.315,1620
+rcf,"queue barriers (consumer; render waits Fragment)",mtl4,1,1,1,84,2,106.854,1620
+rcf,"queue barriers All->All (consumer)",mtl4,1,1,1,84,2,142.766,1620
+rcf,"M4DX: consumer + producer barriers",mtl4,1,1,1,84,2,105.115,1620
+rcf,"producer barriers only",mtl4,1,1,1,84,2,105.124,1620
+rcf,"MTL4 fences",mtl4,1,1,1,84,2,102.450,1620
+rcf,"no sync [floor]",mtl4,1,0,0,84,2,89.967,1620
+rcf,"no sync [floor]",mtl4,1,0,0,84,3,87.511,1620
+rcf,"MTL4 fences",mtl4,1,1,1,84,3,105.022,1620
+rcf,"producer barriers only",mtl4,1,1,1,84,3,106.839,1620
+rcf,"M4DX: consumer + producer barriers",mtl4,1,1,1,84,3,105.080,1620
+rcf,"queue barriers All->All (consumer)",mtl4,1,1,1,84,3,145.934,1620
+rcf,"queue barriers (consumer; render waits Fragment)",mtl4,1,1,1,84,3,104.920,1620
+rcf,"untracked, no sync [floor]",classic,1,0,0,84,3,87.571,1620
+rcf,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,84,3,148.419,1620
+rcf,"untracked + MTLFence (render waits before Fragment)",classic,1,1,1,84,3,105.743,1620
+rcf,"tracked (automatic)",classic,0,1,1,84,3,106.015,1620
+rcf,"tracked (automatic)",classic,0,1,1,84,4,106.405,1620
+rcf,"untracked + MTLFence (render waits before Fragment)",classic,1,1,1,84,4,107.016,1620
+rcf,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,84,4,148.924,1620
+rcf,"untracked, no sync [floor]",classic,1,0,0,84,4,86.893,1620
+rcf,"queue barriers (consumer; render waits Fragment)",mtl4,1,1,1,84,4,103.871,1620
+rcf,"queue barriers All->All (consumer)",mtl4,1,1,1,84,4,145.243,1620
+rcf,"M4DX: consumer + producer barriers",mtl4,1,1,1,84,4,100.004,1620
+rcf,"producer barriers only",mtl4,1,1,1,84,4,106.232,1620
+rcf,"MTL4 fences",mtl4,1,1,1,84,4,102.622,1620
+rcf,"no sync [floor]",mtl4,1,0,0,84,4,88.389,1620
+rcf,"no sync [floor]",mtl4,1,0,0,84,5,87.523,1620
+rcf,"MTL4 fences",mtl4,1,1,1,84,5,105.622,1620
+rcf,"producer barriers only",mtl4,1,1,1,84,5,105.761,1620
+rcf,"M4DX: consumer + producer barriers",mtl4,1,1,1,84,5,107.747,1620
+rcf,"queue barriers All->All (consumer)",mtl4,1,1,1,84,5,146.265,1620
+rcf,"queue barriers (consumer; render waits Fragment)",mtl4,1,1,1,84,5,106.760,1620
+rcf,"untracked, no sync [floor]",classic,1,0,0,84,5,85.151,1620
+rcf,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,84,5,147.304,1620
+rcf,"untracked + MTLFence (render waits before Fragment)",classic,1,1,1,84,5,105.453,1620
+rcf,"tracked (automatic)",classic,0,1,1,84,5,107.349,1620
+rcf,"tracked (automatic)",classic,0,1,1,84,6,107.581,1620
+rcf,"untracked + MTLFence (render waits before Fragment)",classic,1,1,1,84,6,106.572,1620
+rcf,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,84,6,151.507,1620
+rcf,"untracked, no sync [floor]",classic,1,0,0,84,6,92.236,1620
+rcf,"queue barriers (consumer; render waits Fragment)",mtl4,1,1,1,84,6,104.053,1620
+rcf,"queue barriers All->All (consumer)",mtl4,1,1,1,84,6,145.118,1620
+rcf,"M4DX: consumer + producer barriers",mtl4,1,1,1,84,6,105.527,1620
+rcf,"producer barriers only",mtl4,1,1,1,84,6,106.766,1620
+rcf,"MTL4 fences",mtl4,1,1,1,84,6,105.135,1620
+rcf,"no sync [floor]",mtl4,1,0,0,84,6,80.059,1620
+rcf,"no sync [floor]",mtl4,1,0,0,84,7,80.836,1620
+rcf,"MTL4 fences",mtl4,1,1,1,84,7,104.507,1620
+rcf,"producer barriers only",mtl4,1,1,1,84,7,105.717,1620
+rcf,"M4DX: consumer + producer barriers",mtl4,1,1,1,84,7,105.458,1620
+rcf,"queue barriers All->All (consumer)",mtl4,1,1,1,84,7,154.411,1620
+rcf,"queue barriers (consumer; render waits Fragment)",mtl4,1,1,1,84,7,108.866,1620
+rcf,"untracked, no sync [floor]",classic,1,0,0,84,7,88.273,1620
+rcf,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,84,7,150.581,1620
+rcf,"untracked + MTLFence (render waits before Fragment)",classic,1,1,1,84,7,109.158,1620
+rcf,"tracked (automatic)",classic,0,1,1,84,7,110.119,1620
+rcf,"tracked (automatic)",classic,0,1,1,84,8,110.211,1620
+rcf,"untracked + MTLFence (render waits before Fragment)",classic,1,1,1,84,8,110.327,1620
+rcf,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,84,8,150.877,1620
+rcf,"untracked, no sync [floor]",classic,1,0,0,84,8,87.852,1620
+rcf,"queue barriers (consumer; render waits Fragment)",mtl4,1,1,1,84,8,108.510,1620
+rcf,"queue barriers All->All (consumer)",mtl4,1,1,1,84,8,151.832,1620
+rcf,"M4DX: consumer + producer barriers",mtl4,1,1,1,84,8,107.511,1620
+rcf,"producer barriers only",mtl4,1,1,1,84,8,106.737,1620
+rcf,"MTL4 fences",mtl4,1,1,1,84,8,104.642,1620
+rcf,"no sync [floor]",mtl4,1,0,0,84,8,108.892,1620
+rcf,"no sync [floor]",mtl4,1,0,0,84,9,99.992,1620
+rcf,"MTL4 fences",mtl4,1,1,1,84,9,108.541,1620
+rcf,"producer barriers only",mtl4,1,1,1,84,9,106.753,1620
+rcf,"M4DX: consumer + producer barriers",mtl4,1,1,1,84,9,110.862,1620
+rcf,"queue barriers All->All (consumer)",mtl4,1,1,1,84,9,152.391,1620
+rcf,"queue barriers (consumer; render waits Fragment)",mtl4,1,1,1,84,9,106.762,1620
+rcf,"untracked, no sync [floor]",classic,1,0,0,84,9,98.035,1620
+rcf,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,84,9,152.252,1620
+rcf,"untracked + MTLFence (render waits before Fragment)",classic,1,1,1,84,9,107.373,1620
+rcf,"tracked (automatic)",classic,0,1,1,84,9,104.290,1620
+rcf,"tracked (automatic)",classic,0,1,1,84,10,107.623,1620
+rcf,"untracked + MTLFence (render waits before Fragment)",classic,1,1,1,84,10,112.775,1620
+rcf,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,84,10,152.944,1620
+rcf,"untracked, no sync [floor]",classic,1,0,0,84,10,95.342,1620
+rcf,"queue barriers (consumer; render waits Fragment)",mtl4,1,1,1,84,10,112.648,1620
+rcf,"queue barriers All->All (consumer)",mtl4,1,1,1,84,10,151.236,1620
+rcf,"M4DX: consumer + producer barriers",mtl4,1,1,1,84,10,109.890,1620
+rcf,"producer barriers only",mtl4,1,1,1,84,10,106.744,1620
+rcf,"MTL4 fences",mtl4,1,1,1,84,10,110.697,1620
+rcf,"no sync [floor]",mtl4,1,0,0,84,10,108.069,1620
+ip,"1 pass + memoryBarrierWithScope:Buffers F->F",classic,1,1,0,94,0,72.425,1620
+ip,"1 pass + memoryBarrierWithResources F->F",classic,1,1,0,94,0,72.826,1620
+ip,"tracked, pass per draw (automatic)",classic,0,1,1,94,0,235.902,1620
+ip,"untracked, pass per draw + MTLFence F->F",classic,1,1,1,94,0,238.908,1620
+ip,"1 pass, no barrier [floor]",classic,1,0,0,94,0,76.657,1620
+ip,"1 pass + encoder barrier Fragment->Fragment",mtl4,1,1,0,94,0,72.374,1620
+ip,"1 pass + encoder barrier Vertex|Fragment->Vertex|Fragment",mtl4,1,1,0,94,0,76.455,1620
+ip,"1 pass + encoder barrier All->All",mtl4,1,1,0,94,0,81.392,1620
+ip,"1 pass + M4DX in_pass (queue F->F + encoder F->F)",mtl4,1,1,0,94,0,77.146,1620
+ip,"1 pass, no barrier [floor]",mtl4,1,0,0,94,0,78.308,1620
+ip,"pass per draw + queue barrier F->F",mtl4,1,1,1,94,0,229.385,1620
+ip,"pass per draw + queue barrier F->F",mtl4,1,1,1,94,1,252.398,1620
+ip,"1 pass, no barrier [floor]",mtl4,1,0,0,94,1,72.714,1620
+ip,"1 pass + M4DX in_pass (queue F->F + encoder F->F)",mtl4,1,1,0,94,1,72.285,1620
+ip,"1 pass + encoder barrier All->All",mtl4,1,1,0,94,1,72.463,1620
+ip,"1 pass + encoder barrier Vertex|Fragment->Vertex|Fragment",mtl4,1,1,0,94,1,73.792,1620
+ip,"1 pass + encoder barrier Fragment->Fragment",mtl4,1,1,0,94,1,76.466,1620
+ip,"1 pass, no barrier [floor]",classic,1,0,0,94,1,72.346,1620
+ip,"untracked, pass per draw + MTLFence F->F",classic,1,1,1,94,1,229.230,1620
+ip,"tracked, pass per draw (automatic)",classic,0,1,1,94,1,256.076,1620
+ip,"1 pass + memoryBarrierWithResources F->F",classic,1,1,0,94,1,73.328,1620
+ip,"1 pass + memoryBarrierWithScope:Buffers F->F",classic,1,1,0,94,1,72.457,1620
+ip,"1 pass + memoryBarrierWithScope:Buffers F->F",classic,1,1,0,94,2,77.261,1620
+ip,"1 pass + memoryBarrierWithResources F->F",classic,1,1,0,94,2,71.955,1620
+ip,"tracked, pass per draw (automatic)",classic,0,1,1,94,2,203.345,1620
+ip,"untracked, pass per draw + MTLFence F->F",classic,1,1,1,94,2,253.085,1620
+ip,"1 pass, no barrier [floor]",classic,1,0,0,94,2,71.936,1620
+ip,"1 pass + encoder barrier Fragment->Fragment",mtl4,1,1,0,94,2,76.634,1620
+ip,"1 pass + encoder barrier Vertex|Fragment->Vertex|Fragment",mtl4,1,1,0,94,2,76.680,1620
+ip,"1 pass + encoder barrier All->All",mtl4,1,1,0,94,2,73.774,1620
+ip,"1 pass + M4DX in_pass (queue F->F + encoder F->F)",mtl4,1,1,0,94,2,80.942,1620
+ip,"1 pass, no barrier [floor]",mtl4,1,0,0,94,2,71.982,1620
+ip,"pass per draw + queue barrier F->F",mtl4,1,1,1,94,2,228.571,1620
+ip,"pass per draw + queue barrier F->F",mtl4,1,1,1,94,3,266.885,1620
+ip,"1 pass, no barrier [floor]",mtl4,1,0,0,94,3,72.411,1620
+ip,"1 pass + M4DX in_pass (queue F->F + encoder F->F)",mtl4,1,1,0,94,3,71.973,1620
+ip,"1 pass + encoder barrier All->All",mtl4,1,1,0,94,3,71.976,1620
+ip,"1 pass + encoder barrier Vertex|Fragment->Vertex|Fragment",mtl4,1,1,0,94,3,71.967,1620
+ip,"1 pass + encoder barrier Fragment->Fragment",mtl4,1,1,0,94,3,71.978,1620
+ip,"1 pass, no barrier [floor]",classic,1,0,0,94,3,76.503,1620
+ip,"untracked, pass per draw + MTLFence F->F",classic,1,1,1,94,3,226.690,1620
+ip,"tracked, pass per draw (automatic)",classic,0,1,1,94,3,227.100,1620
+ip,"1 pass + memoryBarrierWithResources F->F",classic,1,1,0,94,3,73.367,1620
+ip,"1 pass + memoryBarrierWithScope:Buffers F->F",classic,1,1,0,94,3,72.001,1620
+ip,"1 pass + memoryBarrierWithScope:Buffers F->F",classic,1,1,0,94,4,73.755,1620
+ip,"1 pass + memoryBarrierWithResources F->F",classic,1,1,0,94,4,71.962,1620
+ip,"tracked, pass per draw (automatic)",classic,0,1,1,94,4,217.517,1620
+ip,"untracked, pass per draw + MTLFence F->F",classic,1,1,1,94,4,217.764,1620
+ip,"1 pass, no barrier [floor]",classic,1,0,0,94,4,72.430,1620
+ip,"1 pass + encoder barrier Fragment->Fragment",mtl4,1,1,0,94,4,71.963,1620
+ip,"1 pass + encoder barrier Vertex|Fragment->Vertex|Fragment",mtl4,1,1,0,94,4,72.484,1620
+ip,"1 pass + encoder barrier All->All",mtl4,1,1,0,94,4,71.963,1620
+ip,"1 pass + M4DX in_pass (queue F->F + encoder F->F)",mtl4,1,1,0,94,4,72.409,1620
+ip,"1 pass, no barrier [floor]",mtl4,1,0,0,94,4,76.587,1620
+ip,"pass per draw + queue barrier F->F",mtl4,1,1,1,94,4,246.828,1620
+ip,"pass per draw + queue barrier F->F",mtl4,1,1,1,94,5,241.342,1620
+ip,"1 pass, no barrier [floor]",mtl4,1,0,0,94,5,76.616,1620
+ip,"1 pass + M4DX in_pass (queue F->F + encoder F->F)",mtl4,1,1,0,94,5,72.549,1620
+ip,"1 pass + encoder barrier All->All",mtl4,1,1,0,94,5,72.117,1620
+ip,"1 pass + encoder barrier Vertex|Fragment->Vertex|Fragment",mtl4,1,1,0,94,5,78.344,1620
+ip,"1 pass + encoder barrier Fragment->Fragment",mtl4,1,1,0,94,5,71.989,1620
+ip,"1 pass, no barrier [floor]",classic,1,0,0,94,5,72.656,1620
+ip,"untracked, pass per draw + MTLFence F->F",classic,1,1,1,94,5,205.963,1620
+ip,"tracked, pass per draw (automatic)",classic,0,1,1,94,5,247.016,1620
+ip,"1 pass + memoryBarrierWithResources F->F",classic,1,1,0,94,5,72.365,1620
+ip,"1 pass + memoryBarrierWithScope:Buffers F->F",classic,1,1,0,94,5,71.952,1620
+ip,"1 pass + memoryBarrierWithScope:Buffers F->F",classic,1,1,0,94,6,72.434,1620
+ip,"1 pass + memoryBarrierWithResources F->F",classic,1,1,0,94,6,71.958,1620
+ip,"tracked, pass per draw (automatic)",classic,0,1,1,94,6,197.900,1620
+ip,"untracked, pass per draw + MTLFence F->F",classic,1,1,1,94,6,211.536,1620
+ip,"1 pass, no barrier [floor]",classic,1,0,0,94,6,72.009,1620
+ip,"1 pass + encoder barrier Fragment->Fragment",mtl4,1,1,0,94,6,71.950,1620
+ip,"1 pass + encoder barrier Vertex|Fragment->Vertex|Fragment",mtl4,1,1,0,94,6,71.963,1620
+ip,"1 pass + encoder barrier All->All",mtl4,1,1,0,94,6,71.948,1620
+ip,"1 pass + M4DX in_pass (queue F->F + encoder F->F)",mtl4,1,1,0,94,6,72.711,1620
+ip,"1 pass, no barrier [floor]",mtl4,1,0,0,94,6,81.553,1620
+ip,"pass per draw + queue barrier F->F",mtl4,1,1,1,94,6,235.012,1620
+ip,"pass per draw + queue barrier F->F",mtl4,1,1,1,94,7,208.299,1620
+ip,"1 pass, no barrier [floor]",mtl4,1,0,0,94,7,77.019,1620
+ip,"1 pass + M4DX in_pass (queue F->F + encoder F->F)",mtl4,1,1,0,94,7,72.206,1620
+ip,"1 pass + encoder barrier All->All",mtl4,1,1,0,94,7,72.604,1620
+ip,"1 pass + encoder barrier Vertex|Fragment->Vertex|Fragment",mtl4,1,1,0,94,7,72.249,1620
+ip,"1 pass + encoder barrier Fragment->Fragment",mtl4,1,1,0,94,7,72.243,1620
+ip,"1 pass, no barrier [floor]",classic,1,0,0,94,7,71.950,1620
+ip,"untracked, pass per draw + MTLFence F->F",classic,1,1,1,94,7,216.834,1620
+ip,"tracked, pass per draw (automatic)",classic,0,1,1,94,7,206.585,1620
+ip,"1 pass + memoryBarrierWithResources F->F",classic,1,1,0,94,7,76.758,1620
+ip,"1 pass + memoryBarrierWithScope:Buffers F->F",classic,1,1,0,94,7,71.953,1620
+ip,"1 pass + memoryBarrierWithScope:Buffers F->F",classic,1,1,0,94,8,71.988,1620
+ip,"1 pass + memoryBarrierWithResources F->F",classic,1,1,0,94,8,71.953,1620
+ip,"tracked, pass per draw (automatic)",classic,0,1,1,94,8,209.247,1620
+ip,"untracked, pass per draw + MTLFence F->F",classic,1,1,1,94,8,211.822,1620
+ip,"1 pass, no barrier [floor]",classic,1,0,0,94,8,74.038,1620
+ip,"1 pass + encoder barrier Fragment->Fragment",mtl4,1,1,0,94,8,73.569,1620
+ip,"1 pass + encoder barrier Vertex|Fragment->Vertex|Fragment",mtl4,1,1,0,94,8,73.992,1620
+ip,"1 pass + encoder barrier All->All",mtl4,1,1,0,94,8,72.785,1620
+ip,"1 pass + M4DX in_pass (queue F->F + encoder F->F)",mtl4,1,1,0,94,8,69.235,1620
+ip,"1 pass, no barrier [floor]",mtl4,1,0,0,94,8,68.886,1620
+ip,"pass per draw + queue barrier F->F",mtl4,1,1,1,94,8,249.414,1620
+ip,"pass per draw + queue barrier F->F",mtl4,1,1,1,94,9,255.840,1620
+ip,"1 pass, no barrier [floor]",mtl4,1,0,0,94,9,69.759,1620
+ip,"1 pass + M4DX in_pass (queue F->F + encoder F->F)",mtl4,1,1,0,94,9,69.600,1620
+ip,"1 pass + encoder barrier All->All",mtl4,1,1,0,94,9,73.832,1620
+ip,"1 pass + encoder barrier Vertex|Fragment->Vertex|Fragment",mtl4,1,1,0,94,9,68.741,1620
+ip,"1 pass + encoder barrier Fragment->Fragment",mtl4,1,1,0,94,9,64.973,1620
+ip,"1 pass, no barrier [floor]",classic,1,0,0,94,9,71.969,1620
+ip,"untracked, pass per draw + MTLFence F->F",classic,1,1,1,94,9,218.319,1620
+ip,"tracked, pass per draw (automatic)",classic,0,1,1,94,9,234.151,1620
+ip,"1 pass + memoryBarrierWithResources F->F",classic,1,1,0,94,9,71.964,1620
+ip,"1 pass + memoryBarrierWithScope:Buffers F->F",classic,1,1,0,94,9,71.965,1620
+ip,"1 pass + memoryBarrierWithScope:Buffers F->F",classic,1,1,0,94,10,73.079,1620
+ip,"1 pass + memoryBarrierWithResources F->F",classic,1,1,0,94,10,71.956,1620
+ip,"tracked, pass per draw (automatic)",classic,0,1,1,94,10,190.958,1620
+ip,"untracked, pass per draw + MTLFence F->F",classic,1,1,1,94,10,192.097,1620
+ip,"1 pass, no barrier [floor]",classic,1,0,0,94,10,70.285,1620
+ip,"1 pass + encoder barrier Fragment->Fragment",mtl4,1,1,0,94,10,74.828,1620
+ip,"1 pass + encoder barrier Vertex|Fragment->Vertex|Fragment",mtl4,1,1,0,94,10,83.561,1620
+ip,"1 pass + encoder barrier All->All",mtl4,1,1,0,94,10,74.170,1620
+ip,"1 pass + M4DX in_pass (queue F->F + encoder F->F)",mtl4,1,1,0,94,10,74.088,1620
+ip,"1 pass, no barrier [floor]",mtl4,1,0,0,94,10,72.314,1620
+ip,"pass per draw + queue barrier F->F",mtl4,1,1,1,94,10,252.059,1620
+bl,"tracked, 1 blit encoder (automatic)",classic,0,1,1,59,0,119.190,1620
+bl,"untracked, 1 blit encoder (no explicit sync)",classic,1,0,1,59,0,122.042,1620
+bl,"tracked, blit encoder per copy (automatic)",classic,0,1,1,59,0,119.336,1620
+bl,"untracked, blit encoder per copy + MTLFence",classic,1,1,1,59,0,302.505,1620
+bl,"1 encoder + encoder barrier Blit->Blit",mtl4,1,1,1,59,0,120.717,1620
+bl,"1 encoder + M4DX transfer_continue (enc D|B->D|B + queue All->All)",mtl4,1,1,1,59,0,120.468,1620
+bl,"encoder per copy + queue barrier Blit->Blit",mtl4,1,1,1,59,0,276.846,1620
+bl,"1 encoder, no barrier [floor]",mtl4,1,0,1,59,0,83.137,1620
+bl,"1 encoder, no barrier [floor]",mtl4,1,0,1,59,1,83.136,1620
+bl,"encoder per copy + queue barrier Blit->Blit",mtl4,1,1,1,59,1,250.877,1620
+bl,"1 encoder + M4DX transfer_continue (enc D|B->D|B + queue All->All)",mtl4,1,1,1,59,1,121.490,1620
+bl,"1 encoder + encoder barrier Blit->Blit",mtl4,1,1,1,59,1,120.994,1620
+bl,"untracked, blit encoder per copy + MTLFence",classic,1,1,1,59,1,250.500,1620
+bl,"tracked, blit encoder per copy (automatic)",classic,0,1,1,59,1,119.105,1620
+bl,"untracked, 1 blit encoder (no explicit sync)",classic,1,0,1,59,1,121.221,1620
+bl,"tracked, 1 blit encoder (automatic)",classic,0,1,1,59,1,119.217,1620
+bl,"tracked, 1 blit encoder (automatic)",classic,0,1,1,59,2,118.995,1620
+bl,"untracked, 1 blit encoder (no explicit sync)",classic,1,0,1,59,2,120.520,1620
+bl,"tracked, blit encoder per copy (automatic)",classic,0,1,1,59,2,118.973,1620
+bl,"untracked, blit encoder per copy + MTLFence",classic,1,1,1,59,2,248.512,1620
+bl,"1 encoder + encoder barrier Blit->Blit",mtl4,1,1,1,59,2,120.379,1620
+bl,"1 encoder + M4DX transfer_continue (enc D|B->D|B + queue All->All)",mtl4,1,1,1,59,2,120.349,1620
+bl,"encoder per copy + queue barrier Blit->Blit",mtl4,1,1,1,59,2,247.746,1620
+bl,"1 encoder, no barrier [floor]",mtl4,1,0,1,59,2,83.089,1620
+bl,"1 encoder, no barrier [floor]",mtl4,1,0,1,59,3,83.083,1620
+bl,"encoder per copy + queue barrier Blit->Blit",mtl4,1,1,1,59,3,275.993,1620
+bl,"1 encoder + M4DX transfer_continue (enc D|B->D|B + queue All->All)",mtl4,1,1,1,59,3,120.714,1620
+bl,"1 encoder + encoder barrier Blit->Blit",mtl4,1,1,1,59,3,120.723,1620
+bl,"untracked, blit encoder per copy + MTLFence",classic,1,1,1,59,3,269.469,1620
+bl,"tracked, blit encoder per copy (automatic)",classic,0,1,1,59,3,119.379,1620
+bl,"untracked, 1 blit encoder (no explicit sync)",classic,1,0,1,59,3,120.705,1620
+bl,"tracked, 1 blit encoder (automatic)",classic,0,1,1,59,3,119.024,1620
+bl,"tracked, 1 blit encoder (automatic)",classic,0,1,1,59,4,120.087,1620
+bl,"untracked, 1 blit encoder (no explicit sync)",classic,1,0,1,59,4,120.435,1620
+bl,"tracked, blit encoder per copy (automatic)",classic,0,1,1,59,4,118.974,1620
+bl,"untracked, blit encoder per copy + MTLFence",classic,1,1,1,59,4,253.377,1620
+bl,"1 encoder + encoder barrier Blit->Blit",mtl4,1,1,1,59,4,120.671,1620
+bl,"1 encoder + M4DX transfer_continue (enc D|B->D|B + queue All->All)",mtl4,1,1,1,59,4,120.815,1620
+bl,"encoder per copy + queue barrier Blit->Blit",mtl4,1,1,1,59,4,250.876,1620
+bl,"1 encoder, no barrier [floor]",mtl4,1,0,1,59,4,83.159,1620
+bl,"1 encoder, no barrier [floor]",mtl4,1,0,1,59,5,83.477,1620
+bl,"encoder per copy + queue barrier Blit->Blit",mtl4,1,1,1,59,5,285.108,1620
+bl,"1 encoder + M4DX transfer_continue (enc D|B->D|B + queue All->All)",mtl4,1,1,1,59,5,121.184,1620
+bl,"1 encoder + encoder barrier Blit->Blit",mtl4,1,1,1,59,5,120.555,1620
+bl,"untracked, blit encoder per copy + MTLFence",classic,1,1,1,59,5,277.446,1620
+bl,"tracked, blit encoder per copy (automatic)",classic,0,1,1,59,5,119.189,1620
+bl,"untracked, 1 blit encoder (no explicit sync)",classic,1,0,1,59,5,120.576,1620
+bl,"tracked, 1 blit encoder (automatic)",classic,0,1,1,59,5,119.042,1620
+bl,"tracked, 1 blit encoder (automatic)",classic,0,1,1,59,6,118.610,1620
+bl,"untracked, 1 blit encoder (no explicit sync)",classic,1,0,1,59,6,120.870,1620
+bl,"tracked, blit encoder per copy (automatic)",classic,0,1,1,59,6,119.722,1620
+bl,"untracked, blit encoder per copy + MTLFence",classic,1,1,1,59,6,251.117,1620
+bl,"1 encoder + encoder barrier Blit->Blit",mtl4,1,1,1,59,6,120.578,1620
+bl,"1 encoder + M4DX transfer_continue (enc D|B->D|B + queue All->All)",mtl4,1,1,1,59,6,120.690,1620
+bl,"encoder per copy + queue barrier Blit->Blit",mtl4,1,1,1,59,6,252.160,1620
+bl,"1 encoder, no barrier [floor]",mtl4,1,0,1,59,6,83.152,1620
+bl,"1 encoder, no barrier [floor]",mtl4,1,0,1,59,7,83.690,1620
+bl,"encoder per copy + queue barrier Blit->Blit",mtl4,1,1,1,59,7,252.046,1620
+bl,"1 encoder + M4DX transfer_continue (enc D|B->D|B + queue All->All)",mtl4,1,1,1,59,7,120.296,1620
+bl,"1 encoder + encoder barrier Blit->Blit",mtl4,1,1,1,59,7,120.595,1620
+bl,"untracked, blit encoder per copy + MTLFence",classic,1,1,1,59,7,281.524,1620
+bl,"tracked, blit encoder per copy (automatic)",classic,0,1,1,59,7,119.343,1620
+bl,"untracked, 1 blit encoder (no explicit sync)",classic,1,0,1,59,7,120.712,1620
+bl,"tracked, 1 blit encoder (automatic)",classic,0,1,1,59,7,119.322,1620
+bl,"tracked, 1 blit encoder (automatic)",classic,0,1,1,59,8,119.424,1620
+bl,"untracked, 1 blit encoder (no explicit sync)",classic,1,0,1,59,8,120.914,1620
+bl,"tracked, blit encoder per copy (automatic)",classic,0,1,1,59,8,118.838,1620
+bl,"untracked, blit encoder per copy + MTLFence",classic,1,1,1,59,8,284.944,1620
+bl,"1 encoder + encoder barrier Blit->Blit",mtl4,1,1,1,59,8,120.615,1620
+bl,"1 encoder + M4DX transfer_continue (enc D|B->D|B + queue All->All)",mtl4,1,1,1,59,8,120.316,1620
+bl,"encoder per copy + queue barrier Blit->Blit",mtl4,1,1,1,59,8,249.082,1620
+bl,"1 encoder, no barrier [floor]",mtl4,1,0,1,59,8,83.093,1620
+bl,"1 encoder, no barrier [floor]",mtl4,1,0,1,59,9,83.140,1620
+bl,"encoder per copy + queue barrier Blit->Blit",mtl4,1,1,1,59,9,254.593,1620
+bl,"1 encoder + M4DX transfer_continue (enc D|B->D|B + queue All->All)",mtl4,1,1,1,59,9,120.768,1620
+bl,"1 encoder + encoder barrier Blit->Blit",mtl4,1,1,1,59,9,120.746,1620
+bl,"untracked, blit encoder per copy + MTLFence",classic,1,1,1,59,9,253.744,1620
+bl,"tracked, blit encoder per copy (automatic)",classic,0,1,1,59,9,119.065,1620
+bl,"untracked, 1 blit encoder (no explicit sync)",classic,1,0,1,59,9,120.981,1620
+bl,"tracked, 1 blit encoder (automatic)",classic,0,1,1,59,9,119.060,1620
+bl,"tracked, 1 blit encoder (automatic)",classic,0,1,1,59,10,119.261,1620
+bl,"untracked, 1 blit encoder (no explicit sync)",classic,1,0,1,59,10,120.388,1620
+bl,"tracked, blit encoder per copy (automatic)",classic,0,1,1,59,10,118.827,1620
+bl,"untracked, blit encoder per copy + MTLFence",classic,1,1,1,59,10,285.848,1620
+bl,"1 encoder + encoder barrier Blit->Blit",mtl4,1,1,1,59,10,120.651,1620
+bl,"1 encoder + M4DX transfer_continue (enc D|B->D|B + queue All->All)",mtl4,1,1,1,59,10,120.213,1620
+bl,"encoder per copy + queue barrier Blit->Blit",mtl4,1,1,1,59,10,280.832,1620
+bl,"1 encoder, no barrier [floor]",mtl4,1,0,1,59,10,83.097,1620
+ov,"tracked, 1 serial encoder",classic,0,1,1,37,0,3425.063,1620
+ov,"untracked, 1 serial encoder",classic,1,1,1,37,0,3444.782,1620
+ov,"untracked, 1 concurrent encoder",classic,1,1,1,37,0,54.115,1620
+ov,"untracked, encoder per dispatch",classic,1,1,1,37,0,3448.823,1620
+ov,"tracked, encoder per dispatch",classic,0,1,1,37,0,3449.896,1620
+ov,"1 encoder, no barrier",mtl4,1,1,1,37,0,54.069,1620
+ov,"encoder per dispatch, no barrier",mtl4,1,1,1,37,0,1149.406,1620
+ov,"1 encoder + encoder barriers (serial ref)",mtl4,1,1,1,37,0,3423.395,1620
+ov,"encoder per dispatch + queue barrier (serial ref)",mtl4,1,1,1,37,0,3524.763,1620
+ov,"encoder per dispatch + queue barrier (serial ref)",mtl4,1,1,1,37,1,3534.089,1620
+ov,"1 encoder + encoder barriers (serial ref)",mtl4,1,1,1,37,1,3424.221,1620
+ov,"encoder per dispatch, no barrier",mtl4,1,1,1,37,1,1149.017,1620
+ov,"1 encoder, no barrier",mtl4,1,1,1,37,1,53.935,1620
+ov,"tracked, encoder per dispatch",classic,0,1,1,37,1,3423.928,1620
+ov,"untracked, encoder per dispatch",classic,1,1,1,37,1,3424.235,1620
+ov,"untracked, 1 concurrent encoder",classic,1,1,1,37,1,53.755,1620
+ov,"untracked, 1 serial encoder",classic,1,1,1,37,1,3425.361,1620
+ov,"tracked, 1 serial encoder",classic,0,1,1,37,1,3424.737,1620
+ov,"tracked, 1 serial encoder",classic,0,1,1,37,2,3424.016,1620
+ov,"untracked, 1 serial encoder",classic,1,1,1,37,2,3424.708,1620
+ov,"untracked, 1 concurrent encoder",classic,1,1,1,37,2,53.852,1620
+ov,"untracked, encoder per dispatch",classic,1,1,1,37,2,3424.224,1620
+ov,"tracked, encoder per dispatch",classic,0,1,1,37,2,3424.565,1620
+ov,"1 encoder, no barrier",mtl4,1,1,1,37,2,53.866,1620
+ov,"encoder per dispatch, no barrier",mtl4,1,1,1,37,2,1149.448,1620
+ov,"1 encoder + encoder barriers (serial ref)",mtl4,1,1,1,37,2,3424.175,1620
+ov,"encoder per dispatch + queue barrier (serial ref)",mtl4,1,1,1,37,2,3532.300,1620
+ov,"encoder per dispatch + queue barrier (serial ref)",mtl4,1,1,1,37,3,3527.276,1620
+ov,"1 encoder + encoder barriers (serial ref)",mtl4,1,1,1,37,3,3424.645,1620
+ov,"encoder per dispatch, no barrier",mtl4,1,1,1,37,3,1149.070,1620
+ov,"1 encoder, no barrier",mtl4,1,1,1,37,3,54.003,1620
+ov,"tracked, encoder per dispatch",classic,0,1,1,37,3,3423.278,1620
+ov,"untracked, encoder per dispatch",classic,1,1,1,37,3,3425.508,1620
+ov,"untracked, 1 concurrent encoder",classic,1,1,1,37,3,52.297,1620
+ov,"untracked, 1 serial encoder",classic,1,1,1,37,3,3424.658,1620
+ov,"tracked, 1 serial encoder",classic,0,1,1,37,3,3424.908,1620
+ov,"tracked, 1 serial encoder",classic,0,1,1,37,4,3423.198,1620
+ov,"untracked, 1 serial encoder",classic,1,1,1,37,4,3424.248,1620
+ov,"untracked, 1 concurrent encoder",classic,1,1,1,37,4,53.836,1620
+ov,"untracked, encoder per dispatch",classic,1,1,1,37,4,3424.015,1620
+ov,"tracked, encoder per dispatch",classic,0,1,1,37,4,3418.250,1620
+ov,"1 encoder, no barrier",mtl4,1,1,1,37,4,50.671,1620
+ov,"encoder per dispatch, no barrier",mtl4,1,1,1,37,4,1148.005,1620
+ov,"1 encoder + encoder barriers (serial ref)",mtl4,1,1,1,37,4,3418.805,1620
+ov,"encoder per dispatch + queue barrier (serial ref)",mtl4,1,1,1,37,4,3512.783,1620
+ov,"encoder per dispatch + queue barrier (serial ref)",mtl4,1,1,1,37,5,3516.772,1620
+ov,"1 encoder + encoder barriers (serial ref)",mtl4,1,1,1,37,5,3418.533,1620
+ov,"encoder per dispatch, no barrier",mtl4,1,1,1,37,5,1147.684,1620
+ov,"1 encoder, no barrier",mtl4,1,1,1,37,5,53.914,1620
+ov,"tracked, encoder per dispatch",classic,0,1,1,37,5,3419.294,1620
+ov,"untracked, encoder per dispatch",classic,1,1,1,37,5,3425.705,1620
+ov,"untracked, 1 concurrent encoder",classic,1,1,1,37,5,53.925,1620
+ov,"untracked, 1 serial encoder",classic,1,1,1,37,5,3433.174,1620
+ov,"tracked, 1 serial encoder",classic,0,1,1,37,5,3427.391,1620
+ov,"tracked, 1 serial encoder",classic,0,1,1,37,6,3428.374,1620
+ov,"untracked, 1 serial encoder",classic,1,1,1,37,6,3426.606,1620
+ov,"untracked, 1 concurrent encoder",classic,1,1,1,37,6,53.670,1620
+ov,"untracked, encoder per dispatch",classic,1,1,1,37,6,3425.245,1620
+ov,"tracked, encoder per dispatch",classic,0,1,1,37,6,3424.144,1620
+ov,"1 encoder, no barrier",mtl4,1,1,1,37,6,53.873,1620
+ov,"encoder per dispatch, no barrier",mtl4,1,1,1,37,6,1149.176,1620
+ov,"1 encoder + encoder barriers (serial ref)",mtl4,1,1,1,37,6,3423.057,1620
+ov,"encoder per dispatch + queue barrier (serial ref)",mtl4,1,1,1,37,6,3523.958,1620
+ov,"encoder per dispatch + queue barrier (serial ref)",mtl4,1,1,1,37,7,3516.935,1620
+ov,"1 encoder + encoder barriers (serial ref)",mtl4,1,1,1,37,7,3441.577,1620
+ov,"encoder per dispatch, no barrier",mtl4,1,1,1,37,7,1149.410,1620
+ov,"1 encoder, no barrier",mtl4,1,1,1,37,7,54.173,1620
+ov,"tracked, encoder per dispatch",classic,0,1,1,37,7,3426.200,1620
+ov,"untracked, encoder per dispatch",classic,1,1,1,37,7,3425.290,1620
+ov,"untracked, 1 concurrent encoder",classic,1,1,1,37,7,53.885,1620
+ov,"untracked, 1 serial encoder",classic,1,1,1,37,7,3423.485,1620
+ov,"tracked, 1 serial encoder",classic,0,1,1,37,7,3423.828,1620
+ov,"tracked, 1 serial encoder",classic,0,1,1,37,8,3422.938,1620
+ov,"untracked, 1 serial encoder",classic,1,1,1,37,8,3424.686,1620
+ov,"untracked, 1 concurrent encoder",classic,1,1,1,37,8,53.941,1620
+ov,"untracked, encoder per dispatch",classic,1,1,1,37,8,3422.976,1620
+ov,"tracked, encoder per dispatch",classic,0,1,1,37,8,3425.140,1620
+ov,"1 encoder, no barrier",mtl4,1,1,1,37,8,53.856,1620
+ov,"encoder per dispatch, no barrier",mtl4,1,1,1,37,8,1148.852,1620
+ov,"1 encoder + encoder barriers (serial ref)",mtl4,1,1,1,37,8,3425.216,1620
+ov,"encoder per dispatch + queue barrier (serial ref)",mtl4,1,1,1,37,8,3521.446,1620
+ov,"encoder per dispatch + queue barrier (serial ref)",mtl4,1,1,1,37,9,3524.154,1620
+ov,"1 encoder + encoder barriers (serial ref)",mtl4,1,1,1,37,9,3424.261,1620
+ov,"encoder per dispatch, no barrier",mtl4,1,1,1,37,9,1149.425,1620
+ov,"1 encoder, no barrier",mtl4,1,1,1,37,9,53.402,1620
+ov,"tracked, encoder per dispatch",classic,0,1,1,37,9,3430.763,1620
+ov,"untracked, encoder per dispatch",classic,1,1,1,37,9,3424.526,1620
+ov,"untracked, 1 concurrent encoder",classic,1,1,1,37,9,53.952,1620
+ov,"untracked, 1 serial encoder",classic,1,1,1,37,9,3427.029,1620
+ov,"tracked, 1 serial encoder",classic,0,1,1,37,9,3431.882,1620
+ov,"tracked, 1 serial encoder",classic,0,1,1,37,10,3433.025,1620
+ov,"untracked, 1 serial encoder",classic,1,1,1,37,10,3427.792,1620
+ov,"untracked, 1 concurrent encoder",classic,1,1,1,37,10,53.815,1620
+ov,"untracked, encoder per dispatch",classic,1,1,1,37,10,3425.319,1620
+ov,"tracked, encoder per dispatch",classic,0,1,1,37,10,3426.767,1620
+ov,"1 encoder, no barrier",mtl4,1,1,1,37,10,53.706,1620
+ov,"encoder per dispatch, no barrier",mtl4,1,1,1,37,10,1149.565,1620
+ov,"1 encoder + encoder barriers (serial ref)",mtl4,1,1,1,37,10,3426.970,1620
+ov,"encoder per dispatch + queue barrier (serial ref)",mtl4,1,1,1,37,10,3521.585,1620
+ovrc,"tracked",classic,0,1,1,19,0,428.875,1620
+ovrc,"untracked, no sync",classic,1,1,1,19,0,158.372,1620
+ovrc,"untracked + MTLFence chain (serial ref)",classic,1,1,1,19,0,469.228,1620
+ovrc,"no sync",mtl4,1,1,1,19,0,158.340,1620
+ovrc,"queue barriers both ways (serial ref)",mtl4,1,1,1,19,0,466.951,1620
+ovrc,"queue barriers both ways (serial ref)",mtl4,1,1,1,19,1,465.826,1620
+ovrc,"no sync",mtl4,1,1,1,19,1,158.342,1620
+ovrc,"untracked + MTLFence chain (serial ref)",classic,1,1,1,19,1,467.689,1620
+ovrc,"untracked, no sync",classic,1,1,1,19,1,158.372,1620
+ovrc,"tracked",classic,0,1,1,19,1,429.026,1620
+ovrc,"tracked",classic,0,1,1,19,2,428.906,1620
+ovrc,"untracked, no sync",classic,1,1,1,19,2,158.397,1620
+ovrc,"untracked + MTLFence chain (serial ref)",classic,1,1,1,19,2,466.390,1620
+ovrc,"no sync",mtl4,1,1,1,19,2,158.359,1620
+ovrc,"queue barriers both ways (serial ref)",mtl4,1,1,1,19,2,470.138,1620
+ovrc,"queue barriers both ways (serial ref)",mtl4,1,1,1,19,3,466.349,1620
+ovrc,"no sync",mtl4,1,1,1,19,3,158.345,1620
+ovrc,"untracked + MTLFence chain (serial ref)",classic,1,1,1,19,3,465.920,1620
+ovrc,"untracked, no sync",classic,1,1,1,19,3,158.386,1620
+ovrc,"tracked",classic,0,1,1,19,3,428.729,1620
+ovrc,"tracked",classic,0,1,1,19,4,428.737,1620
+ovrc,"untracked, no sync",classic,1,1,1,19,4,158.413,1620
+ovrc,"untracked + MTLFence chain (serial ref)",classic,1,1,1,19,4,465.876,1620
+ovrc,"no sync",mtl4,1,1,1,19,4,158.316,1620
+ovrc,"queue barriers both ways (serial ref)",mtl4,1,1,1,19,4,466.363,1620
+ovrc,"queue barriers both ways (serial ref)",mtl4,1,1,1,19,5,466.046,1620
+ovrc,"no sync",mtl4,1,1,1,19,5,158.288,1620
+ovrc,"untracked + MTLFence chain (serial ref)",classic,1,1,1,19,5,465.781,1620
+ovrc,"untracked, no sync",classic,1,1,1,19,5,158.378,1620
+ovrc,"tracked",classic,0,1,1,19,5,428.714,1620
+ovrc,"tracked",classic,0,1,1,19,6,428.773,1620
+ovrc,"untracked, no sync",classic,1,1,1,19,6,158.383,1620
+ovrc,"untracked + MTLFence chain (serial ref)",classic,1,1,1,19,6,465.678,1620
+ovrc,"no sync",mtl4,1,1,1,19,6,158.478,1620
+ovrc,"queue barriers both ways (serial ref)",mtl4,1,1,1,19,6,466.161,1620
+ovrc,"queue barriers both ways (serial ref)",mtl4,1,1,1,19,7,465.562,1620
+ovrc,"no sync",mtl4,1,1,1,19,7,158.281,1620
+ovrc,"untracked + MTLFence chain (serial ref)",classic,1,1,1,19,7,468.322,1620
+ovrc,"untracked, no sync",classic,1,1,1,19,7,158.365,1620
+ovrc,"tracked",classic,0,1,1,19,7,428.792,1620
+ovrc,"tracked",classic,0,1,1,19,8,428.844,1620
+ovrc,"untracked, no sync",classic,1,1,1,19,8,158.375,1620
+ovrc,"untracked + MTLFence chain (serial ref)",classic,1,1,1,19,8,465.766,1620
+ovrc,"no sync",mtl4,1,1,1,19,8,158.325,1620
+ovrc,"queue barriers both ways (serial ref)",mtl4,1,1,1,19,8,467.953,1620
+ovrc,"queue barriers both ways (serial ref)",mtl4,1,1,1,19,9,465.766,1620
+ovrc,"no sync",mtl4,1,1,1,19,9,158.303,1620
+ovrc,"untracked + MTLFence chain (serial ref)",classic,1,1,1,19,9,466.117,1620
+ovrc,"untracked, no sync",classic,1,1,1,19,9,158.375,1620
+ovrc,"tracked",classic,0,1,1,19,9,428.836,1620
+ovrc,"tracked",classic,0,1,1,19,10,428.735,1620
+ovrc,"untracked, no sync",classic,1,1,1,19,10,158.365,1620
+ovrc,"untracked + MTLFence chain (serial ref)",classic,1,1,1,19,10,465.898,1620
+ovrc,"no sync",mtl4,1,1,1,19,10,158.321,1620
+ovrc,"queue barriers both ways (serial ref)",mtl4,1,1,1,19,10,465.556,1620

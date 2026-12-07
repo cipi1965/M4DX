@@ -1,0 +1,442 @@
+test,arm,api,set,must,ok,M,round,us,mhz
+rcv,"tracked (automatic)",classic,0,1,1,61,0,159.906,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,0,152.923,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,0,85.158,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,0,155.283,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,0,158.212,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,0,154.152,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,0,153.125,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,0,157.406,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,0,91.879,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,1,92.169,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,1,122.371,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,1,120.294,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,1,120.442,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,1,117.807,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,1,128.956,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,1,112.923,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,1,123.112,1620
+rcv,"tracked (automatic)",classic,0,1,1,61,1,126.479,1620
+rcv,"tracked (automatic)",classic,0,1,1,61,2,126.416,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,2,124.804,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,2,85.761,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,2,127.836,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,2,130.526,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,2,120.471,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,2,127.541,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,2,126.499,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,2,93.725,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,3,83.992,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,3,128.398,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,3,116.047,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,3,121.850,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,3,126.677,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,3,117.030,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,3,92.498,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,3,125.909,1620
+rcv,"tracked (automatic)",classic,0,1,1,61,3,121.801,1620
+rcv,"tracked (automatic)",classic,0,1,1,61,4,122.706,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,4,123.922,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,4,107.798,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,4,126.583,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,4,126.873,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,4,124.044,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,4,133.513,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,4,125.426,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,4,85.185,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,5,91.547,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,5,128.882,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,5,124.987,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,5,128.636,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,5,128.890,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,5,127.569,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,5,96.967,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,5,129.126,1620
+rcv,"tracked (automatic)",classic,0,1,1,61,5,120.115,1620
+rcv,"tracked (automatic)",classic,0,1,1,61,6,125.237,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,6,119.050,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,6,82.068,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,6,124.692,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,6,121.606,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,6,123.322,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,6,125.882,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,6,126.507,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,6,104.583,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,7,94.497,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,7,126.669,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,7,125.035,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,7,123.483,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,7,125.955,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,7,125.865,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,7,91.851,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,7,126.264,1620
+rcv,"tracked (automatic)",classic,0,1,1,61,7,125.837,1620
+rcv,"tracked (automatic)",classic,0,1,1,61,8,125.087,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,8,126.011,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,8,81.028,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,8,127.163,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,8,125.682,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,8,124.927,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,8,126.238,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,8,125.676,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,8,106.713,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,9,96.499,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,9,124.747,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,9,126.212,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,9,126.253,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,9,126.106,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,9,125.464,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,9,95.338,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,9,126.582,1620
+rcv,"tracked (automatic)",classic,0,1,1,61,9,128.745,1620
+rcv,"tracked (automatic)",classic,0,1,1,61,10,126.645,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,10,126.022,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,10,98.649,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,10,125.920,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,10,125.429,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,10,127.138,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,10,125.772,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,10,124.748,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,10,106.574,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,11,88.933,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,11,123.931,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,11,125.749,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,11,125.401,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,11,124.582,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,11,126.662,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,11,92.858,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,11,125.990,1620
+rcv,"tracked (automatic)",classic,0,1,1,61,11,126.834,1620
+rcv,"tracked (automatic)",classic,0,1,1,61,12,126.944,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,12,126.254,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,12,96.543,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,12,124.946,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,12,122.899,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,12,124.599,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,12,123.495,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,12,124.989,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,12,109.512,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,13,101.365,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,13,122.786,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,13,125.918,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,13,125.091,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,13,125.551,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,13,124.352,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,13,92.574,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,13,125.511,1620
+rcv,"tracked (automatic)",classic,0,1,1,61,13,159.972,1620
+rcv,"tracked (automatic)",classic,0,1,1,61,14,160.309,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,14,160.008,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,14,84.992,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,14,125.269,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,14,124.763,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,14,124.790,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,14,126.487,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,14,126.419,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,14,104.256,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,15,104.313,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,15,124.103,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,15,125.399,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,15,124.478,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,15,124.986,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,15,127.087,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,15,91.031,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,15,126.907,1620
+rcv,"tracked (automatic)",classic,0,1,1,61,15,124.876,1620
+rcv,"tracked (automatic)",classic,0,1,1,61,16,122.860,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,16,122.503,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,16,78.016,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,16,150.616,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,16,155.795,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,16,152.656,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,16,158.652,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,16,158.998,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,16,102.669,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,17,100.375,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,17,157.309,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,17,158.291,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,17,159.195,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,17,158.887,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,17,154.916,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,17,81.300,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,17,121.543,1620
+rcv,"tracked (automatic)",classic,0,1,1,61,17,121.899,1620
+rcv,"tracked (automatic)",classic,0,1,1,61,18,124.581,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,18,125.801,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,18,96.005,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,18,157.791,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,18,157.585,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,18,157.329,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,18,156.170,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,18,156.410,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,18,77.717,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,19,102.959,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,19,157.467,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,19,155.361,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,19,147.717,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,19,157.429,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,19,157.222,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,19,90.794,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,19,126.085,1620
+rcv,"tracked (automatic)",classic,0,1,1,61,19,126.362,1620
+rcv,"tracked (automatic)",classic,0,1,1,61,20,125.486,1620
+rcv,"untracked + MTLFence (render waits before Vertex)",classic,1,1,1,61,20,125.301,1620
+rcv,"untracked, no sync [floor]",classic,1,0,0,61,20,90.876,1620
+rcv,"queue barriers (consumer; render waits Vertex|Fragment)",mtl4,1,1,1,61,20,156.689,1620
+rcv,"queue barriers All->All (consumer)",mtl4,1,1,1,61,20,158.015,1620
+rcv,"M4DX: consumer + producer barriers",mtl4,1,1,1,61,20,161.252,1620
+rcv,"producer barriers only",mtl4,1,1,1,61,20,159.036,1620
+rcv,"MTL4 fences",mtl4,1,1,1,61,20,154.268,1620
+rcv,"no sync [floor]",mtl4,1,0,0,61,20,93.163,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,0,11.647,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,0,14.226,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,0,15.385,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,0,132.257,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,0,9.067,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,0,12.223,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,0,12.234,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,0,14.882,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,0,35.706,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,0,13.236,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,0,83.537,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,0,12.035,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,1,14.291,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,1,85.799,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,1,13.841,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,1,35.065,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,1,11.772,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,1,12.504,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,1,12.783,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,1,13.338,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,1,134.389,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,1,9.624,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,1,9.258,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,1,13.832,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,2,16.245,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,2,15.034,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,2,13.467,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,2,135.023,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,2,9.533,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,2,12.942,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,2,11.493,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,2,13.940,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,2,36.009,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,2,12.421,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,2,88.494,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,2,14.259,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,3,14.838,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,3,87.215,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,3,13.611,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,3,36.042,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,3,14.589,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,3,12.868,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,3,12.652,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,3,14.437,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,3,133.654,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,3,10.015,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,3,12.048,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,3,14.262,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,4,16.055,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,4,15.258,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,4,15.834,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,4,130.293,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,4,8.925,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,4,11.950,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,4,13.205,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,4,14.990,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,4,35.896,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,4,14.191,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,4,82.096,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,4,13.580,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,5,15.841,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,5,83.300,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,5,14.496,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,5,35.834,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,5,12.630,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,5,14.039,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,5,12.988,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,5,16.287,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,5,133.799,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,5,9.900,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,5,13.212,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,5,12.369,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,6,15.521,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,6,12.276,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,6,13.455,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,6,131.389,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,6,9.207,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,6,13.007,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,6,13.630,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,6,14.071,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,6,35.137,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,6,13.533,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,6,83.956,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,6,14.663,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,7,14.917,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,7,84.961,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,7,15.541,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,7,33.658,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,7,12.719,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,7,14.978,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,7,11.226,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,7,15.109,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,7,130.847,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,7,9.912,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,7,13.274,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,7,12.281,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,8,12.086,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,8,14.698,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,8,15.402,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,8,134.166,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,8,9.252,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,8,12.385,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,8,11.482,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,8,13.200,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,8,36.869,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,8,14.368,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,8,86.753,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,8,14.146,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,9,14.122,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,9,84.552,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,9,12.255,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,9,35.116,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,9,12.817,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,9,12.945,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,9,11.750,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,9,14.187,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,9,130.574,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,9,10.361,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,9,13.874,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,9,14.915,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,10,14.996,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,10,13.651,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,10,13.174,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,10,129.564,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,10,12.911,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,10,14.558,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,10,13.411,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,10,13.412,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,10,34.195,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,10,13.073,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,10,85.964,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,10,14.869,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,11,14.495,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,11,81.231,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,11,13.797,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,11,33.858,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,11,13.205,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,11,12.264,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,11,12.124,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,11,13.490,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,11,133.229,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,11,10.452,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,11,12.615,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,11,13.733,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,12,12.493,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,12,13.911,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,12,15.253,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,12,131.892,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,12,10.061,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,12,13.968,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,12,14.222,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,12,13.776,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,12,34.210,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,12,15.129,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,12,82.938,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,12,14.998,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,13,15.000,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,13,81.513,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,13,13.026,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,13,34.020,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,13,12.780,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,13,12.335,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,13,12.240,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,13,14.901,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,13,134.719,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,13,13.255,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,13,13.811,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,13,13.543,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,14,14.743,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,14,16.198,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,14,14.150,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,14,137.084,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,14,12.479,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,14,14.329,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,14,14.417,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,14,13.693,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,14,34.913,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,14,14.352,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,14,89.226,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,14,14.699,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,15,15.377,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,15,83.785,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,15,14.190,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,15,34.469,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,15,17.524,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,15,13.844,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,15,13.170,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,15,16.766,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,15,134.963,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,15,9.712,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,15,13.965,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,15,14.931,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,16,13.244,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,16,14.423,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,16,16.475,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,16,134.985,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,16,9.309,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,16,13.008,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,16,14.120,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,16,13.959,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,16,36.022,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,16,14.585,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,16,82.921,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,16,15.545,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,17,15.719,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,17,80.349,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,17,12.878,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,17,35.250,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,17,14.234,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,17,14.562,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,17,13.003,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,17,13.244,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,17,133.341,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,17,10.225,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,17,12.821,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,17,13.489,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,18,13.584,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,18,13.145,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,18,14.239,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,18,136.958,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,18,9.995,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,18,14.821,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,18,18.810,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,18,15.808,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,18,36.910,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,18,12.662,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,18,88.310,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,18,16.006,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,19,18.444,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,19,86.899,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,19,12.732,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,19,33.412,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,19,14.177,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,19,13.409,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,19,11.543,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,19,12.062,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,19,130.697,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,19,10.184,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,19,14.401,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,19,12.462,1620
+ev,"C 1 queue, tracked buffers (automatic)",classic,0,1,1,192,20,14.262,1620
+ev,"C 1 queue, MTLEvent signal+wait",classic,1,1,1,192,20,12.759,1620
+ev,"C 2 queues, MTLEvent",classic,1,1,1,192,20,14.202,1620
+ev,"C 2 queues, MTLSharedEvent",classic,1,1,1,192,20,132.996,1620
+ev,"C 1 queue, untracked, no sync [floor]",classic,1,0,0,192,20,9.336,1620
+ev,"M 1 queue, queue barrier",mtl4,1,1,1,192,20,14.189,1620
+ev,"M 1 queue, MTLEvent signal+wait",mtl4,1,1,1,192,20,12.504,1620
+ev,"M 2 queues, MTLEvent",mtl4,1,1,1,192,20,13.231,1620
+ev,"M 2 queues, MTLSharedEvent",mtl4,1,1,1,192,20,35.467,1620
+ev,"M 1 queue, no sync [floor]",mtl4,1,0,0,192,20,12.900,1620
+ev,"mixed C<->M queues, MTLSharedEvent",mixed,1,1,1,192,20,85.525,1620
+ev,"mixed C<->M queues, MTLEvent",mixed,1,1,1,192,20,16.157,1620
