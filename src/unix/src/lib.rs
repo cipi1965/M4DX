@@ -344,7 +344,7 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
         // here once the queue's earlier operations have.
         if encode_pool::deferred_submit() && !capture::on() && p.value >= f.event().signaledValue() {
             // M4DX_GPU_EVENT: promised on the fence's GPU event now, so a Wait on another queue can wait there.
-            let promised = if gpuevent::on() { f.gpu_promise(p.value) } else { None };
+            let promised = if gpuevent::on() { f.gpu_promise(p.value, Arc::as_ptr(&q) as usize) } else { None };
             q.enqueue(queue::DeferredOp::Signal(f, p.value, promised));
             return STATUS_SUCCESS;
         }

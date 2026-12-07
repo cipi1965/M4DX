@@ -472,15 +472,14 @@ impl Queue {
                     crate::stats::count(crate::stats::GPU_EVENT_EMPTY_COMMITS, 1);
                 }
             }
-            let evs = f.gpu_signal_events(value, promised);
-            if !evs.is_empty() {
-                for ev in &evs {
-                    self.mtl.signalEvent_value(ev, value);
-                }
-                crate::stats::count(crate::stats::GPU_EVENT_SIGNALS, evs.len() as u64);
-                st.tl.forward(st.next_value, f.forward_target(value), value);
-                return;
+            // The fence's GPU event, if this queue owns it (Waits on other queues may use it), and the forward.
+            let evs = f.gpu_signal_events(value, promised, self as *const Queue as usize);
+            for ev in &evs {
+                self.mtl.signalEvent_value(ev, value);
             }
+            crate::stats::count(crate::stats::GPU_EVENT_SIGNALS, evs.len() as u64);
+            st.tl.forward(st.next_value, f.forward_target(value), value);
+            return;
         }
         let ev = f.event();
         self.mtl.signalEvent_value(ProtocolObject::from_ref(&*ev), value);
