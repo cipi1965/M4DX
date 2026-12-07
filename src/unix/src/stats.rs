@@ -171,6 +171,37 @@ pub fn barrier_kind(kind: &'static str, after: u64, before: u64) {
     }
 }
 
+/// Compute encoders opened in a command buffer, by source and by what the command buffer's previous
+/// encoder was (another compute encoder's source, `R` a render encoder, `-` none): printed as
+/// `cenc prev>src=n` (M4DX_ENC_FOLD's census; research/fix_encfold.md). Encoders a fold kept open
+/// instead (`cfold src=n`).
+static CENC: std::sync::Mutex<Option<std::collections::HashMap<(&'static str, &'static str), u64>>> = std::sync::Mutex::new(None);
+static CFOLD: std::sync::Mutex<Option<std::collections::HashMap<&'static str, u64>>> = std::sync::Mutex::new(None);
+thread_local! {
+    /// (command buffer, source of its last encoder).
+    static LAST_ENC: std::cell::Cell<(usize, &'static str)> = const { std::cell::Cell::new((0, "-")) };
+}
+
+/// An encoder opens in command buffer `cb` (its address): `src` names a compute encoder's source, `R` a
+/// render encoder.
+pub fn enc_open(cb: usize, src: &'static str) {
+    if !enabled() {
+        return;
+    }
+    let (last, prev) = LAST_ENC.with(|c| c.replace((cb, src)));
+    if src != "R" {
+        let prev = if last == cb { prev } else { "-" };
+        *CENC.lock().unwrap().get_or_insert_with(Default::default).entry((prev, src)).or_default() += 1;
+    }
+}
+
+/// Work of `src` went into the open compute encoder instead of an encoder of its own (M4DX_ENC_FOLD).
+pub fn enc_fold(src: &'static str) {
+    if enabled() {
+        *CFOLD.lock().unwrap().get_or_insert_with(Default::default).entry(src).or_default() += 1;
+    }
+}
+
 /// GPU busy time: commit feedback reports each commit's GPU start and end (seconds, host clock).
 /// Spans are merged with the previous end so overlapping commits (several queues) count once;
 /// feedback arrives roughly in completion order, so this is a close approximation of busy time.
@@ -290,6 +321,22 @@ fn write_report(now: u64, last: u64) {
         line += " | barrier_kinds";
         for ((kind, a, b), n) in v {
             line += &format!(" {kind}:{a:#x}>{b:#x}={n}");
+        }
+    }
+    if let Some(k) = CENC.lock().unwrap().take() {
+        let mut v: Vec<_> = k.into_iter().collect();
+        v.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        line += " | cenc";
+        for ((prev, src), n) in v {
+            line += &format!(" {prev}>{src}={n}");
+        }
+    }
+    if let Some(k) = CFOLD.lock().unwrap().take() {
+        let mut v: Vec<_> = k.into_iter().collect();
+        v.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        line += " | cfold";
+        for (src, n) in v {
+            line += &format!(" {src}={n}");
         }
     }
     // GPU busy time in the window, and per presented frame (what a speed gate should compare when

@@ -480,7 +480,7 @@ impl Queue {
             return;
         }
         let Some(cb) = self.begin(st) else { return };
-        if let Some(enc) = cb.computeCommandEncoder() {
+        if let Some(enc) = new_cenc(&cb, "sigflush") {
             let all = MTLStages::Dispatch | MTLStages::Blit | MTLStages::Vertex | MTLStages::Fragment | MTLStages::Object | MTLStages::Mesh | MTLStages::Tile;
             enc.barrierAfterQueueStages_beforeStages_visibilityOptions(all, MTLStages::Dispatch | MTLStages::Blit, MTL4VisibilityOptions::Device);
             enc.endEncoding();
@@ -774,7 +774,11 @@ impl Queue {
         let mut c = self.begin(st).ok_or("no command buffer")?;
         if ecl_barrier {
             crate::passlog::line(|| "X".to_string());
-            encode_ecl_barrier(&c).ok_or("no compute encoder")?;
+            if enc_fold() && !lists.is_empty() {
+                ecl_open(&c)?;
+            } else {
+                encode_ecl_barrier(&c).ok_or("no compute encoder")?;
+            }
         }
         let tailed = tail.is_some();
         let mut carry: Option<Carry> = None;
@@ -805,6 +809,7 @@ impl Queue {
             }
             None => false,
         };
+        ecl_close(&c);
         crate::passlog::line(|| "U p".to_string());
         self.end_and_commit(st, &c);
         Ok(ChunkOut { tail, undef: ecl.map(|e| e.undef).unwrap_or_default(), carried })
@@ -940,7 +945,11 @@ impl Queue {
                     if ecl_in_cb == Some(true) {
                         ecl_in_cb = Some(false);
                         crate::passlog::line(|| "X".to_string());
-                        encode_ecl_barrier(&c).ok_or("no compute encoder")?;
+                        if enc_fold() {
+                            ecl_open(&c)?;
+                        } else {
+                            encode_ecl_barrier(&c).ok_or("no compute encoder")?;
+                        }
                     }
                     c
                 }
@@ -1001,6 +1010,14 @@ thread_local! {
 
 fn note_encoder() {
     ENCODERS_HERE.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+/// M4DX_ENC_FOLD: work of `src` continued the open compute encoder instead of opening one. Counted for
+/// M4DX_STATS (`cfold`), and as an encoder for the chunked commits (M4DX_QUEUE_CHUNK), so command buffers
+/// are cut where they would be without the fold.
+fn fold_noted(src: &'static str) {
+    crate::stats::enc_fold(src);
+    note_encoder();
 }
 
 fn encoders_here() -> u32 {
@@ -1158,13 +1175,55 @@ impl ChunkJob {
     }
 }
 
+/// A compute encoder in `cb`, counted by source for M4DX_STATS (`cenc`).
+fn new_cenc(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &'static str) -> Option<Retained<ProtocolObject<dyn MTL4ComputeCommandEncoder>>> {
+    crate::stats::enc_open(cb as *const _ as *const u8 as usize, src);
+    cb.computeCommandEncoder()
+}
+
 /// The ExecuteCommandLists barrier encoder (see `Queue::ecl_barrier`), at the start of `cb`.
 fn encode_ecl_barrier(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> Option<()> {
-    let enc = cb.computeCommandEncoder()?;
+    let enc = new_cenc(cb, "ecl")?;
     enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Dispatch | MTLStages::Blit, MTL4VisibilityOptions::Device);
     enc.barrierAfterStages_beforeQueueStages_visibilityOptions(MTLStages::Dispatch | MTLStages::Blit, MTLStages::All, MTL4VisibilityOptions::Device);
     enc.endEncoding();
     Some(())
+}
+
+thread_local! {
+    /// M4DX_ENC_FOLD: the ExecuteCommandLists barrier encoder left open by `ecl_open` (command buffer, encoder)
+    /// for the call's first list to continue (encode_stream_carry).
+    static ECL_OPEN: std::cell::RefCell<Option<(usize, Retained<ProtocolObject<dyn MTL4ComputeCommandEncoder>>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// M4DX_ENC_FOLD: `encode_ecl_barrier` without its end. The encoder waits for all earlier work on the queue
+/// (its consumer barrier, at its start) and stays open: the call's first list continues it with its first
+/// dispatches, copies or UAV clears instead of opening a compute encoder of its own (an MTL4 compute-encoder
+/// boundary costs 10-20 µs on Apple8, research/m3vm4_sync.md), or ends it before any other encoder. Its end
+/// then makes all later work wait for it (the producer barrier, Interp::ecl_cenc), as the empty encoder's did.
+fn ecl_open(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> Result<(), &'static str> {
+    let enc = new_cenc(cb, "ecl").ok_or("no compute encoder")?;
+    enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Dispatch | MTLStages::Blit, MTL4VisibilityOptions::Device);
+    let old = ECL_OPEN.with(|e| e.borrow_mut().replace((cb as *const _ as *const u8 as usize, enc)));
+    debug_assert!(old.is_none());
+    Ok(())
+}
+
+/// The encoder `ecl_open` left open in `cb`, if any (taken).
+fn ecl_take(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> Option<Retained<ProtocolObject<dyn MTL4ComputeCommandEncoder>>> {
+    let addr = cb as *const _ as *const u8 as usize;
+    ECL_OPEN.with(|e| {
+        let mut g = e.borrow_mut();
+        if g.as_ref().is_some_and(|(c, _)| *c == addr) { g.take().map(|(_, e)| e) } else { None }
+    })
+}
+
+/// Ends an `ecl_open` encoder no list took (none should be left; before `cb` ends).
+fn ecl_close(cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
+    if let Some(enc) = ecl_take(cb) {
+        enc.barrierAfterStages_beforeQueueStages_visibilityOptions(MTLStages::Dispatch | MTLStages::Blit, MTLStages::All, MTL4VisibilityOptions::Device);
+        enc.endEncoding();
+    }
 }
 
 /// The barrier at the end of a list (Sync::tail): an encoder that waits for earlier `after` stages and
@@ -1173,7 +1232,7 @@ fn encode_tail_barrier(cb: &ProtocolObject<dyn MTL4CommandBuffer>, after: MTLSta
     if barrier_mode() == 2 || Sync::full() {
         return;
     }
-    let Some(enc) = cb.computeCommandEncoder() else { return };
+    let Some(enc) = new_cenc(cb, "tail") else { return };
     let e: &ProtocolObject<dyn MTL4CommandEncoder> = ProtocolObject::from_ref(&*enc);
     let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
     let here = MTLStages::Dispatch | MTLStages::Blit;
@@ -1671,6 +1730,16 @@ impl Encoder {
         if let Some(t) = tail.as_mut().and_then(|t| t.take()) {
             it.sync.adopt_tail(t);
         }
+        // M4DX_ENC_FOLD: the ExecuteCommandLists barrier encoder (ecl_open) is this list's open compute encoder;
+        // its end passes the wait for all earlier work on to everything after it, as encode_ecl_barrier's.
+        if let Some(e) = ecl_take(&cur) {
+            it.sync.producer |= MTLStages::All;
+            it.cenc = Some(e);
+            it.ecl_cenc = true;
+            it.pl_cops = 0;
+            it.ctab_bound = false;
+            it.cpso = None;
+        }
         // M4DX_RR_NARROW: lists encoded in order on the queue thread, with the carried barrier state.
         it.sync.rr = tail.is_some() && crate::uavres::rr_narrow() && list_carry() && narrow_stages() && barrier_mode() == 0 && !Sync::full() && !list_sync_full();
         let base = match ecl.as_deref_mut() {
@@ -1761,7 +1830,7 @@ impl Encoder {
                         // The predicate is GPU data: copy it out, run everything so far, then read it.
                         let (cpu, _) = up.alloc(&self.device, 8, done, retire).ok_or("upload ring")?;
                         let (chunk, off) = up.last();
-                        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        let enc = new_cenc(cb, "pred").ok_or("no compute encoder")?;
                         it.sync.internal(ProtocolObject::from_ref(&*enc));
                         unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&b.mtl, c.offset as _, &chunk, off as _, 8) };
                         enc.endEncoding();
@@ -1956,7 +2025,13 @@ impl Encoder {
                 }
                 wire::M4DX_OP_COPY_TEXTURE => {
                     let c = read::<wire::m4dx_cmd_copy_texture>(rec)?;
-                    it.end_encoder();
+                    // M4DX_ENC_FOLD: the plain copy continues the open compute encoder (copy_encoder).
+                    let fold = enc_fold();
+                    if fold {
+                        it.end_render();
+                    } else {
+                        it.end_encoder();
+                    }
                     let (Some(s), Some(d)) = (unsafe { handles::texture(c.src) }, unsafe { handles::texture(c.dst) }) else { return Err("bad copy texture") };
                     if !sub_ok(&s, c.src_mip, c.src_slice) || !sub_ok(&d, c.dst_mip, c.dst_slice) {
                         bytes = &bytes[size..];
@@ -1982,7 +2057,8 @@ impl Encoder {
                         let pitch = w as usize * bpp;
                         let image = pitch * h as usize;
                         let (buf, off) = up.scratch(&self.device, (image * dd as usize) as u64, done, retire).ok_or("scratch")?;
-                        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        it.end_compute();
+                        let enc = new_cenc(cb, "copy_stage").ok_or("no compute encoder")?;
                         it.sync.transfer(ProtocolObject::from_ref(&*enc));
                         unsafe {
                             enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
@@ -1991,7 +2067,7 @@ impl Encoder {
                             );
                         }
                         enc.endEncoding();
-                        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        let enc = new_cenc(cb, "copy_stage2").ok_or("no compute encoder")?;
                         full_barrier(ProtocolObject::from_ref(&*enc));
                         unsafe {
                             enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
@@ -2030,7 +2106,8 @@ impl Encoder {
                         let pitch = ew as usize * bpe as usize;
                         let image = pitch * eh as usize;
                         let (buf, off) = up.scratch(&self.device, (image * dd as usize) as u64, done, retire).ok_or("scratch")?;
-                        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        it.end_compute();
+                        let enc = new_cenc(cb, "copy_bc").ok_or("no compute encoder")?;
                         it.sync.transfer(ProtocolObject::from_ref(&*enc));
                         unsafe {
                             enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
@@ -2039,7 +2116,7 @@ impl Encoder {
                             );
                         }
                         enc.endEncoding();
-                        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        let enc = new_cenc(cb, "copy_bc2").ok_or("no compute encoder")?;
                         full_barrier(ProtocolObject::from_ref(&*enc));
                         unsafe {
                             enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
@@ -2071,7 +2148,8 @@ impl Encoder {
                         let pitch = w as usize * sbpe as usize;
                         let image = pitch * h as usize;
                         let (buf, off) = up.scratch(&self.device, (image * dd as usize) as u64, done, retire).ok_or("scratch")?;
-                        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        it.end_compute();
+                        let enc = new_cenc(cb, "copy_fmt").ok_or("no compute encoder")?;
                         it.sync.transfer(ProtocolObject::from_ref(&*enc));
                         unsafe {
                             enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
@@ -2080,7 +2158,7 @@ impl Encoder {
                             );
                         }
                         enc.endEncoding();
-                        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        let enc = new_cenc(cb, "copy_fmt2").ok_or("no compute encoder")?;
                         full_barrier(ProtocolObject::from_ref(&*enc));
                         unsafe {
                             enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
@@ -2092,13 +2170,21 @@ impl Encoder {
                         bytes = &bytes[size..];
                         continue;
                     }
-                    let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
-                    if it.sync.copy_known(c.src, c.dst) {
-                        crate::passlog::ev(|| "C t copy_texture n".to_string());
-                        it.sync.copy(ProtocolObject::from_ref(&*enc), false);
+                    let enc = if fold {
+                        if it.folds_into() {
+                            fold_noted("copy_tex");
+                        }
+                        self.copy_encoder(cb, &mut it, c.src, c.dst)?
                     } else {
-                        it.sync.transfer(ProtocolObject::from_ref(&*enc));
-                    }
+                        let enc = new_cenc(cb, "copy_tex").ok_or("no compute encoder")?;
+                        if it.sync.copy_known(c.src, c.dst) {
+                            crate::passlog::ev(|| "C t copy_texture n".to_string());
+                            it.sync.copy(ProtocolObject::from_ref(&*enc), false);
+                        } else {
+                            it.sync.transfer(ProtocolObject::from_ref(&*enc));
+                        }
+                        enc
+                    };
                     unsafe {
                         enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                             &s.mtl,
@@ -2112,7 +2198,9 @@ impl Encoder {
                             MTLOrigin { x: c.dx as _, y: c.dy as _, z: c.dz as _ },
                         )
                     };
-                    enc.endEncoding();
+                    if !fold {
+                        enc.endEncoding();
+                    }
                 }
                 wire::M4DX_OP_WRITE_QUERY => {
                     let c = read::<wire::m4dx_cmd_write_query>(rec)?;
@@ -2139,7 +2227,7 @@ impl Encoder {
                         let k = self.device.so_kernels.get_or_init(|| crate::so::Kernels::new(&self.device));
                         let Ok(k) = k else { return Err("SO kernels") };
                         let slot = dst.gpu_va + c.offset;
-                        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        let enc = new_cenc(cb, "query_so").ok_or("no compute encoder")?;
                         it.sync.internal(ProtocolObject::from_ref(&*enc));
                         if c.kind == wire::M4DX_QUERY_SO_BEGIN {
                             let Some((b, off)) = &it.so_stats else { return Err("SO stats buffer") };
@@ -2174,7 +2262,7 @@ impl Encoder {
                                     let args = (dst.gpu_va + c.offset).to_le_bytes();
                                     let (cpu, gpu) = up.alloc(&self.device, 8, done, retire).ok_or("upload ring")?;
                                     unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, 8) };
-                                    let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                                    let enc = new_cenc(cb, "query_bool").ok_or("no compute encoder")?;
                                     it.sync.internal(ProtocolObject::from_ref(&*enc));
                                     enc.setComputePipelineState(&p);
                                     self.tset(gpu, 0);
@@ -2223,7 +2311,7 @@ impl Encoder {
                         _ => {}
                     }
                     unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), cpu, size) };
-                    let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                    let enc = new_cenc(cb, "query_write").ok_or("no compute encoder")?;
                     it.sync.internal(ProtocolObject::from_ref(&*enc));
                     unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&chunk, off as _, &dst.mtl, c.offset as _, size) };
                     enc.endEncoding();
@@ -2302,7 +2390,7 @@ impl Encoder {
                         }
                         let (cpu, gpu) = up.alloc(&self.device, a.len() as u64, done, retire).ok_or("upload ring")?;
                         unsafe { std::ptr::copy_nonoverlapping(a.as_ptr(), cpu, a.len()) };
-                        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                        let enc = new_cenc(cb, "ei_args").ok_or("no compute encoder")?;
                         it.sync.internal(ProtocolObject::from_ref(&*enc));
                         enc.setComputePipelineState(&p);
                         self.tset(gpu, 0);
@@ -2324,10 +2412,11 @@ impl Encoder {
                                 Some(e) => {
                                     let e = e.clone();
                                     it.sync.app_continue(ProtocolObject::from_ref(&*e), None);
+                                    it.pl_cops += 1;
                                     e
                                 }
                                 None => {
-                                    let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                                    let e = new_cenc(cb, "ei_dispatch").ok_or("no compute encoder")?;
                                     it.sync.app(ProtocolObject::from_ref(&*e), None);
                                     it.cenc = Some(e.clone());
                                     it.ctab_bound = false;
@@ -2358,7 +2447,7 @@ impl Encoder {
                         if n > 0 && bytes_n <= UPLOAD_CHUNK {
                             let (cpu, _) = up.alloc(&self.device, bytes_n, done, retire).ok_or("upload ring")?;
                             let (chunk, off) = up.last();
-                            let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                            let enc = new_cenc(cb, "ei_emu").ok_or("no compute encoder")?;
                             it.sync.internal(ProtocolObject::from_ref(&*enc));
                             unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&src.0, src.1 as _, &chunk, off as _, bytes_n as _) };
                             enc.endEncoding();
@@ -2409,7 +2498,7 @@ impl Encoder {
                     a.extend_from_slice(&c.value.to_le_bytes());
                     let (cpu, gpu) = up.alloc(&self.device, a.len() as u64, done, retire).ok_or("upload ring")?;
                     unsafe { std::ptr::copy_nonoverlapping(a.as_ptr(), cpu, a.len()) };
-                    let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                    let enc = new_cenc(cb, "write_imm").ok_or("no compute encoder")?;
                     it.sync.internal(ProtocolObject::from_ref(&*enc));
                     enc.setComputePipelineState(&p);
                     self.tset(gpu, 0);
@@ -2419,7 +2508,13 @@ impl Encoder {
                 }
                 wire::M4DX_OP_CLEAR_UAV => {
                     let mut c = read::<wire::m4dx_cmd_clear_uav>(rec)?;
-                    it.end_encoder();
+                    // M4DX_ENC_FOLD: the clear kernel continues the open compute encoder (transfer_encoder).
+                    let fold = enc_fold();
+                    if fold {
+                        it.end_render();
+                    } else {
+                        it.end_encoder();
+                    }
                     let tex = if c.texture != 0 { unsafe { handles::texture(c.texture) } } else { None };
                     // A uint clear of a float texture whose bits must stay exact: write the packed texel
                     // through an integer alias view of the cleared mip and slices.
@@ -2438,6 +2533,7 @@ impl Encoder {
                         let v = if !t.mtl.usage().contains(MTLTextureUsage::PixelFormatView) {
                             // M4DX_TEX_USAGE_NARROW: no alias view without PixelFormatView; copy the
                             // packed texels in from a buffer instead (just as bit-exact).
+                            it.end_compute();
                             self.clear_uav_staged(cb, &mut it.sync, up, done, retire, t, &c, first, n.max(1))?;
                             skip = true;
                             None
@@ -2465,14 +2561,24 @@ impl Encoder {
                             let Some(p) = k.pipeline(&self.device, &name) else { return Err("clear kernel") };
                             let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
                             unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
-                            let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
-                            it.sync.transfer(ProtocolObject::from_ref(&*enc));
+                            let enc = if fold {
+                                if it.folds_into() {
+                                    fold_noted("clear_uav");
+                                }
+                                self.transfer_encoder(cb, &mut it)?
+                            } else {
+                                let enc = new_cenc(cb, "clear_uav").ok_or("no compute encoder")?;
+                                it.sync.transfer(ProtocolObject::from_ref(&*enc));
+                                enc
+                            };
                             enc.setComputePipelineState(&p);
                             self.tset(gpu, 0);
                             enc.setArgumentTable(Some(&self.table));
                             let tg = MTLSize { width: if grid.height > 1 { 8 } else { 64 }, height: if grid.height > 1 { 8 } else { 1 }, depth: 1 };
                             enc.dispatchThreads_threadsPerThreadgroup(grid, tg);
-                            enc.endEncoding();
+                            if !fold {
+                                enc.endEncoding();
+                            }
                         }
                         (Err(e), _) => {
                             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2587,6 +2693,7 @@ impl Encoder {
                             }
                         }
                     }
+                    crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
                     let enc = cb.renderCommandEncoderWithDescriptor(&rp).ok_or("no resolve encoder")?;
                     crate::passlog::ev(|| "K m".to_string());
                     it.sync.transfer(ProtocolObject::from_ref(&*enc));
@@ -2598,7 +2705,7 @@ impl Encoder {
                         let (dw, dh) = ((d.width >> c.dst_mip).max(1) as i64, (d.height >> c.dst_mip).max(1) as i64);
                         let (w, h) = ((r - l).min(dw - c.dst_x as i64), (b - top).min(dh - c.dst_y as i64));
                         if w > 0 && h > 0 {
-                            let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                            let enc = new_cenc(cb, "resolve_copy").ok_or("no compute encoder")?;
                             it.sync.transfer(ProtocolObject::from_ref(&*enc));
                             unsafe {
                                 enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
@@ -2996,6 +3103,7 @@ impl Encoder {
         att.setStoreAction(MTLStoreAction::Store);
         let v = crate::formats::clear_color(att.texture().map_or(MTLPixelFormat::Invalid, |t| t.pixelFormat()), c.rgba);
         att.setClearColor(MTLClearColor { red: v[0], green: v[1], blue: v[2], alpha: v[3] });
+        crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
         crate::passlog::ev(|| format!("K c {:x}:{}:{}:{} {}x{}", c.texture, c.mip, c.slice, att.texture().map_or(0, |t| t.pixelFormat().0), tex.width >> c.mip, tex.height >> c.mip));
         sync.pass(ProtocolObject::from_ref(&*enc), &[c.texture]);
@@ -3068,6 +3176,7 @@ impl Encoder {
         };
         let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
+        crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return Ok(()) };
         crate::passlog::ev(|| "K x".to_string());
         sync.pass(ProtocolObject::from_ref(&*enc), &[handle]);
@@ -3125,14 +3234,14 @@ impl Encoder {
         let p = k.pipeline(&self.device, &name).ok_or("clear kernel")?;
         let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
-        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+        let enc = new_cenc(cb, "clear_uav_stage").ok_or("no compute encoder")?;
         sync.transfer(ProtocolObject::from_ref(&*enc));
         enc.setComputePipelineState(&p);
         unsafe { self.table.setAddress_atIndex(gpu, 0) };
         enc.setArgumentTable(Some(&self.table));
         enc.dispatchThreads_threadsPerThreadgroup(grid, MTLSize { width: 64, height: 1, depth: 1 });
         enc.endEncoding();
-        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+        let enc = new_cenc(cb, "clear_uav_stage2").ok_or("no compute encoder")?;
         full_barrier(ProtocolObject::from_ref(&*enc));
         for i in 0..n {
             let (slice, z) = if three_d { (0, first + i) } else { (first + i, 0) };
@@ -3217,6 +3326,7 @@ impl Encoder {
         let args = crate::resolve::args(&src, (l - dx, t - dy), mode, c.src_slice);
         let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
+        crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return Ok(()) };
         crate::passlog::ev(|| "K x".to_string());
         sync.transfer(ProtocolObject::from_ref(&*enc));
@@ -3256,6 +3366,7 @@ impl Encoder {
             sa.setStoreAction(MTLStoreAction::Store);
             sa.setClearStencil(c.stencil);
         }
+        crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
         crate::passlog::ev(|| format!("K d {:x}:{}:{}:{} {}x{} f{}", c.texture, c.mip, c.slice, tex.mtl.pixelFormat().0, tex.width >> c.mip, tex.height >> c.mip, c.flags));
         sync.pass(ProtocolObject::from_ref(&*enc), &[c.texture]);
@@ -3287,7 +3398,7 @@ impl Encoder {
                 e
             }
             None => {
-                let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+                let e = new_cenc(cb, "dispatch").ok_or("no compute encoder")?;
                 crate::passlog::ev(|| "C d".to_string());
                 it.pl_cops = 1;
                 it.sync.app(ProtocolObject::from_ref(&*e), access.as_ref());
@@ -3408,7 +3519,7 @@ impl Encoder {
         let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
         let Ok(k) = k else { return Err("query kernels") };
         let p = k.pipeline(&self.device, "query_add").ok_or("query kernel")?;
-        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+        let enc = new_cenc(cb, "query_add").ok_or("no compute encoder")?;
         it.sync.internal(ProtocolObject::from_ref(&*enc));
         enc.setComputePipelineState(&p);
         for &q in &it.occlusion {
@@ -3583,7 +3694,7 @@ impl Encoder {
                 it.cpso = None;
                 return Ok(e);
             }
-            let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+            let e = new_cenc(cb, "copy_n").ok_or("no compute encoder")?;
             crate::passlog::ev(|| format!("C t {} n", crate::stats::pass_end_name(it.op)));
             it.pl_cops = 1;
             it.sync.copy(ProtocolObject::from_ref(&*e), false);
@@ -3600,7 +3711,7 @@ impl Encoder {
             it.cpso = None;
             return Ok(e);
         }
-        let e = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+        let e = new_cenc(cb, "copy").ok_or("no compute encoder")?;
         crate::passlog::ev(|| format!("C t {}", crate::stats::pass_end_name(it.op)));
         it.pl_cops = 1;
         it.sync.transfer(ProtocolObject::from_ref(&*e));
@@ -3667,7 +3778,7 @@ impl Encoder {
         let args = crate::so::update_args(filled, size, so.strides, prims, so.verts, mask, it.so_info_gpu, it.so_stats_gpu);
         let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
-        let enc = cb.computeCommandEncoder().ok_or("no compute encoder")?;
+        let enc = new_cenc(cb, "so_update").ok_or("no compute encoder")?;
         it.sync.internal(ProtocolObject::from_ref(&*enc));
         enc.setComputePipelineState(k.update());
         self.tset(gpu, 0);
@@ -3927,6 +4038,7 @@ impl Encoder {
         // Clears this pass didn't take over run first: its draws may sample those textures.
         self.flush_clears(cb, it);
         let t = crate::stats::ops_enabled().then(std::time::Instant::now);
+        crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return false };
         if let Some(t) = t {
             crate::stats::op_time(crate::stats::OP_RENDER_OPEN, t.elapsed().as_nanos() as u64);
@@ -4573,6 +4685,8 @@ struct Interp {
     /// The pipeline whose state the open compute encoder has set by encode_dispatch (None after any
     /// other compute pipeline state was set on it).
     cpso: Option<Arc<ComputePipeline>>,
+    /// M4DX_ENC_FOLD: the open compute encoder is the ExecuteCommandLists barrier's (ecl_open).
+    ecl_cenc: bool,
 }
 
 #[derive(Default)]
@@ -4774,7 +4888,7 @@ impl Interp {
             self.pass_vis = false;
             // Occlusion work recorded inside the pass: one 1-thread kernel, right after it.
             if let Some(q) = self.qops.take() {
-                if let Some(enc) = q.cb.computeCommandEncoder() {
+                if let Some(enc) = new_cenc(&q.cb, "qops") {
                     self.sync.internal(ProtocolObject::from_ref(&*enc));
                     enc.setComputePipelineState(&q.pso);
                     unsafe { q.table.setAddress_atIndex(q.gpu, 0) };
@@ -4805,7 +4919,16 @@ impl Interp {
         self.vis_region.as_ref().map_or(0, |r| VIS_SLOTS - r.3)
     }
 
+    /// M4DX_ENC_FOLD: work about to continue the open compute encoder saves an encoder of its own. The first
+    /// work in the ExecuteCommandLists barrier's encoder is counted when it ends (end_compute).
+    fn folds_into(&self) -> bool {
+        self.cenc.is_some() && !(self.ecl_cenc && self.pl_cops == 0)
+    }
+
     fn end_compute(&mut self) {
+        if std::mem::take(&mut self.ecl_cenc) && self.pl_cops > 0 {
+            fold_noted("ecl");
+        }
         if let Some(e) = self.cenc.take() {
             crate::passlog::ev(|| format!("c {} {}", self.pl_cops, crate::stats::pass_end_name(self.op)));
             let t = crate::stats::ops_enabled().then(std::time::Instant::now);
@@ -6051,6 +6174,17 @@ fn gate_wait(f: &crate::device::Fence, ev: &ProtocolObject<dyn MTLSharedEvent>, 
         }
         crate::device::gate_wait_change(seq, std::time::Duration::from_millis(100));
     }
+}
+
+/// M4DX_ENC_FOLD=1: fewer MTL4 compute-encoder boundaries, each 10-20 µs of GPU time on Apple8 and 3-7 µs on
+/// the M5 Max (research/m3vm4_sync.md, research/fix_encfold.md). The ExecuteCommandLists barrier encoder stays
+/// open for the call's first list (ecl_open), and CopyTextureRegion's plain copies and ClearUnorderedAccessView
+/// continue the open compute encoder with an encoder barrier plus their full queue barrier (copy_encoder /
+/// transfer_continue), as buffer copies and consecutive dispatches already do, instead of ending it and
+/// opening one of their own. Only with the default barrier mode. Off by default.
+pub(crate) fn enc_fold() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_ENC_FOLD").is_ok_and(|v| v.trim() == "1") && barrier_mode() == 0)
 }
 
 fn ecl_idle_skip() -> bool {
