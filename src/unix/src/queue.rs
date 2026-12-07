@@ -1008,8 +1008,15 @@ thread_local! {
     static ENCODERS_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-fn note_encoder() {
+fn count_encoder() {
     ENCODERS_HERE.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+/// A new encoder of application work begins.
+fn note_encoder(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
+    count_encoder();
+    // M4DX_TS_INLINE=1: timestamps deferred to the next encoder.
+    crate::timestamps::at_encoder_start(enc);
 }
 
 /// M4DX_ENC_FOLD: work of `src` continued the open compute encoder instead of opening one. Counted for
@@ -1017,7 +1024,7 @@ fn note_encoder() {
 /// are cut where they would be without the fold.
 fn fold_noted(src: &'static str) {
     crate::stats::enc_fold(src);
-    note_encoder();
+    count_encoder();
 }
 
 fn encoders_here() -> u32 {
@@ -1780,10 +1787,19 @@ impl Encoder {
             records += 1;
             it.pos = base + index;
             index += 1;
+            // The record is an EndQuery(TIMESTAMP) that ended the previous list's carried render pass
+            // (stats::TS_AT_CARRY; with M4DX_TS_INLINE the pass stays open until the stamp is in it).
+            let mut ts_carried = false;
             if it.carry.is_some() {
                 let op = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const wire::m4dx_cmd_header) }.op as u32;
-                // Only state, barriers and draws keep the previous list's pass open (draws: prepare_draw).
-                if records >= RECORDS_PER_CB || !(clear_neutral(op) || op == wire::M4DX_OP_BARRIER) {
+                let ts = op == wire::M4DX_OP_WRITE_QUERY
+                    && bytes.len() >= size_of::<wire::m4dx_cmd_write_query>()
+                    && unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const wire::m4dx_cmd_write_query) }.kind == wire::M4DX_QUERY_TIMESTAMP;
+                // Only state, barriers and draws keep the previous list's pass open (draws: prepare_draw);
+                // with M4DX_TS_INLINE, a timestamp until it is written into the pass (M4DX_OP_WRITE_QUERY).
+                let ts_inline = ts && crate::timestamps::inline() && it.pending_clears.is_empty();
+                if records >= RECORDS_PER_CB || !(clear_neutral(op) || op == wire::M4DX_OP_BARRIER || ts_inline) {
+                    ts_carried = ts;
                     it.end_carry();
                 }
             }
@@ -2205,6 +2221,22 @@ impl Encoder {
                 wire::M4DX_OP_WRITE_QUERY => {
                     let c = read::<wire::m4dx_cmd_write_query>(rec)?;
                     let Some(dst) = (unsafe { handles::buffer(c.buffer) }) else { return Err("bad query heap") };
+                    if c.kind == wire::M4DX_QUERY_TIMESTAMP {
+                        let at = if it.cenc.is_some() {
+                            crate::stats::TS_AT_COMPUTE
+                        } else if it.enc.is_some() {
+                            crate::stats::TS_AT_RENDER
+                        } else if it.carry.is_some() || ts_carried {
+                            crate::stats::TS_AT_CARRY
+                        } else {
+                            crate::stats::TS_AT_NONE
+                        };
+                        crate::stats::count(at, 1);
+                        if crate::timestamps::inline() && self.stamp_inline(cb, &mut it, &dst, c.offset)? {
+                            bytes = &bytes[size..];
+                            continue;
+                        }
+                    }
                     let occl = matches!(c.kind, wire::M4DX_QUERY_OCCLUSION_BEGIN | wire::M4DX_QUERY_OCCLUSION_END | wire::M4DX_QUERY_BINARY_END);
                     if occl {
                         it.occlusion_seen = true;
@@ -2287,6 +2319,7 @@ impl Encoder {
                             match ts {
                                 Ok(ts) => {
                                     it.end_encoder();
+                                    crate::passlog::ev(|| "J b".to_string());
                                     if ts.write(cb, &dst, c.offset)? {
                                         it.sync.need_int(MTLStages::Blit, MTLStages::All);
                                     }
@@ -4093,6 +4126,47 @@ impl Encoder {
         true
     }
 
+    /// M4DX_TS_INLINE: EndQuery(TIMESTAMP) inside the open encoder (the list's compute encoder or render
+    /// pass, or the carried pass), which then ends as it would have; with none open, at the start of the
+    /// next encoder (timestamps::inline). False: no GPU timestamps (the caller's fallback).
+    fn stamp_inline(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, dst: &Arc<crate::device::Buffer>, offset: u64) -> Result<bool, &'static str> {
+        use crate::timestamps::InlineEnc;
+        let Ok(ts) = self.device.timestamps.get_or_init(|| crate::timestamps::Timestamps::new(&self.device)) else {
+            it.end_carry();
+            return Ok(false);
+        };
+        let enc = if let Some(e) = &it.cenc {
+            Some(InlineEnc::Compute(e))
+        } else if let Some(e) = &it.enc {
+            Some(InlineEnc::Render(e))
+        } else {
+            it.carry.as_ref().map(|k| InlineEnc::Render(&k.enc))
+        };
+        // M4DX_ENC_FOLD: the ExecuteCommandLists barrier's encoder, adopted by this list and still without work
+        // (HZD starts lists with a timestamp): the stamp goes in and the encoder stays open, so the list's first
+        // dispatch, copy or UAV clear still continues it. `write_in`'s fill keeps it from being dropped as empty if
+        // nothing does. Once per encoder: a second stamp ends it as usual (4 stamps per encoder at most).
+        let keep = it.ecl_cenc && it.pl_cops == 0 && !it.ecl_stamped && it.cenc.is_some();
+        match enc {
+            Some(enc) if keep => {
+                crate::passlog::ev(|| "J k".to_string());
+                ts.write_in_kept(cb, enc, dst, offset)?;
+                it.ecl_stamped = true;
+            }
+            Some(enc) => {
+                crate::passlog::ev(|| "J i".to_string());
+                ts.write_in(cb, enc, dst, offset)?;
+                it.end_carry();
+                it.end_encoder();
+            }
+            None => {
+                crate::passlog::ev(|| "J d".to_string());
+                ts.defer(cb, dst, offset)?;
+            }
+        }
+        Ok(true)
+    }
+
     /// The first draw of a list continues the render pass the previous list of the call left open
     /// (`Carry`) instead of starting an identical one. Only for identical attachments, nothing between
     /// the two but state, draws-to-be and barriers that leave the attachments alone, and no visibility
@@ -4687,6 +4761,8 @@ struct Interp {
     cpso: Option<Arc<ComputePipeline>>,
     /// M4DX_ENC_FOLD: the open compute encoder is the ExecuteCommandLists barrier's (ecl_open).
     ecl_cenc: bool,
+    /// M4DX_TS_INLINE: a timestamp went into the open ExecuteCommandLists encoder, which stayed open (stamp_inline).
+    ecl_stamped: bool,
 }
 
 #[derive(Default)]
@@ -4926,6 +5002,7 @@ impl Interp {
     }
 
     fn end_compute(&mut self) {
+        self.ecl_stamped = false;
         if std::mem::take(&mut self.ecl_cenc) && self.pl_cops > 0 {
             fold_noted("ecl");
         }
@@ -5410,7 +5487,7 @@ impl Sync {
             }
         } else {
             crate::stats::count(crate::stats::ENCODERS, 1);
-            note_encoder();
+            note_encoder(enc);
         }
         self.need(MTLStages::Blit, MTLStages::Blit);
         self.emit(enc, Sync::COMPUTE);
@@ -5784,7 +5861,7 @@ impl Sync {
     /// (M4DX_DISPATCH_OVERLAP; None: unknown).
     fn app(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, access: Option<&DispatchAccess>) {
         crate::stats::count(crate::stats::ENCODERS, 1);
-        note_encoder();
+        note_encoder(enc);
         if dispatch_overlap() {
             self.dov.reset();
             self.dov.add(access.unwrap_or(&DispatchAccess::any()));
@@ -5878,7 +5955,7 @@ impl Sync {
             }
         }
         crate::stats::count(crate::stats::ENCODERS, 1);
-        note_encoder();
+        note_encoder(enc);
         self.emit(enc, Sync::RENDER);
         self.geo_recent = MTLStages::empty();
         self.recent_other = false;
@@ -5968,7 +6045,7 @@ fn state_stages(state: u32) -> MTLStages {
 /// Reference-interpreter sync: wait for everything earlier on the queue (one per encoder).
 pub fn full_barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
     crate::stats::count(crate::stats::ENCODERS, 1);
-    note_encoder();
+    note_encoder(enc);
     barrier("full_barrier", enc, MTLStages::All, MTLStages::All);
 }
 

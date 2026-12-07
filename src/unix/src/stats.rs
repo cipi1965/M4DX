@@ -112,7 +112,20 @@ pub const TS_SPEC_MISS: usize = 57;
 // first later draw that may write UAVs (after UAV reads only).
 pub const INPASS_UAV: usize = 58;
 pub const INPASS_SPLIT: usize = 59;
-const N_SLOTS: usize = 60;
+// EndQuery(TIMESTAMP) by what was open when it came (count only): the list's compute encoder, its render
+// pass, the previous list's render pass carried into it, nothing. M4DX_TS_INLINE (timestamps.rs): ts_inline,
+// stamps written inside that encoder; ts_next, at the start of the next encoder; ts_tail, in an encoder of
+// their own (no encoder came after them in the command buffer). The rest are command-buffer-level stamps.
+pub const TS_AT_COMPUTE: usize = 60;
+pub const TS_AT_RENDER: usize = 61;
+pub const TS_AT_CARRY: usize = 62;
+pub const TS_AT_NONE: usize = 63;
+pub const TS_INLINE: usize = 64;
+pub const TS_NEXT: usize = 65;
+pub const TS_TAIL: usize = 66;
+// ts_kept (count only): of ts_inline, stamps in M4DX_ENC_FOLD's ExecuteCommandLists encoder, which stayed open.
+pub const TS_KEPT: usize = 67;
+const N_SLOTS: usize = 68;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -120,7 +133,8 @@ const NAMES: [&str; N_SLOTS] = [
     "dontcare_load", "dontcare_store", "queue_par_chunks", "queue_par_wait", "queue_spec_hit", "queue_spec_miss", "ts_resolves", "ts_deferred_copies", "queue_wait", "wait_skipped",
     "pso_deferred", "pso_defer_wait", "stage_memo_hit",
     "present_drain", "drawable_wait", "present_thread", "ts_cpu_jobs", "ts_materialized", "submit_thread_cpu", "queue_par_cpu",
-    "gpu_errors", "wait_gated", "wait_check_bad", "wait_long", "wait_unpromised", "ts_spec_miss", "inpass_uav", "inpass_split"];
+    "gpu_errors", "wait_gated", "wait_check_bad", "wait_long", "wait_unpromised", "ts_spec_miss", "inpass_uav", "inpass_split",
+    "ts_at_compute", "ts_at_render", "ts_at_carry", "ts_at_none", "ts_inline", "ts_next", "ts_tail", "ts_kept"];
 
 struct Slot {
     n: AtomicU64,

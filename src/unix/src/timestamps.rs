@@ -70,6 +70,8 @@ pub struct Timestamps {
     /// cpu mode: CPU-resolved values on their way to a query heap entry (`materialize`), at byte 8n of
     /// a ring slot n taken for the purpose.
     values: Mtl<ProtocolObject<dyn MTLBuffer>>,
+    /// M4DX_TS_INLINE: 4 bytes `settle`'s encoder fills, so it isn't empty (an empty one is dropped).
+    pad: Option<Mtl<ProtocolObject<dyn MTLBuffer>>>,
     fences: Vec<Mtl<ProtocolObject<dyn MTLFence>>>,
     next: AtomicUsize,
     next_fence: AtomicUsize,
@@ -129,6 +131,142 @@ pub fn cpu_mode() -> bool {
     })
 }
 
+/// `M4DX_TS_INLINE=1`: EndQuery(TIMESTAMP) is written inside an encoder instead of at command-buffer level.
+/// On Apple8 (M2 Pro) a command-buffer-level `writeTimestampIntoHeap` costs ~14 us of GPU time, an
+/// encoder-level stamp ~0 (research/m3vm4_copyts.md, research/fix_tsinline.md).
+/// - An encoder is open (the list's compute encoder or render pass, or the previous list's render pass
+///   carried into this one): the stamp goes at its end (`write_in`), and the encoder ends as without the flag.
+///   Except with M4DX_ENC_FOLD, in the ExecuteCommandLists encoder the list took over while it has no work yet:
+///   the stamp goes in and it stays open for the list's first work (`write_in_kept`, queue.rs `stamp_inline`).
+/// - None is open: the stamp is deferred to the start of the next encoder of application work begun on
+///   this thread in the same command buffer (`defer`, `at_encoder_start`, hooked where queue.rs counts
+///   encoders).
+/// - If the command buffer ends first, or a GPU resolve needs the slot (no work came after the EndQuery
+///   then), the stamp goes into a small encoder of its own (`settle`: queue barrier, a 4-byte fill so the
+///   encoder isn't empty, stamp). That costs about what the command-buffer stamp does on Apple8, but keeps
+///   every stamp encoder-level: mixed with command-buffer-level stamps, encoder-level ones come out of order
+///   (a command-buffer stamp read up to ~20 us later than a later encoder's stamp; replay dumps in
+///   research/fix_tsinline.md), while encoder-level stamps held by queue barriers never did.
+///
+/// Semantics. D3D12: the timestamp is taken once all earlier work on the queue has completed.
+/// - Command-buffer level: "after work prior to this command in the command buffer is complete"
+///   (MTL4CommandBuffer.h); earlier command buffers are ordered by the queue.
+/// - Encoder level, compute Precise / render `afterStage:`: "ensures that any prior work finishes" /
+///   "only guarantees all draws prior to this command are complete": the work of its own encoder. Measured
+///   (bench/tsinlinebench.m), an end-of-encoder stamp comes out before the end of an earlier encoder it isn't
+///   ordered after (D3D12 work with no barrier between overlaps), and a start-of-encoder stamp before the
+///   end of the earlier work. A queue barrier (after all stages, `MTL4VisibilityOptions::None`) right before
+///   the stamp holds it until all earlier work on the queue is done, so every stamp here takes one: the
+///   value means what the command-buffer stamp's does. What differs: at the end of an encoder the barrier
+///   delays only the stamp; at the start of the next encoder it delays that encoder's work until everything
+///   before is done (the first encoder of a list waits so already); and nothing else waits for the stamp,
+///   where the command-buffer stamp holds back all later work (on Apple8 that drain is what it costs).
+/// Values stay ticks of the same counter, read back the same way (cpu mode or the GPU resolve).
+pub fn inline() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_TS_INLINE").is_ok_and(|v| v == "1") && !resolve_now())
+}
+
+/// An open encoder for `Timestamps::write_in`.
+pub enum InlineEnc<'a> {
+    Compute(&'a ProtocolObject<dyn MTL4ComputeCommandEncoder>),
+    Render(&'a ProtocolObject<dyn MTL4RenderCommandEncoder>),
+}
+
+/// Stages a queue barrier before an encoder-level stamp waits for (all of them) and holds.
+fn hold_stages(render: bool) -> MTLStages {
+    if render { MTLStages::Vertex | MTLStages::Fragment | MTLStages::Object | MTLStages::Mesh | MTLStages::Tile } else { MTLStages::Dispatch | MTLStages::Blit }
+}
+
+/// Metal writes at most 4 encoder-level timestamps per encoder; later ones stay unwritten (M5 Max and M2 Pro,
+/// research/fix_tsinline.md). The next encoder takes the deferred stamps and may get one more at its end
+/// (`write_in`), so at most 3 wait: a 4th first sends them to an encoder of their own (`settle`).
+const MAX_DEFER: usize = 3;
+
+/// A stamp deferred to the next encoder: (command buffer, slot, counter heap owner).
+struct Deferred {
+    cb: usize,
+    slot: usize,
+    ts: *const Timestamps,
+}
+
+thread_local! {
+    static DEFER: RefCell<Vec<Deferred>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A new encoder of application work on this thread (queue.rs `note_encoder`, before the encoder's own
+/// barriers): the stamps deferred by `Timestamps::defer` go at its start, behind a queue barrier.
+pub fn at_encoder_start(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
+    if !inline() {
+        return;
+    }
+    let d = DEFER.with(|d| std::mem::take(&mut *d.borrow_mut()));
+    if d.is_empty() {
+        return;
+    }
+    use objc2::runtime::NSObjectProtocol;
+    let render = enc.respondsToSelector(objc2::sel!(writeTimestampWithGranularity:afterStage:intoHeap:atIndex:));
+    if !render && !enc.respondsToSelector(objc2::sel!(writeTimestampWithGranularity:intoHeap:atIndex:)) {
+        // Not expected (app work is in compute and render encoders): left for `settle`.
+        DEFER.with(|v| *v.borrow_mut() = d);
+        return;
+    }
+    crate::stats::barrier_kind("ts_next", MTLStages::All.bits() as u64, hold_stages(render).bits() as u64);
+    enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, hold_stages(render), MTL4VisibilityOptions::None);
+    for x in &d {
+        let heap = unsafe { &(*x.ts).heap };
+        // The type checked above: the protocol object is the same Objective-C object.
+        if render {
+            let r = unsafe { &*(enc as *const ProtocolObject<dyn MTL4CommandEncoder> as *const ProtocolObject<dyn MTL4RenderCommandEncoder>) };
+            unsafe { r.writeTimestampWithGranularity_afterStage_intoHeap_atIndex(MTL4TimestampGranularity::Precise, MTLRenderStages::Vertex, heap, x.slot) };
+        } else {
+            let c = unsafe { &*(enc as *const ProtocolObject<dyn MTL4CommandEncoder> as *const ProtocolObject<dyn MTL4ComputeCommandEncoder>) };
+            unsafe { c.writeTimestampWithGranularity_intoHeap_atIndex(MTL4TimestampGranularity::Precise, heap, x.slot) };
+        }
+    }
+    crate::passlog::ev(|| format!("J n {}", d.len()));
+    crate::stats::count(crate::stats::TS_NEXT, d.len() as u64);
+}
+
+/// Writes `cb`'s deferred stamps now, in an encoder of their own (no encoder may be open on `cb`): before
+/// `cb` ends and before a GPU resolve. Ones of another command buffer were left by an encode attempt that
+/// was dropped: they go.
+fn settle(cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
+    if !inline() {
+        return;
+    }
+    let k = key(cb);
+    let d: Vec<Deferred> = DEFER.with(|d| std::mem::take(&mut *d.borrow_mut())).into_iter().filter(|x| x.cb == k).collect();
+    let Some(first) = d.first() else { return };
+    let ts = unsafe { &*first.ts };
+    let enc = match (cb.computeCommandEncoder(), ts.pad.as_ref()) {
+        (Some(enc), Some(pad)) => {
+            crate::stats::barrier_kind("ts_tail", MTLStages::All.bits() as u64, hold_stages(false).bits() as u64);
+            enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, hold_stages(false), MTL4VisibilityOptions::None);
+            unsafe { enc.fillBuffer_range_value(pad, objc2_foundation::NSRange { location: 0, length: 4 }, 0) };
+            Some(enc)
+        }
+        (enc, _) => {
+            if let Some(e) = enc {
+                e.endEncoding();
+            }
+            None
+        }
+    };
+    for x in &d {
+        let heap = unsafe { &(*x.ts).heap };
+        match &enc {
+            Some(e) => unsafe { e.writeTimestampWithGranularity_intoHeap_atIndex(MTL4TimestampGranularity::Precise, heap, x.slot) },
+            None => unsafe { cb.writeTimestampIntoHeap_atIndex(heap, x.slot) },
+        }
+    }
+    if let Some(e) = enc {
+        e.endEncoding();
+    }
+    crate::passlog::ev(|| format!("J e {}", d.len()));
+    crate::stats::count(crate::stats::TS_TAIL, d.len() as u64);
+}
+
 fn key(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> usize {
     cb as *const _ as *const u8 as usize
 }
@@ -150,6 +288,10 @@ fn push(p: Pending) {
 /// A new command buffer: entries left at its address by a dropped one are stale.
 pub fn begin(cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
     let k = key(cb);
+    if inline() {
+        // Left by a command buffer dropped before its end on this thread.
+        DEFER.with(|d| d.borrow_mut().clear());
+    }
     if cpu_mode() && OPEN.load(Ordering::Relaxed) != 0 {
         cpu_forget(k);
     }
@@ -198,6 +340,7 @@ pub fn deferred_copy_overlaps(cb: &ProtocolObject<dyn MTL4CommandBuffer>, va: u6
 /// Resolves `cb`'s pending timestamps (and runs its deferred copies) now. No encoder may be open on
 /// `cb`. Later readers of the destinations have to wait on the blit stage.
 pub fn flush(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> Result<(), &'static str> {
+    settle(cb);
     let k = key(cb);
     let mine: Vec<Pending> = {
         let mut v = pending_lock();
@@ -242,8 +385,15 @@ impl Timestamps {
         device.add_resident(ProtocolObject::from_ref(&*scratch));
         let values = device.mtl.newBufferWithLength_options(SLOTS * 8, MTLResourceOptions::StorageModeShared).ok_or("timestamp values")?;
         device.add_resident(ProtocolObject::from_ref(&*values));
+        let pad = if inline() {
+            let b = device.mtl.newBufferWithLength_options(16, MTLResourceOptions::StorageModePrivate).ok_or("timestamp pad")?;
+            device.add_resident(ProtocolObject::from_ref(&*b));
+            Some(Mtl(b))
+        } else {
+            None
+        };
         let fences = (0..FENCES).map(|_| device.mtl.newFence().map(Mtl)).collect::<Option<Vec<_>>>().ok_or("fences")?;
-        Ok(Timestamps { heap: Mtl(heap), scratch: Mtl(scratch), values: Mtl(values), fences, next: AtomicUsize::new(0), next_fence: AtomicUsize::new(0) })
+        Ok(Timestamps { heap: Mtl(heap), scratch: Mtl(scratch), values: Mtl(values), pad, fences, next: AtomicUsize::new(0), next_fence: AtomicUsize::new(0) })
     }
 
     fn fence(&self) -> &ProtocolObject<dyn MTLFence> {
@@ -255,9 +405,56 @@ impl Timestamps {
     /// `cb`. Returns whether it was resolved already (M4DX_TS_RESOLVE=now): then later readers of
     /// the entry have to wait on the blit stage.
     pub fn write(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, dst: &Arc<Buffer>, offset: u64) -> Result<bool, &'static str> {
-        crate::calls::n(crate::calls::K::TimestampWrite, 1);
+        settle(cb);
         let slot = self.next.fetch_add(1, Ordering::Relaxed) % SLOTS;
         unsafe { cb.writeTimestampIntoHeap_atIndex(&self.heap, slot) };
+        self.wrote(cb, slot, dst, offset)
+    }
+
+    /// M4DX_TS_INLINE: writes the timestamp inside `enc`, an encoder open on `cb`, after the work encoded
+    /// in it so far and behind a queue barrier (see `inline`); the caller ends `enc` right after. The
+    /// value reaches the query heap entry as `write`'s does. Never with M4DX_TS_RESOLVE=now.
+    pub fn write_in(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, enc: InlineEnc<'_>, dst: &Arc<Buffer>, offset: u64) -> Result<(), &'static str> {
+        let slot = self.next.fetch_add(1, Ordering::Relaxed) % SLOTS;
+        let (e, render): (&ProtocolObject<dyn MTL4CommandEncoder>, bool) = match enc {
+            InlineEnc::Compute(e) => (ProtocolObject::from_ref(e), false),
+            InlineEnc::Render(e) => (ProtocolObject::from_ref(e), true),
+        };
+        crate::stats::barrier_kind("ts_inline", MTLStages::All.bits() as u64, hold_stages(render).bits() as u64);
+        e.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, hold_stages(render), MTL4VisibilityOptions::None);
+        match enc {
+            InlineEnc::Compute(e) => unsafe { e.writeTimestampWithGranularity_intoHeap_atIndex(MTL4TimestampGranularity::Precise, &self.heap, slot) },
+            InlineEnc::Render(e) => unsafe { e.writeTimestampWithGranularity_afterStage_intoHeap_atIndex(MTL4TimestampGranularity::Precise, MTLRenderStages::Fragment, &self.heap, slot) },
+        }
+        crate::stats::count(crate::stats::TS_INLINE, 1);
+        self.wrote(cb, slot, dst, offset).map(|_| ())
+    }
+
+    /// `write_in` into an encoder that stays open with no work in it yet (M4DX_ENC_FOLD's ExecuteCommandLists
+    /// encoder): a 4-byte fill first, so the encoder isn't dropped as empty (its stamps would never be written)
+    /// if no work follows. Later work in it runs after the stamp, as in the next encoder (case 2 of `inline`).
+    pub fn write_in_kept(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, enc: InlineEnc<'_>, dst: &Arc<Buffer>, offset: u64) -> Result<(), &'static str> {
+        if let (InlineEnc::Compute(e), Some(pad)) = (&enc, self.pad.as_ref()) {
+            unsafe { e.fillBuffer_range_value(pad, objc2_foundation::NSRange { location: 0, length: 4 }, 0) };
+        }
+        crate::stats::count(crate::stats::TS_KEPT, 1);
+        self.write_in(cb, enc, dst, offset)
+    }
+
+    /// M4DX_TS_INLINE=1 with no encoder open on `cb`: the stamp goes at the start of the next encoder begun
+    /// on this thread (`at_encoder_start`), or into an encoder of its own if none comes first (`settle`).
+    pub fn defer(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, dst: &Arc<Buffer>, offset: u64) -> Result<(), &'static str> {
+        if DEFER.with(|d| d.borrow().len()) >= MAX_DEFER {
+            settle(cb);
+        }
+        let slot = self.next.fetch_add(1, Ordering::Relaxed) % SLOTS;
+        DEFER.with(|d| d.borrow_mut().push(Deferred { cb: key(cb), slot, ts: self }));
+        self.wrote(cb, slot, dst, offset).map(|_| ())
+    }
+
+    /// The bookkeeping of a timestamp just written into `slot` in `cb` for the entry at `dst` + `offset`.
+    fn wrote(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, slot: usize, dst: &Arc<Buffer>, offset: u64) -> Result<bool, &'static str> {
+        crate::calls::n(crate::calls::K::TimestampWrite, 1);
         if cpu_mode() {
             let op = Op::Stamp { cb: key(cb), dst: dst.clone(), offset, slot, ts: self };
             if let Some(Op::Stamp { cb, dst, offset, slot, ts }) = spec_push(op) {
@@ -280,6 +477,7 @@ impl Timestamps {
     /// (one call per run of consecutive slots), then, in one encoder and in order, copies them to
     /// their query heap entries and runs the deferred copies.
     fn run<'a>(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, items: impl Iterator<Item = &'a Item>) -> Result<(), &'static str> {
+        settle(cb);
         let items: Vec<&Item> = items.collect();
         let mut slots: Vec<usize> = items.iter().filter_map(|i| if let Item::Stamp { slot, .. } = i { Some(*slot) } else { None }).collect();
         slots.sort_unstable();
