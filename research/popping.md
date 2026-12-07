@@ -55,7 +55,25 @@ M5 Max replay (hzd4, 60 frames, image runs):
   M5 Max".
 - EQUAL-as-LE is not a clean reference: HZD also uses EQUAL to select between grass layers.
 
-M2 Pro (Apple8) replay of the same capture: PENDING (kit popdiag2: base / inv / le).
+Cost (M5 Max, hzd4 replay, `--no-images`, ABBA 8 rounds, `M4DX_STATS_GPUFREQ=1`, no vkd3d running; GPU busy
+ms/frame, median of frames 5–59):
+
+| arm | per round | median | clock |
+|---|---|---|---|
+| defaults | 4.916 4.934 4.906 4.896 4.893 4.897 4.894 4.899 | 4.898 | 1600–1606 MHz |
+| `M4DX_POSITION_INVARIANCE=1` | 4.885 4.875 4.865 4.917 4.871 4.853 4.874 4.865 | 4.873 (**−0.5 %**) | 1562–1607 MHz |
+
+Per-round deltas run from −1.2 % to +0.4 %; the +0.4 % round ran at 1562 MHz. That is no cost on this GPU.
+
+Tests with the flag on (bottle m4dx-test-a1):
+- `tools/run-tests.sh`: 52 PASS, 0 FAIL.
+- Full vkd3d-proton: 562 pass vs 561 in `pm/m166-off.csv`. The only differences are the known flakes:
+  `test_sdk_configuration*` and `test_root_signature_embedded` (crash → timeout).
+
+Live HZD on the M5 Max with the flag: the cold shader compile reached gameplay 28 s after Continue, with 0 MSC
+errors, 118 fps (V-sync) and 5.0 GPU ms/frame.
+
+M2 Pro (Apple8) live canyon A/B, defaults vs flag: PENDING.
 
 ## What it is not (ruled out on the way)
 
