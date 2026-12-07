@@ -50,6 +50,10 @@ struct PresentState {
     table: Mtl<ProtocolObject<dyn MTL4ArgumentTable>>,
     display_sync: bool,
     frame: u64,
+    /// M4DX_PRESENT_TRACE=1: presented-handler statistics.
+    trace: Option<crate::pacing::Trace>,
+    /// Holds SyncInterval >= 1 to refresh / n when the display doesn't (pacing.rs; None: M4DX_PRESENT_PACE=0).
+    pacer: Option<crate::pacing::Pacer>,
     drawable_format: MTLPixelFormat,
     /// M4DX_PRESENT_VERIFY=1: what each present showed, read back once its command buffer completed.
     verify: Option<Verify>,
@@ -122,9 +126,11 @@ impl Swapchain {
         layer.setPixelFormat(dfmt);
         layer.setFramebufferOnly(true);
         layer.setDrawableSize(CGSize { width: w as f64, height: h as f64 });
-        layer.setMaximumDrawableCount(3);
+        layer.setMaximumDrawableCount(crate::pacing::drawable_count());
         layer.setDisplaySyncEnabled(true);
         view.layer_configured();
+        // M4DX_LAYER_COMMIT=1 (opt-in): also flush on the macdrv path (pacing.rs).
+        crate::pacing::commit();
         queue.mtl.addResidencySet(&layer.residencySet());
 
         let back_buffers = make_back_buffers(device, w, h, dxgi_format, count)?;
@@ -143,6 +149,8 @@ impl Swapchain {
                 table: Mtl(table),
                 display_sync: true,
                 frame: 0,
+                trace: crate::pacing::Trace::new(),
+                pacer: crate::pacing::Pacer::new(),
                 drawable_format: dfmt,
                 verify: if present_verify() { Verify::new(device) } else { None },
             }),
@@ -163,7 +171,16 @@ impl Swapchain {
             back_buffers: Mutex::new(back_buffers),
             layer: None,
             view: None,
-            present: Mutex::new(PresentState { pipeline: Mtl(pipeline), table: Mtl(table), display_sync: true, frame: 0, drawable_format: dfmt, verify: None }),
+            present: Mutex::new(PresentState {
+                pipeline: Mtl(pipeline),
+                table: Mtl(table),
+                display_sync: true,
+                frame: 0,
+                trace: None,
+                pacer: None,
+                drawable_format: dfmt,
+                verify: None,
+            }),
         })
     }
 
@@ -237,12 +254,16 @@ impl Swapchain {
         let want_sync = sync_interval > 0 || !allow_tearing();
         if ps.display_sync != want_sync {
             layer.setDisplaySyncEnabled(want_sync);
+            crate::pacing::commit();
             ps.display_sync = want_sync;
         }
+        let paced_ms = ps.pacer.as_mut().map_or(0.0, |p| p.pace(sync_interval) * 1000.0);
+        let t0 = ps.trace.is_some().then(std::time::Instant::now);
         let drawable = {
             let _probe = crate::idle::scope(crate::idle::NEXT_DRAWABLE);
             crate::stats::timed(crate::stats::DRAWABLE_WAIT, || layer.nextDrawable()).ok_or("no drawable")?
         };
+        let wait_ms = t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         let as_drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
 
         let q = &self.queue;
@@ -285,6 +306,9 @@ impl Swapchain {
         }
         q.end_and_commit(&mut st, &cb);
         q.mtl.signalDrawable(as_drawable);
+        if let Some(t) = ps.trace.as_mut() {
+            t.on_present(layer, as_drawable, wait_ms, paced_ms);
+        }
         drawable.present();
         let (done, last) = q.timeline_values(&st);
         drop(st);
@@ -326,6 +350,10 @@ impl Swapchain {
         }
         if let Some(layer) = &self.layer {
             layer.setDrawableSize(CGSize { width: w as f64, height: h as f64 });
+            crate::pacing::commit();
+            if crate::pacing::trace_on() {
+                crate::pacing::report_props(layer, &format!("after ResizeBuffers({w}x{h})"), true);
+            }
         }
         *self.back_buffers.lock().unwrap() = bufs.clone();
         Ok(bufs)

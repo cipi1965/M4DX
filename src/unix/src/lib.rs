@@ -26,6 +26,7 @@ pub mod handles;
 pub mod idle;
 pub mod macview;
 pub mod msc;
+pub mod pacing;
 pub mod passlog;
 pub mod pipeline;
 pub mod pso_cache;
