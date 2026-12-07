@@ -364,6 +364,14 @@ impl Swapchain {
                 enc.setViewport(MTLViewport { originX: e as f64 * dw, originY: 0.0, width: dw, height: dh, znear: 0.0, zfar: 1.0 });
                 unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
             }
+            if crate::stereo_sbs::active() {
+                if ps.frame % 30 == 1 {
+                    if let Some(v) = &self.view {
+                        v.track_screen_rect();
+                    }
+                }
+                crate::stereo_sbs::draw_cursor(&self.queue.device, &enc, ps.drawable_format, target.width() as u32, target.height() as u32, back.width);
+            }
         }
         enc.endEncoding();
         Ok(())

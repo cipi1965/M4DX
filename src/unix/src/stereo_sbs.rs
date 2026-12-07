@@ -1042,3 +1042,86 @@ fn note_counts(n: Counts, lists: usize) {
         a.2 = 0;
     }
 }
+
+// ---- cursor in both eyes ----------------------------------------------------------------------------
+// macOS draws the system cursor once, over the eye it is in; the same arrow is drawn into the other eye at
+// the same eye position (stereo_reproject::cursor, the arrow of the reproject compose). `M4DX_STEREO_CURSOR=0`: no copy.
+
+const CURSOR_MSL: &str = "#include <metal_stdlib>\nusing namespace metal;\nARROW\n\
+struct CP { float2 cursor; float scale; float eye_x; };\n\
+struct VO { float4 pos [[position]]; };\n\
+vertex VO sbs_cursor_vs(uint vid [[vertex_id]]) {\n\
+    float2 uv = float2((vid << 1) & 2, vid & 2); VO o; o.pos = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); return o;\n\
+}\n\
+fragment float4 sbs_cursor_fs(VO in [[stage_in]], constant CP &p [[buffer(0)]]) {\n\
+    int2 q = int2(floor((in.pos.xy - float2(p.eye_x, 0) - p.cursor) / p.scale));\n\
+    if (q.x < 0 || q.y < 0 || q.x >= 12 || q.y >= 19) discard_fragment();\n\
+    uint code = (kArrow[q.y] >> (2 * q.x)) & 3u;\n\
+    if (code == 0) discard_fragment();\n\
+    return code == 1 ? float4(0, 0, 0, 1) : float4(1, 1, 1, 1);\n\
+}\n";
+
+struct CursorPipe {
+    format: MTLPixelFormat,
+    pipeline: Mtl<ProtocolObject<dyn MTLRenderPipelineState>>,
+    table: Mtl<ProtocolObject<dyn MTL4ArgumentTable>>,
+    args: Arc<Buffer>,
+    next: AtomicU32,
+}
+
+fn cursor_pipe(device: &Arc<Device>, format: MTLPixelFormat) -> Option<Arc<CursorPipe>> {
+    static P: Mutex<Option<Arc<CursorPipe>>> = Mutex::new(None);
+    let mut g = P.lock().unwrap();
+    if let Some(p) = g.as_ref().filter(|p| p.format == format) {
+        return Some(p.clone());
+    }
+    let src = CURSOR_MSL.replace("ARROW", &crate::stereo_reproject::arrow_msl());
+    let lib = device.mtl.newLibraryWithSource_options_error(&NSString::from_str(&src), None).ok()?;
+    let pd = MTLRenderPipelineDescriptor::new();
+    pd.setVertexFunction(lib.newFunctionWithName(&NSString::from_str("sbs_cursor_vs")).as_deref());
+    pd.setFragmentFunction(lib.newFunctionWithName(&NSString::from_str("sbs_cursor_fs")).as_deref());
+    unsafe { pd.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(format);
+    let pipeline = device.mtl.newRenderPipelineStateWithDescriptor_error(&pd).ok()?;
+    let td = MTL4ArgumentTableDescriptor::new();
+    td.setMaxBufferBindCount(1);
+    let table = device.mtl.newArgumentTableWithDescriptor_error(&td).ok()?;
+    let args = Arc::new(Buffer::create(device, 64 * 16, wire::M4DX_HEAP_UPLOAD)?);
+    let p = Arc::new(CursorPipe { format, pipeline: Mtl(pipeline), table: Mtl(table), args, next: AtomicU32::new(0) });
+    *g = Some(p.clone());
+    Some(p)
+}
+
+fn cursor_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_STEREO_CURSOR").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Present (active()), after both eyes are drawn into `target` (`eye_w` pixels each) in `enc`: the cursor
+/// copy in the eye macOS doesn't draw it in.
+pub fn draw_cursor(device: &Arc<Device>, enc: &ProtocolObject<dyn MTL4RenderCommandEncoder>, format: MTLPixelFormat, target_w: u32, target_h: u32, eye_w: u32) {
+    if !cursor_on() {
+        return;
+    }
+    let Some(c) = crate::stereo_reproject::cursor(crate::macview::screen_rect(), target_w, target_h, eye_w) else { return };
+    let Some(p) = cursor_pipe(device, format) else { return };
+    let eyes: &[f32] = if c.eye > 1.5 { &[0.0, 1.0] } else { std::slice::from_ref(&c.eye) };
+    enc.setRenderPipelineState(&p.pipeline);
+    enc.setViewport(MTLViewport { originX: 0.0, originY: 0.0, width: target_w as f64, height: target_h as f64, znear: 0.0, zfar: 1.0 });
+    for &e in eyes {
+        let x0 = e * eye_w as f32 + c.x;
+        let (sx, sy) = (x0.max(0.0) as u32, c.y.max(0.0) as u32);
+        if sx >= target_w || sy >= target_h {
+            continue;
+        }
+        let (w, h) = (((12.0 * c.scale).ceil() as u32 + 1).min(target_w - sx), ((19.0 * c.scale).ceil() as u32 + 1).min(target_h - sy));
+        let off = (p.next.fetch_add(1, Ordering::Relaxed) as u64 % 64) * 16;
+        let v: [f32; 4] = [c.x, c.y, c.scale, e * eye_w as f32];
+        unsafe {
+            std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, (p.args.cpu_ptr + off) as *mut u8, 16);
+            p.table.setAddress_atIndex(p.args.gpu_va + off, 0);
+        }
+        enc.setArgumentTable_atStages(&p.table, MTLRenderStages::Fragment);
+        enc.setScissorRect(MTLScissorRect { x: sx as _, y: sy as _, width: w as _, height: h as _ });
+        unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
+    }
+}

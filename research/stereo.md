@@ -339,6 +339,8 @@ to the game`; the game window is 3840x1200 at 1728,0, the game renders 1920x1200
   visible TAA ghosting or eye mixing in the screenshots.
 - GPU busy per presented frame (M4DX_STATS, gameplay, 2 s windows, vsync on, both at ~60 fps): **mono 6.04 ms, sbs
   10.56 / 10.45 ms (two runs): 1.74x**, GPU clock ~1550 MHz in both. 375 MB of twin textures.
+- After the rebase on main 96e8c4f (with #275): sbs again 10.36 ms/frame, Aloy -11 px, far field +27 px, HUD 0 px;
+  `reproject` on the same display and build 6.02 ms/frame (its compose included), both eyes shown, HUD flat.
 - Right-eye pipeline variants compile in the background in the first seconds of gameplay (draws without a ready variant
   are drawn unshifted meanwhile; one 2 s window of the second run had 87 presents).
 
@@ -351,7 +353,8 @@ buffers such as culling results are written by the right eye last, see below).
 **Flag off** (`M4DX_STEREO` unset): hzd4 replay images vs main a9e74b2: worst frame 0.003 % changed (replay noise);
 full vkd3d-proton run (m4dx-test-a2, -j 6): 562 pass / 599 vs 561 for pm/m166-off.csv; the only differences are the known
 flakes (root_signature_embedded, sdk_configuration_creation/_set_sdk_path, sdk_configuration1); tools/run-tests.sh all
-pass. With the flag off nothing new runs per draw: per ExecuteCommandLists one more relaxed load (`stereo_sbs::active`),
+pass. Again after the rebase on 96e8c4f: hzd4 images vs main 96e8c4f worst 0.0031 %, vkd3d 561 / 599 (differences:
+device_factory, root_signature_embedded, sdk_configuration_set_sdk_path, all known flakes), run-tests all pass. With the flag off nothing new runs per draw: per ExecuteCommandLists one more relaxed load (`stereo_sbs::active`),
 per resource/view/pipeline creation and handle release one cached mode check; shader-cache keys and pipelines unchanged.
 
 Proof screenshots (kept out of git, in the worktree's `scratch/`): live sbs still and walking at 3840x1200, live mono
@@ -370,11 +373,22 @@ still, a second live sbs run, hzd4 replay frame 30 left and right eye.
   (half each) needs a variant per eye.
 - **Full-screen sky/fog at infinity** drawn with w == 1 gets no disparity (it sits at the screen plane, behind which far
   geometry has +31 px); not visible in the HZD frames checked, but expected in open sky scenes.
-- No variant (no parallax) for GS/tessellation/stream-output pipelines; the UI cut from the reproject branch
-  (`stereo_cut.rs`) isn't on origin yet, so the UI is kept flat by the rule "no camera depth target, no shift" instead.
-- The hardware cursor is still in one eye only (step 1 issue).
-- The new rewrite needs the dxilconv built from this branch's tools/dxilconv patch (`tools/dxilconv/build.sh`); with an
-  older one sbs runs with no parallax and logs why.
+- No variant (no parallax) for GS/tessellation/stream-output pipelines.
+- **UI decision**: sbs keeps the UI flat with its own rule (no camera depth target, no shift), not with `stereo_cut.rs`'s
+  roles. Using the cut would mean turning it on for sbs (`set_queue`, `end_frame` at the sbs present), which also takes
+  the scene/depth snapshots reproject needs and sbs doesn't. Follow-up: a roles-only mode of the cut, then shift only the
+  passes before `ui_first`, for games whose UI pass binds the scene depth.
+- Cursor: macOS draws the system cursor in one eye; the present draws the same arrow in the other eye
+  (`stereo_sbs::draw_cursor`, the arrow and `stereo_reproject::cursor` of the reproject compose; `M4DX_STEREO_CURSOR=0`
+  turns it off).
+
+**dxilconv for sbs.** The shift needs the `STEREO_SHIFT` rewrite in this branch's tools/dxilconv patch. Build it into
+directories of your own (never into the shared ~/Developer/toolchains/dxilconv-x86_64 or the shared DXC checkout, which
+build.sh would patch in place):
+`DXC=<own DirectXShaderCompiler clone at 4488d1ca> DXC_BUILD=<own build dir> DXILCONV_OUT=<own dir> DXCOMPILER_OUT=<own dir> tools/dxilconv/build.sh`
+(an APFS clone, `cp -c -R`, of an existing source and build tree makes it a 30 s incremental build), then run with
+`M4DX_DXILCONV_PATH=<own dir>`. With a dxilconv without the rewrite, sbs still runs both eyes, without parallax: each
+variant fails once with "this dxilconv has no STEREO_SHIFT rewrite" (logged once) and its draws use the original pipeline.
 
 ## Open questions for steps 2 and 3
 
