@@ -12,7 +12,8 @@ arms are equal, it isn't, and the gap sits in the Metal 4 path (API use, driver)
 D3DMetal is never looked inside (CLAUDE.md): only the standalone MSC releases in `~/Developer/toolchains/msc-3.0`
 and `msc-4.0b3` are used.
 
-Status: kit ready (`tools/msccompare/`). M5 Max control: see Results. M2 Pro and M4: to run.
+Status: kit ready (`tools/msccompare/`). M5 Max control done (Results): MSC 3.0 and 4.0b3 give the same GPU work
+(-0.2 % Mcycles/frame, within noise) and near-identical images. M2 Pro and M4: to run.
 
 ## What MSC 3.0 lacks compared with what M4DX uses
 
@@ -32,6 +33,15 @@ Compared: the headers (`include/metal_irconverter*`) of both toolchains and the 
   code M4DX doesn't use; gsemu.rs binds the same draw-argument buffers itself). The tessellator tables are
   byte-identical. Reflection layouts (`IRVersioned*Info`) are unchanged, so the 4.0b3-generated bindings read 3.0's
   reflection correctly.
+- **Behaviour: unbounded descriptor ranges with a nonzero base register.** MSC 3.0 rejects every shader resource in a
+  root-signature range of UINT_MAX descriptors whose base register isn't 0, with "MSC error 4: Resource SRV in space 7
+  register 5 in shader IR is not referenced by the root signature". HZD's space 7 and 8 tables are
+  `b0+1 | t0+4 | t4+UINT_MAX` (offsets APPEND); every rejected register (4, 5, 8, 9, 13, 14) is in the unbounded
+  `t4` range, while the `s0+UINT_MAX` sampler tables are accepted. So 3.0's coverage test wraps at base + count.
+  Without a workaround, 3.0 converted 278 of hzd4's 454 shaders and built 172 of its 369 pipelines (found with
+  `failures.csv`, below). For a pre-4.0 MSC, M4DX now gives such a range `UINT_MAX - base` descriptors
+  (`msc::range_count`), which is layout-neutral: D3D12 only allows an unbounded range last in its table, and MSC
+  doesn't bound table indices. With it, 3.0 converts all 454 shaders and builds all 369 pipelines. 4.x is unchanged.
 - The user manuals' other differences: 4.0 adds 2D compute derivatives and drops the "Draw Parameters" section (M4DX
   still binds them whenever reflection says `needs_draw_params`, for either version).
 
@@ -40,7 +50,8 @@ Compared: the headers (`include/metal_irconverter*`) of both toolchains and the 
 - `msc.rs`: `M4DX_MSC_PATH` (already the dlopen override) now tries only that dylib (an A/B arm can't silently fall
   back to 4.0b3), logs `m4dx: MSC from M4DX_MSC_PATH: <path> (4.x|pre-4.0)` once, and for a pre-4.0 dylib masks
   bits 9-10 out of the compatibility flags (logged once). Pre-4.0 = the dylib lacks
-  `IRCompilerSetNodeShaderDescriptorOverrides`; `M4DX_MSC_PRE4=0|1` overrides the guess. Without `M4DX_MSC_PATH`
+  `IRCompilerSetNodeShaderDescriptorOverrides`; `M4DX_MSC_PRE4=0|1` overrides the guess. For a pre-4.0 dylib it
+  also clamps unbounded descriptor ranges with a nonzero base (above, logged once). Without `M4DX_MSC_PATH`
   nothing changes (no log, same candidates, same flags).
 - Shader-cache keys (`shader_cache::key`, `key_pre`) already hash the MSC dylib's path, size and mtime, so the two
   converters never share entries even in one cache directory. The pipeline caches key on the converted code
@@ -50,12 +61,18 @@ Compared: the headers (`include/metal_irconverter*`) of both toolchains and the 
   pipelines, `maxTotalThreadsPerThreadgroup`, `threadExecutionWidth` and `staticThreadgroupMemoryLength` read from
   the Metal pipeline on the machine. `hash` = FNV-1a 64 of the application's bytecode (the M4DX_SHADER_DUMP name),
   `variant` = the conversion inputs other than the converter (root signature, DXIL-rewrite flags, options).
+  `failures.csv` lists each failed conversion: shader hash, error, the root signature (tables as
+  `T<visibility>[<t|u|b|s><base>+<count> s<space> @<offset> f<flags>|...]`, -1 = unbounded/append) and the
+  shader's declared bindings.
 
 ## The kit (`tools/msccompare/`)
 
 1. **`replay_ab.sh <capture> <out> [rounds]`: end-to-end A/B, the decisive test.** Fresh shader cache per arm;
    one image replay per arm (`--uav-barriers`, cold: every shader converted by that arm's MSC) and
-   `tools/replay/compare.py msc4-img msc3-img`; then ABBA rounds of `--uav-barriers --no-images` with
+   `tools/replay/compare.py msc4-img msc3-img`. Shaders only msc4 converted (none on hzd4 since the range clamp)
+   go to `skip.txt` and are dropped from every timing run of both arms (`M4DX_SKIP_SHADERS`); then the images are
+   compared against an msc4 run with the same skips, and a third arm, `msc4full`, sizes the skipped work. Then
+   rotated ABBA rounds of `--uav-barriers --no-images` with
    `M4DX_STATS=1 M4DX_STATS_GPUFREQ=1`. `agg.py` reports per arm the median GPU busy ms (frames 5..), the GPU
    clock (last stats window) and **Mcycles/frame = busy ms x MHz / 1000**, and the paired per-round change of msc3
    vs msc4 over all rounds and over clock-matched rounds (MHz within 10 %). Mcycles/frame is the number to compare
@@ -88,7 +105,7 @@ for the M5 Max agents' rules; `MSC4`/`MSC3` = the two lib dirs (default `~/Devel
 
 Needs: the usual M4DX build toolchain, MSC 4.0b3 and **MSC 3.0** (Apple's standalone "Metal Shader Converter 3.0"
 from developer.apple.com, or a copy of the M5 Max's `~/Developer/toolchains/msc-3.0`; put `libmetalirconverter.dylib`
-in `~/Developer/toolchains/msc-3.0/lib` or pass `MSC3=<dir>`), coreutils `timeout`, python3 + numpy, and a capture:
+in `~/Developer/toolchains/msc-3.0/lib` or pass `MSC3=<dir>`), coreutils `timeout`, python3 + numpy (or `PYTHON=<python3 with numpy>`), and a capture:
 the M5 Max's `hzd4` (7.0 GB, wire v29, 60 frames; copy it), or one recorded on that Mac with
 `tools/hzd.sh launch M4DX_CAPTURE=<dir> M4DX_CAPTURE_TRIGGER=<file> M4DX_CAPTURE_FRAMES=60` (research/replay.md).
 The replay maps the capture and recreates its ~6 GB of resources: ~16 GB of free memory, one replay at a time.
@@ -129,7 +146,9 @@ equal, same failed_calls, both converters confirmed in the logs).
 
 ## Results
 
-Capture hzd4 (60 frames, wire v29), `m4dx-replay --uav-barriers`, frames 5-59. Commit: the PR head.
+Capture hzd4 (60 frames, wire v29), `m4dx-replay --uav-barriers`, frames 5-59. M5 Max: commit 1568d07 (with the
+unbounded-range clamp, so both arms convert all 454 shaders and build all 369 pipelines; skip list empty),
+`failed_calls` 3546 in both arms (the capture's own, the same with either converter).
 
 ### Replay A/B (replay_ab.sh)
 
@@ -137,7 +156,7 @@ Capture hzd4 (60 frames, wire v29), `m4dx-replay --uav-barriers`, frames 5-59. C
 |---|---|---|---|---|---|
 | M2 Pro (Apple8) | | | | | |
 | M4 (Apple9) | | | | | |
-| M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3 | pending | | | | |
+| M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3 | 8 (8 clock-matched) | 5.092 [5.080-5.294] / 1605 / 8.17 | 5.086 [5.071-5.283] / 1604 / 8.16 | **-0.2 %** [-2.3, +2.6], msc3 faster in 6/8 (GPU busy -0.2 % [-2.1, +1.6]) | near-identical: worst 0.0027 % of pixels changed (max channel delta 41, mean <= 0.01) |
 
 ### Static (static.sh)
 
@@ -145,4 +164,9 @@ Capture hzd4 (60 frames, wire v29), `m4dx-replay --uav-barriers`, frames 5-59. C
 |---|---|---|---|---|---|
 | M2 Pro (Apple8) | | (same as M5 Max) | (same as M5 Max) | | |
 | M4 (Apple9) | | (same as M5 Max) | (same as M5 Max) | | |
-| M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3 | pending | | | | |
+| M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3 | 454 (360 pipelines with archives) | -0.3 % (cs -1.0 %, ps -0.4 %, vs +0.0 %) | -0.1 % (native-time weighted -0.1 %; cs +1.1 %) | +0.0 % (cs -2.2 %); total archive bytes -0.2 % | 0 / 0 (all 42 compute pipelines: same max threads and static TG memory) |
+
+Reading (M5 Max): the two converters generate practically the same code for HZD (AIR within 0.1 %, GPU binaries
+within 0.2 %, no occupancy change) and the same GPU work (-0.2 % Mcycles/frame, inside the round-to-round spread of
+about +-2.5 %). So the kit works, and the M2 Pro run decides whether Apple8's backend treats the two outputs
+differently; on this evidence MSC codegen is not expected to explain a 22 % gap there.

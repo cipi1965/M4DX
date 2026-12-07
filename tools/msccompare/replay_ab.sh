@@ -22,6 +22,7 @@
 #   QUIET_LOCK      wait while this path exists before each replay (M5 Max agents: $S/opt/quiet.lock)
 #   REQUIRE_AC=1    wait until pmset reports AC power before each replay
 #   EXTRA_ENV       extra VAR=val words for every replay (e.g. "M4DX_ENCODE_ASYNC=0")
+#   PYTHON          python3 with numpy, for compare.py (default python3)
 set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 CAP="${1:?usage: replay_ab.sh <capture dir> <out dir> [rounds]}"
@@ -123,8 +124,9 @@ if [ -n "$SKIP" ]; then
 else
     BASEIMG="$OUT/msc4-img"
 fi
-python3 "$ROOT/tools/replay/compare.py" "$BASEIMG" "$OUT/msc3-img" > "$OUT/compare.txt" 2>&1
-echo "compare.py $(basename "$BASEIMG") msc3-img: exit $? (see $OUT/compare.txt; GPU times of image runs are not timing)"
+"${PYTHON:-python3}" "$ROOT/tools/replay/compare.py" "$BASEIMG" "$OUT/msc3-img" > "$OUT/compare.txt" 2>&1
+rc=$?
+echo "compare.py $(basename "$BASEIMG") msc3-img: exit $rc (see $OUT/compare.txt; GPU times of image runs are not timing)"
 tail -5 "$OUT/compare.txt"
 
 # 2. Rotated timing rounds (order reversed every other round), all arms of a round under one lock hold.
