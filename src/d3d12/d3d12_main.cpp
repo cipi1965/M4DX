@@ -3827,8 +3827,16 @@ public:
             if (info.SizeInBytes == UINT64_MAX || offset > hd.SizeInBytes || info.SizeInBytes > hd.SizeInBytes - offset)
                 return E_INVALIDARG;
         }
+        /* M4DX_DIAG_NO_ALIAS=1 (diagnostic): placed resources in DEFAULT heaps become committed ones, so no two of
+           them share memory. HZD's popping on the M2 Pro is decided per launch (#m4dx 2026-12-08, A/B #5); the game's
+           own allocator places transient resources differently per launch, so an aliasing hazard would vary the
+           same way. Costs memory (HZD reuses heap space a lot); upload/readback heaps keep their placement. */
+        static const bool no_alias = [] { const char *e = std::getenv("M4DX_DIAG_NO_ALIAS"); return e && *e && std::strcmp(e, "0"); }();
         Resource *r;
-        hr = create_resource(h->kind(), h, offset, *desc, &r);
+        if (no_alias && h->kind() == M4DX_HEAP_DEFAULT)
+            hr = create_resource(M4DX_HEAP_DEFAULT, nullptr, 0, *desc, &r);
+        else
+            hr = create_resource(h->kind(), h, offset, *desc, &r);
         return FAILED(hr) ? hr : return_interface(r, riid, out);
     }
     D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE GetResourceAllocationInfo(D3D12_RESOURCE_ALLOCATION_INFO *ret, UINT, UINT count, const D3D12_RESOURCE_DESC *descs) override
