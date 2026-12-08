@@ -110,10 +110,11 @@ pub fn view_format(base: F, dxgi: u32) -> Option<F> {
 }
 
 /// M4DX_TEX_USAGE_NARROW=<level>: MTLTextureUsagePixelFormatView (PFV) turns off lossless compression
-/// of colour textures on Apple GPUs (research/tex_compression.md); off (0) sets it on every texture.
-/// Each level narrows a superset of the one below:
+/// of colour textures on Apple GPUs (research/tex_compression.md); 0 sets it on every texture (the old
+/// path). Unset (or any other value) is level 1, the default since 2026-12-07 (NOTES.md); 2 and 3 stay
+/// opt-in. Each level narrows a superset of the one below:
 ///
-/// - **1 (safe):** fully typed render-target or depth-stencil textures without UNORDERED_ACCESS, when
+/// - **1 (safe, default):** fully typed render-target or depth-stencil textures without UNORDERED_ACCESS, when
 ///   no view D3D12 allows on them can be in another Metal format (`family_views_differ`). D3D12 lets
 ///   a fully typed resource be viewed only in its own format (M4DX reports
 ///   CastingFullyTypedFormatSupported and RelaxedFormatCasting as 0 and has no castable-format
@@ -133,10 +134,10 @@ pub fn view_format(base: F, dxgi: u32) -> Option<F> {
 pub fn tex_usage_narrow() -> u8 {
     static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *V.get_or_init(|| match std::env::var("M4DX_TEX_USAGE_NARROW").as_deref() {
-        Ok("1") => 1,
+        Ok("0") => 0,
         Ok("2") => 2,
         Ok("3") => 3,
-        _ => 0,
+        _ => 1,
     })
 }
 
@@ -191,7 +192,7 @@ pub fn family_views_differ(dxgi: u32, base: F) -> bool {
 }
 
 /// Whether a texture created in `base` from DXGI format `dxgi` with M4DX_TEXTURE_* `flags` needs
-/// MTLTextureUsagePixelFormatView (always, unless M4DX_TEX_USAGE_NARROW is set).
+/// MTLTextureUsagePixelFormatView (always with M4DX_TEX_USAGE_NARROW=0).
 pub fn needs_format_view(dxgi: u32, base: F, flags: u32) -> bool {
     use crate::wire::{M4DX_TEXTURE_DEPTH_STENCIL as DS, M4DX_TEXTURE_RENDER_TARGET as RT, M4DX_TEXTURE_UNORDERED as UAV};
     let level = tex_usage_narrow();

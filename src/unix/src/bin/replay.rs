@@ -994,7 +994,18 @@ fn main() {
     });
     let _ = PSO_BENCH.set(bench);
     let _ = UAV_BARRIERS.set(args.iter().any(|a| a == "--uav-barriers"));
-    let _ = DEALIAS.set(args.iter().any(|a| a == "--dealias-rt"));
+    let dealias = args.iter().any(|a| a == "--dealias-rt");
+    let _ = DEALIAS.set(dealias);
+    // A capture bakes in the capturing build's texture placements. The captures made before
+    // M4DX_TEX_USAGE_NARROW=1 became the default (hzd3, hzd4) have PixelFormatView on every texture, and a
+    // narrowed texture is larger, so at level 1 it would sit over its neighbours (research/tex_compression.md).
+    // Without --dealias-rt the replay keeps level 0 unless the variable is set; a capture made at level 1 then
+    // replays with PFV textures, which fit its placements (never larger).
+    if !dealias && std::env::var_os("M4DX_TEX_USAGE_NARROW").is_none() {
+        // SAFETY: single-threaded here, before anything reads the environment.
+        unsafe { std::env::set_var("M4DX_TEX_USAGE_NARROW", "0") };
+        eprintln!("m4dx-replay: M4DX_TEX_USAGE_NARROW=0 (the capture's texture layout); set it, with --dealias-rt, to replay narrowed textures");
+    }
     std::fs::create_dir_all(&out).expect("out dir");
     if let Err(e) = run(&cap, &out, images) {
         eprintln!("m4dx-replay: {e}");
