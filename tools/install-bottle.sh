@@ -3,6 +3,8 @@
 # (selected with WINEDLLOVERRIDES by run-in-bottle.sh). m4dxbridge.dll is a builtin: since Wine 9 a
 # builtin must exist as a file there; at load time ntdll then takes the real builtin and its unix library
 # (out/<host>-unix/*.so, x86_64-unix on CrossOver 26) from WINEDLLPATH, which tools/run-in-bottle.sh sets.
+# The unix side loads out/<host>-unix/libdxilconv.dylib (staged by tools/build.sh) from the same directory,
+# so nothing else is copied into the bottle.
 # Only for test bottles: never run it on a bottle you play in.
 # Usage: tools/install-bottle.sh [BOTTLE]   (default m4dx-test)
 # A bottle of another CrossOver (e.g. CrossOver Preview, arm64 Wine): CX_APP=/Applications/<name>.app or
@@ -16,6 +18,10 @@ SYS32="$CX_BOTTLE_PATH/$BOTTLE/drive_c/windows/system32"
 [ -d "$SYS32" ] || { echo "no bottle $BOTTLE in $CX_BOTTLE_PATH" >&2; exit 1; }
 [ -f "$ROOT/out/$M4DX_WINE_HOST-unix/m4dxbridge.so" ] ||
   echo "install-bottle: warning: no out/$M4DX_WINE_HOST-unix/m4dxbridge.so for $CX_ROOT's $M4DX_WINE_HOST Wine" >&2
+# The unix side loads libdxilconv from next to m4dxbridge.so (staged by tools/build.sh from a build of this
+# tree's tools/dxilconv/dxilconv-unix.patch); without it, it falls back to the toolchain copy, which may be old.
+[ -f "$ROOT/out/$M4DX_WINE_HOST-unix/libdxilconv.dylib" ] || [ -n "${M4DX_DXILCONV_PATH:-}" ] ||
+  echo "install-bottle: warning: no out/$M4DX_WINE_HOST-unix/libdxilconv.dylib: build it with tools/dxilconv/build.sh and rerun tools/build.sh (see docs/setup.md)" >&2
 for dll in "$ROOT"/out/x86_64-windows/*.dll; do
   cp "$dll" "$SYS32/"
   echo "installed $(basename "$dll") -> $BOTTLE"

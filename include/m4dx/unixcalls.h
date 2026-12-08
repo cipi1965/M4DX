@@ -84,6 +84,9 @@ struct m4dx_probe_params {
  * M4DX_REWRITE_TYPED_BOUNDS), so small typed views may share one Metal texture-buffer view. */
 #define M4DX_DEVICE_TYPED_BOUNDS (1u << 0)
 #define M4DX_DEVICE_CUSTOM_BORDER (1u << 1) /* custom sampler border colours (M4DX_CUSTOM_BORDER=1) */
+/* Shaders get the typed-pad rewrite (M4DX_REWRITE_TYPED_PAD): without it (an old libdxilconv, or
+ * M4DX_TYPED_PAD=0) typed buffer views at an unaligned element read the wrong elements. */
+#define M4DX_DEVICE_TYPED_PAD (1u << 2)
 struct m4dx_device_create_params {
     uint64_t device;            /* out */
     uint64_t dedicated_video_memory; /* out: recommendedMaxWorkingSetSize */

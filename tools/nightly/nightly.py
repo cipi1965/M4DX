@@ -259,7 +259,8 @@ class Builder:
             self.current = sha
             return
         self.dxilconv(sha)
-        sh(["tools/build.sh", self.cfg["build"]["arch"]], cwd=self.wt, logfile=logf, env=self.cfg["build"]["jobs_env"])
+        env = dict(self.cfg["build"]["jobs_env"], **({"DXILCONV_OUT": self.dxil_dir} if self.dxil_dir else {}))
+        sh(["tools/build.sh", self.cfg["build"]["arch"]], cwd=self.wt, logfile=logf, env=env)  # stages that dxilconv
         self.current = sha
 
     def dxilconv(self, sha):

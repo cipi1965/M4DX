@@ -2653,6 +2653,7 @@ public:
     Device(const m4dx_device_create_params &p)
         : device_(p.device), timestamp_frequency_(p.timestamp_frequency ? p.timestamp_frequency : 1000000000ull),
           typed_bounds_((p.flags & M4DX_DEVICE_TYPED_BOUNDS) != 0),
+          typed_pad_((p.flags & M4DX_DEVICE_TYPED_PAD) != 0),
           custom_border_(p.flags & M4DX_DEVICE_CUSTOM_BORDER)
     {
     }
@@ -4549,8 +4550,11 @@ private:
             uint32_t v = views.fetch_add(1) + 1, u = unaligned.load();
             if (pad)
                 u = unaligned.fetch_add(1) + 1;
-            if ((v & (v - 1)) == 0 && v >= 64)
-                M4DX_LOG("typed buffer views: %u created, %u at an unaligned element", v, u);
+            bool no_pad = u && !typed_pad_;
+            if (((v & (v - 1)) == 0 && v >= 64) || (no_pad && u == 1 && pad))
+                M4DX_LOG("typed buffer views: %u created, %u at an unaligned element%s", v, u,
+                         no_pad ? ": WARNING: no DXIL typed-pad rewrite (libdxilconv missing or old, "
+                                  "or the rewrite turned off): these views read wrong data" : "");
             /* With shared views bit 31 marks the shared form, so an exact view's size (>= 2 GiB)
              * is clamped below it; only the pad and raw reads (undefined behaviour) look at it. */
             if (typed_bounds_)
@@ -4624,6 +4628,9 @@ private:
     uint64_t device_;
     uint64_t timestamp_frequency_;
     bool typed_bounds_ = false;
+    /* Shaders get the DXIL typed-pad rewrite (M4DX_DEVICE_TYPED_PAD); without it, views at an
+     * unaligned element read from the aligned address below. */
+    bool typed_pad_ = false;
     /* Custom sampler border colours (opt-in, M4DX_CUSTOM_BORDER=1, decided by the unix side): twin
      * samplers, sampler-heap shadow entries and SRV swizzle records. Off: as without the feature. */
     bool custom_border_;

@@ -5,7 +5,8 @@
 # Never uses the copy bundled in D3DMetal/GPTK (CLAUDE.md).
 # The patch also adds m4dx_dxil_rewrite (m4dx_rewrite.cpp, m4dx_typed_pad.cpp: DXIL rewrites before MSC).
 # Output: ~/Developer/toolchains/dxilconv-<arch>/libdxilconv.dylib and dxcompiler-<arch>/libdxcompiler.dylib
-# (nothing goes into git).
+# (nothing goes into git), plus libdxilconv.dylib.patch-sha256: the sha256 of the dxilconv-unix.patch it was
+# built from, which tools/build.sh checks before staging the library next to m4dxbridge.so.
 # Usage: tools/dxilconv/build.sh [x86_64|arm64]
 # Overrides (for a side build): DXC (source tree), DXC_BUILD, DXILCONV_OUT, DXCOMPILER_OUT.
 set -eu
@@ -36,7 +37,8 @@ cmake -G Ninja -S "$DXC" -B "$BUILD" -C "$DXC/cmake/caches/PredefinedParams.cmak
 ninja -C "$BUILD" dxilconv dxcompiler
 mkdir -p "$OUT"
 cp "$BUILD/lib/libdxilconv.dylib" "$OUT/"
-echo "built $OUT/libdxilconv.dylib"
+shasum -a 256 "$HERE/dxilconv-unix.patch" | cut -d' ' -f1 > "$OUT/libdxilconv.dylib.patch-sha256"
+echo "built $OUT/libdxilconv.dylib (patch $(cut -c1-12 "$OUT/libdxilconv.dylib.patch-sha256"))"
 # dxcompiler (HLSL -> DXIL): stream output compiles a generated pass-through GS per pipeline (dxc.rs).
 OUT2="${DXCOMPILER_OUT:-$HOME/Developer/toolchains/dxcompiler-$ARCH}"
 mkdir -p "$OUT2"
