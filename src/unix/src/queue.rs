@@ -3831,10 +3831,10 @@ impl Encoder {
         Ok(())
     }
 
-    /// M4DX_RT_COMPRESS (crate::rtc): a draw whose pixel shader may read one of the RT+UAV candidates it
-    /// renders to marks that texture's shape as a feedback target (never compressed from the next
-    /// session). Bindings that can't be resolved (heap indexing, unbounded ranges, per-command root
-    /// arguments) count as reading every attachment.
+    /// M4DX_RT_COMPRESS (crate::rtc): a draw whose pixel shader's bindings include a view of one of the RT+UAV
+    /// candidates it renders to, overlapping the bound subresource, marks that texture as a feedback target
+    /// (never compressed from the next session). Bindings that can't be resolved (heap indexing, unbounded
+    /// ranges, per-command root arguments) count as reading every attachment.
     fn rtc_feedback(it: &Interp, p: &Pipeline) {
         let Some(rts) = it.rts.as_ref() else { return };
         let mut keys: Option<Vec<u64>> = None;
@@ -3845,7 +3845,7 @@ impl Encoder {
             }
             let Some(t) = (unsafe { handles::texture(h) }) else { continue };
             let Some(r) = t.rtc.as_deref() else { continue };
-            if r.feedback_noted() {
+            if !r.feedback_check() {
                 continue;
             }
             let k = keys.get_or_insert_with(|| {
@@ -3855,12 +3855,13 @@ impl Encoder {
                 } else {
                     let root = &it.root[0];
                     let (hash, data) = root.sig.as_ref().map_or((0, &[][..]), |s| (s.ir.1, &root.data[..]));
-                    crate::uavres::resolve(&p.rtc_ps, hash, data, &mut k);
+                    crate::uavres::resolve_ids(&p.rtc_ps, hash, data, &mut k);
                 }
                 k
             });
-            let any = k.contains(&crate::uavres::ANY);
-            if any || k.contains(&h) {
+            let v = &rts.rt[i];
+            let (any, hit) = crate::rtc::feedback(k, h, v.mip, v.slice, v.slices);
+            if any || hit {
                 r.note_feedback(any);
             }
         }

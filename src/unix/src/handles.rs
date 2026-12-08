@@ -78,6 +78,17 @@ pub(crate) unsafe fn release_now(h: u64) {
     if crate::stereo_sbs::enabled() {
         crate::stereo_sbs::on_release(h, &obj);
     }
+    // M4DX_RT_COMPRESS: views of candidate textures.
+    match &obj {
+        Object::Texture(t) if t.rtc.is_some() => {
+            crate::rtc::forget_view(t.mtl.gpuResourceID().to_raw());
+            if let Some(w) = t.rtc.as_ref().and_then(|r| r.twin_if_created()) {
+                crate::rtc::forget_view(w.gpuResourceID().to_raw());
+            }
+        }
+        Object::View(v) if v.texture.rtc.is_some() => crate::rtc::forget_view(v.mtl.gpuResourceID().to_raw()),
+        _ => {}
+    }
     // M4DX_UAV_RESOURCE: the handle no longer names a resource.
     if crate::uavres::registry_on() {
         match &obj {

@@ -27,7 +27,8 @@
 //!   the next session creates that texture with ShaderWrite.
 //! - **Feedback**: a draw whose pixel shader may sample one of the textures it renders to (the 320x200
 //!   RGBA16F history target in HZD; it misrenders when compressed, research/tex_compression.md) marks
-//!   the texture; unresolvable bindings count as "may". Detected in every session, compressed or not;
+//!   the texture; unresolvable bindings count as "may". Checked on the first 4096 draws into each
+//!   candidate (FEEDBACK_CHECKS), in every session, compressed or not;
 //!   one that is compressed already is logged (it may misrender until the next session).
 //! - **Placement**: GetResourceAllocationInfo reports the larger of the two layouts for candidates, so
 //!   either fits wherever the application places it.
@@ -41,7 +42,7 @@
 //! decision with the heap size and alignment of both layouts (the reliable compression signal).
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use objc2::runtime::ProtocolObject;
@@ -269,7 +270,13 @@ pub struct Rtc {
     twin: OnceLock<Option<Mtl<ProtocolObject<dyn MTLTexture>>>>,
     /// UAV / feedback already recorded for this texture.
     noted: AtomicU8,
+    /// Draws checked for feedback so far (FEEDBACK_CHECKS at most).
+    checks: AtomicU32,
 }
+
+/// Draws rendering into a texture that are checked for feedback: a few frames of a busy target, many of a
+/// target drawn a few times a frame; the check costs ~0.5 ms CPU per HZD frame while it runs on every draw.
+const FEEDBACK_CHECKS: u32 = 4096;
 
 /// The decision for a texture about to be created with shape `s` (None: not a candidate or flag off).
 pub fn decide(dev: &ProtocolObject<dyn MTLDevice>, s: &TexShape) -> Option<Rtc> {
@@ -304,7 +311,7 @@ pub fn decide(dev: &ProtocolObject<dyn MTLDevice>, s: &TexShape) -> Option<Rtc> 
             if a.0 == b.0 { " (same: this GPU keeps compression with ShaderWrite)" } else { "" },
         );
     }
-    Some(Rtc { key, ord, shape: *s, compressed, twin: OnceLock::new(), noted: AtomicU8::new(0) })
+    Some(Rtc { key, ord, shape: *s, compressed, twin: OnceLock::new(), noted: AtomicU8::new(0), checks: AtomicU32::new(0) })
 }
 
 impl Rtc {
@@ -393,9 +400,10 @@ impl Rtc {
         flush(true);
     }
 
-    /// Feedback already recorded for this texture (cheap check for the per-draw scan).
-    pub fn feedback_noted(&self) -> bool {
-        self.noted.load(Ordering::Relaxed) & FB != 0
+    /// Whether this draw should check the texture for feedback: not recorded yet, and within the first
+    /// FEEDBACK_CHECKS draws into it.
+    pub fn feedback_check(&self) -> bool {
+        self.noted.load(Ordering::Relaxed) & FB == 0 && self.checks.load(Ordering::Relaxed) < FEEDBACK_CHECKS && self.checks.fetch_add(1, Ordering::Relaxed) < FEEDBACK_CHECKS
     }
 
     /// (mip, first layer, layers) of D3D12 subresource `sub` (0xffffffff: everything) of a texture with
@@ -410,6 +418,39 @@ impl Rtc {
     }
 }
 
+/// Views (and whole-texture IDs) of candidate textures: resource ID -> (texture handle, first mip, mips,
+/// first layer, layers), for the subresource-exact feedback check.
+type ViewRange = (u64, u32, u32, u32, u32);
+fn views() -> &'static std::sync::RwLock<HashMap<u64, ViewRange>> {
+    static V: OnceLock<std::sync::RwLock<HashMap<u64, ViewRange>>> = OnceLock::new();
+    V.get_or_init(Default::default)
+}
+
+/// A view (or the whole texture) with resource ID `id` of candidate texture `handle` was handed out.
+pub fn note_view(id: u64, handle: u64, mip: u32, mips: u32, layer: u32, layers: u32) {
+    views().write().unwrap_or_else(|e| e.into_inner()).insert(id, (handle, mip, mips.max(1), layer, layers.max(1)));
+}
+
+/// The resource ID is going away.
+pub fn forget_view(id: u64) {
+    views().write().unwrap_or_else(|e| e.into_inner()).remove(&id);
+}
+
+/// Whether one of the resource IDs `ids` (a draw's pixel-shader bindings, uavres::resolve_ids; ANY =
+/// unknown) is a view of texture `handle` overlapping render-target view (mip, layer, layers).
+/// (any, exact): an unknown binding, a view that overlaps.
+pub fn feedback(ids: &[u64], handle: u64, mip: u32, layer: u32, layers: u32) -> (bool, bool) {
+    if ids.contains(&crate::uavres::ANY) {
+        return (true, false);
+    }
+    let v = views().read().unwrap_or_else(|e| e.into_inner());
+    let layers = layers.max(1);
+    let hit = ids.iter().any(|id| {
+        v.get(id).is_some_and(|&(h, m0, nm, l0, nl)| h == handle && mip >= m0 && mip < m0.saturating_add(nm) && layer < l0.saturating_add(nl) && l0 < layer.saturating_add(layers))
+    });
+    (false, hit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,6 +463,21 @@ mod tests {
         assert_eq!(Rtc::subresource(41, 7, 6), Some(Some((6, 5))));
         // Plane 1 or past the array: out of range for a colour texture.
         assert_eq!(Rtc::subresource(42, 7, 6), None);
+    }
+
+    #[test]
+    fn feedback_ranges() {
+        note_view(0x1001, 7, 0, 1, 0, 1);
+        note_view(0x1002, 7, 1, 2, 0, 6);
+        note_view(0x1003, 8, 0, 1, 0, 1);
+        assert_eq!(feedback(&[0x1001], 7, 0, 0, 1), (false, true));
+        // Another mip of the same texture, another texture, an unknown ID: no feedback.
+        assert_eq!(feedback(&[0x1001, 0x1003, 0x9999], 7, 1, 0, 1), (false, false));
+        assert_eq!(feedback(&[0x1002], 7, 2, 5, 1), (false, true));
+        assert_eq!(feedback(&[0x1002], 7, 0, 5, 1), (false, false));
+        assert_eq!(feedback(&[0x1003, crate::uavres::ANY], 7, 0, 0, 1), (true, false));
+        forget_view(0x1001);
+        assert_eq!(feedback(&[0x1001], 7, 0, 0, 1), (false, false));
     }
 
     #[test]

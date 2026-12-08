@@ -263,11 +263,16 @@ unsafe extern "C" fn texture_create(args: *mut c_void) -> NTSTATUS {
         };
         p.resource_id = t.mtl.gpuResourceID().to_raw();
         let t = Arc::new(t);
+        let rtc_layers = t.rtc.is_some().then(|| t.mtl.arrayLength() as u32);
         if std::env::var_os("M4DX_DUMP_TEXTURES").is_some() {
             device::LIVE_TEXTURES.lock().unwrap().push(Arc::downgrade(&t));
         }
         p.texture = handles::into_handle(Object::Texture(t));
         uavres::add_id(p.resource_id, p.texture);
+        // M4DX_RT_COMPRESS: the whole-texture ID is what descriptors of whole-texture views hold.
+        if let Some(layers) = rtc_layers {
+            rtc::note_view(p.resource_id, p.texture, 0, u32::MAX, 0, layers);
+        }
         STATUS_SUCCESS
     })
 }
@@ -552,10 +557,14 @@ unsafe extern "C" fn view_create(args: *mut c_void) -> NTSTATUS {
             && (p.dxgi_format == 0 || formats::view_format(t.mtl.pixelFormat(), p.dxgi_format) == Some(t.mtl.pixelFormat()))
             && (p.view_type == 0 || device::view_mtl_type(p.view_type) == Some(t.ty))
             && device::view_swizzle(p.dxgi_format, p.swizzle).is_none();
+        let layers = t.mtl.arrayLength() as u32 * if matches!(t.ty, objc2_metal::MTLTextureType::TypeCube | objc2_metal::MTLTextureType::TypeCubeArray) { 6 } else { 1 };
         if whole {
             p.view = 0;
             p.resource_id = src.gpuResourceID().to_raw();
             uavres::add_id(p.resource_id, p.texture);
+            if t.rtc.is_some() {
+                rtc::note_view(p.resource_id, p.texture, 0, t.mips, 0, layers);
+            }
             return STATUS_SUCCESS;
         }
         let fmt = if p.dxgi_format == 0 { t.dxgi_format } else { p.dxgi_format };
@@ -563,6 +572,12 @@ unsafe extern "C" fn view_create(args: *mut c_void) -> NTSTATUS {
             return STATUS_NOT_SUPPORTED;
         };
         p.resource_id = v.mtl.gpuResourceID().to_raw();
+        if t.rtc.is_some() {
+            let first = p.first_slice.min(layers.max(1) - 1);
+            let n = if p.slice_count == 0 { layers - first } else { p.slice_count };
+            let m = if p.mip_count == 0 { t.mips.saturating_sub(p.first_mip) } else { p.mip_count };
+            rtc::note_view(p.resource_id, p.texture, p.first_mip, m, first, n);
+        }
         p.view = handles::into_handle(Object::View(Arc::new(v)));
         uavres::add_id(p.resource_id, p.texture);
         if stereo_sbs::enabled() {
