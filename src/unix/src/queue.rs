@@ -1446,8 +1446,8 @@ fn may_leave_pass(mut bytes: &[u8]) -> bool {
     draw
 }
 
-/// M4DX_ENCODE_EARLY with M4DX_TS_MODE=cpu (the default): the list writes a timestamp or resolves queries
-/// (ResolveQueryData: an unpredicated buffer copy). cpu mode's owed entries are looked up and recorded at
+/// M4DX_ENCODE_EARLY with M4DX_TS_MODE=cpu (the default): the list writes a timestamp, resolves queries
+/// (ResolveQueryData: an unpredicated buffer copy) or writes a CPU-visible buffer from the GPU. cpu mode's owed entries are looked up and recorded at
 /// encode time and rely on lists being encoded in queue order (timestamps.rs), so such a list isn't encoded
 /// at Close: the queue thread encodes it in order (submit_early's fallback).
 pub(crate) fn early_needs_order(mut bytes: &[u8]) -> bool {
@@ -1468,6 +1468,21 @@ pub(crate) fn early_needs_order(mut bytes: &[u8]) -> bool {
                 }
             }
             wire::M4DX_OP_COPY_BUFFER if h.flags as u32 & wire::M4DX_CMD_UNPREDICATED != 0 => return true,
+            // GPU writes into CPU-visible buffers: they may land on READBACK bytes a CPU job of an earlier
+            // list still writes (timestamps::supersede, which must run in queue order; tsordertest I).
+            wire::M4DX_OP_COPY_BUFFER => {
+                let c: wire::m4dx_cmd_copy_buffer = read_partial(&bytes[..size]);
+                if unsafe { handles::buffer(c.dst) }.is_none_or(|b| b.cpu_ptr != 0) {
+                    return true;
+                }
+            }
+            wire::M4DX_OP_COPY_TEXTURE_TO_BUFFER => {
+                let c: wire::m4dx_cmd_copy_buffer_to_texture = read_partial(&bytes[..size]);
+                if unsafe { handles::buffer(c.src) }.is_none_or(|b| b.cpu_ptr != 0) {
+                    return true;
+                }
+            }
+            wire::M4DX_OP_WRITE_IMMEDIATE => return true,
             _ => {}
         }
         bytes = &bytes[size..];
