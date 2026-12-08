@@ -34,6 +34,7 @@ pub mod pso_cache;
 pub mod pso_defer;
 pub mod queue;
 pub mod resolve;
+pub mod rtc;
 pub mod shader_cache;
 pub mod sig;
 pub mod so;
@@ -318,6 +319,8 @@ unsafe extern "C" fn queue_submit(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_queue_submit_params| {
         let Some(q) = (unsafe { handles::queue(p.queue) }) else { return STATUS_INVALID_HANDLE };
         q.idle.note_submitter();
+        // M4DX_RT_COMPRESS: the profile, if it changed (at most once a second).
+        rtc::flush(false);
         let lists: &[wire::m4dx_cmd_list] = if p.count == 0 || p.lists == 0 {
             &[]
         } else {
@@ -539,6 +542,9 @@ unsafe extern "C" fn sampler_create(args: *mut c_void) -> NTSTATUS {
 unsafe extern "C" fn view_create(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_view_create_params| {
         let Some(t) = (unsafe { handles::texture(p.texture) }) else { return STATUS_INVALID_HANDLE };
+        // M4DX_RT_COMPRESS: a UAV of a compressed texture is a view of its ShaderWrite twin.
+        let twin = if p.uav != 0 { t.rtc.as_ref().and_then(|r| r.twin(&t.device)) } else { None };
+        let src = twin.unwrap_or(&t.mtl);
         let whole = p.first_mip == 0
             && (p.mip_count == 0 || p.mip_count == t.mips)
             && p.first_slice == 0
@@ -548,12 +554,12 @@ unsafe extern "C" fn view_create(args: *mut c_void) -> NTSTATUS {
             && device::view_swizzle(p.dxgi_format, p.swizzle).is_none();
         if whole {
             p.view = 0;
-            p.resource_id = t.mtl.gpuResourceID().to_raw();
+            p.resource_id = src.gpuResourceID().to_raw();
             uavres::add_id(p.resource_id, p.texture);
             return STATUS_SUCCESS;
         }
         let fmt = if p.dxgi_format == 0 { t.dxgi_format } else { p.dxgi_format };
-        let Some(v) = device::View::create(&t, fmt, p.first_mip, p.mip_count, p.first_slice, p.slice_count, p.view_type, p.swizzle) else {
+        let Some(v) = device::View::create_on(&t, src, fmt, p.first_mip, p.mip_count, p.first_slice, p.slice_count, p.view_type, p.swizzle) else {
             return STATUS_NOT_SUPPORTED;
         };
         p.resource_id = v.mtl.gpuResourceID().to_raw();
@@ -614,9 +620,14 @@ unsafe extern "C" fn allocation_info(args: *mut c_void) -> NTSTATUS {
                 dxgi_format: p.dxgi_format,
                 flags: p.flags,
             };
-            let Some((desc, ..)) = shape.descriptor() else { return STATUS_NOT_SUPPORTED };
-            desc.setStorageMode(objc2_metal::MTLStorageMode::Private);
-            dev.mtl.heapTextureSizeAndAlignWithDescriptor(&desc)
+            // M4DX_RT_COMPRESS: the larger of the compressed and ShaderWrite layouts.
+            if let Some((size, align)) = rtc::allocation_size_align(&dev.mtl, &shape) {
+                objc2_metal::MTLSizeAndAlign { size, align }
+            } else {
+                let Some((desc, ..)) = shape.descriptor() else { return STATUS_NOT_SUPPORTED };
+                desc.setStorageMode(objc2_metal::MTLStorageMode::Private);
+                dev.mtl.heapTextureSizeAndAlignWithDescriptor(&desc)
+            }
         };
         let gran: u64 = if p.sample_count > 1 { 4 << 20 } else { 64 << 10 };
         let align = (sa.align as u64).max(gran);

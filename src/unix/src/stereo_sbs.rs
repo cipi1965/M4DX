@@ -204,6 +204,7 @@ fn make_twin(t: &Texture) -> Option<Arc<Texture>> {
         ty: t.ty,
         heap: None,
         rt_views: Default::default(),
+        rtc: None,
     }))
 }
 

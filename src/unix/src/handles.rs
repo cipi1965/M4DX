@@ -82,7 +82,12 @@ pub(crate) unsafe fn release_now(h: u64) {
     if crate::uavres::registry_on() {
         match &obj {
             Object::Buffer(b) => crate::uavres::remove_buffer(h, b.gpu_va),
-            Object::Texture(t) => crate::uavres::remove_id(t.mtl.gpuResourceID().to_raw()),
+            Object::Texture(t) => {
+                crate::uavres::remove_id(t.mtl.gpuResourceID().to_raw());
+                if let Some(w) = t.rtc.as_ref().and_then(|r| r.twin_if_created()) {
+                    crate::uavres::remove_id(w.gpuResourceID().to_raw());
+                }
+            }
             Object::View(v) => crate::uavres::remove_id(v.mtl.gpuResourceID().to_raw()),
             Object::BufferView(v) => crate::uavres::remove_id(v.mtl.gpuResourceID().to_raw()),
             _ => {}

@@ -2663,21 +2663,28 @@ impl Encoder {
                         it.end_encoder();
                     }
                     let tex = if c.texture != 0 { unsafe { handles::texture(c.texture) } } else { None };
+                    // M4DX_RT_COMPRESS: a UAV clear is a UAV use; a compressed texture's UAV contents are
+                    // in its twin (the descriptor's view_id already names a view of it).
+                    let twin = tex.as_deref().and_then(|t| t.rtc.as_deref()).and_then(|r| {
+                        r.note_uav();
+                        r.twin(&self.device)
+                    });
                     // A uint clear of a float texture whose bits must stay exact: write the packed texel
                     // through an integer alias view of the cleared mip and slices.
                     let mut skip = false;
                     if let (Some(t), 2 | 4 | 8) = (tex.as_deref(), c.elem_bytes) {
+                        let tm: &ProtocolObject<dyn MTLTexture> = twin.unwrap_or(&t.mtl);
                         let fmt = match c.elem_bytes {
                             2 => MTLPixelFormat::R16Uint,
                             4 => MTLPixelFormat::R32Uint,
                             _ => MTLPixelFormat::RG32Uint,
                         };
-                        let layers = t.mtl.arrayLength() as u32 * if matches!(t.ty, MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray) { 6 } else { 1 };
+                        let layers = tm.arrayLength() as u32 * if matches!(t.ty, MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray) { 6 } else { 1 };
                         let first = c.first_slice.min(layers.max(1) - 1);
                         let n = if c.slices == 0 { layers.max(1) - first } else { c.slices.min(layers.max(1) - first) };
                         let ty = crate::device::view_mtl_type(c.view_type).unwrap_or(t.ty);
                         let ty = if matches!(ty, MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray) { MTLTextureType::Type2DArray } else { ty };
-                        let v = if !t.mtl.usage().contains(MTLTextureUsage::PixelFormatView) {
+                        let v = if !tm.usage().contains(MTLTextureUsage::PixelFormatView) {
                             // M4DX_TEX_USAGE_NARROW: no alias view without PixelFormatView; copy the
                             // packed texels in from a buffer instead (just as bit-exact).
                             it.end_compute();
@@ -2685,7 +2692,7 @@ impl Encoder {
                             skip = true;
                             None
                         } else { unsafe {
-                            t.mtl.newTextureViewWithPixelFormat_textureType_levels_slices(
+                            tm.newTextureViewWithPixelFormat_textureType_levels_slices(
                                 fmt, ty, objc2_foundation::NSRange::new(c.mip as usize, 1), objc2_foundation::NSRange::new(first as usize, n.max(1) as usize))
                         } };
                         match v {
@@ -3096,6 +3103,9 @@ impl Encoder {
                         } else {
                             it.end_render();
                         }
+                    }
+                    if c.texture != 0 && crate::rtc::on() {
+                        self.rtc_barrier(cb, &mut it, &c, rec)?;
                     }
                 }
                 wire::M4DX_OP_DISCARD => {
@@ -3821,6 +3831,87 @@ impl Encoder {
         Ok(())
     }
 
+    /// M4DX_RT_COMPRESS (crate::rtc): a draw whose pixel shader may read one of the RT+UAV candidates it
+    /// renders to marks that texture's shape as a feedback target (never compressed from the next
+    /// session). Bindings that can't be resolved (heap indexing, unbounded ranges, per-command root
+    /// arguments) count as reading every attachment.
+    fn rtc_feedback(it: &Interp, p: &Pipeline) {
+        let Some(rts) = it.rts.as_ref() else { return };
+        let mut keys: Option<Vec<u64>> = None;
+        for i in 0..rts.count.min(8) as usize {
+            let h = rts.rt[i].texture;
+            if h == 0 {
+                continue;
+            }
+            let Some(t) = (unsafe { handles::texture(h) }) else { continue };
+            let Some(r) = t.rtc.as_deref() else { continue };
+            if r.feedback_noted() {
+                continue;
+            }
+            let k = keys.get_or_insert_with(|| {
+                let mut k = Vec::new();
+                if it.rr_any_args {
+                    k.push(crate::uavres::ANY);
+                } else {
+                    let root = &it.root[0];
+                    let (hash, data) = root.sig.as_ref().map_or((0, &[][..]), |s| (s.ir.1, &root.data[..]));
+                    crate::uavres::resolve(&p.rtc_ps, hash, data, &mut k);
+                }
+                k
+            });
+            let any = k.contains(&crate::uavres::ANY);
+            if any || k.contains(&h) {
+                r.note_feedback(any);
+            }
+        }
+    }
+
+    /// M4DX_RT_COMPRESS (crate::rtc): a transition of a compressed RT+UAV texture into UNORDERED_ACCESS
+    /// copies the subresource into its ShaderWrite twin, one out of it copies it back. The copy is M4DX's
+    /// own work (Sync::internal): it waits for everything before it (the work the barrier orders) and
+    /// everything after it waits for it. The BEGIN_ONLY half of a split barrier copies nothing (the
+    /// resource is unused until the END_ONLY half). Every UAV use is also recorded in the profile.
+    fn rtc_barrier(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, c: &wire::m4dx_cmd_barrier, rec: &[u8]) -> Result<(), &'static str> {
+        let enter = c.state_after & 0x8 != 0 && c.state_before & 0x8 == 0;
+        let leave = c.state_before & 0x8 != 0 && c.state_after & 0x8 == 0;
+        if !(enter || leave) {
+            return Ok(());
+        }
+        let Some(t) = (unsafe { handles::texture(c.texture) }) else { return Ok(()) };
+        let Some(r) = t.rtc.as_deref() else { return Ok(()) };
+        r.note_uav();
+        if !r.compressed {
+            return Ok(());
+        }
+        let (sub, flags) = if rec.len() >= size_of::<wire::m4dx_cmd_barrier_ext>() {
+            let x = read::<wire::m4dx_cmd_barrier_ext>(rec)?;
+            (x.subresource, x.flags)
+        } else {
+            (u32::MAX, 0)
+        };
+        if flags & 1 != 0 {
+            return Ok(());
+        }
+        let Some(twin) = r.twin(&self.device) else { return Ok(()) };
+        let layers = if t.ty == MTLTextureType::Type3D { 1 } else { t.array };
+        let Some(range) = crate::rtc::Rtc::subresource(sub, t.mips, layers) else { return Ok(()) };
+        let (src, dst): (&ProtocolObject<dyn MTLTexture>, &ProtocolObject<dyn MTLTexture>) = if enter { (&t.mtl, twin) } else { (twin, &t.mtl) };
+        it.end_carry();
+        it.end_render();
+        let enc = self.transfer_encoder(cb, it)?;
+        crate::passlog::ev(|| format!("rtc {:x} {} {sub:x}", c.texture, if enter { "in" } else { "out" }));
+        unsafe {
+            match range {
+                None => enc.copyFromTexture_toTexture(src, dst),
+                Some((mip, layer)) => enc.copyFromTexture_sourceSlice_sourceLevel_toTexture_destinationSlice_destinationLevel_sliceCount_levelCount(
+                    src, layer as _, mip as _, dst, layer as _, mip as _, 1, 1,
+                ),
+            }
+        }
+        crate::stats::count(crate::stats::RTC_COPIES, 1);
+        Ok(())
+    }
+
     /// A compute encoder for a copy (or a copy's fix-up kernel): the open one of consecutive
     /// dispatches/copies, or a new one. Copies stay fully ordered (Sync::transfer); between work in
     /// one encoder that takes an encoder barrier as well, not a new encoder.
@@ -4463,6 +4554,9 @@ impl Encoder {
             let (hash, data) = root.sig.as_ref().map_or((0, &[][..]), |s| (s.ir.1, &root.data[..]));
             crate::uavres::resolve(&p.rr_geo, hash, data, k);
         });
+        if crate::rtc::on() && p.rtc_ps.access {
+            Self::rtc_feedback(it, &p);
+        }
         // m4dx_cmd_set_render_targets.has_depth bits 1-2: the DSV's read-only depth/stencil flags.
         let ro = it.rts.as_ref().map_or(0, |r| (r.has_depth >> 1) & 3) as usize;
         // A pipeline created with DSVFormat UNKNOWN takes the bound DSV's format (a variant).

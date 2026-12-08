@@ -673,7 +673,7 @@ public:
     /* Resource ID of a texture view (the texture itself when the view covers all of it). Views
      * live as long as the resource, like the descriptors that point at them may. */
     uint64_t view_id(uint32_t format, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, uint32_t view_type, uint32_t swizzle = 0,
-                     uint32_t plane = 0)
+                     uint32_t plane = 0, uint32_t uav = 0)
     {
         if (!plane1_)
             plane = 0;
@@ -681,7 +681,7 @@ public:
         uint64_t id = 0;
         for (auto &v : views_)
             if (v.format == format && v.first_mip == first_mip && v.mips == mips && v.first_slice == first_slice && v.slices == slices &&
-                v.view_type == view_type && v.swizzle == swizzle && v.plane == plane)
+                v.view_type == view_type && v.swizzle == swizzle && v.plane == plane && v.uav == uav)
                 id = v.id;
         if (!id) {
             m4dx_view_create_params p = {};
@@ -693,8 +693,9 @@ public:
             p.slice_count = slices;
             p.view_type = view_type;
             p.swizzle = swizzle;
+            p.uav = uav;
             if (!call(M4DX_CALL_VIEW_CREATE, &p)) {
-                views_.push_back({ format, first_mip, mips, first_slice, slices, view_type, swizzle, plane, p.view, p.resource_id });
+                views_.push_back({ format, first_mip, mips, first_slice, slices, view_type, swizzle, plane, uav, p.view, p.resource_id });
                 id = p.resource_id;
             } else {
                 M4DX_LOG("texture view format %u mips %u+%u slices %u+%u not supported", format, first_mip, mips, first_slice, slices);
@@ -863,7 +864,7 @@ private:
     Heap *heap_ = nullptr;
     D3D12_HEAP_PROPERTIES heap_props_ = { D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
     D3D12_HEAP_FLAGS heap_flags_ = D3D12_HEAP_FLAG_NONE;
-    struct View { uint32_t format, first_mip, mips, first_slice, slices, view_type, swizzle, plane; uint64_t handle, id; };
+    struct View { uint32_t format, first_mip, mips, first_slice, slices, view_type, swizzle, plane, uav; uint64_t handle, id; };
     /* Typed buffer views by (offset, elements, format, writable): a hash map, as apps create up to
      * millions of views of one buffer (vkd3d-proton test_typed_buffers_many_objects). */
     struct BufferViewKey {
@@ -1989,17 +1990,22 @@ public:
     void STDMETHODCALLTYPE ResourceBarrier(UINT count, const D3D12_RESOURCE_BARRIER *barriers) override
     {
         for (UINT i = 0; i < count; i++) {
-            m4dx_cmd_barrier b = {};
+            /* m4dx_cmd_barrier plus the transition's subresource and split flags (M4DX_RT_COMPRESS). */
+            m4dx_cmd_barrier_ext x = {};
+            m4dx_cmd_barrier &b = x.b;
+            x.subresource = 0xffffffffu;
+            x.flags = barriers[i].Flags;
             if (barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
                 b.texture = unix_handle_of(barriers[i].Transition.pResource);
                 b.state_before = barriers[i].Transition.StateBefore;
                 b.state_after = barriers[i].Transition.StateAfter;
+                x.subresource = barriers[i].Transition.Subresource;
             } else if (barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
                 /* Orders UAV accesses only: texture 0 with both states UNORDERED_ACCESS (shader stages).
                  * Aliasing barriers keep all-zero (a full barrier). */
                 b.state_before = b.state_after = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             }
-            append(M4DX_OP_BARRIER, &b, sizeof(b));
+            append(M4DX_OP_BARRIER, &x, sizeof(x));
             /* Aliasing: the activated texture's contents are undefined until initialised, and the
              * deactivated one's are lost (src/unix/src/discard.rs). */
             if (barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
@@ -3115,7 +3121,7 @@ public:
                 return;
             }
         }
-        texture_descriptor(e, r, fmt, mip, 1, first_slice, slices, vt, 0.0f, 0, plane);
+        texture_descriptor(e, r, fmt, mip, 1, first_slice, slices, vt, 0.0f, 0, plane, 1);
         if (!vt) {
             const auto &d = r->desc();
             vt = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? M4DX_VIEW_3D
@@ -4292,6 +4298,7 @@ private:
         if (f & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) r |= M4DX_TEXTURE_RENDER_TARGET;
         if (f & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) r |= M4DX_TEXTURE_DEPTH_STENCIL;
         if (f & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) r |= M4DX_TEXTURE_UNORDERED;
+        if (f & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) r |= M4DX_TEXTURE_SIMULTANEOUS;
         return r;
     }
     /* Fills the defaults D3D12 lets apps leave at 0 (full mip chain, 1 sample, array size 1). */
@@ -4596,7 +4603,7 @@ private:
         return true;
     }
     static void texture_descriptor(GpuDescriptor *e, Resource *r, uint32_t fmt, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, uint32_t view_type, float min_lod,
-                                   uint32_t swizzle = 0, uint32_t plane = 0)
+                                   uint32_t swizzle = 0, uint32_t plane = 0, uint32_t uav = 0)
     {
         /* ResourceMinLODClamp: D3D keeps 8 fractional bits (rounded: vkd3d-proton test_view_min_lod). Past the
          * view's last mip every read returns 0: a null descriptor. Otherwise the clamp goes in relative to the
@@ -4619,7 +4626,7 @@ private:
             }
             rel = std::max(0.0f, q - (float)first_mip);
         }
-        uint64_t id = r->view_id(fmt, first_mip, mips, first_slice, slices, view_type, swizzle, plane);
+        uint64_t id = r->view_id(fmt, first_mip, mips, first_slice, slices, view_type, swizzle, plane, uav);
         uint32_t lod;
         std::memcpy(&lod, &rel, 4);
         *e = { 0, id, lod };

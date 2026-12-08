@@ -134,6 +134,8 @@ struct m4dx_texture_create_params {
 #define M4DX_TEXTURE_UNORDERED       0x2u
 #define M4DX_TEXTURE_DEPTH_STENCIL   0x4u
 #define M4DX_TEXTURE_CPU_ACCESS      0x8u /* custom heap with a CPU page property: shared storage (Read/WriteToSubresource) */
+#define M4DX_TEXTURE_SIMULTANEOUS    0x10u /* D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS (may reach UNORDERED_ACCESS
+                                            * without a barrier: never M4DX_RT_COMPRESS, src/unix/src/rtc.rs) */
 
 /* M4DX_CALL_TEXTURE_RW: ID3D12Resource::WriteToSubresource / ReadFromSubresource on a texture
  * created with M4DX_TEXTURE_CPU_ACCESS. `data` is a PE pointer; pitches are in bytes. */
@@ -369,6 +371,8 @@ struct m4dx_view_create_params {
     uint32_t first_slice, slice_count; /* in: slice_count 0 = all remaining */
     uint32_t view_type;         /* in: M4DX_VIEW_* (what the shader declares) */
     uint32_t swizzle;           /* in: D3D12 Shader4ComponentMapping; 0 = identity (fills what was padding) */
+    uint32_t uav;               /* in: 1 for an unordered-access view (M4DX_RT_COMPRESS points it at the texture's
+                                 * ShaderWrite twin); 0 in captures made before it (fills what was padding) */
     uint64_t view;              /* out: handle (0 if the texture itself can be used) */
     uint64_t resource_id;       /* out */
 };
@@ -663,6 +667,13 @@ struct m4dx_cmd_barrier {
     uint64_t texture;
     uint32_t state_before, state_after; /* D3D12_RESOURCE_STATES */
 };
+/* The PE side appends these to every M4DX_OP_BARRIER record (h.size 32). Older captures have 24-byte
+ * records: subresource ALL, flags 0. */
+struct m4dx_cmd_barrier_ext {
+    struct m4dx_cmd_barrier b;
+    uint32_t subresource;       /* D3D12 subresource index of a transition, 0xffffffff = all */
+    uint32_t flags;             /* D3D12_RESOURCE_BARRIER_FLAGS (split barriers: BEGIN_ONLY 1, END_ONLY 2) */
+};
 #define M4DX_COPY_ONE_PLANE 0x10000u
 struct m4dx_cmd_copy_texture {
     struct m4dx_cmd_header h;
@@ -788,6 +799,8 @@ M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_header) == 8, "m4dx_cmd_header layout"
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_clear_rtv) == 64, "m4dx_cmd_clear_rtv layout");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_clear_dsv) == 56, "m4dx_cmd_clear_dsv layout");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_barrier) == 24, "m4dx_cmd_barrier layout");
+M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_barrier_ext) == 32, "m4dx_cmd_barrier_ext layout");
+M4DX_STATIC_ASSERT(sizeof(struct m4dx_view_create_params) == 56, "m4dx_view_create_params layout");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_debug_read_pixel_params) == 24, "m4dx_debug_read_pixel_params layout");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_static_sampler) == 52, "m4dx_static_sampler matches D3D12_STATIC_SAMPLER_DESC");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_input_element) == 56, "m4dx_input_element layout");
