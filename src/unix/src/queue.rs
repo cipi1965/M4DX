@@ -3080,21 +3080,40 @@ impl Encoder {
                     // ending the pass, and the fragment side goes into the pass (Sync::in_pass) only
                     // when a draw follows in it (`in_pass_due`): barriers at the end of a pass, before
                     // a dispatch, copy or clear, go to the next encoder as before.
-                    let hold = it.enc.is_some() && !it.pass_geo_access && Sync::uav_barrier(c.texture, c.state_before, c.state_after) && uav_in_pass();
-                    let recent = it.sync.geo_recent;
-                    it.sync.barrier(c.texture, c.state_before, c.state_after);
-                    if hold && it.sync.geo_recent != recent {
-                        it.hold_uav = true;
-                        it.in_pass_due = true;
-                        it.sync.geo_recent = recent;
-                        crate::passlog::ev(|| "h".to_string());
-                    } else if it.enc.is_some() {
-                        let split = it.inpass_split();
-                        if it.sync.in_pass(ProtocolObject::from_ref(&**it.enc.as_ref().unwrap()), split) {
-                            it.inpass_kept("b");
-                            it.in_pass_due = false;
-                        } else {
-                            it.end_render();
+                    // M4DX_RT_EXT=1: a render-target or depth-write texture that isn't an attachment of the
+                    // open pass, going to read states, with nothing else pending for render work. Only
+                    // passes write those states, and this pass's draws wrote only its own attachments, so
+                    // the writer is an earlier encoder: a queue barrier for the pass's later draws orders
+                    // it (Fragment -> Vertex that way is honoured, bench/ovbarrier.m), no need to end it.
+                    let ext = rt_ext()
+                        && it.enc.is_some()
+                        && c.texture != 0
+                        && (c.state_before == 0x4 || c.state_before == 0x10)
+                        && Sync::read_only(c.state_after)
+                        && !attachments(it.rts.as_ref()).contains(&c.texture)
+                        && it.sync.render_idle();
+                    if ext {
+                        it.sync.barrier(c.texture, c.state_before, c.state_after);
+                        it.sync.in_pass_ext(ProtocolObject::from_ref(&**it.enc.as_ref().unwrap()));
+                        it.inpass_kept("x");
+                        it.in_pass_due = false;
+                    } else {
+                        let hold = it.enc.is_some() && !it.pass_geo_access && Sync::uav_barrier(c.texture, c.state_before, c.state_after) && uav_in_pass();
+                        let recent = it.sync.geo_recent;
+                        it.sync.barrier(c.texture, c.state_before, c.state_after);
+                        if hold && it.sync.geo_recent != recent {
+                            it.hold_uav = true;
+                            it.in_pass_due = true;
+                            it.sync.geo_recent = recent;
+                            crate::passlog::ev(|| "h".to_string());
+                        } else if it.enc.is_some() {
+                            let split = it.inpass_split();
+                            if it.sync.in_pass(ProtocolObject::from_ref(&**it.enc.as_ref().unwrap()), split) {
+                                it.inpass_kept("b");
+                                it.in_pass_due = false;
+                            } else {
+                                it.end_render();
+                            }
                         }
                     }
                 }
@@ -5910,6 +5929,33 @@ impl Sync {
     /// whenever the barrier orders render stages after render stages. (After draws that only read UAVs
     /// the barrier stays, and the first later draw of the pass that may write UAVs ends it:
     /// Interp::inpass_war.)
+    /// Nothing pending for render work and no deferred geometry wait from this pass (M4DX_RT_EXT).
+    fn render_idle(&self) -> bool {
+        self.geo_recent.is_empty() && self.view(1).is_none() && !Sync::full()
+    }
+
+    /// M4DX_RT_EXT: the pending barrier (a transition whose writer is an earlier encoder) as a queue
+    /// barrier for the open pass's later draws, as `in_pass` does, without its own-draws checks.
+    fn in_pass_ext(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
+        if !self.geo_recent.is_empty() {
+            let a = std::mem::replace(&mut self.geo_recent, MTLStages::empty());
+            self.recent_other = false;
+            self.need_recorded(a, MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh);
+        }
+        let Some((after, before)) = self.view(1) else { return };
+        let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
+        let render = MTLStages::Fragment | geometry;
+        self.producer |= self.producer_for(before, Sync::RENDER);
+        self.taken(1, after);
+        if before.intersects(render) {
+            crate::passlog::ev(|| format!("qx {:x} {:x}", after.0, (before & render).0));
+            barrier("rt_ext", enc, after, before & render);
+        }
+        if before.intersects(geometry) {
+            self.geo_drawn = false;
+        }
+    }
+
     fn in_pass(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, split: bool) -> bool {
         self.inpass_rr = false;
         // M4DX_RR_NARROW: such waits on fragment work end the pass anyway (below); they stay deferred
@@ -6269,6 +6315,12 @@ pub(crate) fn tail_wanted() -> bool {
 const RR_MAX: usize = 64;
 
 /// M4DX_UAV_FULL=1: UAV barriers are full barriers (the old behaviour).
+/// M4DX_RT_EXT=1 (opt-in): transitions of other passes' render targets don't end the open pass (Interp, M4DX_OP_BARRIER).
+fn rt_ext() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_RT_EXT").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// M4DX_READ_NOOP=1 (opt-in): read-only to read-only transitions that add no stages record no barrier (Sync::barrier).
 fn read_noop() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
