@@ -118,6 +118,16 @@ suite with `=3` (below), and needs a new capture for a replay check.
   off every draw counts as feedback and nothing gets compressed). A declared but unused SRV of the target, or a
   read of another mip of it, counts as feedback (conservative).
 
+## Conformance (M5 Max, bottle m4dx-test-a1, build 16e4f811cd64)
+
+- `tools/run-tests.sh`: all PASS with the flag off, with `=3` for the whole suite, and the new `rtctest` /
+  `rtctest-forced` (`=3`: the 2-mip 2-slice RT+UAV texture is compressed, gets its twin, logs the UAV use, and
+  every texel of every subresource is right after per-subresource and whole-texture RT<->UAV round trips).
+- Full vkd3d-proton (`-j 6`) vs conf-runs/full-M.csv (main, 560): flag off **561**, `=3` **562** (every candidate
+  compressed, all UAV use through twins). The only differences are the known flakes: device_factory*,
+  sdk_configuration_creation, fence_signal_ordering_raced_signal (fails in main's run too, passes/fails between
+  this branch's two runs).
+
 ## M2 Pro recipe (A/B + popcheck)
 
 Build (the M2 Pro's usual setup; replay x86_64 under Rosetta as in fix_pfv.md):
