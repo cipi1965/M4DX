@@ -5822,7 +5822,7 @@ impl Sync {
                 None => self.states.push((resource, after)),
             }
         }
-        // M4DX_READ_NOOP=1: a transition between read-only states that orders nothing (read_noop_skips;
+        // M4DX_READ_NOOP (default on): a transition between read-only states that orders nothing (read_noop_skips;
         // Hellblade: VERTEX_AND_CONSTANT_BUFFER -> + NON_PIXEL/PIXEL_SHADER_RESOURCE, ~22 per frame, each
         // one ending the open render pass). Not with M4DX_BARRIERS=none|always.
         if resource != 0 && read_noop() && barrier_mode() < 2 && Sync::read_noop_skips(before, after, narrow_stages()) {
@@ -6430,11 +6430,12 @@ pub(crate) fn tail_wanted() -> bool {
 /// M4DX_RR_NARROW: per-resource deferred geometry waits kept at most (Sync::geo_res).
 const RR_MAX: usize = 64;
 
-/// M4DX_READ_NOOP=1 (opt-in): read-only to read-only transitions that order nothing record no barrier
-/// (Sync::barrier, Sync::read_noop_skips).
+/// M4DX_READ_NOOP: read-only to read-only transitions that order nothing record no barrier
+/// (Sync::barrier, Sync::read_noop_skips). On by default since 2026-12-08 (M2 Pro Hellblade +6.9 %);
+/// `M4DX_READ_NOOP=0` turns it off.
 fn read_noop() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_READ_NOOP").is_ok_and(|v| v.trim() == "1"))
+    *V.get_or_init(|| std::env::var("M4DX_READ_NOOP").map_or(true, |v| v.trim() != "0"))
 }
 
 /// M4DX_UAV_FULL=1: UAV barriers are full barriers (the old behaviour).
