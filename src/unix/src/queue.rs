@@ -5377,6 +5377,11 @@ struct Sync {
     /// state, wait only for these stages: a dispatch after render passes that bind no UAVs no longer
     /// waits for their vertex and fragment work. Empty when the flag is off.
     uav_access: MTLStages,
+    /// Narrow: a UAV barrier deferred the geometry wait for earlier UAV accesses (to draws whose
+    /// vertex-side shaders access SRVs/UAVs) and no full barrier came since: vertex fetch, index fetch,
+    /// constant reads and indirect arguments may not be ordered after them (Sync::uav_track_masks).
+    /// True at the list start unless a SyncTail says otherwise.
+    uav_geo_deferred: bool,
     /// The list was encoded in order on the queue thread and handed the previous list's state
     /// (adopt_tail, M4DX_LIST_CARRY / _COPY_NARROW / _PRODUCER_NARROW): pending barriers survive to
     /// the next list, so the narrowed rules that depend on that may apply.
@@ -5507,12 +5512,13 @@ pub(crate) struct SyncTail {
     geo_wait: MTLStages,
     geo_res: Vec<(u64, MTLStages)>,
     uav_access: MTLStages,
+    uav_geo_deferred: bool,
     states: Vec<(u64, u32)>,
 }
 
 impl Default for SyncTail {
     fn default() -> SyncTail {
-        SyncTail { pending: [None, None], attachments: Vec::new(), geo_wait: MTLStages::empty(), geo_res: Vec::new(), uav_access: MTLStages::empty(), states: Vec::new() }
+        SyncTail { pending: [None, None], attachments: Vec::new(), geo_wait: MTLStages::empty(), geo_res: Vec::new(), uav_access: MTLStages::empty(), uav_geo_deferred: false, states: Vec::new() }
     }
 }
 
@@ -5529,7 +5535,7 @@ impl Default for Sync {
         let geo_wait = if narrow_stages() { MTLStages::All } else { MTLStages::empty() };
         let uav_access = if uav_track() { Sync::SHADERS } else { MTLStages::empty() };
         let start = Sync::slots(start.0, start.1);
-        Sync { inpass_rr: false, inpass_last: (MTLStages::empty(), MTLStages::empty()), pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_res: Vec::new(), rr: false, geo_drawn: false, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None, dov: DispatchDeps::default(), rr_keys: Vec::new() }
+        Sync { inpass_rr: false, inpass_last: (MTLStages::empty(), MTLStages::empty()), pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_res: Vec::new(), rr: false, geo_drawn: false, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, uav_geo_deferred: true, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None, dov: DispatchDeps::default(), rr_keys: Vec::new() }
     }
 }
 
@@ -5554,6 +5560,7 @@ impl Sync {
             if uav_track() {
                 self.uav_access = t.uav_access;
             }
+            self.uav_geo_deferred = t.uav_geo_deferred;
         } else {
             for (a, b) in t.pending.into_iter().flatten() {
                 self.need(a, b);
@@ -5574,6 +5581,7 @@ impl Sync {
             geo_wait: self.geo_wait,
             geo_res: std::mem::take(&mut self.geo_res),
             uav_access: self.uav_access,
+            uav_geo_deferred: self.uav_geo_deferred,
             states: std::mem::take(&mut self.states),
         }
     }
@@ -5721,6 +5729,43 @@ impl Sync {
         }
     }
 
+    /// A nonzero D3D12 state made only of read states (vertex/constant, index, depth read, shader
+    /// resources, indirect argument, copy source, resolve source).
+    fn read_only(state: u32) -> bool {
+        const READS: u32 = 0x1 | 0x2 | 0x20 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000;
+        state != 0 && state & !READS == 0
+    }
+
+    /// M4DX_READ_NOOP: a transition `before` -> `after` between read-only states that orders nothing.
+    /// Only reads of the resource are on either side, so the transition needs no barrier if every stage
+    /// that may read it in `after` already waited for its last writer: the barrier that made it
+    /// readable in `before` made the stages of `before` wait. Not all of them at once under narrow
+    /// barrier stages (`narrow`): a transition into NON_PIXEL_SHADER_RESOURCE defers its geometry wait
+    /// to draws whose vertex-side shaders access SRVs/UAVs (strict_stages), which vertex/index buffer
+    /// fetch, constant buffer reads and indirect arguments never are. So the geometry stages that
+    /// `after` makes wait at once must be among those `before` did. E.g. VERTEX_AND_CONSTANT_BUFFER ->
+    /// + NON_PIXEL/PIXEL_SHADER_RESOURCE (Hellblade) skips; NON_PIXEL|PIXEL_SHADER_RESOURCE ->
+    /// VERTEX_AND_CONSTANT_BUFFER (HZD, after UNORDERED_ACCESS -> SRV) doesn't.
+    fn read_noop_skips(before: u32, after: u32, narrow: bool) -> bool {
+        if !(Sync::read_only(before) && Sync::read_only(after)) || !state_stages(before).contains(state_stages(after)) {
+            return false;
+        }
+        let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
+        !narrow || strict_stages(before).contains(strict_stages(after) & geometry)
+    }
+
+    /// M4DX_UAV_TRACK: a transition out of UNORDERED_ACCESS waits only for the UAV accesses since the
+    /// last UAV barrier when only shaders read the resource in `after` and the UAV barriers made all of
+    /// them wait for the earlier ones. Under narrow barrier stages a UAV barrier defers its geometry wait
+    /// (geo_wait) to draws whose vertex-side shaders access SRVs/UAVs, until a full barrier.
+    /// `geo_deferred` (Sync::uav_geo_deferred): one may be deferred. Then a state that makes geometry
+    /// stages wait at once (strict_stages: VERTEX_AND_CONSTANT_BUFFER's vertex fetch and constant reads)
+    /// waits for every shader stage.
+    fn uav_track_masks(after: u32, geo_deferred: bool) -> bool {
+        let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
+        after & !(0x1 | 0x8 | 0x40 | 0x80) == 0 && !(geo_deferred && strict_stages(after).intersects(geometry))
+    }
+
     /// A UAV barrier (no resource, both states UNORDERED_ACCESS), unless M4DX_UAV_FULL=1.
     fn uav_barrier(resource: u64, before: u32, after: u32) -> bool {
         resource == 0 && before == 0x8 && after == 0x8 && !uav_full()
@@ -5777,6 +5822,14 @@ impl Sync {
                 None => self.states.push((resource, after)),
             }
         }
+        // M4DX_READ_NOOP=1: a transition between read-only states that orders nothing (read_noop_skips;
+        // Hellblade: VERTEX_AND_CONSTANT_BUFFER -> + NON_PIXEL/PIXEL_SHADER_RESOURCE, ~22 per frame, each
+        // one ending the open render pass). Not with M4DX_BARRIERS=none|always.
+        if resource != 0 && read_noop() && barrier_mode() < 2 && Sync::read_noop_skips(before, after, narrow_stages()) {
+            crate::stats::barrier_kind("read_noop", before as u64, after as u64);
+            crate::passlog::ev(|| "n".to_string());
+            return;
+        }
         // A UAV barrier (texture 0, both states UNORDERED_ACCESS) orders UAV accesses, which only shaders
         // make: shader stages on both sides. M4DX_UAV_FULL=1: a full barrier, as before.
         let (mut a, b) = if resource == 0 && before == 0x8 && after == 0x8 && !uav_full() {
@@ -5797,15 +5850,23 @@ impl Sync {
                 if a.is_empty() {
                     return;
                 }
-            } else if resource != 0 && after & !(0x1 | 0x8 | 0x40 | 0x80) == 0 {
+            } else if resource != 0 && Sync::uav_track_masks(after, narrow_stages() && self.uav_geo_deferred) {
                 // A transition to shader-read (or UAV) states: only shaders consume it, and the last UAV
-                // barrier made them all wait for the accesses it covered. Not reset (one resource).
+                // barrier made them all wait for the accesses it covered (uav_track_masks). Not reset (one
+                // resource).
                 a &= self.uav_access;
                 crate::passlog::ev(|| format!("u {:x}", a.0));
                 if a.is_empty() {
                     return;
                 }
+            } else if resource != 0 && Sync::uav_track_masks(after, false) {
+                // Census: transitions kept whole because a UAV barrier's geometry wait is still deferred.
+                crate::stats::barrier_kind("uav_track_keep", before as u64, after as u64);
             }
+        }
+        if a == MTLStages::All && b == MTLStages::All {
+            // Everything later waits for everything earlier, every UAV access included.
+            self.uav_geo_deferred = false;
         }
         if !narrow_stages() || after == 0 || b == MTLStages::All || Sync::full() || barrier_mode() == 2 {
             self.need_recorded(a, b);
@@ -5816,9 +5877,7 @@ impl Sync {
         // that include them (vertex/constant/index buffers, indirect arguments, stream output) keep
         // the wait on the whole pass.
         let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
-        let other = after & !0x48;
-        let strict = if other == 0 { MTLStages::empty() } else { state_stages(other) };
-        let defer = b & geometry & !strict;
+        let defer = b & geometry & !strict_stages(after);
         if !defer.is_empty() {
             if self.rr && resource != 0 && !Sync::uav_barrier(resource, before, after) && (self.geo_res.len() < RR_MAX || self.geo_res.iter().any(|e| e.0 == resource)) {
                 // M4DX_RR_NARROW: only draws whose vertex-side stages may read `resource` wait.
@@ -5832,6 +5891,7 @@ impl Sync {
             }
             self.geo_recent |= a;
             self.recent_other |= !Sync::uav_barrier(resource, before, after);
+            self.uav_geo_deferred |= Sync::uav_barrier(resource, before, after);
         }
         self.need_recorded(a, b & !defer);
     }
@@ -5898,6 +5958,7 @@ impl Sync {
         self.recent_other = false;
         // A full barrier: everything later waits for all earlier UAV accesses too.
         self.uav_access = MTLStages::empty();
+        self.uav_geo_deferred = false;
     }
 
     /// Every shader stage (UNORDERED_ACCESS's stages).
@@ -6266,6 +6327,14 @@ fn state_stages(state: u32) -> MTLStages {
     if rest != 0 { MTLStages::All } else { s }
 }
 
+/// Under narrow barrier stages, the stages a transition into `state` makes wait at once: those of its
+/// states other than NON_PIXEL_SHADER_RESOURCE and UNORDERED_ACCESS. Its other geometry stages wait only
+/// in draws whose vertex-side shaders access SRVs or UAVs (Sync::barrier's `defer`, Sync::draw).
+fn strict_stages(state: u32) -> MTLStages {
+    let other = state & !0x48;
+    if other == 0 { MTLStages::empty() } else { state_stages(other) }
+}
+
 /// Reference-interpreter sync: wait for everything earlier on the queue (one per encoder).
 pub fn full_barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
     crate::stats::count(crate::stats::ENCODERS, 1);
@@ -6360,6 +6429,13 @@ pub(crate) fn tail_wanted() -> bool {
 
 /// M4DX_RR_NARROW: per-resource deferred geometry waits kept at most (Sync::geo_res).
 const RR_MAX: usize = 64;
+
+/// M4DX_READ_NOOP=1 (opt-in): read-only to read-only transitions that order nothing record no barrier
+/// (Sync::barrier, Sync::read_noop_skips).
+fn read_noop() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_READ_NOOP").is_ok_and(|v| v.trim() == "1"))
+}
 
 /// M4DX_UAV_FULL=1: UAV barriers are full barriers (the old behaviour).
 fn uav_full() -> bool {
@@ -6601,5 +6677,37 @@ mod tests {
         // A list may continue a pass if a draw comes before anything but state and barriers.
         assert!(may_adopt_carry(&list(&[M4DX_OP_BARRIER, M4DX_OP_SET_PIPELINE, M4DX_OP_DRAW_INDEXED])));
         assert!(!may_adopt_carry(&list(&[M4DX_OP_BARRIER, M4DX_OP_CLEAR_RTV, M4DX_OP_DRAW])));
+    }
+
+    #[test]
+    fn read_noop_rules() {
+        let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
+        // UNORDERED_ACCESS -> NON_PIXEL|PIXEL_SHADER_RESOURCE defers its geometry wait (to SRV/UAV-reading
+        // draws), and a following transition to a state read by vertex fetch, constant reads, index fetch
+        // or indirect arguments must keep its barrier (HZD's 0x8 -> 0xc0 -> 0x1).
+        assert_eq!(state_stages(0xc0) & geometry & !strict_stages(0xc0), geometry);
+        for (b, a) in [(0xc0, 0x1), (0x40, 0x2), (0xc0, 0x2), (0x8c0, 0x200), (0x40, 0x41), (0xc0, 0x3)] {
+            assert!(!Sync::read_noop_skips(b, a, true), "{b:#x} -> {a:#x}");
+        }
+        // Without narrow stages nothing is deferred: only the stage sets count.
+        assert!(Sync::read_noop_skips(0xc0, 0x1, false));
+        // Hellblade's VERTEX_AND_CONSTANT_BUFFER -> + NON_PIXEL/PIXEL_SHADER_RESOURCE and its way back.
+        for (b, a) in [(0x1, 0xc1), (0x1, 0x41), (0xc1, 0x1), (0xc0, 0x40), (0xc0, 0x80), (0x40, 0x40)] {
+            assert!(Sync::read_noop_skips(b, a, true), "{b:#x} -> {a:#x}");
+        }
+        // Not read-only, or adds stages.
+        for (b, a) in [(0x8, 0x1), (0x1, 0x8), (0x80, 0x40), (0x2, 0x1), (0x800, 0x1), (0x0, 0x1)] {
+            assert!(!Sync::read_noop_skips(b, a, true) && !Sync::read_noop_skips(b, a, false), "{b:#x} -> {a:#x}");
+        }
+        // M4DX_UAV_TRACK: leaving UNORDERED_ACCESS for a state with immediate geometry waits while a UAV
+        // barrier's geometry wait is still deferred waits for every shader stage; SRV states may use uav_access.
+        for a in [0x1, 0x41, 0xc1, 0x9] {
+            assert!(!Sync::uav_track_masks(a, true), "{a:#x}");
+            assert!(Sync::uav_track_masks(a, false), "{a:#x}");
+        }
+        for a in [0x40, 0x80, 0xc0, 0x8, 0x48] {
+            assert!(Sync::uav_track_masks(a, true), "{a:#x}");
+        }
+        assert!(!Sync::uav_track_masks(0x2, false) && !Sync::uav_track_masks(0x200, true));
     }
 }
