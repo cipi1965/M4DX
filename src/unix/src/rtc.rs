@@ -52,13 +52,14 @@ use crate::device::{Device, Mtl, TexShape};
 use crate::wire;
 
 /// M4DX_RT_COMPRESS: 0 off, 1 where ShaderWrite loses compression, 2 always, 3 always and ignore the profile.
+/// Unset (or anything else) is 1, the default since 2026-12-08 (M2 Pro live HZD +6.3 % fps).
 pub fn mode() -> u8 {
     static V: OnceLock<u8> = OnceLock::new();
     *V.get_or_init(|| match std::env::var("M4DX_RT_COMPRESS").as_deref() {
-        Ok("1") => 1,
+        Ok("0") => 0,
         Ok("2") => 2,
         Ok("3") => 3,
-        _ => 0,
+        _ => 1,
     })
 }
 
