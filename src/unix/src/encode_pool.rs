@@ -66,12 +66,40 @@ pub fn mode() -> Mode {
     })
 }
 
-/// Pool threads from `M4DX_ENCODE_ASYNC=<n>` (0 in every other mode).
+/// Pool threads from `M4DX_ENCODE_ASYNC=<n>`, or from `M4DX_ENCODE_EARLY` in queue mode (`early_threads`);
+/// 0 in every other mode (and with `M4DX_ENCODE_EARLY_THREADS=0`: encoded inside Close).
 pub fn threads() -> usize {
     match mode() {
         Mode::Pool(n) => n,
+        Mode::Queue if early() => early_threads(),
         _ => 0,
     }
+}
+
+/// `M4DX_ENCODE_EARLY=1` (queue mode only, off by default): each list is encoded when it is closed, into
+/// command buffers of its own, from the neutral start state of encoding at Close (Sync::default, its own
+/// discard scan, its pending barriers issued at its end); on the encode pool (`early_threads`) or inside
+/// Close. The queue thread then only commits, in order, behind a small prologue command buffer with the
+/// ExecuteCommandLists barrier (`Queue::submit_early`). Lists that may continue a render pass across
+/// their boundary (`queue::carry_candidate`) are encoded again on the queue thread as in plain queue
+/// mode. Read once.
+pub fn early() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| mode() == Mode::Queue && std::env::var("M4DX_ENCODE_EARLY").is_ok_and(|v| { let v = v.trim(); !v.is_empty() && v != "0" }))
+}
+
+/// `M4DX_ENCODE_EARLY_THREADS=<n>`: encode-pool threads for `early` (default 4, at most 32; 0 = encode
+/// inside Close on the app's thread). Read once.
+pub fn early_threads() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("M4DX_ENCODE_EARLY_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4).min(32))
+}
+
+/// `M4DX_ENCODE_EARLY_CARRY=0`: with `early`, commit every list encoded at Close, even where the queue thread
+/// could continue a render pass from one list into the next (measurement: what the fallback costs). Read once.
+pub fn early_carry() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !std::env::var("M4DX_ENCODE_EARLY_CARRY").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// `M4DX_ENCODE_ASYNC=queue` (the default, also when unset): ExecuteCommandLists and Signal go to a per-queue
