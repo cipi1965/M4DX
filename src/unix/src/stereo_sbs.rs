@@ -45,17 +45,13 @@ pub fn active() -> bool {
     crate::stereo::eyes() == 2 && enabled()
 }
 
-/// The disparity model, shared with the reproject mode (sfstereo's): `M4DX_STEREO_MAX_DISP` (fraction
-/// of the eye width between the eyes at infinity, default 0.0162 = orthostereo at 60.7 mm IPD on the
-/// VITURE Beast), `M4DX_STEREO_ZPD` (zero-parallax distance in view-space units of w, default 4),
-/// `M4DX_STEREO_POP` (largest pop-out as a fraction of max_disp, default 0.35), `M4DX_STEREO_KNEE`
-/// (smooth pop-out roll-off, 0 = clamp). Returned as the rewrite's {K, zpd, pop, knee}, K in NDC for the
-/// right eye (the left eye is the game's camera).
+/// The shared disparity model (`stereo::model`) as the rewrite's {K, zpd, pop, knee}, K in NDC for the right eye
+/// (the left eye is the game's camera).
 pub fn params() -> [f32; 4] {
     static P: OnceLock<[f32; 4]> = OnceLock::new();
     *P.get_or_init(|| {
-        let f = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(d);
-        let p = [2.0 * f("M4DX_STEREO_MAX_DISP", 0.0162), f("M4DX_STEREO_ZPD", 4.0), f("M4DX_STEREO_POP", 0.35), f("M4DX_STEREO_KNEE", 0.0)];
+        let m = crate::stereo::model();
+        let p = [2.0 * m.max_disp, m.zpd, m.pop, m.knee];
         eprintln!("m4dx: stereo sbs: right eye clip x += w * {:.4} * clamp(1 - {} / w, -{}, 1) (knee {})", p[0], p[1], p[2], p[3]);
         p
     })

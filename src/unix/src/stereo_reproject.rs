@@ -6,14 +6,10 @@
 //! sfstereo's compose (Gioele's code, adapted with his permission; credits in the shader's header).
 //!
 //! Settings (environment, read once; the defaults are sfstereo's tuned values):
-//! - `M4DX_STEREO_DEPTH=<percent>` depth strength, scales the maximum disparity (default 100).
-//! - `M4DX_STEREO_IPD=<mm>` (default 63) and `M4DX_STEREO_SCREEN_CM=<cm>` (width of the virtual screen, default
-//!   389): orthostereo maximum disparity = IPD / screen width (a point at infinity is one IPD apart on the
-//!   screen); the defaults give sfstereo's 0.0162 of the eye's width. `M4DX_STEREO_MAX_DISP=<fraction>` sets it
-//!   directly instead.
-//! - `M4DX_STEREO_ZPD=<cm>` zero-parallax distance (default 400): nearer pops out, farther goes behind.
-//! - `M4DX_STEREO_POPOUT=<x>` pop-out limit as a fraction of the maximum disparity (0.35) and
-//!   `M4DX_STEREO_KNEE=<k>` its smooth roll-off (1; 0 = hard clamp). `M4DX_STEREO_NEAR_CM` camera near plane (10).
+//! - The disparity model (max disparity, zero-parallax distance, pop-out, knee, IPD / screen / depth strength) is
+//!   shared with sbs: see `stereo::model`. `M4DX_STEREO_LEFT_SHARE=<0..1>` the left eye's share of the disparity
+//!   (default 0: the left eye is the game's image and the right eye carries the whole disparity, as in sbs; 0.5 is
+//!   sfstereo's symmetric split). `M4DX_STEREO_NEAR_CM` the near plane used to linearise the scene depth (10).
 //! - `M4DX_STEREO_DEPTH_REVERSED=0|1`: default auto, from the depth's clear value (HZD: 1.0, not reversed).
 //! - `M4DX_STEREO_FILL=0|2|3` hole fill (3: clone the background next to the edge), `M4DX_STEREO_ENVG` envelope
 //!   slope (16), `M4DX_STEREO_EMA` temporal weight (0.15), `M4DX_STEREO_STEPS` march steps (16),
@@ -80,7 +76,7 @@ struct Params {
     cursor_scale: f32,
     has_snap: f32,
     reset: f32,
-    pad: [f32; 2],
+    eye_k: [f32; 2],
 }
 
 struct Cfg {
@@ -89,6 +85,7 @@ struct Cfg {
     near_cm: f32,
     pop_out: f32,
     knee: f32,
+    eye_k: [f32; 2],
     steps: f32,
     env_g: f32,
     ema: f32,
@@ -108,15 +105,15 @@ fn envf(k: &str, d: f32) -> f32 {
 fn cfg() -> &'static Cfg {
     static C: std::sync::OnceLock<Cfg> = std::sync::OnceLock::new();
     C.get_or_init(|| {
-        let ipd_mm = envf("M4DX_STEREO_IPD", 63.0);
-        let screen_cm = envf("M4DX_STEREO_SCREEN_CM", 389.0).max(1.0);
-        let ortho = ipd_mm / 10.0 / screen_cm;
+        let m = crate::stereo::model();
         let c = Cfg {
-            max_disp: envf("M4DX_STEREO_MAX_DISP", ortho) * envf("M4DX_STEREO_DEPTH", 100.0) / 100.0,
-            zpd: envf("M4DX_STEREO_ZPD", 400.0),
+            max_disp: m.max_disp,
+            // the shader linearises the scene depth to centimetres with near_cm (reversed-Z, near plane near_cm)
+            zpd: m.zpd * 100.0,
             near_cm: envf("M4DX_STEREO_NEAR_CM", 10.0),
-            pop_out: envf("M4DX_STEREO_POPOUT", 0.35),
-            knee: envf("M4DX_STEREO_KNEE", 1.0),
+            pop_out: m.pop,
+            knee: m.knee,
+            eye_k: [m.left_share, 1.0 - m.left_share],
             steps: envf("M4DX_STEREO_STEPS", 16.0).clamp(1.0, 64.0),
             env_g: envf("M4DX_STEREO_ENVG", 16.0).max(0.0),
             ema: envf("M4DX_STEREO_EMA", 0.15),
@@ -129,8 +126,8 @@ fn cfg() -> &'static Cfg {
             cursor: std::env::var("M4DX_STEREO_CURSOR").map_or(true, |v| v.trim() != "0"),
         };
         eprintln!(
-            "m4dx: stereo reproject: max_disp {:.4} (ipd {ipd_mm} mm, screen {screen_cm} cm), zpd {} cm, pop {} knee {}, near {} cm, fill {}, env_g {}, ema {}, steps {}, depth reversed {:?}",
-            c.max_disp, c.zpd, c.pop_out, c.knee, c.near_cm, c.fill, c.env_g, c.ema, c.steps, c.depth_rev
+            "m4dx: stereo reproject: near {} cm, eye shares {:?}, fill {}, env_g {}, ema {}, steps {}, depth reversed {:?}",
+            c.near_cm, c.eye_k, c.fill, c.env_g, c.ema, c.steps, c.depth_rev
         );
         c
     })
@@ -284,7 +281,7 @@ impl Reproject {
             cursor_scale: 1.0,
             has_snap: if scene.is_some() { 1.0 } else { 0.0 },
             reset: if self.resets == 0 { 1.0 } else { 0.0 },
-            pad: [0.0; 2],
+            eye_k: c.eye_k,
         };
         if let (Some(k), true) = (cursor, c.cursor) {
             p.cursor = [k.x, k.y];
