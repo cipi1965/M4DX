@@ -5611,6 +5611,13 @@ impl Sync {
         }
     }
 
+    /// A nonzero D3D12 state made only of read states (vertex/constant, index, depth read, shader
+    /// resources, indirect argument, copy source, resolve source).
+    fn read_only(state: u32) -> bool {
+        const READS: u32 = 0x1 | 0x2 | 0x20 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000;
+        state != 0 && state & !READS == 0
+    }
+
     /// A UAV barrier (no resource, both states UNORDERED_ACCESS), unless M4DX_UAV_FULL=1.
     fn uav_barrier(resource: u64, before: u32, after: u32) -> bool {
         resource == 0 && before == 0x8 && after == 0x8 && !uav_full()
@@ -5666,6 +5673,16 @@ impl Sync {
                 Some(e) => e.1 = after,
                 None => self.states.push((resource, after)),
             }
+        }
+        // M4DX_READ_NOOP=1: a transition between read-only states whose 'after' stages are all in its
+        // 'before' stages (Hellblade: VERTEX_AND_CONSTANT_BUFFER -> + NON_PIXEL/PIXEL_SHADER_RESOURCE, ~22
+        // per frame, each one ending the open render pass). Only reads of the resource are on either side,
+        // and the barrier that made it readable already made every later stage that can read it in
+        // `before` wait for the writer: nothing to order.
+        if resource != 0 && read_noop() && Sync::read_only(before) && Sync::read_only(after) && !state_stages(after).intersects(!state_stages(before)) {
+            crate::stats::barrier_kind("read_noop", before as u64, after as u64);
+            crate::passlog::ev(|| "n".to_string());
+            return;
         }
         // A UAV barrier (texture 0, both states UNORDERED_ACCESS) orders UAV accesses, which only shaders
         // make: shader stages on both sides. M4DX_UAV_FULL=1: a full barrier, as before.
@@ -6252,6 +6269,12 @@ pub(crate) fn tail_wanted() -> bool {
 const RR_MAX: usize = 64;
 
 /// M4DX_UAV_FULL=1: UAV barriers are full barriers (the old behaviour).
+/// M4DX_READ_NOOP=1 (opt-in): read-only to read-only transitions that add no stages record no barrier (Sync::barrier).
+fn read_noop() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_READ_NOOP").is_ok_and(|v| v.trim() == "1"))
+}
+
 fn uav_full() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_UAV_FULL").is_ok_and(|v| v == "1"))
