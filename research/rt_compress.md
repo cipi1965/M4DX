@@ -167,3 +167,46 @@ Live HZD (popcheck, M2 Pro):
   targets)`), and no `may misrender` line; `rtc_copies` in the stats lines should stay 0 (non-zero: a misprediction,
   correct but slower, fixed in the next session); `rtc_twins` counts the ShaderWrite twins (memory, see risks).
 - Popcheck: the history-target misrender looks like a green cast over large screen regions in streaks of frames.
+
+## Live results (2026-12-08), and default on
+
+`M4DX_RT_COMPRESS` became the default in #292 (Matteo's decision): unset = 1, `=0` turns it off.
+
+### M2 Pro (Apple8)
+**Machine:** M2 Pro 16-core GPU (Apple8), 32 GB, macOS 27.0.1, CrossOver 26.3.
+**Run:** HZD canyon, 1814×1178, V-sync off, untraced; 3 runs per arm, interleaved; 1391–1398 MHz; run-20261208-185230.
+**Build:** rt-compress a541843 = main b94b8c4 + this change.
+
+| arm | fps still | fps still+walk | HUD GPU ms | Mcycles/frame |
+|---|---|---|---|---|
+| D3DMetal 3.0, Fullscreen (pixel-identical to M4DX Borderless) | 50.1 | 49.2 | 19.91 | — |
+| flag off | 47.7 | 47.3 | 21.53 | 21.54 |
+| `M4DX_RT_COMPRESS=1` | **50.7** | **49.9** | 20.31 | 20.23 |
+
+- **Speed:** +6.3 % fps vs flag off, −6.1 % Mcycles. Every flag-on run beat every D3DMetal run.
+- **Profile:**
+  - Session 1 learned 261 textures: 26 used as UAVs, 11 feedback targets.
+  - Session 2 found one misprediction (a 904×588 texture used as a UAV), which went through its twin (3 copies) and was learned.
+  - Sessions 3–5: stable, with `rtc_copies` 0 and up to 125 twins.
+- **Feedback targets found live** (dxgi format, size):
+  - format 10: 453×294 (×2, the history target), 907×589, 907×907, 1814×1178 (×2);
+  - format 24: 1814×1178 (×2);
+  - formats 28, 34, 35: 1814×1178.
+- **Popcheck** (popscan at the 2-tile floor): 15 pops, 0 major. D3DMetal 3.0 scored 12–16 at this spot today.
+- **Colour check** (run-20261208-192441):
+  - flag on vs off, mean per-channel difference within ±0.16 on 0–255, the same as the run-to-run baselines;
+  - no green-only shift beyond noise.
+
+### M4 (Apple9)
+**Machine:** M4 10-core GPU (Apple9), macOS 27.0.1, CrossOver 26.3.
+**Run:** HZD campfire, 1280×720 lowest, Borderless, V-sync on (frame rate capped at 60 Hz, so Mcycles is the metric); 8 min idle before each run.
+
+- **Replay** (m4c1, 6 kept rounds): −3.6 % Mcycles. Images clean: the worst frame differs in 0.0002 % of pixels.
+- **Live:** mean Mcycles 16.6 with the flag off vs 15.7 with it on, −5.6 %.
+  - One flag-on run overlapped a Spotlight indexing burst and was left out; with it included the gain is −4.4 %.
+  - Profile: 261 textures, 25 UAV, 9 feedback; stable across sessions; `rtc_copies` 0 in the speed runs.
+- **Popcheck:** 0 major events in every flag-on clip.
+- **Colour check:** green excess with the flag on vs off equals the run-to-run noise.
+
+### M5 Max
+The device check finds that ShaderWrite keeps compression there, so the default does nothing.
