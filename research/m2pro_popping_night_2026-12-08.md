@@ -12,7 +12,9 @@ session was away.
 ## Popping: the result in one line
 
 Each launch lands in either a **good mode** (0–50 major events, ~42–43 fps) or a **bad mode** (hundreds of major
-events, ~39.5–41 fps), whatever the arm. 18 of the 42 M4DX launches scored in A/B #5–#9 were bad (150+ major events). No knob tried so far changes
+events, ~39.5–41 fps), whatever the arm. 18 of the 42 M4DX launches scored in A/B #5–#9 were bad (150+ major events). (That count uses popscan's default 10-tile floor. Rescored at a 2-tile floor, *every* M4DX launch pops, from
+5 to ~4000 abrupt pops per 10 s clip vs 0–1 for D3DMetal, so "good" launches are the low end of a continuum; see the
+rescore in #m4dx, 2026-12-08.) No knob tried so far changes
 the odds.
 
 ## A/Bs (major events per launch, in run order)
