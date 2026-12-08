@@ -494,6 +494,21 @@ impl Queue {
                 self.mtl.signalEvent_value(ProtocolObject::from_ref(&*st.timeline.0), st.next_value);
                 crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
             }
+            // Fence values this queue signalled earlier and forwards from the CPU (feedback handler) must not become
+            // visible after this one, which the GPU sets as soon as it gets here: signal them on the GPU first
+            // (the forwards still land, as no-ops). Without this, vkd3d test_fence_signal_ordering_raced_signal
+            // saw fence = 2 with fence_alt = 0 after Signal(fence_alt, 1), Signal(fence, 2) on one queue
+            // (fence also signalled by a second queue, so shared). M4DX_FORWARD_ORDER=0: off.
+            if forward_order() {
+                for (target, v) in st.tl.pending_forwards() {
+                    if let Some(ev) = crate::device::Fence::forward_event(&target, v) {
+                        self.mtl.signalEvent_value(ProtocolObject::from_ref(&*ev), v);
+                        crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
+                        crate::device::Fence::note_gpu_signal_state(&target, &ev, v);
+                        crate::passlog::line(|| format!("Gf {v}"));
+                    }
+                }
+            }
             crate::passlog::line(|| format!("Gs {value}"));
         }
         let ev = f.event();
@@ -6267,6 +6282,13 @@ fn uav_track() -> bool {
         Ok("0") => false,
         _ => crate::encode_pool::deferred_submit(),
     })
+}
+
+/// `M4DX_FORWARD_ORDER=0` (default on): a queue's shared-event fence Signal no longer signals the fence values this
+/// queue still has to forward on the GPU first (M4DX_GPU_EVENT; `Queue::signal_gpu`). Read once.
+fn forward_order() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("M4DX_FORWARD_ORDER").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// M4DX_LIST_SYNC=1: every command list waits for all earlier work (no per-call barrier).

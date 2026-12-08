@@ -719,7 +719,12 @@ impl Fence {
 
     /// Records a GPU signal of `value` that a queue has just encoded against `event`.
     pub fn note_gpu_signal(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
-        let mut st = self.lock();
+        Self::note_gpu_signal_state(&self.state, event, value);
+    }
+
+    /// `note_gpu_signal` for a fence known by its state (a forward's target).
+    pub fn note_gpu_signal_state(state: &crate::gpuevent::FenceTarget, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         if std::ptr::eq(&*st.event.0, event) {
             let done = st.event.signaledValue();
             st.pending.retain(|&v| v > done);
@@ -842,6 +847,13 @@ impl Fence {
         }
         drop(st);
         gate_wake();
+    }
+
+    /// M4DX_GPU_EVENT: the shared event of a forward's target if it hasn't reached `value` yet (`Queue::signal_gpu`
+    /// signals it on the GPU ahead of the forward).
+    pub fn forward_event(state: &crate::gpuevent::FenceTarget, value: u64) -> Option<Retained<ProtocolObject<dyn MTLSharedEvent>>> {
+        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.event.signaledValue() < value).then(|| st.event.0.clone())
     }
 
     /// FENCE_NOTIFY: wake the fence-event thread when the fence reaches `value`.

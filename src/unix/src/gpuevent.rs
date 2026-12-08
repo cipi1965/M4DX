@@ -116,6 +116,19 @@ impl Timeline {
         st.fwd.push_back((at, f, value));
     }
 
+    /// The forwards still to land, one per fence (its highest value), in registration order.
+    pub fn pending_forwards(&self) -> Vec<(FenceTarget, u64)> {
+        let st = self.lock();
+        let mut out: Vec<(FenceTarget, u64)> = Vec::new();
+        for (_, f, v) in &st.fwd {
+            match out.iter_mut().find(|(g, _)| Arc::ptr_eq(g, f)) {
+                Some((_, w)) => *w = (*w).max(*v),
+                None => out.push((f.clone(), *v)),
+            }
+        }
+        out
+    }
+
     /// Blocks until the timeline reaches `value` or `timeout_ms` passes; whether it reached it.
     pub fn wait(&self, value: u64, timeout_ms: u64) -> bool {
         if !on() {
