@@ -1006,6 +1006,11 @@ fn main() {
         unsafe { std::env::set_var("M4DX_TEX_USAGE_NARROW", "0") };
         eprintln!("m4dx-replay: M4DX_TEX_USAGE_NARROW=0 (the capture's texture layout); set it, with --dealias-rt, to replay narrowed textures");
     }
+    // M4DX_RT_COMPRESS (rtc.rs) creates RT+UAV textures in the larger compressed layout, which doesn't fit a
+    // capture's placements unless the capture was made with it.
+    if !dealias && std::env::var("M4DX_RT_COMPRESS").is_ok_and(|v| !v.is_empty() && v != "0") {
+        eprintln!("m4dx-replay: M4DX_RT_COMPRESS without --dealias-rt: compressed placed textures may overlap their neighbours (fine only for captures made with the flag)");
+    }
     std::fs::create_dir_all(&out).expect("out dir");
     if let Err(e) = run(&cap, &out, images) {
         eprintln!("m4dx-replay: {e}");

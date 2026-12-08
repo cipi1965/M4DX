@@ -14,8 +14,9 @@
 //!   seen, which ever entered UNORDERED_ACCESS (or had a UAV clear), and which a draw sampled while
 //!   rendering into them (feedback). A candidate is keyed by its shape and its creation ordinal among
 //!   candidates of that shape in the process. It is created **compressed** (no ShaderWrite, no
-//!   PixelFormatView) only if an earlier session saw it and it was never a UAV or a feedback target. Everything else keeps today's usage. The first session therefore changes nothing
-//!   on the GPU; it only learns.
+//!   PixelFormatView) only if an earlier session saw it and it was never a UAV or a feedback target.
+//!   Everything else keeps today's usage. The first session therefore changes nothing on the GPU; it
+//!   only learns.
 //! - **Twin** (correctness on a misprediction): a compressed texture gets a ShaderWrite twin (today's
 //!   usage, uncompressed, committed) when its first UAV view is created or it first enters a UAV state.
 //!   UAV views point at the twin (m4dx_view_create_params.uav); SRVs, RTVs and copies use the texture.
