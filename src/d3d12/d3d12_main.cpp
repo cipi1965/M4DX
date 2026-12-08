@@ -4136,6 +4136,10 @@ public:
             /* No RASTERIZER_DESC2 line modes or aniso-with-point-mip; heap limits as on Windows. */
             M4DX_FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS19);
             *f = {};
+            /* Apple samplers truncate point-sampled addresses instead of rounding them to 8-bit sub-texel fixed
+             * point first (u*512 in [255.6, 256) on a 2-texel texture reads texel 0; vkd3d-proton
+             * test_sampler_rounding, M5 Max). That is what this cap describes (Vulkan-on-12 spec). */
+            f->PointSamplingAddressesNeverRoundUp = TRUE;
             f->SupportedSampleCountsWithNoOutputs = 0x1;
             f->MaxSamplerDescriptorHeapSize = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
             f->MaxSamplerDescriptorHeapSizeWithStaticSamplers = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;

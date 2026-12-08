@@ -169,7 +169,7 @@ M leads 177 to 4 (124 strictly).
 | test | M4DX | 4.0b3 | note |
 |---|---|---|---|
 | `typed_buffers_many_objects_{dxbc,dxil}` | timeout (rerun too) | pass | known: passes with opt-in `M4DX_TYPED_BOUNDS=1` |
-| `sampler_rounding` | fail (25 of 4160 checks) | **pass (all 4160)** | `vkd3d_known_limits.md` calls this "hardware sampler precision". 4.0b3 passes it on the same GPU, so it can be done (worth a look) |
+| `sampler_rounding` | fail (25 of 4160 checks) | **pass (all 4160)** | not a hardware limit: 4.0b3 reports `OPTIONS19.PointSamplingAddressesNeverRoundUp` (Apple samplers truncate point-sampled addresses), which the test accepts; M4DX reports it too since branch `sampler-rounding` |
 | `undefined_descriptor_heap_mismatch_types` | fail | pass | known: opt-in `M4DX_TYPED_UNTYPED=1` (3.0 fails too) |
 | `vs_instance_input_nonuniform_workarounds` | fail | pass | known flaky: instanced SO slot order |
 | `fence_signal_ordering_raced_signal` | fail ("Expected fence_alt to be signaled") | pass | not in the known-limits list |
