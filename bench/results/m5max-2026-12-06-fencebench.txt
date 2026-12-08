@@ -1,0 +1,130 @@
+# bench/fencebench.m — M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3 (bench is native Metal 4, no Wine), 2026-12-06
+# Built: clang -O2 -fobjc-arc -framework Metal -framework Foundation bench/fencebench.m -o fencebench
+# Runs: fencebench 1 ; fencebench 4 ; fencebench 8 200 2048 15000 32 ; fencebench 4 400 2048 30000 32 tl (timelines)
+# 21 reps per case, medians of commit-feedback GPU wall time. "stale reads" = groups whose dispatch read a previous
+# token (validation of R2's output); "none (unsafe)" shows the check catches missing sync.
+#
+# Summary:
+# - Correctness: fences gave 0 stale reads in every case (same CB, C in a 2nd CB in the same commit, in a separate
+#   commit, one fence object reused by all groups, fence + Dispatch->Dispatch queue barrier).
+# - Overlap: depends on where the producer pass sits in the fragment pipeline. Render passes finish in order
+#   on the fragment side (timelines: at most two passes in flight; the small R2 encoded right after a big R1 ends
+#   when R1 ends, e.g. T0[14-1174] next to B0[0-1176]), so a producer encoded right after a big pass completes only
+#   when that pass does, and the fence can only skip passes the producer doesn't queue behind:
+#     G=1 R1,R2,C: fence 3.3 % = queue barrier 2.9 % (no gain); G=1 R2,R1,C: fence 89.7 % vs queue barrier -0.8 %.
+#     G=4 R1,R2,C: fence 74.6 % vs queue barrier 33.2 % (C_g starts when R2_g ends, not when R1_g ends).
+#     G=4 R1,R2,C,R3 and G=4 R2,R1,C: no gain. G=8 R2,R1,C: 72.9 % vs 51.9 %; G=8 R1,R2,C: no gain.
+# - A queue barrier in a 2nd command buffer waits for all of the 1st (overlap ~ -4 %); a fence doesn't (74.7 %).
+# - A Dispatch->Dispatch queue barrier next to the fence wait doesn't pull render work in (75.1 %).
+# - Cost: 512 one-group encoders, per encoder: queue barrier 6.10-6.32 us, fence chain 6.15-6.51 us, 8 fence waits
+#   6.30-6.43 us, 8 fence updates 6.31-6.46 us (no sync is slower, 8.2-8.5 us: the unsynchronised tiny dispatches
+#   contend). Fence waits/updates cost about what a queue barrier does.
+G=1 groups/CB; R1: 2048x2048 R32F fs 400 iters; R2: 256x256 R32Uint token; C: 32 x 64 threads, 30000 iters
+R1 only                            median   1.181 ms
+R2+C only (fence)                  median   0.422 ms  stale reads 0/21
+none (unsafe)                      median   1.211 ms  overlap  92.9 %  stale reads 21/21
+qbarrier Frag->Dispatch            median   1.591 ms  overlap   2.9 %  stale reads 0/21
+fence R2->C                        median   1.590 ms  overlap   3.3 %  stale reads 0/21
+fence + qbarrier Disp->Disp        median   1.590 ms  overlap   3.3 %  stale reads 0/21
+fence, 1 shared fence              median   1.590 ms  overlap   3.3 %  stale reads 0/21
+none (unsafe), order R2,R1,C       median   1.225 ms  overlap  89.6 %  stale reads 0/21
+qbarrier, order R2,R1,C            median   1.607 ms  overlap  -0.8 %  stale reads 0/21
+fence, order R2,R1,C               median   1.225 ms  overlap  89.7 %  stale reads 0/21
+R1+R3 only                         median   2.330 ms
+none (unsafe), order R1,R2,C,R3    median   2.386 ms  overlap  86.9 %  stale reads 21/21
+qbarrier, order R1,R2,C,R3         median   2.386 ms  overlap  86.9 %  stale reads 0/21
+fence, order R1,R2,C,R3            median   2.386 ms  overlap  86.9 %  stale reads 0/21
+fence, C in 2nd CB (1 commit)      median   1.590 ms  overlap   3.3 %  stale reads 0/21
+fence, C in 2nd CB (2 commits)     median   1.590 ms  overlap   3.3 %  stale reads 0/21
+qbarrier, C in 2nd CB (1 commit)   median   1.591 ms  overlap   2.9 %  stale reads 0/21
+tiny x512: no sync                     median   4.333 ms  =   8.46 us/encoder
+tiny x512: qbarrier Disp->Disp each    median   3.238 ms  =   6.32 us/encoder  (+-2.14 us vs no sync)
+tiny x512: fence chain (2 fences)      median   3.257 ms  =   6.36 us/encoder  (+-2.10 us vs no sync)
+tiny x512: fence chain (1 fence)       median   3.291 ms  =   6.43 us/encoder  (+-2.04 us vs no sync)
+tiny x512: 8 fence waits each          median   3.292 ms  =   6.43 us/encoder  (+-2.03 us vs no sync)
+tiny x512: update 8 fences each        median   3.281 ms  =   6.41 us/encoder  (+-2.05 us vs no sync)
+
+G=4 groups/CB; R1: 2048x2048 R32F fs 400 iters; R2: 256x256 R32Uint token; C: 32 x 64 threads, 30000 iters
+R1 only                            median   4.631 ms
+R2+C only (fence)                  median   0.861 ms  stale reads 0/84
+none (unsafe)                      median   4.874 ms  overlap  71.8 %  stale reads 84/84
+qbarrier Frag->Dispatch            median   5.207 ms  overlap  33.2 %  stale reads 0/84
+fence R2->C                        median   4.850 ms  overlap  74.6 %  stale reads 0/84
+fence + qbarrier Disp->Disp        median   4.845 ms  overlap  75.1 %  stale reads 0/84
+fence, 1 shared fence              median   4.850 ms  overlap  74.6 %  stale reads 0/84
+none (unsafe), order R2,R1,C       median   4.863 ms  overlap  73.1 %  stale reads 63/84
+qbarrier, order R2,R1,C            median   5.149 ms  overlap  39.8 %  stale reads 0/84
+fence, order R2,R1,C               median   5.170 ms  overlap  37.5 %  stale reads 0/84
+R1+R3 only                         median   9.247 ms
+none (unsafe), order R1,R2,C,R3    median   9.453 ms  overlap  76.1 %  stale reads 84/84
+qbarrier, order R1,R2,C,R3         median   9.819 ms  overlap  33.6 %  stale reads 0/84
+fence, order R1,R2,C,R3            median   9.822 ms  overlap  33.2 %  stale reads 0/84
+fence, C in 2nd CB (1 commit)      median   4.849 ms  overlap  74.7 %  stale reads 0/84
+fence, C in 2nd CB (2 commits)     median   4.850 ms  overlap  74.6 %  stale reads 0/84
+qbarrier, C in 2nd CB (1 commit)   median   5.526 ms  overlap  -3.9 %  stale reads 0/84
+tiny x512: no sync                     median   4.321 ms  =   8.44 us/encoder
+tiny x512: qbarrier Disp->Disp each    median   3.125 ms  =   6.10 us/encoder  (+-2.34 us vs no sync)
+tiny x512: fence chain (2 fences)      median   3.209 ms  =   6.27 us/encoder  (+-2.17 us vs no sync)
+tiny x512: fence chain (1 fence)       median   3.208 ms  =   6.27 us/encoder  (+-2.17 us vs no sync)
+tiny x512: 8 fence waits each          median   3.224 ms  =   6.30 us/encoder  (+-2.14 us vs no sync)
+tiny x512: update 8 fences each        median   3.231 ms  =   6.31 us/encoder  (+-2.13 us vs no sync)
+
+G=8 groups/CB; R1: 2048x2048 R32F fs 200 iters; R2: 256x256 R32Uint token; C: 32 x 64 threads, 15000 iters
+R1 only                            median   4.672 ms
+R2+C only (fence)                  median   0.869 ms  stale reads 0/168
+none (unsafe)                      median   4.935 ms  overlap  69.7 %  stale reads 168/168
+qbarrier Frag->Dispatch            median   5.076 ms  overlap  53.5 %  stale reads 0/168
+fence R2->C                        median   5.076 ms  overlap  53.5 %  stale reads 0/168
+fence + qbarrier Disp->Disp        median   5.076 ms  overlap  53.5 %  stale reads 0/168
+fence, 1 shared fence              median   5.077 ms  overlap  53.5 %  stale reads 0/168
+none (unsafe), order R2,R1,C       median   4.949 ms  overlap  68.1 %  stale reads 118/168
+qbarrier, order R2,R1,C            median   5.091 ms  overlap  51.9 %  stale reads 0/168
+fence, order R2,R1,C               median   4.907 ms  overlap  72.9 %  stale reads 0/168
+R1+R3 only                         median   9.330 ms
+none (unsafe), order R1,R2,C,R3    median   9.592 ms  overlap  69.9 %  stale reads 168/168
+qbarrier, order R1,R2,C,R3         median   9.541 ms  overlap  75.7 %  stale reads 0/168
+fence, order R1,R2,C,R3            median   9.541 ms  overlap  75.7 %  stale reads 0/168
+fence, C in 2nd CB (1 commit)      median   5.077 ms  overlap  53.4 %  stale reads 0/168
+fence, C in 2nd CB (2 commits)     median   5.077 ms  overlap  53.4 %  stale reads 0/168
+qbarrier, C in 2nd CB (1 commit)   median   5.592 ms  overlap  -5.8 %  stale reads 0/168
+tiny x512: no sync                     median   4.213 ms  =   8.23 us/encoder
+tiny x512: qbarrier Disp->Disp each    median   3.211 ms  =   6.27 us/encoder  (+-1.96 us vs no sync)
+tiny x512: fence chain (2 fences)      median   3.151 ms  =   6.15 us/encoder  (+-2.07 us vs no sync)
+tiny x512: fence chain (1 fence)       median   3.331 ms  =   6.51 us/encoder  (+-1.72 us vs no sync)
+tiny x512: 8 fence waits each          median   3.234 ms  =   6.32 us/encoder  (+-1.91 us vs no sync)
+tiny x512: update 8 fences each        median   3.307 ms  =   6.46 us/encoder  (+-1.77 us vs no sync)
+
+G=4 groups/CB; R1: 2048x2048 R32F fs 400 iters; R2: 256x256 R32Uint token; C: 32 x 64 threads, 30000 iters
+   timeline (us): B0[0-1176] B1[12-2326] B2[2326-4625] B3[1176-3475]
+R1 only                            median   4.631 ms
+   timeline (us): T0[0-5] C0[6-434] T1[13-19] C1[19-448] T2[16-24] C2[434-843] T3[7-13] C3[448-858]
+R2+C only (fence)                  median   0.862 ms  stale reads 0/84
+   timeline (us): B0[0-1341] T0[14-1340] C0[5-469] B1[1341-2517] T1[1307-1346] C1[24-482] B2[2515-3691] T2[1343-2515] C2[469-937] B3[3689-4865] T3[2517-3689] C3[482-950]
+none (unsafe)                      median   4.874 ms  overlap  71.8 %  stale reads 84/84
+   timeline (us): B0[0-1176] T0[38-1175] C0[1177-1599] B1[1176-2383] T1[1142-1181] C1[2383-2826] B2[2381-3587] T2[1178-2381] C2[3588-4030] B3[3586-4791] T3[2383-3586] C3[4791-5201]
+qbarrier Frag->Dispatch            median   5.207 ms  overlap  33.2 %  stale reads 0/84
+   timeline (us): B0[0-1176] T0[32-1174] C0[1175-1593] B1[1176-2435] T1[1141-1180] C1[1180-1633] B2[2432-3640] T2[1178-2432] C2[2432-2843] B3[3638-4844] T3[2435-3638] C3[3639-4049]
+fence R2->C                        median   4.849 ms  overlap  74.7 %  stale reads 0/84
+   timeline (us): B0[0-1177] T0[30-1175] C0[1176-1588] B1[1177-2430] T1[1142-1181] C1[1588-2034] B2[2430-3635] T2[1179-2430] C2[2430-2841] B3[3634-4839] T3[2430-3634] C3[3634-4045]
+fence + qbarrier Disp->Disp        median   4.845 ms  overlap  75.2 %  stale reads 0/84
+   timeline (us): B0[0-1176] T0[54-1175] C0[1175-1592] B1[1176-2436] T1[1142-1181] C1[1181-1634] B2[2432-3639] T2[1178-2431] C2[2432-2843] B3[3638-4844] T3[2436-3638] C3[3638-4049]
+fence, 1 shared fence              median   4.850 ms  overlap  74.7 %  stale reads 0/84
+   timeline (us): T0[0-5] B0[16-2496] C0[6-459] T1[2496-3650] B1[3-1349] C1[24-486] T2[3652-4824] B2[1349-3652] C2[459-930] T3[4813-4828] B3[3650-4825] C3[486-957]
+none (unsafe), order R2,R1,C       median   4.841 ms  overlap  75.7 %  stale reads 63/84
+   timeline (us): T0[0-5] B0[58-1234] C0[1234-1684] T1[1234-2412] B1[60-2413] C1[2413-2856] T2[2413-3617] B2[2412-3618] C2[3618-4061] T3[3618-4821] B3[3617-4822] C3[4822-5232]
+qbarrier, order R2,R1,C            median   5.188 ms  overlap  35.5 %  stale reads 0/84
+   timeline (us): T0[0-6] B0[34-1241] C0[60-512] T1[1241-2389] B1[51-2390] C1[2390-2800] T2[2390-3594] B2[2389-3595] C2[3594-4005] T3[3595-4798] B3[3594-4800] C3[4798-5208]
+fence, order R2,R1,C               median   5.149 ms  overlap  39.9 %  stale reads 0/84
+   timeline (us): B0[0-1176] B0[17-2325] B1[2325-4625] B1[1176-3476] B2[4625-6939] B2[3476-5782] B3[6939-9245] B3[5782-8091]
+R1+R3 only                         median   9.248 ms
+   timeline (us): B0[0-1345] T0[10-1342] C0[3-469] B0[1345-3669] B1[1342-2519] T1[3669-4816] C1[58-522] B1[2519-4818] B2[4818-5994] T2[4783-4823] C2[469-938] B2[5994-8293] B3[4823-7144] T3[8293-9443] C3[522-991] B3[7144-9445]
+none (unsafe), order R1,R2,C,R3    median   9.448 ms  overlap  76.8 %  stale reads 84/84
+   timeline (us): B0[0-1176] T0[15-1174] C0[1176-1619] B0[1176-3533] B1[1174-2380] T1[3533-4695] C1[4696-5108] B1[2380-4696] B2[4696-5903] T2[4662-4701] C2[5903-6354] B2[5903-8252] B3[4701-7101] T3[8252-9401] C3[9402-9811] B3[7101-9405]
+qbarrier, order R1,R2,C,R3         median   9.816 ms  overlap  34.1 %  stale reads 0/84
+   timeline (us): B0[0-1176] T0[14-1174] C0[1175-1586] B0[1176-3531] B1[1174-2380] T1[3531-4693] C1[4693-5111] B1[2380-4694] B2[6048-7224] T2[4660-4699] C2[4699-5152] B2[7224-9548] B3[6048-7224] T3[9514-9552] C3[9553-9962] B3[7224-8399]
+fence, order R1,R2,C,R3            median   9.821 ms  overlap  33.6 %  stale reads 0/84
+   timeline (us): B0[0-1177] T0[9-1175] C0[1175-1592] B1[1177-2436] T1[1142-1181] C1[1182-1632] B2[2433-3642] T2[1179-2433] C2[2433-2844] B3[3640-4846] T3[2436-3640] C3[3641-4052]
+fence, C in 2nd CB (1 commit)      median   4.850 ms  overlap  74.7 %  stale reads 0/84
+   timeline (us): B0[0-1176] T0[9-1175] C0[1175-1592] B1[1176-2435] T1[1142-1181] C1[1181-1631] B2[2432-3640] T2[1178-2432] C2[2433-2844] B3[3639-4844] T3[2435-3639] C3[3639-4050]
+fence, C in 2nd CB (2 commits)     median   4.850 ms  overlap  74.6 %  stale reads 0/84
+   timeline (us): B0[0-1176] T0[9-1174] C0[4701-5111] B1[1176-2352] T1[1142-1180] C1[4701-5111] B2[2350-3526] T2[1178-2350] C2[5111-5521] B3[3525-4700] T3[2352-3525] C3[5111-5521]
