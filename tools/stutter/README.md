@@ -1,7 +1,10 @@
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
 # stutterscan
 
-Stutter metrics for a test run, from two views:
+Stutter metrics for a test run, from two views. Needs a python3 with **numpy** (e.g. Homebrew's `/opt/homebrew/bin/python3`
+after `pip3 install numpy`); the display view also needs `ffmpeg`/`ffprobe` on PATH, and `--plot` needs matplotlib.
+
+Views:
 
 - **app**: the Metal HUD log (`MTL_HUD_LOG_ENABLED=1`, as live.sh/cap2/hb.sh run every arm): per-frame present intervals.
   `--meta <run>.meta --window still|walk|pre` picks a window by the byte offsets the scripts record; `pre` is the
