@@ -57,6 +57,9 @@ public:
         MultiByteToWideChar(CP_UTF8, 0, name_, -1, d->Description, ARRAYSIZE(d->Description));
         d->VendorId = 0x106b; /* Apple */
         d->DeviceId = 0x4d34;
+        /* M4DX_DIAG_VENDOR=amd (diagnostic, HZD popping on the M2 Pro): D3DMetal's ids (1002:66af). */
+        static const bool amd = [] { const char *e = std::getenv("M4DX_DIAG_VENDOR"); return e && !std::strcmp(e, "amd"); }();
+        if (amd) { d->VendorId = 0x1002; d->DeviceId = 0x66af; }
         d->DedicatedVideoMemory = memory_;
         d->SharedSystemMemory = memory_;
         d->AdapterLuid.LowPart = 0x4d344458;
@@ -82,10 +85,13 @@ public:
     {
         return node ? DXGI_ERROR_INVALID_CALL : S_OK;
     }
-    HRESULT STDMETHODCALLTYPE QueryVideoMemoryInfo(UINT, DXGI_MEMORY_SEGMENT_GROUP, DXGI_QUERY_VIDEO_MEMORY_INFO *info) override
+    HRESULT STDMETHODCALLTYPE QueryVideoMemoryInfo(UINT, DXGI_MEMORY_SEGMENT_GROUP group, DXGI_QUERY_VIDEO_MEMORY_INFO *info) override
     {
         std::memset(info, 0, sizeof(*info));
         info->Budget = memory_;
+        /* M4DX_DIAG_BUDGET_MUL=<n> (diagnostic): local-segment budget x n (D3DMetal reports 2x the working set). */
+        static const UINT64 mul = [] { const char *e = std::getenv("M4DX_DIAG_BUDGET_MUL"); long v = e ? std::atol(e) : 0; return (UINT64)(v > 1 ? v : 1); }();
+        if (group == DXGI_MEMORY_SEGMENT_GROUP_LOCAL) info->Budget *= mul;
         return S_OK;
     }
 
@@ -124,7 +130,24 @@ public:
         current_ = (current_ + 1) % (UINT)buffers_.size();
         present_count_++;
         throttle();
+        diag_stall();
         return hr;
+    }
+    /* M4DX_DIAG_STALL_FILE=<windows path> M4DX_DIAG_STALL_MS=<ms> (diagnostic, HZD popping on the M2 Pro): once per
+     * process, the first Present after the file exists sleeps <ms> (default 3000) on the app's thread, like the
+     * capture snapshot's stall. Checked every 16 presents. Unset: nothing. */
+    void diag_stall()
+    {
+        static const char *file = std::getenv("M4DX_DIAG_STALL_FILE");
+        static bool done = false;
+        if (!file || !*file || done || (present_count_ & 15))
+            return;
+        if (GetFileAttributesA(file) == INVALID_FILE_ATTRIBUTES)
+            return;
+        done = true;
+        const char *e = std::getenv("M4DX_DIAG_STALL_MS");
+        long ms = e ? std::atol(e) : 3000;
+        Sleep((DWORD)(ms > 0 ? ms : 3000));
     }
     HRESULT STDMETHODCALLTYPE Present1(UINT sync_interval, UINT flags, const DXGI_PRESENT_PARAMETERS *) override
     {

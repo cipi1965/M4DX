@@ -37,6 +37,14 @@ using namespace m4dx;
 
 namespace {
 
+/* M4DX_DIAG_UMA=0 (diagnostic, HZD popping on the M2 Pro): report a discrete GPU (UMA, CacheCoherentUMA and
+ * IsolatedMMU FALSE), as D3DMetal does. Unset: unchanged. */
+static bool diag_uma()
+{
+    static const bool uma = [] { const char *e = std::getenv("M4DX_DIAG_UMA"); return !(e && !std::strcmp(e, "0")); }();
+    return uma;
+}
+
 class Device;
 static void device_addref(Device *d);
 static void device_release(Device *d);
@@ -2535,6 +2543,11 @@ public:
         if (!f)
             return E_INVALIDARG;
         *f = device_timestamp_frequency(device_);
+        /* M4DX_DIAG_TS_FREQ_MUL=<n> (diagnostic): report n x the timestamp frequency, so every GPU duration the app
+           measures looks n x shorter. Tests whether an app adapts its work to measured GPU time (HZD popping on the
+           M2 Pro, 2026-12-08: it doesn't). */
+        static const UINT64 mul = [] { const char *e = std::getenv("M4DX_DIAG_TS_FREQ_MUL"); long v = e ? std::atol(e) : 0; return (UINT64)(v > 1 ? v : 1); }();
+        *f *= mul;
         return S_OK;
     }
     /* The GPU clock sampled between two performance-counter reads; their midpoint is the CPU time. */
@@ -3827,8 +3840,16 @@ public:
             if (info.SizeInBytes == UINT64_MAX || offset > hd.SizeInBytes || info.SizeInBytes > hd.SizeInBytes - offset)
                 return E_INVALIDARG;
         }
+        /* M4DX_DIAG_NO_ALIAS=1 (diagnostic): placed resources in DEFAULT heaps become committed ones, so no two of
+           them share memory. HZD's popping on the M2 Pro is decided per launch (#m4dx 2026-12-08, A/B #5); the game's
+           own allocator places transient resources differently per launch, so an aliasing hazard would vary the
+           same way. Costs memory (HZD reuses heap space a lot); upload/readback heaps keep their placement. */
+        static const bool no_alias = [] { const char *e = std::getenv("M4DX_DIAG_NO_ALIAS"); return e && *e && std::strcmp(e, "0"); }();
         Resource *r;
-        hr = create_resource(h->kind(), h, offset, *desc, &r);
+        if (no_alias && h->kind() == M4DX_HEAP_DEFAULT)
+            hr = create_resource(M4DX_HEAP_DEFAULT, nullptr, 0, *desc, &r);
+        else
+            hr = create_resource(h->kind(), h, offset, *desc, &r);
         return FAILED(hr) ? hr : return_interface(r, riid, out);
     }
     D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE GetResourceAllocationInfo(D3D12_RESOURCE_ALLOCATION_INFO *ret, UINT, UINT count, const D3D12_RESOURCE_DESC *descs) override
@@ -3929,8 +3950,8 @@ public:
             if (f->NodeIndex)
                 return E_INVALIDARG;
             f->TileBasedRenderer = TRUE;
-            f->UMA = TRUE;
-            f->CacheCoherentUMA = TRUE;
+            f->UMA = diag_uma();
+            f->CacheCoherentUMA = diag_uma();
             return S_OK;
         }
         case D3D12_FEATURE_ARCHITECTURE1: {
@@ -3938,9 +3959,9 @@ public:
             if (f->NodeIndex)
                 return E_INVALIDARG;
             f->TileBasedRenderer = TRUE;
-            f->UMA = TRUE;
-            f->CacheCoherentUMA = TRUE;
-            f->IsolatedMMU = TRUE;
+            f->UMA = diag_uma();
+            f->CacheCoherentUMA = diag_uma();
+            f->IsolatedMMU = diag_uma();
             return S_OK;
         }
         case D3D12_FEATURE_FEATURE_LEVELS: {
