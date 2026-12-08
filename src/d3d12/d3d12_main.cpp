@@ -2535,6 +2535,11 @@ public:
         if (!f)
             return E_INVALIDARG;
         *f = device_timestamp_frequency(device_);
+        /* M4DX_DIAG_TS_FREQ_MUL=<n> (diagnostic): report n x the timestamp frequency, so every GPU duration the app
+           measures looks n x shorter. Tests whether an app adapts its work to measured GPU time (HZD popping on the
+           M2 Pro, 2026-12-08: it doesn't). */
+        static const UINT64 mul = [] { const char *e = std::getenv("M4DX_DIAG_TS_FREQ_MUL"); long v = e ? std::atol(e) : 0; return (UINT64)(v > 1 ? v : 1); }();
+        *f *= mul;
         return S_OK;
     }
     /* The GPU clock sampled between two performance-counter reads; their midpoint is the CPU time. */
