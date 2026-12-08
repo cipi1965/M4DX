@@ -21,7 +21,10 @@ Usage:
 """
 import argparse, json, re, subprocess, sys
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    sys.exit("stutterscan: needs numpy (pip3 install numpy, or run it with a python3 that has it)")
 
 
 def hud_frames(path, a=0, b=None):
