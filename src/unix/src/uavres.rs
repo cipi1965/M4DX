@@ -156,6 +156,16 @@ impl Registry {
 /// buffer of the bound root signature with hash `sig_hash`): the resources it may access, ANY in
 /// `out` for anything unknown. Duplicates are skipped.
 pub fn resolve(u: &UavUse, sig_hash: u64, data: &[u8], out: &mut Vec<u64>) {
+    resolve_with(u, sig_hash, data, out, false)
+}
+
+/// `resolve`, but the raw texture/view resource IDs of descriptor-table entries (M4DX_RT_COMPRESS's
+/// subresource-exact feedback check); buffers are left out, ANY for anything unknown.
+pub fn resolve_ids(u: &UavUse, sig_hash: u64, data: &[u8], out: &mut Vec<u64>) {
+    resolve_with(u, sig_hash, data, out, true)
+}
+
+fn resolve_with(u: &UavUse, sig_hash: u64, data: &[u8], out: &mut Vec<u64>, raw: bool) {
     if !u.access {
         return;
     }
@@ -174,6 +184,7 @@ pub fn resolve(u: &UavUse, sig_hash: u64, data: &[u8], out: &mut Vec<u64>) {
         let key = match *s {
             UavSlot::Root(off) => match rd64(off) {
                 Some(0) => continue,
+                Some(_) if raw => continue,
                 Some(va) => r.buffer_at(va).map_or(ANY, |b| b.0),
                 None => ANY,
             },
@@ -188,9 +199,9 @@ pub fn resolve(u: &UavUse, sig_hash: u64, data: &[u8], out: &mut Vec<u64>) {
                 let p = (cpu + (va - start)) as *const u64;
                 let (gpu_va, id) = unsafe { (std::ptr::read_unaligned(p), std::ptr::read_unaligned(p.add(1))) };
                 if id != 0 {
-                    return r.ids.get(&id).copied();
+                    return if raw { Some(id) } else { r.ids.get(&id).copied() };
                 }
-                if gpu_va == 0 {
+                if gpu_va == 0 || raw {
                     // A null descriptor: nothing.
                     return Some(u64::MAX);
                 }

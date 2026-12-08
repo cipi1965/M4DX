@@ -347,6 +347,8 @@ pub struct Texture {
     pub heap: Option<std::sync::Arc<Heap>>,
     /// Views used as render targets in another format (RTV format != resource format), by format.
     pub rt_views: std::sync::Mutex<Vec<(MTLPixelFormat, Mtl<ProtocolObject<dyn MTLTexture>>)>>,
+    /// M4DX_RT_COMPRESS candidates (crate::rtc): the profile decision and the ShaderWrite twin.
+    pub rtc: Option<Box<crate::rtc::Rtc>>,
 }
 
 /// A texture's shape, from D3D12_RESOURCE_DESC.
@@ -369,6 +371,12 @@ impl TexShape {
 
     /// A Metal descriptor for this shape (storage mode left to the caller).
     pub fn descriptor(&self) -> Option<(Retained<MTLTextureDescriptor>, MTLTextureType, u32, u32)> {
+        self.descriptor_with(false)
+    }
+
+    /// `descriptor`; `compress` (M4DX_RT_COMPRESS, crate::rtc) leaves out ShaderWrite and PixelFormatView,
+    /// so Apple GPUs may compress the texture. Only for rtc::candidate shapes.
+    pub fn descriptor_with(&self, compress: bool) -> Option<(Retained<MTLTextureDescriptor>, MTLTextureType, u32, u32)> {
         let mut fmt = crate::formats::texture_format(self.dxgi_format, self.flags & wire::M4DX_TEXTURE_DEPTH_STENCIL != 0)?;
         // Typeless R32 UAV textures: base them on R32Uint so atomics work (float views stay possible).
         if self.flags & wire::M4DX_TEXTURE_UNORDERED != 0 && self.dxgi_format == 39 && fmt == MTLPixelFormat::R32Float {
@@ -407,7 +415,7 @@ impl TexShape {
         if self.flags & (wire::M4DX_TEXTURE_RENDER_TARGET | wire::M4DX_TEXTURE_DEPTH_STENCIL) != 0 {
             usage |= MTLTextureUsage::RenderTarget;
         }
-        if self.flags & wire::M4DX_TEXTURE_UNORDERED != 0 {
+        if self.flags & wire::M4DX_TEXTURE_UNORDERED != 0 && !compress {
             usage |= MTLTextureUsage::ShaderWrite;
             if matches!(fmt, MTLPixelFormat::R32Uint | MTLPixelFormat::R32Sint) {
                 usage |= MTLTextureUsage::ShaderAtomic;
@@ -416,7 +424,7 @@ impl TexShape {
         // Views with another format of the same size class (D3D12 typeless families) need this. It
         // turns off lossless compression, so M4DX_TEX_USAGE_NARROW=<level> leaves it out where no view
         // can reinterpret (formats::needs_format_view).
-        if crate::formats::needs_format_view(self.dxgi_format, fmt, self.flags) {
+        if !compress && crate::formats::needs_format_view(self.dxgi_format, fmt, self.flags) {
             usage |= MTLTextureUsage::PixelFormatView;
         }
         desc.setUsage(usage);
@@ -456,7 +464,9 @@ impl Texture {
 
     /// Committed (heap None) or placed texture.
     pub fn create_shaped(device: &std::sync::Arc<Device>, s: &TexShape, heap: Option<(&std::sync::Arc<Heap>, u64)>) -> Option<Texture> {
-        let (desc, ty, array, depth) = s.descriptor()?;
+        // M4DX_RT_COMPRESS: candidates the profile says never become UAVs are created compressed.
+        let rtc = if crate::rtc::mode() != 0 { crate::rtc::decide(&device.mtl, s) } else { None };
+        let (desc, ty, array, depth) = s.descriptor_with(rtc.as_ref().is_some_and(|r| r.compressed))?;
         let tex = match heap {
             Some((h, off)) => {
                 let hm = h.mtl.as_ref()?; /* no textures in host heaps */
@@ -498,6 +508,7 @@ impl Texture {
             ty,
             heap: heap.map(|(h, _)| h.clone()),
             rt_views: Default::default(),
+            rtc: rtc.map(Box::new),
         })
     }
 }
@@ -573,6 +584,9 @@ impl Drop for Texture {
         // The PE side releases a resource only after the GPU is done with it (D3D12 rule).
         if self.heap.is_none() {
             self.device.remove_resident(ProtocolObject::from_ref(&*self.mtl.0));
+        }
+        if let Some(t) = self.rtc.as_ref().and_then(|r| r.twin_if_created()) {
+            self.device.remove_resident(ProtocolObject::from_ref(t));
         }
     }
 }
@@ -1007,25 +1021,34 @@ impl View {
     pub fn create(
         tex: &std::sync::Arc<Texture>, dxgi_format: u32, first_mip: u32, mip_count: u32, first_slice: u32, slice_count: u32, view_type: u32, swizzle: u32,
     ) -> Option<View> {
-        let fmt = crate::formats::view_format(tex.mtl.pixelFormat(), dxgi_format)?;
-        let layers = tex.mtl.arrayLength() as u32 * if matches!(tex.ty, MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray) { 6 } else { 1 };
+        View::create_on(tex, &tex.mtl, dxgi_format, first_mip, mip_count, first_slice, slice_count, view_type, swizzle)
+    }
+
+    /// `create` on `src`: the texture itself, or its M4DX_RT_COMPRESS twin (same shape) for a UAV.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_on(
+        tex: &std::sync::Arc<Texture>, src: &ProtocolObject<dyn MTLTexture>, dxgi_format: u32, first_mip: u32, mip_count: u32, first_slice: u32, slice_count: u32,
+        view_type: u32, swizzle: u32,
+    ) -> Option<View> {
+        let fmt = crate::formats::view_format(src.pixelFormat(), dxgi_format)?;
+        let layers = src.arrayLength() as u32 * if matches!(tex.ty, MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray) { 6 } else { 1 };
         if first_mip >= tex.mips || first_slice >= layers.max(1) {
             return None;
         }
         let mips = if mip_count == 0 { tex.mips - first_mip } else { mip_count.min(tex.mips - first_mip) };
         let slices = if slice_count == 0 { layers - first_slice } else { slice_count.min(layers - first_slice) };
         let ty = view_mtl_type(view_type).unwrap_or(tex.ty);
-        reinterpret_check(&tex.mtl, fmt);
+        reinterpret_check(src, fmt);
         let levels = objc2_foundation::NSRange::new(first_mip as usize, mips.max(1) as usize);
         let layers = objc2_foundation::NSRange::new(first_slice as usize, slices.max(1) as usize);
         if let Some(sw) = view_swizzle(dxgi_format, swizzle) {
-            if let Some(v) = unsafe { tex.mtl.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(fmt, ty, levels, layers, sw) } {
+            if let Some(v) = unsafe { src.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(fmt, ty, levels, layers, sw) } {
                 return Some(View { texture: tex.clone(), mtl: Mtl(v) });
             }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| eprintln!("m4dx: texture view swizzle unsupported for {fmt:?} (ignored)"));
         }
-        let v = unsafe { tex.mtl.newTextureViewWithPixelFormat_textureType_levels_slices(fmt, ty, levels, layers) }?;
+        let v = unsafe { src.newTextureViewWithPixelFormat_textureType_levels_slices(fmt, ty, levels, layers) }?;
         Some(View { texture: tex.clone(), mtl: Mtl(v) })
     }
 }
