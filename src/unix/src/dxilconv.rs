@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! DXBC -> DXIL through Microsoft's dxilconv (DirectXShaderCompiler, NCSA), built for macOS by
 //! `tools/dxilconv/build.sh` (never the copy bundled in D3DMetal/GPTK). Loaded at runtime from
-//! `$M4DX_DXILCONV_PATH` (file or directory) or the development toolchain path.
+//! `$M4DX_DXILCONV_PATH` (file or directory), else the copy `tools/build.sh` staged next to
+//! m4dxbridge.so (the one built from this tree's `dxilconv-unix.patch`), else the development
+//! toolchain path. Among the last two, a library without the typed-pad rewrite and
+//! `m4dx_dxil_rewrite` (an old build) is used only when no other candidate has them, with a warning:
+//! without the typed pad, typed buffer views at unaligned elements read the wrong elements.
 //!
 //! Shader model 5.x bytecode (FXC, D3DCompile) has `SHDR`/`SHEX` parts and no `DXIL` part.
 use std::ffi::{CStr, c_char, c_void};
@@ -32,47 +36,145 @@ unsafe impl Sync for DxilConv {}
 
 static CONV: OnceLock<Result<DxilConv, String>> = OnceLock::new();
 
-fn candidates() -> Vec<PathBuf> {
+/// The directory of the loaded m4dxbridge.so (or of the binary this module is linked into).
+fn own_dir() -> Option<PathBuf> {
+    #[repr(C)]
+    struct DlInfo {
+        fname: *const c_char,
+        fbase: *mut c_void,
+        sname: *const c_char,
+        saddr: *mut c_void,
+    }
+    unsafe extern "C" {
+        fn dladdr(addr: *const c_void, info: *mut DlInfo) -> i32;
+    }
+    let mut info = DlInfo { fname: std::ptr::null(), fbase: std::ptr::null_mut(), sname: std::ptr::null(), saddr: std::ptr::null_mut() };
+    if unsafe { dladdr(own_dir as *const c_void, &mut info) } == 0 || info.fname.is_null() {
+        return None;
+    }
+    let path = PathBuf::from(unsafe { CStr::from_ptr(info.fname) }.to_string_lossy().into_owned());
+    path.parent().map(|d| d.to_path_buf())
+}
+
+/// Where libdxilconv is looked for, in order, and whether each was named explicitly
+/// (`$M4DX_DXILCONV_PATH`: used even when it lacks rewrites).
+fn candidates() -> Vec<(PathBuf, bool)> {
     let name = "libdxilconv.dylib";
     let mut v = Vec::new();
     if let Ok(p) = std::env::var("M4DX_DXILCONV_PATH") {
         let p = PathBuf::from(p);
-        v.push(if p.is_dir() { p.join(name) } else { p });
+        v.push((if p.is_dir() { p.join(name) } else { p }, true));
+    }
+    if let Some(d) = own_dir() {
+        v.push((d.join(name), false));
     }
     if let Ok(home) = std::env::var("HOME") {
         let arch = if cfg!(target_arch = "x86_64") { "x86_64" } else { "arm64" };
-        v.push(PathBuf::from(home).join(format!("Developer/toolchains/dxilconv-{arch}/{name}")));
+        v.push((PathBuf::from(home).join(format!("Developer/toolchains/dxilconv-{arch}/{name}")), false));
     }
     v
+}
+
+fn open(path: &std::path::Path) -> Result<DxilConv, String> {
+    let lib = unsafe { libloading::Library::new(path) }.map_err(|e| format!("{}: {e}", path.display()))?;
+    unsafe {
+        let convert = *lib.get::<ConvertFn>(b"m4dx_dxbc_to_dxil\0").map_err(|e| format!("{}: {e}", path.display()))?;
+        let free = *lib.get::<FreeFn>(b"m4dx_dxilconv_free\0").map_err(|e| format!("{}: {e}", path.display()))?;
+        let typed_pad = lib.get::<TypedPadFn>(b"m4dx_dxil_typed_pad\0").ok().map(|f| *f);
+        let rewrite = lib.get::<RewriteFn>(b"m4dx_dxil_rewrite\0").ok().map(|f| *f);
+        let set_stereo = lib.get::<SetStereoFn>(b"m4dx_dxil_set_stereo\0").ok().map(|f| *f);
+        let caps = match lib.get::<CapsFn>(b"m4dx_dxil_rewrite_caps\0") {
+            Ok(f) => f(),
+            // Builds before m4dx_dxil_rewrite_caps: the first four rewrites, or only the typed pad.
+            Err(_) if rewrite.is_some() => rw::TYPED_PAD | rw::VIEW_ID | rw::CALC_LOD | rw::RAW_BOUNDS,
+            Err(_) if typed_pad.is_some() => rw::TYPED_PAD,
+            Err(_) => 0,
+        };
+        Ok(DxilConv { _lib: lib, convert, free, typed_pad, rewrite, set_stereo, caps, path: path.to_path_buf() })
+    }
+}
+
+impl DxilConv {
+    /// Has the typed-pad rewrite and `m4dx_dxil_rewrite` (any build since 2026-12-05).
+    fn complete(&self) -> bool {
+        self.typed_pad.is_some() && self.rewrite.is_some()
+    }
+}
+
+fn yes(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
 }
 
 fn get() -> Result<&'static DxilConv, &'static str> {
     CONV.get_or_init(|| {
         let mut last = String::from("not found");
-        for path in candidates() {
+        let mut fallback: Option<DxilConv> = None;
+        let mut chosen = None;
+        for (path, explicit) in candidates() {
             if !path.exists() {
+                if explicit {
+                    eprintln!("m4dx: dxilconv: M4DX_DXILCONV_PATH {} does not exist, trying the next candidate", path.display());
+                }
                 continue;
             }
-            match unsafe { libloading::Library::new(&path) } {
-                Ok(lib) => unsafe {
-                    let convert = *lib.get::<ConvertFn>(b"m4dx_dxbc_to_dxil\0").map_err(|e| e.to_string())?;
-                    let free = *lib.get::<FreeFn>(b"m4dx_dxilconv_free\0").map_err(|e| e.to_string())?;
-                    let typed_pad = lib.get::<TypedPadFn>(b"m4dx_dxil_typed_pad\0").ok().map(|f| *f);
-                    let rewrite = lib.get::<RewriteFn>(b"m4dx_dxil_rewrite\0").ok().map(|f| *f);
-                    let set_stereo = lib.get::<SetStereoFn>(b"m4dx_dxil_set_stereo\0").ok().map(|f| *f);
-                    let caps = match lib.get::<CapsFn>(b"m4dx_dxil_rewrite_caps\0") {
-                        Ok(f) => f(),
-                        Err(_) => rw::TYPED_PAD | rw::VIEW_ID | rw::CALC_LOD | rw::RAW_BOUNDS,
-                    };
-                    return Ok(DxilConv { _lib: lib, convert, free, typed_pad, rewrite, set_stereo, caps, path: path.clone() });
-                },
-                Err(e) => last = format!("{}: {e}", path.display()),
+            match open(&path) {
+                Ok(c) if explicit || c.complete() => {
+                    chosen = Some(c);
+                    break;
+                }
+                Ok(c) => {
+                    eprintln!(
+                        "m4dx: dxilconv: skipping {} (typed_pad {}, rewrite {}): an old build, trying the next candidate",
+                        path.display(),
+                        yes(c.typed_pad.is_some()),
+                        yes(c.rewrite.is_some())
+                    );
+                    fallback.get_or_insert(c);
+                }
+                Err(e) => last = e,
             }
         }
-        Err(format!("dxilconv not available ({last}); build it with tools/dxilconv/build.sh or set M4DX_DXILCONV_PATH"))
+        let Some(c) = chosen.or(fallback) else {
+            let e = format!("dxilconv not available ({last}); build it with tools/dxilconv/build.sh or set M4DX_DXILCONV_PATH");
+            eprintln!("m4dx: dxilconv: {e}");
+            return Err(e);
+        };
+        eprintln!(
+            "m4dx: dxilconv: {} caps 0x{:x} (typed_pad {}, rewrite {})",
+            c.path.display(),
+            c.caps,
+            yes(c.typed_pad.is_some()),
+            yes(c.rewrite.is_some())
+        );
+        if !c.complete() {
+            eprintln!(
+                "m4dx: WARNING: dxilconv: {} is an old build without {}: typed buffer views at unaligned offsets \
+                 will read wrong data (objects disappear or flicker), and the other DXIL rewrites are off. Rebuild it \
+                 with tools/dxilconv/build.sh and tools/build.sh (which stages it next to m4dxbridge.so).",
+                c.path.display(),
+                match (c.typed_pad.is_some(), c.rewrite.is_some()) {
+                    (false, false) => "m4dx_dxil_typed_pad and m4dx_dxil_rewrite",
+                    (false, true) => "m4dx_dxil_typed_pad",
+                    _ => "m4dx_dxil_rewrite",
+                }
+            );
+        } else if rw::ALL & !c.caps != 0 {
+            eprintln!(
+                "m4dx: warning: dxilconv: {} predates rewrites 0x{:x} of this M4DX build; rebuild it with tools/dxilconv/build.sh",
+                c.path.display(),
+                rw::ALL & !c.caps
+            );
+        }
+        Ok(c)
     })
     .as_ref()
     .map_err(|e| e.as_str())
+}
+
+/// True when shaders get the typed-pad rewrite (rw::TYPED_PAD): without it typed buffer views at an
+/// unaligned element read from the aligned address below (M4DX_DEVICE_TYPED_PAD).
+pub fn typed_pad() -> bool {
+    rewrite_flags() & rw::TYPED_PAD != 0
 }
 
 /// Identity of the loaded libdxilconv (path, size, mtime) for cache keys over pre-conversion bytecode;
@@ -334,4 +436,25 @@ pub fn rewrite(dxil: &[u8], flags: u32, root_descs: &[[u32; 3]]) -> Result<Optio
     let v = unsafe { std::slice::from_raw_parts(out as *const u8, out_size as usize) }.to_vec();
     unsafe { (c.free)(out) };
     Ok(Some((v, applied)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_dir_is_this_binary_dir() {
+        let d = own_dir().expect("dladdr found this module");
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(d.canonicalize().unwrap(), exe.parent().unwrap().canonicalize().unwrap());
+    }
+
+    #[test]
+    fn bundled_copy_comes_before_the_toolchain() {
+        let c = candidates();
+        let own = c.iter().position(|(p, e)| !e && p.parent() == own_dir().as_deref()).expect("own dir candidate");
+        let tc = c.iter().position(|(p, _)| p.to_string_lossy().contains("Developer/toolchains/dxilconv-"));
+        assert!(tc.is_none_or(|t| t > own));
+        assert!(c[..own].iter().all(|(_, e)| *e), "only M4DX_DXILCONV_PATH comes before the bundled copy");
+    }
 }

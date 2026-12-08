@@ -202,6 +202,9 @@ unsafe extern "C" fn device_create(args: *mut c_void) -> NTSTATUS {
         if crate::dxilconv::rewrite_flags() & crate::dxilconv::rw::CUSTOM_BORDER != 0 {
             p.flags |= wire::M4DX_DEVICE_CUSTOM_BORDER;
         }
+        if crate::dxilconv::typed_pad() {
+            p.flags |= wire::M4DX_DEVICE_TYPED_PAD;
+        }
         copy_name(&mut p.name, &d.mtl.name().to_string());
         p.device = handles::into_handle(Object::Device(Arc::new(d)));
         STATUS_SUCCESS

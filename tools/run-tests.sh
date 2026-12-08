@@ -13,7 +13,11 @@ case "$M4DX_WINE_HOST" in
   aarch64) RUST_TARGET=aarch64-apple-darwin; DXILCONV_ARCH=arm64 ;;
   *) RUST_TARGET=x86_64-apple-darwin; DXILCONV_ARCH=x86_64 ;;
 esac
-DXILCONV_LIB="${M4DX_DXILCONV_PATH:-$HOME/Developer/toolchains/dxilconv-$DXILCONV_ARCH}"  # file or directory, as dxilconv.rs
+# The libdxilconv dxilconv.rs loads: M4DX_DXILCONV_PATH (file or directory), the copy tools/build.sh staged
+# next to m4dxbridge.so, or the toolchain path.
+DXILCONV_LIB="$ROOT/out/$M4DX_WINE_HOST-unix/libdxilconv.dylib"
+[ -f "$DXILCONV_LIB" ] || DXILCONV_LIB="$HOME/Developer/toolchains/dxilconv-$DXILCONV_ARCH"
+DXILCONV_LIB="${M4DX_DXILCONV_PATH:-$DXILCONV_LIB}"
 [ -d "$DXILCONV_LIB" ] && DXILCONV_LIB="$DXILCONV_LIB/libdxilconv.dylib"
 RUN="$ROOT/tools/run-in-bottle.sh"
 T="$ROOT/out/tests"
