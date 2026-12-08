@@ -130,7 +130,24 @@ public:
         current_ = (current_ + 1) % (UINT)buffers_.size();
         present_count_++;
         throttle();
+        diag_stall();
         return hr;
+    }
+    /* M4DX_DIAG_STALL_FILE=<windows path> M4DX_DIAG_STALL_MS=<ms> (diagnostic, HZD popping on the M2 Pro): once per
+     * process, the first Present after the file exists sleeps <ms> (default 3000) on the app's thread, like the
+     * capture snapshot's stall. Checked every 16 presents. Unset: nothing. */
+    void diag_stall()
+    {
+        static const char *file = std::getenv("M4DX_DIAG_STALL_FILE");
+        static bool done = false;
+        if (!file || !*file || done || (present_count_ & 15))
+            return;
+        if (GetFileAttributesA(file) == INVALID_FILE_ATTRIBUTES)
+            return;
+        done = true;
+        const char *e = std::getenv("M4DX_DIAG_STALL_MS");
+        long ms = e ? std::atol(e) : 3000;
+        Sleep((DWORD)(ms > 0 ? ms : 3000));
     }
     HRESULT STDMETHODCALLTYPE Present1(UINT sync_interval, UINT flags, const DXGI_PRESENT_PARAMETERS *) override
     {

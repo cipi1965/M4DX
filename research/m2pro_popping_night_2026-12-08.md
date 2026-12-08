@@ -26,7 +26,8 @@ the odds.
 | #7 | run-20261208-032110 | 29d8bf5 + PE `M4DX_DIAG_NO_ALIAS` | NA 427, 215, 23, 421; D0 98, 12, 216, 568 |
 | #8 | run-20261208-041018 | 29d8bf5 + PE `M4DX_DIAG_TS_FREQ_MUL` | TF (×4) 0, 17, 3, 412; D0 572, 36, 17, 563 |
 | #9 | run-20261208-042928 | 29d8bf5 | IS 174, 104, 341, 347; D0 168, 635, 17, 30 (IS first) |
-| #10 | run-20261208-063426 | 29d8bf5 + PE adapter diagnostics | A 27, 534, 2, 0, 507, 22; D0 28, 29, 460 |
+| #10 | run-20261208-063426 | 29d8bf5 | INVALID: A ran without the adapter switches (install copies `out/`, not `build/`); 27, 534, 2, 0, 507, 22; D0 28, 29, 460 |
+| #10b | run-20261208-070344 | 29d8bf5 + PE adapter + stall diagnostics (installed DLLs checked) | A 17, 279, 17, 363, 509; ST 413, 355, 186, 392 |
 | (Matteo, 22:30) | run-20261207-223010 | 430f954 | I 34, 22; D0 22, 270 (scored with popscan afterwards) |
 | (Matteo, 22:41) | run-20261207-224154 | 032b32b | I 26, 455; T 12, 0; S 291, 125 (34–36 fps); D0 465, 14 |
 | (Matteo, 23:10) | run-20261207-231018 | 032b32b | T 530, 15, 524, 17; D0 34, 159; D3DMetal 0, 0 |
@@ -43,7 +44,12 @@ Arms:
 - I: `M4DX_POSITION_INVARIANCE=1`; T: `M4DX_TG_COHERENCY=1`; S: `M4DX_QUEUE_SERIAL` (all origin/fix-popping).
 - A: the adapter D3DMetal reports (see below): `M4DX_DIAG_UMA=0 M4DX_DIAG_VENDOR=amd M4DX_DIAG_BUDGET_MUL=2`
   (D3D12 ARCHITECTURE UMA/CacheCoherentUMA/IsolatedMMU FALSE, DXGI vendor/device 1002:66af, local budget × 2).
-  Checked with a probe exe that the PE build reports these values with the env set.
+  Checked with a probe exe that the PE build reports these values with the env set, and (#10b) that the installed
+  DLLs carry the switches. #10 is void: cap2's install copies `$ROOT/out/x86_64-windows`, which still held the
+  previous build. #7's NA did take effect (HUD Metal memory 12.1–12.3 GB vs 7.3–7.6 for D0).
+- ST: `M4DX_DIAG_STALL_FILE=<path> M4DX_DIAG_STALL_MS=3000`: one Present sleeps 3 s when the file appears; a watcher
+  touched it 2–5 s into each still clip. Major events per second before / after the stall: 62.6/60.0, 52.9/54.9,
+  22.7/32.5, 58.6/56.2.
 - TF: GetTimestampFrequency × 4, so every GPU duration HZD measures looks 4× shorter. AdaptiveFPS is 0 in the
   ini.
 
@@ -58,7 +64,12 @@ Arms:
 - A GPU-time feedback loop in HZD (TF).
 - In-pass UAV barriers (IS): A/B #6's 4/4 pairs didn't hold with IS first (#9).
 - MSC position invariance (I), threadgroup memory coherency (T), serialized queues (S): each has bad launches.
-- The adapter M4DX reports (A): vendor, UMA and budget made D3DMetal-like still give 2 bad launches of 6.
+- The adapter M4DX reports (A, #10b): vendor, UMA and budget made D3DMetal-like still give 3 bad launches of 5.
+- A long stall (ST): the bad mode carries on at the same rate after a 3 s stall. Matteo's 23:03 capture
+  (canyon-20261207-2303) shows the cliff dithered in its live frames 0–6 and solid from frame 7 on, but the capture
+  window runs at ~1.5 fps, so each restarted fade-in completes within a frame: probably a bad-mode capture.
+- Camera pose per launch: phase correlation on the arch region of every clip's frame at 2 s gives the same offset
+  within ±0.1 px for good and bad launches.
 - Frames-in-flight depth. In the 8 launches with sdiag `fences` columns, every fence's mean lag (actual − polled,
   frames 200+) is the same in good and bad launches: the busiest fence 1.47–1.58 vs 1.60, the others 0.4–0.6 and
   0.65–0.9.
@@ -114,6 +125,19 @@ The tree is wt-91ab1af, so M = the four #280 flags, which match today's defaults
 D3DMetal 3.0 88.4 fps (86.6, 90.1), M4DX 91ab1af defaults 61.8 (60.6, 63.1): −30.0 % still, −28.3 % walk,
 HUD GPU ms 10.72 vs 15.17 (+41 %), 1 % low 41.5 vs 9.3. Uncapped, V-sync off, 1814x1178, ~1395 MHz both. Two runs
 per arm (the free-disk guard stopped the series; hb2.sh now exports each run's traces right after it).
+Where the GPU time goes (xctrace metal-gpu-intervals, still window, per frame; s01/s04 D, s02/s03 M):
+
+| | D3DMetal | M4DX |
+|---|---|---|
+| render passes / compute encoders | 56 / 14 | 99 / 44 |
+| fragment / compute / vertex ms | 8.7 / 1.9 / 1.9 | 11.0 / 2.7 / 2.3 |
+| GPU busy | 95–96 % | 89 % |
+| fragment passes < 200 µs | 44 (1.6 ms) | 86 (3.7 ms) |
+| fragment passes ≥ 2 ms | 1 (2.6 ms) | 0 |
+
+M4DX_STATS pass-end reasons per frame: set_rts 40, **barrier 31.6**, end_of_list 9, clear_dsv 2.5, clear_rtv 2,
+copy_buffer 1.5, dispatch 1. Most of the extra passes end at a D3D12 barrier that D3DMetal keeps inside one pass.
+
 hb2.sh also needed a fullscreen fix: `winshot` finds no window for the fullscreen game, so `grab()` falls back to
 `screencapture -x -m` (on_menu has checked the game is in front).
 
