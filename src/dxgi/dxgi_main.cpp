@@ -197,6 +197,7 @@ public:
         desc_.Format = fmt;
         desc_.BufferCount = count;
         desc_.Flags = flags;
+        M4DX_LOG("swapchain: ResizeBuffers %ux%u, %u buffers, format %u, flags %#x", p.width, p.height, count, (unsigned)fmt, flags);
         D3D12_RESOURCE_DESC rd = {};
         rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         rd.Width = p.width;
