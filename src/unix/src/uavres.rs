@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! M4DX_UAV_RESOURCE=1 (with M4DX_UAV_TRACK=1): per-resource UAV barriers. Also used by
 //! M4DX_DISPATCH_OVERLAP=1 (queue.rs `DispatchDeps`): which resources a dispatch may access, and by
-//! M4DX_RR_NARROW=1 (queue.rs `Sync::geo_res`): which resources a draw's vertex-side stages may read.
+//! M4DX_RR_NARROW (default on; queue.rs `Sync::geo_res`): which resources a draw's vertex-side stages may read.
 //!
 //! A D3D12 UAV barrier names a resource (`pResource`; NULL means every UAV). With this flag a UAV barrier
 //! on R waits only for the shader stages that may have accessed R since the last UAV barrier on it,
@@ -29,10 +29,11 @@ pub fn enabled() -> bool {
 
 /// M4DX_RR_NARROW=1 (queue mode with M4DX_LIST_CARRY): deferred vertex-side waits of render->render
 /// transitions go only to draws whose vertex-side stages may read the resource (queue.rs `Sync::draw`,
-/// research/rr_narrow.md). Off by default.
+/// research/rr_narrow.md). On by default since 2026-12-08 (M2 Pro live HZD -2.6 % Mcycles, M4 replay -2.1 %);
+/// `M4DX_RR_NARROW=0` turns it off.
 pub fn rr_narrow() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_RR_NARROW").is_ok_and(|v| v == "1"))
+    *V.get_or_init(|| std::env::var("M4DX_RR_NARROW").map_or(true, |v| v != "0"))
 }
 
 /// The registry is kept: `enabled()`, or M4DX_RR_NARROW, or M4DX_STEREO=sbs (descriptor heaps by address).
