@@ -37,6 +37,14 @@ using namespace m4dx;
 
 namespace {
 
+/* M4DX_DIAG_UMA=0 (diagnostic, HZD popping on the M2 Pro): report a discrete GPU (UMA, CacheCoherentUMA and
+ * IsolatedMMU FALSE), as D3DMetal does. Unset: unchanged. */
+static bool diag_uma()
+{
+    static const bool uma = [] { const char *e = std::getenv("M4DX_DIAG_UMA"); return !(e && !std::strcmp(e, "0")); }();
+    return uma;
+}
+
 class Device;
 static void device_addref(Device *d);
 static void device_release(Device *d);
@@ -3942,8 +3950,8 @@ public:
             if (f->NodeIndex)
                 return E_INVALIDARG;
             f->TileBasedRenderer = TRUE;
-            f->UMA = TRUE;
-            f->CacheCoherentUMA = TRUE;
+            f->UMA = diag_uma();
+            f->CacheCoherentUMA = diag_uma();
             return S_OK;
         }
         case D3D12_FEATURE_ARCHITECTURE1: {
@@ -3951,9 +3959,9 @@ public:
             if (f->NodeIndex)
                 return E_INVALIDARG;
             f->TileBasedRenderer = TRUE;
-            f->UMA = TRUE;
-            f->CacheCoherentUMA = TRUE;
-            f->IsolatedMMU = TRUE;
+            f->UMA = diag_uma();
+            f->CacheCoherentUMA = diag_uma();
+            f->IsolatedMMU = diag_uma();
             return S_OK;
         }
         case D3D12_FEATURE_FEATURE_LEVELS: {

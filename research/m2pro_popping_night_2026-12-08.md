@@ -26,6 +26,10 @@ the odds.
 | #7 | run-20261208-032110 | 29d8bf5 + PE `M4DX_DIAG_NO_ALIAS` | NA 427, 215, 23, 421; D0 98, 12, 216, 568 |
 | #8 | run-20261208-041018 | 29d8bf5 + PE `M4DX_DIAG_TS_FREQ_MUL` | TF (×4) 0, 17, 3, 412; D0 572, 36, 17, 563 |
 | #9 | run-20261208-042928 | 29d8bf5 | IS 174, 104, 341, 347; D0 168, 635, 17, 30 (IS first) |
+| #10 | run-20261208-063426 | 29d8bf5 + PE adapter diagnostics | A 27, 534, 2, 0, 507, 22; D0 28, 29, 460 |
+| (Matteo, 22:30) | run-20261207-223010 | 430f954 | I 34, 22; D0 22, 270 (scored with popscan afterwards) |
+| (Matteo, 22:41) | run-20261207-224154 | 032b32b | I 26, 455; T 12, 0; S 291, 125 (34–36 fps); D0 465, 14 |
+| (Matteo, 23:10) | run-20261207-231018 | 032b32b | T 530, 15, 524, 17; D0 34, 159; D3DMetal 0, 0 |
 
 Arms:
 - BB / BS: `M4DX_DIAG_BARRIER_BEFORE=feb6265633153e2d[:split]`, an encoder barrier (or a new encoder) before every
@@ -36,6 +40,10 @@ Arms:
 - IS: `M4DX_INPASS_SPLIT=1` (#263).
 - NA: placed resources in DEFAULT heaps created as committed resources, so nothing aliases. Caveat: this build has no
   counter that proves HZD's placed resources took that path.
+- I: `M4DX_POSITION_INVARIANCE=1`; T: `M4DX_TG_COHERENCY=1`; S: `M4DX_QUEUE_SERIAL` (all origin/fix-popping).
+- A: the adapter D3DMetal reports (see below): `M4DX_DIAG_UMA=0 M4DX_DIAG_VENDOR=amd M4DX_DIAG_BUDGET_MUL=2`
+  (D3D12 ARCHITECTURE UMA/CacheCoherentUMA/IsolatedMMU FALSE, DXGI vendor/device 1002:66af, local budget × 2).
+  Checked with a probe exe that the PE build reports these values with the env set.
 - TF: GetTimestampFrequency × 4, so every GPU duration HZD measures looks 4× shorter. AdaptiveFPS is 0 in the
   ini.
 
@@ -49,6 +57,8 @@ Arms:
 - Aliasing of placed DEFAULT-heap resources (NA; see the caveat).
 - A GPU-time feedback loop in HZD (TF).
 - In-pass UAV barriers (IS): A/B #6's 4/4 pairs didn't hold with IS first (#9).
+- MSC position invariance (I), threadgroup memory coherency (T), serialized queues (S): each has bad launches.
+- The adapter M4DX reports (A): vendor, UMA and budget made D3DMetal-like still give 2 bad launches of 6.
 - Frames-in-flight depth. In the 8 launches with sdiag `fences` columns, every fence's mean lag (actual − polled,
   frames 200+) is the same in good and bad launches: the busiest fence 1.47–1.58 vs 1.60, the others 0.4–0.6 and
   0.65–0.9.
@@ -63,6 +73,11 @@ Arms:
 | fade-in starts / frame | 33 | 49 |
 | fade-outs / frame | 0.6 | 0.7 |
 | Hi-Z mip 3 changed texels / frame, p50 / p95 | 2 / 5 | 3 / 83 |
+
+In one frame (5 s into the still clip) the bad launch shows the big near cliff on the left dithered,
+half-transparent and with less detail; the good launch shows it solid. HUD memory is higher in the bad launch
+(app 11.45 vs 11.00 GB, Metal 7.56 vs 7.28 GB). The culling samples the latest Hi-Z pyramid in both modes
+(sdiagh `m` seen = encoded in every frame from 300 on).
 
 With a still camera, the bad mode's Hi-Z has bursts of large changes. Whether they cause the fade-ins or follow from
 them is open: lag correlations are weak (0.14 / 0.17 at lag 0, about 0 at ±1–3).
@@ -81,6 +96,26 @@ The tree is wt-91ab1af, so M = the four #280 flags, which match today's defaults
 - Round 4's "G" set (+8 % on the M5 Max) doesn't carry over to Apple8.
 - The spread between runs looks like the popping mode. Good-mode runs are about −5.5 % from D3DMetal, so fixing the
   bad mode is also worth about 3–5 % fps here.
+
+## Adapter: D3DMetal vs M4DX (probe exe, bottle m4dx-test)
+
+| | D3DMetal 3.0 | M4DX |
+|---|---|---|
+| vendor:device | 1002:66af "AMD Compatibility Mode" | 106b:4d34 "Apple M2 Pro" |
+| Dedicated / DedicatedSystem / Shared MB | 25559 / 25559 / 25559 | 25559 / 0 / 25559 |
+| local budget / non-local budget MB | 51118 / 25559 | 25559 / 25559 |
+| AvailableForReservation (local) MB | 51118 | 0 |
+| UMA / CacheCoherentUMA / IsolatedMMU | 0 / 0 / 0 | 1 / 1 / 1 |
+| TiledResourcesTier | 2 | 0 |
+| GPU VA bits per resource / process | 64 / 64 | 40 / 40 |
+
+## Hellblade (run-20261208-055344, hb2.sh)
+
+D3DMetal 3.0 88.4 fps (86.6, 90.1), M4DX 91ab1af defaults 61.8 (60.6, 63.1): −30.0 % still, −28.3 % walk,
+HUD GPU ms 10.72 vs 15.17 (+41 %), 1 % low 41.5 vs 9.3. Uncapped, V-sync off, 1814x1178, ~1395 MHz both. Two runs
+per arm (the free-disk guard stopped the series; hb2.sh now exports each run's traces right after it).
+hb2.sh also needed a fullscreen fix: `winshot` finds no window for the fullscreen game, so `grab()` falls back to
+`screencapture -x -m` (on_menu has checked the game is in front).
 
 ## Practical notes
 
