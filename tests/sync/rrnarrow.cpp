@@ -11,6 +11,9 @@
  *   N3  N1, then an unrelated pass C (vertex shader reads U), then N2's pass
  *   N4  N3 with every step in one command list (the others: every step its own list)
  *   N5  N2 with T read through a second SRV descriptor of the same texture
+ *   N6  the reading pass is open (an unrelated draw into its target) when T's transition is recorded, then B
+ *       reads T in the pixel shader into the same target (M4DX_PASS_KEEP keeps that pass open), one list
+ *   N7  N6 with B reading T in the vertex shader
  * Timing races: a PASS with broken ordering is possible, a FAIL is a real bug.
  * Usage: rrnarrowtest.exe <dir with rrnarrow_*.dxil> [pixel loop iterations]
  */
@@ -127,7 +130,7 @@ int main(int argc, char **argv)
     CHECK(gfx(VS_TEX, PS_ATTR, &p_vstex));
     CHECK(gfx(VS_OTHER, PS_CONST, &p_const));
 
-    const UINT ITER = 6, NS = 5, W = 4, PITCH = 256;
+    const UINT ITER = 6, NS = 7, W = 4, PITCH = 256;
     // Render targets: T, then per scenario and iteration two outputs (pixel-shader read, vertex-shader read),
     // then one for the unrelated passes.
     const UINT RT_T = 0, RT_OUT = 1, RT_C = RT_OUT + NS * ITER * 2, NRT = RT_C + 1;
@@ -198,13 +201,22 @@ int main(int argc, char **argv)
     const D3D12_RESOURCE_STATES READ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
     for (UINT s = 0; s < NS; s++) {
-        bool one = s == 3;
+        bool one = s == 3 || s >= 5;
         ID3D12GraphicsCommandList *l = nullptr;
         auto step = [&]() { if (!l || !one) { l = L.next(); setup(l); } return l; };
         for (UINT k = 0; k < ITER; k++) {
             UINT value = 1000 * (s + 1) + 10 * k;
             UINT ps_out = RT_OUT + (s * ITER + k) * 2, vs_out = ps_out + 1;
             draw(step(), p_slow, RT_T, value, SLOW);
+            if (s >= 5) {
+                // The reader's pass opens first; the transition comes while it is open.
+                UINT out = s == 5 ? ps_out : vs_out;
+                draw(step(), p_const, out, 7, 0);
+                transition(step(), rt[RT_T], D3D12_RESOURCE_STATE_RENDER_TARGET, READ);
+                draw(step(), s == 5 ? p_pstex : p_vstex, out, 0, 0);
+                transition(step(), rt[RT_T], READ, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                continue;
+            }
             transition(step(), rt[RT_T], D3D12_RESOURCE_STATE_RENDER_TARGET, READ);
             if (s == 0 || s == 2 || s == 3)
                 draw(step(), p_pstex, ps_out, 0, 0);
@@ -239,7 +251,7 @@ int main(int argc, char **argv)
         for (UINT k = 0; k < ITER; k++) {
             UINT want = 1000 * (s + 1) + 10 * k + 1;
             UINT ps_out = RT_OUT + (s * ITER + k) * 2, vs_out = ps_out + 1;
-            bool ps = s == 0 || s == 2 || s == 3, vs = s >= 1;
+            bool ps = s == 0 || s == 2 || s == 3 || s == 5, vs = s >= 1 && s != 5;
             uint32_t got_ps = p[ps_out * PITCH * W / 4], got_vs = p[vs_out * PITCH * W / 4];
             if (ps && got_ps != want) { std::printf("N%u iteration %u: pixel-shader read %u, want %u\n", s + 1, k, got_ps, want); bad++; }
             if (vs && got_vs != want) { std::printf("N%u iteration %u: vertex-shader read %u, want %u\n", s + 1, k, got_vs, want); bad++; }
