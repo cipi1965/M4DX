@@ -209,6 +209,6 @@ those clears at the ExecuteIndirect as one batched pass (as `=b` does at the lis
 passes per frame (was 2), 12 Clear load actions (was 20); hb1 unchanged (its G-buffer pass starts with a draw, 9 → 1);
 hzd4 unchanged (9.1).
 
-After the fix (8772e2d): run-tests 73/73 with `=1`; full vkd3d with `=1` 563/599 (baseline 562; only the known
-flake test_sdk_configuration_creation differs). Images: hb1 main vs `=1` 0.0000, hzd4 0.0027, ret1 0.71–0.89 (main
+After the fix (8772e2d): run-tests 73/73 with `=1`; full vkd3d with `=1` 563/599 (baseline 562; only the known flakes test_sdk_configuration_creation,
+test_sdk_configuration_set_sdk_path and test_device_factory_creation differ). Images: hb1 main vs `=1` 0.0000, hzd4 0.0027, ret1 0.71–0.89 (main
 vs main 0.58). M5 Max timing vs main: ret1 −15.3 % GPU busy (2 of 4 rounds clock-matched), hb1 −4.9 % (5 of 6).
