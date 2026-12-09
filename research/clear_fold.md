@@ -29,8 +29,10 @@ passes), `split_census.py`, `m2ab.sh`/`m2ab_agg.py`, `compare.py`.
 - **`M4DX_CLEAR_FOLD=1` (opt-in) removes nearly all of them: Hellblade 9 → 1, Returnal 106 → 2, HZD 15.2 → 9.1
   clear passes per frame.** Render encoders per frame: Hellblade 66 → 58, Returnal 208 → 104. The G-buffer
   targets are cleared by the G-buffer pass's Clear load actions instead of a store and a reload.
-- **GPU busy on the M5 Max (paired medians, 8 interleaved rounds): Hellblade −3.8 %, Returnal see §3, HZD see
-  §3.** Images: Hellblade bit-identical to main, HZD within replay noise, Returnal within its replay noise.
+- **GPU busy on the M5 Max (paired medians, interleaved rounds): Hellblade −3.8 %, Returnal −14.5 %, HZD
+  neutral (+0.2 % busy, −0.4 % Mcycles).** Hellblade's gain is the list carry (`l`), Returnal's the batching
+  (`b`: the 96 one-slice passes). Images: Hellblade bit-identical to main, HZD within replay noise, Returnal
+  within its replay noise.
 - Apple8 should gain more: each clear pass of a 1816x1180 target stores 4–8 MB that the next pass loads again, and
   Apple8 has a third of the M5 Max's bandwidth; m3vm4 measured per-encoder overheads several times the M5 Max's.
 
@@ -147,7 +149,25 @@ ECL-barrier encoders, as between two main runs.
 
 ### Timing
 
-RESULTS
+M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3; `tools/replay/m2ab.sh`, 8 interleaved rounds per capture,
+`--no-images` (hzd4 also `--uav-barriers`), `M4DX_STATS_GPUFREQ=1`; rounds whose arms' clocks differ > 10 % dropped
+(1 of 8 for hb1 and hzd4, 2 of 8 for ret1); main = 71d8e3d, the flag arms = this branch. Paired median [IQR] of GPU
+busy per frame vs main; Mcycles agree within 0.4 %.
+
+| arm | hb1 | ret1 | hzd4 |
+|---|---|---|---|
+| main (ms/frame) | 4.108 | 8.226 | 4.339 |
+| `M4DX_CLEAR_FOLD=1` | **−3.80 %** [−3.91, −3.51] | **−14.53 %** [−15.14, −14.30] | +0.24 % [−0.15, +1.08] (Mcycles −0.39 %) |
+| `=b` | +0.23 % [+0.06, +0.26] | −13.67 % [−13.83, −13.51] | |
+| `=l` | −3.72 % [−3.82, −3.57] | −0.19 % [−0.41, +0.83] | |
+
+On Hellblade batching alone gains nothing (the 8 G-buffer clears in one pass still store 8 targets the G-buffer
+pass loads); handing them to the G-buffer pass removes the stores and the loads. On Returnal the 96 tiny passes
+are what costs (−1.2 ms per frame on the M5 Max, ~12 µs per pass); the G-buffer clears it hands on are 5 targets
+of 1068x696.
+
+**Layer tests and vkd3d:** see the PR (tools/run-tests.sh with and without the flag; full vkd3d-proton with
+`M4DX_CLEAR_FOLD=1`).
 
 ## 4. Risks
 
