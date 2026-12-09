@@ -3104,8 +3104,10 @@ impl Encoder {
                     // a dispatch, copy or clear, go to the next encoder as before.
                     let hold = it.enc.is_some() && !it.pass_geo_access && Sync::uav_barrier(c.texture, c.state_before, c.state_after) && uav_in_pass();
                     // M4DX_PASS_KEEP=1: a transition no draw of the open pass can depend on inside it
-                    // (Interp::keep_ok) that Sync::in_pass would end the pass for stays in the pass as a
-                    // queue barrier against earlier encoders (Sync::keep_in_pass). Not where
+                    // (Interp::keep_ok) that Sync::in_pass would end the pass for doesn't end it. It stays
+                    // pending (`keep_due`) and goes into the pass at its next draw (Sync::keep_in_pass, in
+                    // prepare_draw), so a pass that ends anyway takes no barrier inside it; anything that
+                    // ends the pass first hands it to the next encoder as before. Not where
                     // M4DX_INPASS_SPLIT wants the split.
                     let keep = it.enc.is_some() && pass_keep() && it.keep_ok(&c) && !it.inpass_split();
                     let recent = it.sync.geo_recent;
@@ -3115,20 +3117,23 @@ impl Encoder {
                         it.in_pass_due = true;
                         it.sync.geo_recent = recent;
                         crate::passlog::ev(|| "h".to_string());
+                    } else if it.enc.is_some() && it.keep_due && keep {
+                        // More kept transitions after one already pending.
+                        it.keep_war |= c.state_after & 0x8 != 0;
+                        crate::passlog::ev(|| "kd".to_string());
+                    } else if it.enc.is_some() && it.keep_due {
+                        // A transition that can't be kept after one that is pending: the pass ends, and the
+                        // next encoder takes both.
+                        it.end_render();
                     } else if it.enc.is_some() {
                         let split = it.inpass_split();
                         if it.sync.in_pass(ProtocolObject::from_ref(&**it.enc.as_ref().unwrap()), split) {
                             it.inpass_kept("b");
                             it.in_pass_due = false;
                         } else if keep {
-                            let taken = it.sync.keep_in_pass(ProtocolObject::from_ref(&**it.enc.as_ref().unwrap()));
-                            // Into UNORDERED_ACCESS: earlier draws of the pass may have read what a later
-                            // one writes. The first later draw that may write UAVs ends the pass and waits
-                            // for the barrier again in the next one (inpass_war, prepare_draw).
-                            if let Some(t) = taken.filter(|_| c.state_after & 0x8 != 0) {
-                                it.inpass_war = Some(war_or(it.inpass_war, t));
-                                crate::passlog::ev(|| format!("kw {:x} {:x}", t.0 .0, t.1 .0));
-                            }
+                            it.keep_due = true;
+                            it.keep_war = c.state_after & 0x8 != 0;
+                            crate::passlog::ev(|| "kd".to_string());
                         } else {
                             it.end_render();
                         }
@@ -3246,6 +3251,8 @@ impl Encoder {
                     uav_any: it.pass_uav_any,
                     war: it.inpass_war.take(),
                     hold_uav: std::mem::take(&mut it.hold_uav),
+                    keep_due: std::mem::take(&mut it.keep_due),
+                    keep_war: std::mem::take(&mut it.keep_war),
                     draws: it.pl_draws,
                     dstore: std::mem::take(&mut it.dstore),
                 });
@@ -4474,7 +4481,18 @@ impl Encoder {
                     }
                 }
             }
-            it.sync.carry_in(e);
+            if k.keep_due {
+                // M4DX_PASS_KEEP: transitions kept at the end of the previous list are pending with this
+                // list's barriers: all of them go in as Sync::keep_in_pass applies kept ones (queue barrier
+                // plus encoder barrier; carry_in's rule plus the encoder barrier).
+                let taken = it.sync.keep_in_pass(e);
+                if let Some(t) = taken.filter(|_| k.keep_war) {
+                    war = Some(war_or(war, t));
+                    crate::passlog::ev(|| format!("kw {:x} {:x}", t.0 .0, t.1 .0));
+                }
+            } else {
+                it.sync.carry_in(e);
+            }
         }
         let k = it.carry.take().unwrap();
         it.sync.producer |= k.sync.producer;
@@ -4547,6 +4565,16 @@ impl Encoder {
         if it.enc.is_some() && it.hold_uav && p.geo_uav_access {
             it.op = wire::M4DX_OP_BARRIER;
             it.end_render();
+        }
+        if it.enc.is_some() && std::mem::take(&mut it.keep_due) {
+            let taken = it.sync.keep_in_pass(ProtocolObject::from_ref(&**it.enc.as_ref().unwrap()));
+            // Into UNORDERED_ACCESS: earlier draws of the pass may have read what a later one writes. The
+            // first later draw that may write UAVs ends the pass and waits for the barrier again in the next
+            // one (inpass_war, below).
+            if let Some(t) = taken.filter(|_| std::mem::take(&mut it.keep_war)) {
+                it.inpass_war = Some(war_or(it.inpass_war, t));
+                crate::passlog::ev(|| format!("kw {:x} {:x}", t.0 .0, t.1 .0));
+            }
         }
         if it.enc.is_some() && std::mem::take(&mut it.in_pass_due) {
             let split = it.inpass_split();
@@ -4999,6 +5027,11 @@ struct Interp {
     hold_uav: bool,
     /// The pending barrier of a kept UAV barrier (hold_uav) goes into the open pass at its next draw.
     in_pass_due: bool,
+    /// M4DX_PASS_KEEP: the pending render barrier is made only of transitions kept in the open pass
+    /// (Interp::keep_ok); its next draw applies them (Sync::keep_in_pass). `keep_war`: one of them goes
+    /// into UNORDERED_ACCESS (inpass_war after it).
+    keep_due: bool,
+    keep_war: bool,
     /// Render stages (MTLRenderStages bits) the open render encoder has `Encoder::table` bound at, and
     /// whether the open compute encoder has it (M4DX_BIND_DIET; reset when an encoder opens).
     tab_bound: usize,
@@ -5069,6 +5102,10 @@ pub(crate) struct Carry {
     uav_any: bool,
     war: Option<(MTLStages, MTLStages)>,
     hold_uav: bool,
+    /// Interp::keep_due / keep_war: kept transitions still pending (applied when the next list continues
+    /// the pass, adopt_carry).
+    keep_due: bool,
+    keep_war: bool,
     draws: u32,
     /// Interp::dstore.
     dstore: Vec<crate::discard::PendingStore>,
@@ -5169,15 +5206,14 @@ impl Interp {
     ///   otherwise an earlier draw may have written the resource. Out of the other write states (render
     ///   target / depth of another pass, copy / resolve destination) the writer is an earlier encoder;
     ///   read states on both sides need no order between the pass's draws at all.
-    /// - nothing else pending for render work (one barrier's stages), no UAV barrier waiting for the next
-    ///   draw (in_pass_due), and the default barrier modes.
+    /// - nothing else pending for render work but other kept transitions (`keep_due`), no UAV barrier
+    ///   waiting for the next draw (in_pass_due), and the default barrier modes.
     fn keep_ok(&self, c: &wire::m4dx_cmd_barrier) -> bool {
         c.texture != 0
             && keep_states(c.state_before, c.state_after, self.pass_uav)
             && !self.rts.as_ref().is_some_and(|r| binds(r, c.texture))
             && !self.in_pass_due
-            && self.sync.view(1).is_none()
-            && self.sync.geo_recent.is_empty()
+            && (self.keep_due || (self.sync.view(1).is_none() && self.sync.geo_recent.is_empty()))
             && barrier_mode() == 0
             && !Sync::full()
             && !list_sync_full()
@@ -5239,6 +5275,8 @@ impl Interp {
     fn end_render(&mut self) {
         self.rebound = false;
         self.in_pass_due = false;
+        self.keep_due = false;
+        self.keep_war = false;
         if std::mem::take(&mut self.hold_uav) {
             self.sync.geo_wait |= state_stages(0x8);
         }
