@@ -115,10 +115,10 @@ fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
     if (p.hasDepth > 0.5f && k > 0) {
         float oMin = -p.maxDisp * p.popOut * k, oMax = p.maxDisp * k; int n = int(p.steps);
         off = oMax; float prevF = 1, prevO = oMin; bool hit = false; float hitO = 0; int hk = 0;
-        for (int k = 0; k <= n; k++) {
-            float o = mix(oMin, oMax, k / float(n));
+        for (int i = 0; i <= n; i++) {   // not `k`: that is this eye's share of the disparity
+            float o = mix(oMin, oMax, i / float(n));
             float f = dispAt(p, tDisp, sl, u + float2(sgn * o, 0), eyeR) * k - o;
-            if (f <= 0) { float t = prevF / max(prevF - f, 1e-6f); off = k == 0 ? o : mix(prevO, o, saturate(t)); hit = true; hitO = o; hk = k; break; }
+            if (f <= 0) { float t = prevF / max(prevF - f, 1e-6f); off = i == 0 ? o : mix(prevO, o, saturate(t)); hit = true; hitO = o; hk = i; break; }
             prevF = f; prevO = o;
         }
         if (p.envG > 0 && hit && hk > 0) {     // bisection refine
