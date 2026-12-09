@@ -3103,6 +3103,11 @@ impl Encoder {
                     // when a draw follows in it (`in_pass_due`): barriers at the end of a pass, before
                     // a dispatch, copy or clear, go to the next encoder as before.
                     let hold = it.enc.is_some() && !it.pass_geo_access && Sync::uav_barrier(c.texture, c.state_before, c.state_after) && uav_in_pass();
+                    // M4DX_PASS_KEEP=1: a transition no draw of the open pass can depend on inside it
+                    // (Interp::keep_ok) that Sync::in_pass would end the pass for stays in the pass as a
+                    // queue barrier against earlier encoders (Sync::keep_in_pass). Not where
+                    // M4DX_INPASS_SPLIT wants the split.
+                    let keep = it.enc.is_some() && pass_keep() && it.keep_ok(&c) && !it.inpass_split();
                     let recent = it.sync.geo_recent;
                     it.sync.barrier(c.texture, c.state_before, c.state_after);
                     if hold && it.sync.geo_recent != recent {
@@ -3115,6 +3120,15 @@ impl Encoder {
                         if it.sync.in_pass(ProtocolObject::from_ref(&**it.enc.as_ref().unwrap()), split) {
                             it.inpass_kept("b");
                             it.in_pass_due = false;
+                        } else if keep {
+                            let taken = it.sync.keep_in_pass(ProtocolObject::from_ref(&**it.enc.as_ref().unwrap()));
+                            // Into UNORDERED_ACCESS: earlier draws of the pass may have read what a later
+                            // one writes. The first later draw that may write UAVs ends the pass and waits
+                            // for the barrier again in the next one (inpass_war, prepare_draw).
+                            if let Some(t) = taken.filter(|_| c.state_after & 0x8 != 0) {
+                                it.inpass_war = Some(war_or(it.inpass_war, t));
+                                crate::passlog::ev(|| format!("kw {:x} {:x}", t.0 .0, t.1 .0));
+                            }
                         } else {
                             it.end_render();
                         }
@@ -3184,8 +3198,24 @@ impl Encoder {
         }
         it.op = crate::stats::PASS_END_LIST;
         it.pos = base + index;
+        // M4DX_PASS_KEEP: a list with nothing but state, barriers and discards (nothing ended the previous
+        // list's carried pass) hands that pass on to the next list unchanged, with its own barriers in the
+        // SyncTail: as if they were recorded at the start of the next list (adopt_carry applies them, or the
+        // pass ends there). Only with a tail: without one the list's leftover barrier would need an encoder
+        // of its own (encode_tail_barrier) while the pass is still open.
+        if pass_keep_list() && tail.is_some() && it.carry.is_some() && it.enc.is_none() && it.cenc.is_none() && it.pending_clears.is_empty() {
+            if let Some(slot) = carry.as_deref_mut() {
+                *slot = it.carry.take();
+                crate::passlog::ev(|| "k p".to_string());
+            }
+        }
         it.end_carry();
         if let Some(slot) = carry {
+            if it.enc.is_some() && crate::passlog::on() {
+                if let Some(why) = it.carry_block() {
+                    crate::passlog::ev(|| format!("kn {why}"));
+                }
+            }
             if it.can_carry() {
                 it.end_compute();
                 let none: wire::m4dx_cmd_set_render_targets = unsafe { std::mem::zeroed() };
@@ -5124,6 +5154,35 @@ impl Interp {
         }
     }
 
+    /// M4DX_PASS_KEEP: the transition `c`, recorded with a render pass open, orders nothing between draws
+    /// of that pass, so a queue barrier inside it (Sync::keep_in_pass) is all it needs: it orders the
+    /// pass's later draws against earlier encoders (bench/ovbarrier.m: Fragment -> Vertex that way is
+    /// honoured, as for Sync::draw), and the pass's producer barrier passes it on to later work.
+    /// Sync::in_pass would end the pass for a Fragment -> vertex-side wait, because Metal doesn't honour
+    /// that between draws of one encoder (bench/fvbarrier.m); here no earlier draw of the pass can be on
+    /// the 'after' side:
+    /// - a resource transition (not UAV/aliasing), not of the pass's attachments (whose earlier draws wrote
+    ///   them), states not COMMON (anything) nor STREAM_OUT (draws of the pass may write it);
+    /// - into UNORDERED_ACCESS: later draws of the pass could write what earlier ones read, so the first
+    ///   later draw that may write UAVs ends the pass (inpass_war, as for M4DX_INPASS_SPLIT);
+    /// - out of UNORDERED_ACCESS only when no draw of the pass may have written UAVs (Pipeline::writes_uavs):
+    ///   otherwise an earlier draw may have written the resource. Out of the other write states (render
+    ///   target / depth of another pass, copy / resolve destination) the writer is an earlier encoder;
+    ///   read states on both sides need no order between the pass's draws at all.
+    /// - nothing else pending for render work (one barrier's stages), no UAV barrier waiting for the next
+    ///   draw (in_pass_due), and the default barrier modes.
+    fn keep_ok(&self, c: &wire::m4dx_cmd_barrier) -> bool {
+        c.texture != 0
+            && keep_states(c.state_before, c.state_after, self.pass_uav)
+            && !self.rts.as_ref().is_some_and(|r| binds(r, c.texture))
+            && !self.in_pass_due
+            && self.sync.view(1).is_none()
+            && self.sync.geo_recent.is_empty()
+            && barrier_mode() == 0
+            && !Sync::full()
+            && !list_sync_full()
+    }
+
     fn prim(&self) -> MTLPrimitiveType {
         match self.topology {
             1 => MTLPrimitiveType::Point,
@@ -5152,22 +5211,29 @@ impl Interp {
     /// The open render pass may stay open for the next list (Carry): no pending clears, occlusion or
     /// visibility state, attachments from render targets, and the default barrier modes.
     fn can_carry(&self) -> bool {
+        self.carry_block().is_none()
+    }
+
+    /// Why the open render pass can't stay open for the next list (can_carry; M4DX_PASSLOG `kn <why>`).
+    fn carry_block(&self) -> Option<&'static str> {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *OFF.get_or_init(|| std::env::var("M4DX_PASS_CARRY").is_ok_and(|v| v == "0")) {
-            return false;
+            return Some("off");
         }
         let has_att = self.pass_mask & 0xff != 0 || self.rts.as_ref().is_some_and(|r| r.has_depth & 1 != 0);
-        self.enc.is_some()
-            && self.cenc.is_none()
-            && !self.in_pass_due
-            && has_att
-            && self.pending_clears.is_empty()
-            && self.qops.is_none()
-            && !self.pass_vis
-            && self.visibility.is_none()
-            && !self.occlusion_seen
-            && !list_sync_full()
-            && barrier_mode() <= 1
+        let why = [
+            (self.enc.is_none(), "enc"),
+            (self.cenc.is_some(), "cenc"),
+            (self.in_pass_due, "due"),
+            (!has_att, "att"),
+            (!self.pending_clears.is_empty(), "clears"),
+            (self.qops.is_some(), "qops"),
+            (self.pass_vis, "vis"),
+            (self.visibility.is_some(), "visibility"),
+            (self.occlusion_seen, "occlusion"),
+            (list_sync_full() || barrier_mode() > 1, "mode"),
+        ];
+        why.iter().find(|w| w.0).map(|w| w.1)
     }
 
     fn end_render(&mut self) {
@@ -6116,6 +6182,43 @@ impl Sync {
         true
     }
 
+    /// M4DX_PASS_KEEP: a transition recorded in the open render pass that no draw of the pass depends on
+    /// (Interp::keep_ok) is applied to the pass's later draws as a queue barrier against earlier encoders,
+    /// plus an encoder barrier from the pass's fragment work (see below). Its deferred geometry waits stay deferred: the draws whose vertex-side
+    /// shaders read the resource take them (Sync::draw), and their producers are earlier encoders too.
+    /// Compute stages stay pending, as in in_pass.
+    /// Returns (after, render part of before) of what it applied.
+    fn keep_in_pass(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) -> Option<(MTLStages, MTLStages)> {
+        self.inpass_rr = false;
+        self.geo_recent = MTLStages::empty();
+        self.recent_other = false;
+        let (after, before) = self.view(1)?;
+        crate::passlog::ev(|| "kb".to_string());
+        let render = before & Sync::RENDER;
+        self.producer |= self.producer_for(before, Sync::RENDER);
+        self.taken(1, after);
+        if !render.is_empty() {
+            crate::passlog::ev(|| format!("q {:x} {:x}", after.0, render.0));
+            barrier("in_pass_keep", enc, after, render);
+            // Plus an encoder barrier, as in_pass has: without it, draws after a kept DEPTH_WRITE ->
+            // DEPTH_READ|SHADER_RESOURCE transition sampled a depth buffer the previous pass wrote with
+            // different results (hzd4: ~0.04 % of pixels in every frame, against 0.001 % replay noise),
+            // although the queue barrier orders them after that pass and no earlier draw of this pass
+            // touches the texture. Apparently a queue barrier inside an encoder doesn't make earlier
+            // encoders' writes visible to later reads in it on its own (an encoder barrier with Device
+            // visibility does); not understood further. Vertex-side stages get it too (harmless where
+            // Metal doesn't honour Fragment -> Vertex in an encoder; the queue barrier orders them).
+            if barrier_mode() != 2 {
+                crate::stats::barrier_kind("enc_in_pass_keep", MTLStages::Fragment.bits() as u64, render.bits() as u64);
+                enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Fragment, render, MTL4VisibilityOptions::Device);
+            }
+        }
+        if render.intersects(MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh) {
+            self.geo_drawn = false;
+        }
+        Some((after, render))
+    }
+
     /// The pending barrier for render work, (after, render part of before), when it orders render stages
     /// after render stages (what in_pass's `split` ends the pass for).
     fn in_pass_render(&self) -> Option<(MTLStages, MTLStages)> {
@@ -6382,6 +6485,34 @@ fn narrow_stages() -> bool {
 fn inpass_split() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_INPASS_SPLIT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// M4DX_PASS_KEEP=1 (opt-in): a resource transition recorded while a render pass is open, that no draw
+/// of the pass can depend on inside it (Interp::keep_ok), no longer ends the pass when it makes
+/// vertex-side work wait for earlier fragment work (Sync::keep_in_pass). Off: main's encoding exactly.
+/// `=b`: only the barrier rule; `=l`: only the pass-through of barrier-only lists (encode_stream_carry).
+fn pass_keep() -> bool {
+    pass_keep_mode() & 1 != 0
+}
+
+fn pass_keep_list() -> bool {
+    pass_keep_mode() & 2 != 0
+}
+
+fn pass_keep_mode() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("M4DX_PASS_KEEP").as_deref().map(str::trim) {
+        Ok("1") => 3,
+        Ok("b") => 1,
+        Ok("l") => 2,
+        _ => 0,
+    })
+}
+
+/// Interp::keep_ok's rule on the states of a transition `before` -> `after` of a resource that is not an
+/// attachment of the open pass; `pass_uav`: a draw of the pass may have written UAVs.
+fn keep_states(before: u32, after: u32, pass_uav: bool) -> bool {
+    before != 0 && after != 0 && (before | after) & 0x100 == 0 && (before & 0x8 == 0 || !pass_uav)
 }
 
 fn war_or(a: Option<(MTLStages, MTLStages)>, b: (MTLStages, MTLStages)) -> (MTLStages, MTLStages) {
@@ -6678,6 +6809,23 @@ mod tests {
         // A list may continue a pass if a draw comes before anything but state and barriers.
         assert!(may_adopt_carry(&list(&[M4DX_OP_BARRIER, M4DX_OP_SET_PIPELINE, M4DX_OP_DRAW_INDEXED])));
         assert!(!may_adopt_carry(&list(&[M4DX_OP_BARRIER, M4DX_OP_CLEAR_RTV, M4DX_OP_DRAW])));
+    }
+
+    #[test]
+    fn pass_keep_rules() {
+        // Copy / render-target / depth writes of earlier encoders, read -> read: kept in the pass.
+        for (b, a) in [(0x400, 0x1), (0x400, 0x2), (0x4, 0xc0), (0x10, 0x80), (0x80, 0x400), (0xc0, 0x4), (0x800, 0x200), (0x1, 0x40)] {
+            assert!(keep_states(b, a, true), "{b:#x} -> {a:#x}");
+        }
+        // Out of UNORDERED_ACCESS only when no draw of the pass may have written UAVs.
+        assert!(keep_states(0x8, 0x1, false) && keep_states(0x8, 0xc0, false));
+        assert!(!keep_states(0x8, 0x1, true));
+        // Into UNORDERED_ACCESS: kept (inpass_war ends the pass at a later UAV-writing draw).
+        assert!(keep_states(0xc0, 0x8, false) && keep_states(0x1, 0x8, true));
+        // COMMON, STREAM_OUT: the pass ends as before.
+        for (b, a) in [(0x0, 0x1), (0x400, 0x0), (0x100, 0x1), (0x1, 0x100), (0x8, 0x0)] {
+            assert!(!keep_states(b, a, false), "{b:#x} -> {a:#x}");
+        }
     }
 
     #[test]
