@@ -756,7 +756,14 @@ fn convert_rewritten(code: &[u8], rootsig: Option<&RootSig>, opts: &msc::Options
         crate::dxilconv::set_stereo(s);
     }
     let code = if flags != 0 {
-        match crate::stats::timed(crate::stats::SHADER_REWRITE, || crate::dxilconv::rewrite(code, flags, roots)) {
+        let r = crate::stats::timed(crate::stats::SHADER_REWRITE, || crate::dxilconv::rewrite_noted(code, flags, roots)).map(|(r, note)| {
+            // rw::STEREO_PREV: which outputs the right-eye variant shifts besides SV_Position (#302).
+            if !note.is_empty() {
+                eprintln!("m4dx: shader {hash:016x}: {note}");
+            }
+            r
+        });
+        match r {
             Ok(Some((p, applied))) => {
                 if let Some(dir) = std::env::var_os("M4DX_TYPED_PAD_DUMP") {
                     let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{hash:016x}.rw{applied:x}.dxil")), &p);
@@ -827,6 +834,9 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
             return Err("this dxilconv has no STEREO_SHIFT rewrite".into());
         }
         flags |= crate::dxilconv::rw::STEREO_SHIFT;
+        if crate::dxilconv::stereo_prev() {
+            flags |= crate::dxilconv::rw::STEREO_PREV;
+        }
     }
     let pre_key = if crate::pso_cache::enabled() && opts.stage_in.is_none() {
         crate::shader_cache::key_pre(code, rootsig.map_or(0, |r| r.ir.1), flags, &roots, opts)
