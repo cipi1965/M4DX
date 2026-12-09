@@ -6814,15 +6814,17 @@ fn pass_keep_list() -> bool {
 /// one view (the PE side expands an array RTV's clear into one clear per slice) as one layered pass, other
 /// views of one size as the attachments of one pass. `l`: clears still pending at the end of a list go on to
 /// the next list of the call (queue mode, with a SyncTail), where its first pass can take them over (the
-/// G-buffer clears UE4 records in the list before the G-buffer pass's). `1`: both. Unset or `0`: off, main's
-/// encoding exactly.
+/// G-buffer clears UE4 records in the list before the G-buffer pass's). `1` (the default, also when unset): both.
+/// `0`: off, the encoding before #299 exactly.
 fn clear_fold_mode() -> u8 {
     static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *V.get_or_init(|| match std::env::var("M4DX_CLEAR_FOLD").as_deref().map(str::trim) {
         Ok("1") | Ok("bl") | Ok("lb") => 3,
         Ok("b") => 1,
         Ok("l") => 2,
-        _ => 0,
+        Ok("0") => 0,
+        // Unset (or anything else): `1`, the default since 2026-12-10 (M2 Pro: Hellblade +6.4 %, Returnal +13 % fps).
+        _ => 3,
     } * defer_clears() as u8)
 }
 
