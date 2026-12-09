@@ -166,8 +166,10 @@ pass loads); handing them to the G-buffer pass removes the stores and the loads.
 are what costs (−1.2 ms per frame on the M5 Max, ~12 µs per pass); the G-buffer clears it hands on are 5 targets
 of 1068x696.
 
-**Layer tests and vkd3d:** see the PR (tools/run-tests.sh with and without the flag; full vkd3d-proton with
-`M4DX_CLEAR_FOLD=1`).
+**Layer tests and vkd3d** (bottle m4dx-test-a1): tools/run-tests.sh 73/73 with no flag and 73/73 with
+`M4DX_CLEAR_FOLD=1`. Full vkd3d-proton with `M4DX_CLEAR_FOLD=1`: **562/599**, as the baseline
+`conf-runs/pkd.csv` (562); the only differences are the known flakes test_sdk_configuration1 (pass → timeout) and
+test_sdk_configuration_creation (timeout → pass).
 
 ## 4. Risks
 
