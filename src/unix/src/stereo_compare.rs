@@ -48,6 +48,7 @@ fn bytes_per_pixel(f: MTLPixelFormat) -> Option<u32> {
     match f {
         MTLPixelFormat::RGBA8Unorm | MTLPixelFormat::RGBA8Unorm_sRGB | MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::BGRA8Unorm_sRGB | MTLPixelFormat::RGB10A2Unorm | MTLPixelFormat::BGR10A2Unorm => Some(4),
         MTLPixelFormat::RGBA16Float => Some(8),
+        MTLPixelFormat::RG16Float => Some(4),
         _ => None,
     }
 }
@@ -96,9 +97,15 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
         eprintln!("m4dx: stereo compare: compose failed: {e}");
         return None;
     }
+    let rp = st.reproject.as_ref().unwrap();
+    let maps = rp.last_maps().map(|(d, e)| (Mtl(objc2::rc::Retained::from(d)), Mtl(objc2::rc::Retained::from(e))));
     drop(st);
 
-    let srcs: [(&'static str, &ProtocolObject<dyn MTLTexture>, u32); 3] = [("left", &back.mtl, w), ("sbs", &twin.mtl, w), ("reproject", &off, w * 2)];
+    let mut srcs: Vec<(&'static str, &ProtocolObject<dyn MTLTexture>, u32)> = vec![("left", &back.mtl, w), ("sbs", &twin.mtl, w), ("reproject", &off, w * 2)];
+    if let Some((d, e)) = &maps {
+        srcs.push(("disp", &d.0, w));
+        srcs.push(("env", &e.0, w));
+    }
     let mut out = Vec::new();
     let ce = cb.computeCommandEncoder()?;
     crate::queue::full_barrier(ProtocolObject::from_ref(&*ce));
@@ -125,7 +132,12 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
         out.push((name, buf, tw, h, f));
     }
     ce.endEncoding();
-    Some(Pending { n, out, _keep: vec![Mtl(off)] })
+    let mut keep = vec![Mtl(off)];
+    if let Some((d, e)) = maps {
+        keep.push(d);
+        keep.push(e);
+    }
+    Some(Pending { n, out, _keep: keep })
 }
 
 fn half(b: u16) -> f32 {
@@ -175,6 +187,24 @@ pub fn finish(p: Pending, last: u64, done: impl Fn() -> u64) {
     for (name, buf, w, h, f) in &p.out {
         let len = (w * h * bytes_per_pixel(*f).unwrap_or(4)) as usize;
         let px = unsafe { std::slice::from_raw_parts(buf.cpu_ptr as *const u8, len) };
+        if *f == MTLPixelFormat::RG16Float {
+            // The maps as numpy float16 (h, w, 2), for offline fill experiments (tools/stereo/).
+            let path = PathBuf::from(format!("{prefix}-{}-{name}.npy", p.n));
+            let mut hdr = format!("{{'descr': '<f2', 'fortran_order': False, 'shape': ({h}, {w}, 2), }}");
+            while (10 + hdr.len() + 1) % 64 != 0 {
+                hdr.push(' ');
+            }
+            hdr.push('\n');
+            let mut b = b"\x93NUMPY\x01\x00".to_vec();
+            b.extend((hdr.len() as u16).to_le_bytes());
+            b.extend(hdr.as_bytes());
+            b.extend_from_slice(px);
+            match std::fs::write(&path, b) {
+                Ok(()) => eprintln!("m4dx: stereo compare: {} ({w}x{h}, RG16Float)", path.display()),
+                Err(e) => eprintln!("m4dx: stereo compare: {} failed: {e}", path.display()),
+            }
+            continue;
+        }
         let path = PathBuf::from(format!("{prefix}-{}-{name}.png", p.n));
         match crate::capture::write_png(&path, *w, *h, &rgba8(px, *f)) {
             Ok(()) => eprintln!("m4dx: stereo compare: {} ({w}x{h}, {f:?})", path.display()),

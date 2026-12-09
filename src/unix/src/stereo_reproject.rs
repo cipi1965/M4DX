@@ -206,6 +206,13 @@ impl Reproject {
         self.fmt
     }
 
+    /// The maps the last `encode` wrote (RG16Float, eye size): temporal disparity (r) + nearest of 3x3 (g), and the
+    /// per-eye background envelope (r left, g right), which the compose marches. For M4DX_STEREO_COMPARE.
+    pub fn last_maps(&self) -> Option<(&ProtocolObject<dyn MTLTexture>, &ProtocolObject<dyn MTLTexture>)> {
+        let i = (self.frame.wrapping_sub(1) & 1) as usize;
+        Some((&self.h[i].as_ref()?.0, &self.env.as_ref()?.0))
+    }
+
     fn map(&self, w: u32, h: u32) -> Option<Tex> {
         let d = MTLTextureDescriptor::new();
         d.setTextureType(MTLTextureType::Type2D);
