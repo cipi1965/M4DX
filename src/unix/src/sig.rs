@@ -266,6 +266,12 @@ pub fn writes_uavs(container: &[u8]) -> bool {
     if !accesses_uavs(container) {
         return false;
     }
+    // M4DX_DXBC_SCAN=1: SM 4/5 bytecode from its token stream (dxbc_scan).
+    if crate::dxbc_scan::enabled() {
+        if let Some((_, w)) = crate::dxbc_scan::uav_use(container) {
+            return w;
+        }
+    }
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *OFF.get_or_init(|| std::env::var("M4DX_UAV_SCAN").is_ok_and(|v| v == "0")) {
         return true;
@@ -292,6 +298,8 @@ pub fn accesses_uavs(container: &[u8]) -> bool {
     })();
     match (bindings(container), heap_indexing) {
         (Some(b), Some(false)) => b.iter().any(|b| matches!(b.class, Class::Uav)),
+        // M4DX_DXBC_SCAN=1: SM 4/5 bytecode (no PSV0) declares every UAV it uses (dxbc_scan).
+        (None, _) if crate::dxbc_scan::enabled() => crate::dxbc_scan::uav_use(container).is_none_or(|(d, _)| d),
         _ => true,
     }
 }

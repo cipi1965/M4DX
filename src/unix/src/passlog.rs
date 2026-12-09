@@ -5,7 +5,7 @@
 //! Lines: `S <queue> <frame>` (an ExecuteCommandLists call), `L` (a list starts), `X` (the call's
 //! leading barrier), `R ...` (render encoder opened: attachments with load/store), `r <draws> <end
 //! reason>` (it ended), `C`/`c <n> <end reason>` (compute encoder: dispatches and copies), `K ...`
-//! (a clear pass), `k rts` (SetRenderTargets of the same views kept the pass open), `k` (the pass stays open for the next list, Carry), `B <tex> <before> <after>` (a D3D12 barrier), `Q <after> <before>` (a queue
+//! (a clear pass), `k rts` (SetRenderTargets of the same views kept the pass open), `k` (the pass stays open for the next list, Carry), `kn <why>` (it can't: Interp::carry_block), `k p` (a list of only state and barriers handed the previous list's pass on, M4DX_PASS_KEEP), `kb` (a transition kept in the open pass, M4DX_PASS_KEEP; `kw <after> <before>` when a later UAV-writing draw must end the pass), `B <tex> <before> <after>` (a D3D12 barrier), `Q <after> <before>` (a queue
 //! barrier taken by an encoder), `P <stages>` (a producer barrier), `W`/`G` (fence wait / signal
 //! on a queue), `U <encoders>` (M4DX_QUEUE_CHUNK: the call's command buffer committed here), `F <frame>`
 //! (Present), `h` (a UAV barrier applied inside the open pass, Interp::hold_uav), `A <geo access>
