@@ -50,6 +50,45 @@ pub fn eyes() -> u32 {
     EYES.load(Ordering::Relaxed)
 }
 
+/// The disparity model both stereo modes use (sfstereo's): disparity d = max_disp * clamp(1 - zpd / w, -pop, 1) as a
+/// fraction of the eye's width, w the view depth (sbs: the vertex's clip w; reproject: from the scene depth), with a
+/// smooth roll-off of the pop-out side when knee > 0. The left eye is the game's camera and the right eye carries the
+/// whole disparity, unless `left_share` (reproject only) moves part of it to the left eye (0.5 = sfstereo's split).
+/// Env: `M4DX_STEREO_MAX_DISP` (default 0.0162 = orthostereo at 63 mm IPD on the 389 cm wide VITURE Beast image; or
+/// `M4DX_STEREO_IPD` mm / `M4DX_STEREO_SCREEN_CM`, times `M4DX_STEREO_DEPTH` %), `M4DX_STEREO_ZPD` (view units, metres
+/// in most games, default 4; values above 50 are taken as the old reproject centimetres), `M4DX_STEREO_POP` (alias
+/// `M4DX_STEREO_POPOUT`, default 0.35), `M4DX_STEREO_KNEE` (default 1; 0 = hard clamp), `M4DX_STEREO_LEFT_SHARE`.
+pub struct Model {
+    pub max_disp: f32,
+    pub zpd: f32,
+    pub pop: f32,
+    pub knee: f32,
+    pub left_share: f32,
+}
+
+pub fn model() -> &'static Model {
+    static M: std::sync::OnceLock<Model> = std::sync::OnceLock::new();
+    M.get_or_init(|| {
+        let f = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<f32>().ok());
+        let ortho = f("M4DX_STEREO_IPD").unwrap_or(63.0) / 10.0 / f("M4DX_STEREO_SCREEN_CM").unwrap_or(389.0).max(1.0);
+        let max_disp = f("M4DX_STEREO_MAX_DISP").unwrap_or(ortho) * f("M4DX_STEREO_DEPTH").unwrap_or(100.0) / 100.0;
+        let mut zpd = f("M4DX_STEREO_ZPD").unwrap_or(4.0);
+        if zpd > 50.0 {
+            eprintln!("m4dx: stereo: M4DX_STEREO_ZPD={zpd} read as centimetres (the old reproject unit): {} view units", zpd / 100.0);
+            zpd /= 100.0;
+        }
+        let m = Model {
+            max_disp,
+            zpd,
+            pop: f("M4DX_STEREO_POP").or_else(|| f("M4DX_STEREO_POPOUT")).unwrap_or(0.35),
+            knee: f("M4DX_STEREO_KNEE").unwrap_or(1.0).max(0.0),
+            left_share: f("M4DX_STEREO_LEFT_SHARE").unwrap_or(0.0).clamp(0.0, 1.0),
+        };
+        eprintln!("m4dx: stereo model: max_disp {:.4} of the eye width, zpd {} view units, pop {}, knee {}, left share {}", m.max_disp, m.zpd, m.pop, m.knee, m.left_share);
+        m
+    })
+}
+
 /// M4DX_CALL_STEREO_OUTPUT: dxgi.dll's user32 hooks are on (before its first swapchain).
 pub fn set_output(p: &wire::m4dx_stereo_output_params) {
     let m = mode();

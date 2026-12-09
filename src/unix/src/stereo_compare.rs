@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//! `M4DX_STEREO=sbs M4DX_STEREO_COMPARE=<n>`: pixel-exact ground truth for `reproject` (research/stereo.md, "Haze
+//! metric"). sbs renders the right eye for real; on the n-th present (counted here) the present command buffer also
+//! runs reproject's compose of the left eye, with this frame's UI cut, into an offscreen texture two eyes wide. The
+//! left eye (the game's back buffer), the sbs right eye (its twin) and that compose are copied into shared buffers and,
+//! once the GPU is done, written as `<M4DX_STEREO_COMPARE_PATH>-<n>-{left,sbs,reproject}.png` (default prefix
+//! /tmp/m4dx-stereo-compare). The right half of `reproject` and `sbs` are then the same view made two ways: their
+//! difference is reproject's error (haze, smear, holes), and tools/stereo/haze.py scores it.
+//!
+//! Unset (or any mode but sbs): `frame()` is one cached check per present, and the UI cut stays off in sbs.
+//! Set: the cut runs in sbs too (it needs every frame, to plan the snapshots of the next), as in reproject.
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use objc2::runtime::ProtocolObject;
+use objc2_metal::*;
+
+use crate::device::{Buffer, Device, Mtl, Texture};
+
+/// The present to compare (1-based, counted by `encode`), or None. Only with M4DX_STEREO=sbs.
+pub fn frame() -> Option<u64> {
+    static F: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        let n = std::env::var("M4DX_STEREO_COMPARE").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0)?;
+        if crate::stereo::mode() != crate::stereo::Mode::Sbs {
+            eprintln!("m4dx: stereo compare: M4DX_STEREO_COMPARE needs M4DX_STEREO=sbs, ignored");
+            return None;
+        }
+        Some(n)
+    })
+}
+
+struct State {
+    presents: u64,
+    reproject: Option<crate::stereo_reproject::Reproject>,
+}
+static STATE: Mutex<State> = Mutex::new(State { presents: 0, reproject: None });
+
+/// What the compare frame's command buffer copies out, read back by `finish` once the GPU is past it.
+pub struct Pending {
+    n: u64,
+    out: Vec<(&'static str, Buffer, u32, u32, MTLPixelFormat)>,
+    _keep: Vec<Mtl<ProtocolObject<dyn MTLTexture>>>,
+}
+unsafe impl Send for Pending {}
+
+fn bytes_per_pixel(f: MTLPixelFormat) -> Option<u32> {
+    match f {
+        MTLPixelFormat::RGBA8Unorm | MTLPixelFormat::RGBA8Unorm_sRGB | MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::BGRA8Unorm_sRGB | MTLPixelFormat::RGB10A2Unorm | MTLPixelFormat::BGR10A2Unorm => Some(4),
+        MTLPixelFormat::RGBA16Float => Some(8),
+        _ => None,
+    }
+}
+
+/// Every present while comparing (sbs, after the present pass, same command buffer). Runs the UI cut; on the n-th
+/// present also encodes the compose and the copies, and returns what `finish` must read back after the commit.
+#[cold]
+pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, back: &Texture, dfmt: MTLPixelFormat, bufs: &[Arc<Texture>]) -> Option<Pending> {
+    let n = frame()?;
+    let cut = crate::stereo_cut::end_frame(bufs);
+    let mut st = STATE.lock().unwrap();
+    st.presents += 1;
+    if st.presents != n {
+        return None;
+    }
+    let twin = crate::stereo_sbs::twin_of(back);
+    let Some(twin) = twin else {
+        eprintln!("m4dx: stereo compare: present {n} has no right-eye twin yet (try a later present)");
+        return None;
+    };
+    if cut.is_none() {
+        eprintln!("m4dx: stereo compare: present {n} has no UI cut (no depth/scene snapshot): the compose warps the whole frame");
+    }
+    if st.reproject.as_ref().is_none_or(|r| r.format() != dfmt) {
+        match crate::stereo_reproject::Reproject::new(device, dfmt) {
+            Ok(r) => st.reproject = Some(r),
+            Err(e) => {
+                eprintln!("m4dx: stereo compare: reproject unavailable: {e}");
+                return None;
+            }
+        }
+    }
+    let (w, h) = (back.width, back.height);
+    let d = MTLTextureDescriptor::new();
+    d.setTextureType(MTLTextureType::Type2D);
+    d.setPixelFormat(dfmt);
+    unsafe {
+        d.setWidth((w * 2) as usize);
+        d.setHeight(h as usize);
+    }
+    d.setStorageMode(MTLStorageMode::Private);
+    d.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+    let off = device.mtl.newTextureWithDescriptor(&d)?;
+    device.add_resident(ProtocolObject::from_ref(&*off));
+    if let Err(e) = st.reproject.as_mut().unwrap().encode(cb, &off, back, cut, None) {
+        eprintln!("m4dx: stereo compare: compose failed: {e}");
+        return None;
+    }
+    drop(st);
+
+    let srcs: [(&'static str, &ProtocolObject<dyn MTLTexture>, u32); 3] = [("left", &back.mtl, w), ("sbs", &twin.mtl, w), ("reproject", &off, w * 2)];
+    let mut out = Vec::new();
+    let ce = cb.computeCommandEncoder()?;
+    crate::queue::full_barrier(ProtocolObject::from_ref(&*ce));
+    for (name, t, tw) in srcs {
+        let f = t.pixelFormat();
+        let Some(bpp) = bytes_per_pixel(f) else {
+            eprintln!("m4dx: stereo compare: {name} has pixel format {f:?}, not written");
+            continue;
+        };
+        let Some(buf) = Buffer::create(device, (tw * h * bpp) as u64, crate::wire::M4DX_HEAP_READBACK) else { continue };
+        unsafe {
+            ce.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                t,
+                0,
+                0,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+                MTLSize { width: tw as usize, height: h as usize, depth: 1 },
+                &buf.mtl,
+                0,
+                (tw * bpp) as usize,
+                (tw * h * bpp) as usize,
+            );
+        }
+        out.push((name, buf, tw, h, f));
+    }
+    ce.endEncoding();
+    Some(Pending { n, out, _keep: vec![Mtl(off)] })
+}
+
+fn half(b: u16) -> f32 {
+    let s = if b & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let e = ((b >> 10) & 0x1f) as i32;
+    let m = (b & 0x3ff) as f32;
+    s * match e {
+        0 => m * 2f32.powi(-24),
+        31 => f32::INFINITY,
+        _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15),
+    }
+}
+
+/// RGBA8 of a copied texture (sRGB/linear bytes as stored; float formats clamped to 0..1).
+fn rgba8(px: &[u8], f: MTLPixelFormat) -> Vec<u8> {
+    let mut o = Vec::with_capacity(px.len());
+    match f {
+        MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::BGRA8Unorm_sRGB => px.chunks_exact(4).for_each(|p| o.extend([p[2], p[1], p[0], 255])),
+        MTLPixelFormat::RGB10A2Unorm | MTLPixelFormat::BGR10A2Unorm => px.chunks_exact(4).for_each(|p| {
+            let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+            let (a, b, c) = ((v & 0x3ff) >> 2, ((v >> 10) & 0x3ff) >> 2, ((v >> 20) & 0x3ff) >> 2);
+            let (r, g, bl) = if f == MTLPixelFormat::RGB10A2Unorm { (a, b, c) } else { (c, b, a) };
+            o.extend([r as u8, g as u8, bl as u8, 255]);
+        }),
+        MTLPixelFormat::RGBA16Float => px.chunks_exact(8).for_each(|p| {
+            let c = |i: usize| (half(u16::from_le_bytes([p[i], p[i + 1]])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            o.extend([c(0), c(2), c(4), 255]);
+        }),
+        _ => px.chunks_exact(4).for_each(|p| o.extend([p[0], p[1], p[2], 255])),
+    }
+    o
+}
+
+/// After the commit: waits until the GPU is past `last` (`done` reads the queue's completed value), then writes the
+/// PNGs. A debug path: blocking here once is fine.
+#[cold]
+pub fn finish(p: Pending, last: u64, done: impl Fn() -> u64) {
+    let t0 = std::time::Instant::now();
+    while done() < last {
+        if t0.elapsed().as_secs() > 10 {
+            eprintln!("m4dx: stereo compare: GPU not done after 10 s, nothing written");
+            return;
+        }
+        std::thread::yield_now();
+    }
+    let prefix = std::env::var("M4DX_STEREO_COMPARE_PATH").unwrap_or_else(|_| "/tmp/m4dx-stereo-compare".into());
+    for (name, buf, w, h, f) in &p.out {
+        let len = (w * h * bytes_per_pixel(*f).unwrap_or(4)) as usize;
+        let px = unsafe { std::slice::from_raw_parts(buf.cpu_ptr as *const u8, len) };
+        let path = PathBuf::from(format!("{prefix}-{}-{name}.png", p.n));
+        match crate::capture::write_png(&path, *w, *h, &rgba8(px, *f)) {
+            Ok(()) => eprintln!("m4dx: stereo compare: {} ({w}x{h}, {f:?})", path.display()),
+            Err(e) => eprintln!("m4dx: stereo compare: {} failed: {e}", path.display()),
+        }
+    }
+}
