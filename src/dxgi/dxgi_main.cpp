@@ -6,7 +6,9 @@
 #include <windows.h>
 #include <dxgi1_6.h>
 #include <d3d12.h>
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
@@ -17,6 +19,8 @@
 #include "stubs_dxgi.h"
 
 extern "C" bool m4dx_stereo_output(m4dx_stereo_output_params *p); /* stereo_win.cpp */
+extern "C" void m4dx_stereo_virtual_rect(HMONITOR m, RECT *r);  /* stereo_win.cpp */
+extern "C" void m4dx_stereo_virtual_mode(HMONITOR m, UINT *width); /* stereo_win.cpp */
 
 using namespace m4dx;
 
@@ -32,11 +36,7 @@ public:
     ~Adapter() override;
 
     HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void **out) override;
-    HRESULT STDMETHODCALLTYPE EnumOutputs(UINT, IDXGIOutput **out) override
-    {
-        if (out) *out = nullptr;
-        return DXGI_ERROR_NOT_FOUND;
-    }
+    HRESULT STDMETHODCALLTYPE EnumOutputs(UINT i, IDXGIOutput **out) override;
     HRESULT STDMETHODCALLTYPE GetDesc(DXGI_ADAPTER_DESC *d) override
     {
         DXGI_ADAPTER_DESC2 d2;
@@ -109,6 +109,318 @@ private:
     Factory *factory_;
     char name_[128] = "Apple GPU";
     uint64_t memory_ = 0;
+};
+
+/* ---------------------------------------------------------------- outputs */
+
+/* One output per monitor, primary first (DXGI's output 0 holds the desktop origin), as Wine's dxgi and
+ * D3DMetal report them: games read the desktop rect, the mode list and the containing output from here
+ * (exclusive fullscreen, resolution menus). Display modes come from EnumDisplaySettingsEx; we never change
+ * the display mode (see SwapChain::SetFullscreenState). M4DX_DXGI_OUTPUTS=0: no outputs, as before. */
+bool outputs_enabled()
+{
+    static const bool on = [] { const char *e = std::getenv("M4DX_DXGI_OUTPUTS"); return !(e && !std::strcmp(e, "0")); }();
+    return on;
+}
+
+BOOL CALLBACK collect_monitor(HMONITOR m, HDC, LPRECT, LPARAM p)
+{
+    reinterpret_cast<std::vector<HMONITOR> *>(p)->push_back(m);
+    return TRUE;
+}
+
+std::vector<HMONITOR> monitors()
+{
+    std::vector<HMONITOR> v;
+    EnumDisplayMonitors(nullptr, nullptr, collect_monitor, (LPARAM)&v);
+    for (size_t i = 0; i < v.size(); i++) {
+        MONITORINFO mi = { sizeof(mi) };
+        if (GetMonitorInfoW(v[i], &mi) && (mi.dwFlags & MONITORINFOF_PRIMARY) && i) {
+            std::swap(v[0], v[i]);
+            break;
+        }
+    }
+    return v;
+}
+
+bool mode_format(DXGI_FORMAT f)
+{
+    switch (f) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8X8_UNORM: case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+class Output final : public ComObject<Stub_IDXGIOutput6> {
+public:
+    Output(Factory *f, HMONITOR m);
+    ~Output() override;
+
+    HMONITOR monitor() const { return monitor_; }
+    RECT desktop() const
+    {
+        MONITORINFO mi = { sizeof(mi) };
+        if (!GetMonitorInfoW(monitor_, &mi))
+            SetRect(&mi.rcMonitor, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        m4dx_stereo_virtual_rect(monitor_, &mi.rcMonitor);
+        return mi.rcMonitor;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void **out) override;
+    HRESULT STDMETHODCALLTYPE GetDesc(DXGI_OUTPUT_DESC *d) override
+    {
+        if (!d)
+            return E_INVALIDARG;
+        std::memset(d, 0, sizeof(*d));
+        MONITORINFOEXW mi = {};
+        mi.cbSize = sizeof(mi);
+        GetMonitorInfoW(monitor_, &mi);
+        std::memcpy(d->DeviceName, mi.szDevice, sizeof(d->DeviceName));
+        d->DesktopCoordinates = desktop();
+        d->AttachedToDesktop = TRUE;
+        d->Rotation = DXGI_MODE_ROTATION_IDENTITY;
+        d->Monitor = monitor_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_OUTPUT_DESC1 *d) override
+    {
+        if (!d)
+            return E_INVALIDARG;
+        DXGI_OUTPUT_DESC o;
+        GetDesc(&o);
+        std::memset(d, 0, sizeof(*d));
+        std::memcpy(d->DeviceName, o.DeviceName, sizeof(d->DeviceName));
+        d->DesktopCoordinates = o.DesktopCoordinates;
+        d->AttachedToDesktop = o.AttachedToDesktop;
+        d->Rotation = o.Rotation;
+        d->Monitor = o.Monitor;
+        d->BitsPerColor = 8;
+        d->ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709; /* the swapchain presents sRGB only */
+        const FLOAT prim[4][2] = { { 0.640f, 0.330f }, { 0.300f, 0.600f }, { 0.150f, 0.060f }, { 0.3127f, 0.3290f } };
+        std::memcpy(d->RedPrimary, prim[0], sizeof(prim[0]));
+        std::memcpy(d->GreenPrimary, prim[1], sizeof(prim[1]));
+        std::memcpy(d->BluePrimary, prim[2], sizeof(prim[2]));
+        std::memcpy(d->WhitePoint, prim[3], sizeof(prim[3]));
+        d->MinLuminance = 0.5f;
+        d->MaxLuminance = 270.0f;
+        d->MaxFullFrameLuminance = 270.0f;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetDisplayModeList1(DXGI_FORMAT format, UINT, UINT *count, DXGI_MODE_DESC1 *modes) override
+    {
+        if (!count)
+            return DXGI_ERROR_INVALID_CALL;
+        std::vector<DXGI_MODE_DESC1> v;
+        if (mode_format(format))
+            list_modes(format, v);
+        if (!modes) {
+            *count = (UINT)v.size();
+            return S_OK;
+        }
+        UINT n = *count < v.size() ? *count : (UINT)v.size();
+        std::memcpy(modes, v.data(), n * sizeof(*modes));
+        if (*count < v.size()) {
+            *count = n;
+            return DXGI_ERROR_MORE_DATA;
+        }
+        *count = n;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetDisplayModeList(DXGI_FORMAT format, UINT flags, UINT *count, DXGI_MODE_DESC *modes) override
+    {
+        if (!count)
+            return DXGI_ERROR_INVALID_CALL;
+        if (!modes)
+            return GetDisplayModeList1(format, flags, count, nullptr);
+        std::vector<DXGI_MODE_DESC1> v(*count ? *count : 1);
+        HRESULT hr = GetDisplayModeList1(format, flags, count, v.data());
+        for (UINT i = 0; SUCCEEDED(hr) && i < *count; i++)
+            std::memcpy(&modes[i], &v[i], sizeof(modes[i])); /* DXGI_MODE_DESC1 = DXGI_MODE_DESC + Stereo */
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE FindClosestMatchingMode1(const DXGI_MODE_DESC1 *want, DXGI_MODE_DESC1 *got, IUnknown *device) override
+    {
+        if (!want || !got)
+            return DXGI_ERROR_INVALID_CALL;
+        if ((!want->Width) != (!want->Height) || (!want->RefreshRate.Numerator) != (!want->RefreshRate.Denominator))
+            return DXGI_ERROR_INVALID_CALL;
+        if (want->Format == DXGI_FORMAT_UNKNOWN && !device)
+            return DXGI_ERROR_INVALID_CALL;
+        DXGI_FORMAT f = want->Format != DXGI_FORMAT_UNKNOWN && mode_format(want->Format) ? want->Format : DXGI_FORMAT_R8G8B8A8_UNORM;
+        std::vector<DXGI_MODE_DESC1> v;
+        list_modes(f, v);
+        if (v.empty())
+            return DXGI_ERROR_NOT_FOUND;
+        RECT dr = desktop();
+        LONG ww = want->Width ? (LONG)want->Width : dr.right - dr.left, wh = want->Height ? (LONG)want->Height : dr.bottom - dr.top;
+        double hz = want->RefreshRate.Denominator ? (double)want->RefreshRate.Numerator / want->RefreshRate.Denominator : 0;
+        const DXGI_MODE_DESC1 *best = nullptr;
+        double best_score = 0;
+        for (auto &m : v) {
+            double mhz = (double)m.RefreshRate.Numerator / m.RefreshRate.Denominator;
+            /* Size first, then the refresh rate (the highest when none is asked for). */
+            double score = (double)(std::abs((LONG)m.Width - ww) + std::abs((LONG)m.Height - wh)) * 1e6 + (hz ? std::abs(mhz - hz) : 1000 - mhz);
+            if (!best || score < best_score) {
+                best = &m;
+                best_score = score;
+            }
+        }
+        *got = *best;
+        if (want->Format != DXGI_FORMAT_UNKNOWN)
+            got->Format = want->Format;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE FindClosestMatchingMode(const DXGI_MODE_DESC *want, DXGI_MODE_DESC *got, IUnknown *device) override
+    {
+        if (!want || !got)
+            return DXGI_ERROR_INVALID_CALL;
+        DXGI_MODE_DESC1 w1 = {}, g1 = {};
+        std::memcpy(&w1, want, sizeof(*want));
+        HRESULT hr = FindClosestMatchingMode1(&w1, &g1, device);
+        if (SUCCEEDED(hr))
+            std::memcpy(got, &g1, sizeof(*got));
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE WaitForVBlank() override
+    {
+        /* No vblank to wait for from here: sleep to the next refresh period boundary. */
+        DEVMODEW dm = {};
+        dm.dmSize = sizeof(dm);
+        MONITORINFOEXW mi = {};
+        mi.cbSize = sizeof(mi);
+        GetMonitorInfoW(monitor_, &mi);
+        DWORD hz = EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1 ? dm.dmDisplayFrequency : 60;
+        LARGE_INTEGER now, freq;
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&freq);
+        LONGLONG period = freq.QuadPart / hz, left = period - now.QuadPart % period;
+        Sleep((DWORD)(left * 1000 / freq.QuadPart));
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE TakeOwnership(IUnknown *device, WINBOOL) override { return device ? S_OK : DXGI_ERROR_INVALID_CALL; }
+    void STDMETHODCALLTYPE ReleaseOwnership() override {}
+    HRESULT STDMETHODCALLTYPE GetGammaControlCapabilities(DXGI_GAMMA_CONTROL_CAPABILITIES *caps) override
+    {
+        if (!caps)
+            return E_INVALIDARG;
+        std::memset(caps, 0, sizeof(*caps));
+        caps->ScaleAndOffsetSupported = FALSE;
+        caps->MaxConvertedValue = 1.0f;
+        caps->MinConvertedValue = 0.0f;
+        caps->NumGammaControlPoints = 256;
+        for (UINT i = 0; i < 256; i++)
+            caps->ControlPointPositions[i] = i / 255.0f;
+        return S_OK;
+    }
+    /* Accepted, not applied (no gamma ramps on the CAMetalLayer). */
+    HRESULT STDMETHODCALLTYPE SetGammaControl(const DXGI_GAMMA_CONTROL *g) override
+    {
+        if (!g)
+            return E_INVALIDARG;
+        gamma_ = *g;
+        have_gamma_ = true;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetGammaControl(DXGI_GAMMA_CONTROL *g) override
+    {
+        if (!g)
+            return E_INVALIDARG;
+        if (!have_gamma_) {
+            std::memset(g, 0, sizeof(*g));
+            g->Scale = { 1, 1, 1 };
+            for (UINT i = 0; i < 1025; i++) {
+                float v = i / 1024.0f;
+                g->GammaCurve[i] = { v, v, v };
+            }
+            return S_OK;
+        }
+        *g = gamma_;
+        return S_OK;
+    }
+    WINBOOL STDMETHODCALLTYPE SupportsOverlays() override { return FALSE; }
+    HRESULT STDMETHODCALLTYPE CheckOverlaySupport(DXGI_FORMAT, IUnknown *, UINT *flags) override
+    {
+        if (flags) *flags = 0;
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+    HRESULT STDMETHODCALLTYPE CheckOverlayColorSpaceSupport(DXGI_FORMAT, DXGI_COLOR_SPACE_TYPE, IUnknown *, UINT *flags) override
+    {
+        if (flags) *flags = 0;
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+    HRESULT STDMETHODCALLTYPE CheckHardwareCompositionSupport(UINT *flags) override
+    {
+        if (!flags)
+            return E_INVALIDARG;
+        *flags = 0;
+        return S_OK;
+    }
+
+protected:
+    void *query(REFIID riid) override
+    {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IDXGIObject) || riid == __uuidof(IDXGIOutput) ||
+            riid == __uuidof(IDXGIOutput1) || riid == __uuidof(IDXGIOutput2) || riid == __uuidof(IDXGIOutput3) ||
+            riid == __uuidof(IDXGIOutput4) || riid == __uuidof(IDXGIOutput5) || riid == __uuidof(IDXGIOutput6))
+            return static_cast<IDXGIOutput6 *>(this);
+        return nullptr;
+    }
+
+private:
+    /* The 32-bit desktop modes, ascending by width, height and refresh rate, without duplicates. */
+    void list_modes(DXGI_FORMAT format, std::vector<DXGI_MODE_DESC1> &v) const
+    {
+        MONITORINFOEXW mi = {};
+        mi.cbSize = sizeof(mi);
+        GetMonitorInfoW(monitor_, &mi);
+        DEVMODEW dm = {};
+        dm.dmSize = sizeof(dm);
+        for (DWORD i = 0; EnumDisplaySettingsExW(mi.szDevice, i, &dm, 0); i++) {
+            if (dm.dmBitsPerPel && dm.dmBitsPerPel != 32)
+                continue;
+            if ((dm.dmFields & DM_DISPLAYORIENTATION) && (dm.dmDisplayOrientation == DMDO_90 || dm.dmDisplayOrientation == DMDO_270))
+                continue;
+            DXGI_MODE_DESC1 m = {};
+            m.Width = dm.dmPelsWidth;
+            m.Height = dm.dmPelsHeight;
+            m4dx_stereo_virtual_mode(monitor_, &m.Width);
+            m.RefreshRate.Numerator = (dm.dmDisplayFrequency > 1 ? dm.dmDisplayFrequency : 60) * 1000;
+            m.RefreshRate.Denominator = 1000;
+            m.Format = format;
+            m.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE;
+            m.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
+            v.push_back(m);
+        }
+        DEVMODEW cur = {};
+        cur.dmSize = sizeof(cur);
+        if (v.empty() && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &cur)) {
+            RECT r = desktop();
+            DXGI_MODE_DESC1 m = {};
+            m.Width = r.right - r.left;
+            m.Height = r.bottom - r.top;
+            m.RefreshRate = { (cur.dmDisplayFrequency > 1 ? cur.dmDisplayFrequency : 60) * 1000, 1000 };
+            m.Format = format;
+            m.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE;
+            v.push_back(m);
+        }
+        std::sort(v.begin(), v.end(), [](const DXGI_MODE_DESC1 &a, const DXGI_MODE_DESC1 &b) {
+            if (a.Width != b.Width) return a.Width < b.Width;
+            if (a.Height != b.Height) return a.Height < b.Height;
+            return a.RefreshRate.Numerator < b.RefreshRate.Numerator;
+        });
+        v.erase(std::unique(v.begin(), v.end(), [](const DXGI_MODE_DESC1 &a, const DXGI_MODE_DESC1 &b) {
+            return a.Width == b.Width && a.Height == b.Height && a.RefreshRate.Numerator == b.RefreshRate.Numerator;
+        }), v.end());
+    }
+
+    Factory *factory_;
+    HMONITOR monitor_;
+    DXGI_GAMMA_CONTROL gamma_ = {};
+    bool have_gamma_ = false;
 };
 
 /* ---------------------------------------------------------------- swapchain */
@@ -198,6 +510,7 @@ public:
         desc_.BufferCount = count;
         desc_.Flags = flags;
         M4DX_LOG("swapchain: ResizeBuffers %ux%u, %u buffers, format %u, flags %#x", p.width, p.height, count, (unsigned)fmt, flags);
+        log_window("ResizeBuffers");
         D3D12_RESOURCE_DESC rd = {};
         rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         rd.Width = p.width;
@@ -219,7 +532,25 @@ public:
     {
         return ResizeBuffers(count, w, h, fmt, flags);
     }
-    HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC *) override { return S_OK; }
+    /* Windowed: the client area takes the mode's size (as in DXGI). Fullscreen: the display mode stays (see
+     * SetFullscreenState) and the window keeps covering the output. */
+    HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC *mode) override
+    {
+        if (!mode)
+            return DXGI_ERROR_INVALID_CALL;
+        if (!outputs_enabled())
+            return S_OK;
+        if (fullscreen_) {
+            cover_output();
+            return S_OK;
+        }
+        if (!mode->Width || !mode->Height)
+            return S_OK;
+        RECT r = { 0, 0, (LONG)mode->Width, (LONG)mode->Height };
+        AdjustWindowRectEx(&r, (DWORD)GetWindowLongW(hwnd_, GWL_STYLE), GetMenu(hwnd_) != nullptr, (DWORD)GetWindowLongW(hwnd_, GWL_EXSTYLE));
+        SetWindowPos(hwnd_, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC *d) override
     {
         std::memset(d, 0, sizeof(*d));
@@ -230,29 +561,84 @@ public:
         d->BufferUsage = desc_.BufferUsage;
         d->BufferCount = desc_.BufferCount;
         d->OutputWindow = hwnd_;
-        d->Windowed = TRUE;
+        d->Windowed = !fullscreen_;
         d->SwapEffect = desc_.SwapEffect;
         d->Flags = desc_.Flags;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_SWAP_CHAIN_DESC1 *d) override { *d = desc_; return S_OK; }
     HRESULT STDMETHODCALLTYPE GetHwnd(HWND *h) override { *h = hwnd_; return S_OK; }
-    HRESULT STDMETHODCALLTYPE GetFullscreenState(WINBOOL *fs, IDXGIOutput **target) override
+    HRESULT STDMETHODCALLTYPE GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC *d) override
     {
-        if (fs) *fs = FALSE;
-        if (target) *target = nullptr;
+        if (!d)
+            return E_INVALIDARG;
+        std::memset(d, 0, sizeof(*d));
+        d->ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
+        d->Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
+        d->Windowed = !fullscreen_;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE SetFullscreenState(WINBOOL fs, IDXGIOutput *) override
+    HRESULT STDMETHODCALLTYPE GetFullscreenState(WINBOOL *fs, IDXGIOutput **target) override
     {
-        if (fs)
-            M4DX_STUB("exclusive fullscreen (stays windowed)");
+        if (fs) *fs = fullscreen_;
+        if (target) {
+            *target = fs_output_;
+            if (fs_output_) fs_output_->AddRef();
+        }
+        return S_OK;
+    }
+    /* "Exclusive" fullscreen as Wine's dxgi does it, without changing the display mode: the window loses its
+     * frame and covers the output (topmost); winemac then shows it like a borderless full-screen window (no
+     * menu bar or Dock). The buffers keep the size the app gives them; the layer scales them to the window.
+     * Leaving restores the window's style and rect. With M4DX_DXGI_OUTPUTS=0 the swapchain stays windowed. */
+    HRESULT STDMETHODCALLTYPE SetFullscreenState(WINBOOL fs, IDXGIOutput *target) override
+    {
+        if (!outputs_enabled()) {
+            if (fs)
+                M4DX_STUB("exclusive fullscreen (stays windowed, M4DX_DXGI_OUTPUTS=0)");
+            return S_OK;
+        }
+        if (!fs) {
+            if (fullscreen_)
+                leave_fullscreen();
+            return S_OK;
+        }
+        IDXGIOutput *o = target;
+        if (o)
+            o->AddRef();
+        else if (FAILED(GetContainingOutput(&o)))
+            return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+        if (!fullscreen_) {
+            saved_style_ = GetWindowLongW(hwnd_, GWL_STYLE);
+            saved_exstyle_ = GetWindowLongW(hwnd_, GWL_EXSTYLE);
+            GetWindowRect(hwnd_, &saved_rect_);
+        }
+        if (fs_output_)
+            fs_output_->Release();
+        fs_output_ = o;
+        fullscreen_ = true;
+        fs_style_ = (saved_style_ | WS_POPUP | WS_SYSMENU) & ~(WS_CAPTION | WS_THICKFRAME);
+        fs_exstyle_ = saved_exstyle_ & ~(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE);
+        SetWindowLongW(hwnd_, GWL_STYLE, fs_style_);
+        SetWindowLongW(hwnd_, GWL_EXSTYLE, fs_exstyle_);
+        RECT r = cover_output();
+        M4DX_LOG("swapchain: fullscreen on (%ld,%ld)-(%ld,%ld), display mode unchanged", r.left, r.top, r.right, r.bottom);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput **out) override
     {
-        if (out) *out = nullptr;
-        return DXGI_ERROR_UNSUPPORTED;
+        if (!out)
+            return E_INVALIDARG;
+        *out = nullptr;
+        if (!outputs_enabled())
+            return DXGI_ERROR_UNSUPPORTED;
+        if (fs_output_) {
+            fs_output_->AddRef();
+            *out = fs_output_;
+            return S_OK;
+        }
+        *out = make_output(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST));
+        return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT *c) override { *c = present_count_; return S_OK; }
     HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE cs, UINT *support) override
@@ -298,6 +684,54 @@ public:
     }
 
 private:
+    IDXGIOutput *make_output(HMONITOR m);
+    /* When the buffers and the window's client area differ (the layer stretches the buffers, but the app's
+     * mouse coordinates follow the window): the window as dxgi sees it, for reports like #296. */
+    void log_window(const char *when)
+    {
+        RECT c = {}, w = {};
+        GetClientRect(hwnd_, &c);
+        GetWindowRect(hwnd_, &w);
+        if ((UINT)(c.right - c.left) == desc_.Width && (UINT)(c.bottom - c.top) == desc_.Height)
+            return;
+        M4DX_LOG("swapchain: %s: buffers %ux%u but window client %ldx%ld (window (%ld,%ld)-(%ld,%ld), style %#lx, %s, dpi %u): stretched",
+                 when, desc_.Width, desc_.Height, c.right - c.left, c.bottom - c.top, w.left, w.top, w.right, w.bottom,
+                 (unsigned long)GetWindowLongW(hwnd_, GWL_STYLE), fullscreen_ ? "fullscreen" : "windowed", GetDpiForWindow(hwnd_));
+    }
+    /* Fullscreen: puts the window over the output (its real monitor rect, also under M4DX_STEREO). */
+    RECT cover_output()
+    {
+        DXGI_OUTPUT_DESC od = {};
+        fs_output_->GetDesc(&od);
+        MONITORINFO mi = { sizeof(mi) };
+        RECT r = od.DesktopCoordinates;
+        if (od.Monitor && GetMonitorInfoW(od.Monitor, &mi))
+            r = mi.rcMonitor;
+        SetWindowPos(hwnd_, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        return r;
+    }
+    void leave_fullscreen()
+    {
+        /* As Wine: give the styles back only if the app hasn't changed them meanwhile. */
+        if (GetWindowLongW(hwnd_, GWL_STYLE) == fs_style_)
+            SetWindowLongW(hwnd_, GWL_STYLE, saved_style_);
+        if (GetWindowLongW(hwnd_, GWL_EXSTYLE) == fs_exstyle_)
+            SetWindowLongW(hwnd_, GWL_EXSTYLE, saved_exstyle_);
+        HWND after = (saved_exstyle_ & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST;
+        SetWindowPos(hwnd_, after, saved_rect_.left, saved_rect_.top, saved_rect_.right - saved_rect_.left,
+                     saved_rect_.bottom - saved_rect_.top, SWP_FRAMECHANGED | SWP_NOACTIVATE);
+        fullscreen_ = false;
+        if (fs_output_)
+            fs_output_->Release();
+        fs_output_ = nullptr;
+        M4DX_LOG("swapchain: fullscreen off");
+    }
+
+    bool fullscreen_ = false;
+    IDXGIOutput *fs_output_ = nullptr;
+    LONG saved_style_ = 0, saved_exstyle_ = 0, fs_style_ = 0, fs_exstyle_ = 0;
+    RECT saved_rect_ = {};
+
     /* After a present: signal its number on the queue; then either let the retire thread hand the
      * slot back (waitable) or wait here until at most max_latency_ frames are in flight. */
     void throttle()
@@ -434,7 +868,7 @@ public:
     UINT STDMETHODCALLTYPE GetCreationFlags() override { return flags_; }
 
     HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(IUnknown *device, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1 *desc,
-                                                     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *, IDXGIOutput *, IDXGISwapChain1 **out) override
+                                                     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fs, IDXGIOutput *restrict_output, IDXGISwapChain1 **out) override
     {
         if (!device || !desc || !out)
             return DXGI_ERROR_INVALID_CALL;
@@ -453,6 +887,8 @@ public:
         }
         HRESULT hr = create(queue, hwnd, d, out);
         queue->Release();
+        if (SUCCEEDED(hr) && fs && !fs->Windowed)
+            (*out)->SetFullscreenState(TRUE, restrict_output);
         return hr;
     }
     HRESULT STDMETHODCALLTYPE CreateSwapChain(IUnknown *device, DXGI_SWAP_CHAIN_DESC *desc, IDXGISwapChain **out) override
@@ -468,7 +904,12 @@ public:
         d.BufferCount = desc->BufferCount;
         d.SwapEffect = desc->SwapEffect;
         d.Flags = desc->Flags;
-        return CreateSwapChainForHwnd(device, desc->OutputWindow, &d, nullptr, nullptr, reinterpret_cast<IDXGISwapChain1 **>(out));
+        DXGI_SWAP_CHAIN_FULLSCREEN_DESC fs = {};
+        fs.RefreshRate = desc->BufferDesc.RefreshRate;
+        fs.ScanlineOrdering = desc->BufferDesc.ScanlineOrdering;
+        fs.Scaling = desc->BufferDesc.Scaling;
+        fs.Windowed = desc->Windowed;
+        return CreateSwapChainForHwnd(device, desc->OutputWindow, &d, &fs, nullptr, reinterpret_cast<IDXGISwapChain1 **>(out));
     }
 
 protected:
@@ -554,6 +995,27 @@ Adapter::Adapter(Factory *f) : factory_(f)
     }
 }
 Adapter::~Adapter() { factory_->Release(); }
+HRESULT STDMETHODCALLTYPE Adapter::EnumOutputs(UINT i, IDXGIOutput **out)
+{
+    if (!out)
+        return E_INVALIDARG;
+    *out = nullptr;
+    if (!outputs_enabled())
+        return DXGI_ERROR_NOT_FOUND;
+    std::vector<HMONITOR> m = monitors();
+    if (i >= m.size())
+        return DXGI_ERROR_NOT_FOUND;
+    *out = new Output(factory_, m[i]);
+    return S_OK;
+}
+
+Output::Output(Factory *f, HMONITOR m) : factory_(f), monitor_(m) { factory_->AddRef(); }
+Output::~Output() { factory_->Release(); }
+HRESULT STDMETHODCALLTYPE Output::GetParent(REFIID riid, void **out)
+{
+    return return_interface(new Adapter(factory_), riid, out);
+}
+IDXGIOutput *SwapChain::make_output(HMONITOR m) { return new Output(factory_, m); }
 HRESULT STDMETHODCALLTYPE Adapter::GetParent(REFIID riid, void **out) { return factory_->QueryInterface(riid, out); }
 
 SwapChain::SwapChain(Factory *f, ID3D12CommandQueue *queue, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1 &desc, uint64_t sc,
@@ -572,6 +1034,7 @@ SwapChain::SwapChain(Factory *f, ID3D12CommandQueue *queue, HWND hwnd, const DXG
     }
     M4DX_LOG("swapchain: %ux%u, %u buffers, flags %#x, frame latency %s", desc_.Width, desc_.Height, desc_.BufferCount, desc_.Flags,
              !frame_fence_ ? "off (M4DX_FRAME_LATENCY=0)" : (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) ? "waitable, 1" : "3");
+    log_window("created");
     if (frame_fence_ && (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
         max_latency_ = 1;
         waitable_ = CreateSemaphoreW(nullptr, 1, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
@@ -581,6 +1044,8 @@ SwapChain::SwapChain(Factory *f, ID3D12CommandQueue *queue, HWND hwnd, const DXG
 }
 SwapChain::~SwapChain()
 {
+    if (fullscreen_)
+        leave_fullscreen();
     if (retire_) {
         stop_ = true;
         SetEvent(kick_);

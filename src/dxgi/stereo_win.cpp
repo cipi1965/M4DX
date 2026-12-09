@@ -344,6 +344,16 @@ extern "C" bool m4dx_stereo_output(m4dx_stereo_output_params *p)
     return true;
 }
 
+/* For dxgi's outputs (dxgi_main.cpp): the SBS monitor as the game sees it, one eye wide (no-ops when off). */
+extern "C" void m4dx_stereo_virtual_rect(HMONITOR m, RECT *r)
+{
+    if (g_on && m == g_hmon) r->right = r->left + g_vw;
+}
+extern "C" void m4dx_stereo_virtual_mode(HMONITOR m, UINT *width)
+{
+    if (g_on && m == g_hmon && *width >= (UINT)(g_vw * 2) - 1) *width /= 2;
+}
+
 extern "C" void m4dx_stereo_init()
 {
     const char *v = std::getenv("M4DX_STEREO");

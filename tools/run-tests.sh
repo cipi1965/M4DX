@@ -49,6 +49,10 @@ check inpasstest-split env M4DX_INPASS_SPLIT=1 "$RUN" "$T/inpasstest.exe" "Z:$RO
 check inpasstest-keep env M4DX_PASS_KEEP=1 "$RUN" "$T/inpasstest.exe" "Z:$ROOT/tests/sync" 64 ABCDFG
 check dispatchordertest "$RUN" "$T/dispatchordertest.exe" "Z:$ROOT/tests/sync"
 check dispatchordertest-overlap env M4DX_DISPATCH_OVERLAP=1 "$RUN" "$T/dispatchordertest.exe" "Z:$ROOT/tests/sync"
+# DXGI outputs, 0x0 swapchains, windowed ResizeTarget and fullscreen state (#289, #296); fs covers the screen ~1 s.
+check windowtest     "$RUN" "$T/windowtest.exe" caption
+check windowtest-popup "$RUN" "$T/windowtest.exe" popup
+check windowtest-fs  "$RUN" "$T/windowtest.exe" caption fs
 check timestamptest "$RUN" "$T/timestamptest.exe" "Z:$ROOT/tests/sync"
 check tsordertest  "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
 check readbacktest  "$RUN" "$T/readbacktest.exe" "Z:$ROOT/tests/sync"
