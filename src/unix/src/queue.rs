@@ -6528,7 +6528,8 @@ fn inpass_split() -> bool {
 /// M4DX_PASS_KEEP=1 (opt-in): a resource transition recorded while a render pass is open, that no draw
 /// of the pass can depend on inside it (Interp::keep_ok), no longer ends the pass when it makes
 /// vertex-side work wait for earlier fragment work (Sync::keep_in_pass). Off: main's encoding exactly.
-/// `=b`: only the barrier rule; `=l`: only the pass-through of barrier-only lists (encode_stream_carry).
+/// `=b`: only the barrier rule; `=l` (the default): only the pass-through of barrier-only lists
+/// (encode_stream_carry); `=0`: neither.
 fn pass_keep() -> bool {
     pass_keep_mode() & 1 != 0
 }
@@ -6542,8 +6543,9 @@ fn pass_keep_mode() -> u8 {
     *V.get_or_init(|| match std::env::var("M4DX_PASS_KEEP").as_deref().map(str::trim) {
         Ok("1") => 3,
         Ok("b") => 1,
-        Ok("l") => 2,
-        _ => 0,
+        Ok("0") => 0,
+        // Unset (or anything else): `l`, the default since 2026-12-09 (M2 Pro Hellblade +8.4 %).
+        _ => 2,
     })
 }
 

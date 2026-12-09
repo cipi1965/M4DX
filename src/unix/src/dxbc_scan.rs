@@ -57,10 +57,11 @@ pub fn uav_use(container: &[u8]) -> Option<(bool, bool)> {
     Some((declares, declares && writes))
 }
 
-/// M4DX_DXBC_SCAN=1: sig::accesses_uavs / writes_uavs read SM 4/5 bytecode with `uav_use`.
+/// M4DX_DXBC_SCAN: sig::accesses_uavs / writes_uavs read SM 4/5 bytecode with `uav_use`. On by default since
+/// 2026-12-09 (with M4DX_PASS_KEEP=l: M2 Pro Hellblade +8.4 %); `M4DX_DXBC_SCAN=0` turns it off.
 pub fn enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_DXBC_SCAN").is_ok_and(|v| v.trim() == "1"))
+    *V.get_or_init(|| std::env::var("M4DX_DXBC_SCAN").map_or(true, |v| v.trim() != "0"))
 }
 
 #[cfg(test)]
