@@ -26,9 +26,11 @@ passes), `split_census.py`, `m2ab.sh`/`m2ab_agg.py`, `compare.py`.
   - Returnal: one `ClearRenderTargetView` of a 96-slice 3D RTV (67x38x96 RGBA16F, a froxel volume) becomes 96
     one-slice clear passes (the PE side expands an array/3D RTV's clear into one clear per slice); 5 G-buffer and
     1 depth clear in the list before their pass, as in Hellblade; and 3 more that an ExecuteIndirect flushes.
-- **`M4DX_CLEAR_FOLD=1` (opt-in) removes nearly all of them: Hellblade 9 → 1, Returnal 106 → 2, HZD 15.2 → 9.1
-  clear passes per frame.** Render encoders per frame: Hellblade 66 → 58, Returnal 208 → 104. The G-buffer
+- **`M4DX_CLEAR_FOLD=1` (opt-in) removes nearly all of them: Hellblade 9 → 1, Returnal 106 → 2 (5 after
+  §5's fix), HZD 15.2 → 9.1 clear passes per frame.** Render encoders per frame: Hellblade 66 → 58, Returnal 208 → 104. The G-buffer
   targets are cleared by the G-buffer pass's Clear load actions instead of a store and a reload.
+- **Live M2 Pro (§5):** Hellblade +4.6–8.0 % fps; Returnal +14 % fps / −12 % GPU ms but hitches with `=1` only
+  (first version); fixed by dropping the ExecuteIndirect rule, live re-run pending.
 - **GPU busy on the M5 Max (paired medians, interleaved rounds): Hellblade −3.8 %, Returnal −14.5 %, HZD
   neutral (+0.2 % busy, −0.4 % Mcycles).** Hellblade's gain is the list carry (`l`), Returnal's the batching
   (`b`: the 96 one-slice passes). Images: Hellblade bit-identical to main, HZD within replay noise, Returnal
@@ -100,9 +102,8 @@ pending, and `plan_chunks` doesn't start a chunk after a list that may end with 
   pixel, plus one depth/stencil attachment, one view per texture).
 - A pass binding a layered view (`slices > 1`) takes over the clears of all of its slices when they have one
   value, if the pass's layer count is the view's.
-- ExecuteIndirect draws (not dispatches, not emulated GS/tessellation pipelines) keep clears pending like draws:
-  they open the pass that takes them over; the argument kernel some of them run first only reads and writes
-  buffers.
+- (First version only, removed after the live M2 Pro run, §5: ExecuteIndirect draws kept clears pending like
+  draws.)
 
 D3D12 makes this safe: a cleared texture is in RENDER_TARGET or DEPTH_WRITE until a barrier on it, and any barrier
 on it flushes its clear; nothing else can read or write it until then. Clears of different subresources are
@@ -182,3 +183,28 @@ test_sdk_configuration_creation (timeout → pass).
   them could cost there, which the live A/B shows.
 - Layered clears of 3D textures rely on layered rendering into 3D textures, which begin_render already uses for
   such views; tests/clearfold checks it on the M5 Max only.
+
+## 5. Live M2 Pro (Apple8) and the ExecuteIndirect rule (2026-12-09 evening)
+
+Coordinator's live runs, M2 Pro 16-core GPU (Apple8), macOS 27.0.1, CrossOver 26.3, build 3441396 (first version):
+
+| Returnal 1814x1178, ret3, 60 s windows | GPU ms | fps | max frame | freezes |
+|---|---|---|---|---|
+| flag off (6 runs) | 22.9–23.1 | 44 | 41.7 ms | 0 |
+| `=1` (3 runs) | 20.2–20.3 | 50 | 75–142 ms, 2–5 hitches/min | 2 of 3 runs |
+| `=b` (3 runs) | 20.33–20.44 | 49.9 | 37.5–41.7 ms | 0 |
+| `=l` (3 runs) | 22.8–22.9 | | clean | 0 |
+
+Hellblade `=1`: +4.6 % fps standing, +8.0 % walking, −5.2 % Mcycles, 1 % lows like the base.
+
+Only `b` and `l` together hitched. In the ret1 replay the encoding of `=1` differs from `=l` only in the clears
+(passlogs as multisets, handles and load actions normalised), and the one thing `=1` does that neither `=b` nor `=l`
+does is fold clears handed on from the previous list into passes an ExecuteIndirect opens: Returnal's G-buffer
+(5 targets) and depth (depth+stencil) clears are recorded in the list before an ExecuteIndirect G-buffer / depth
+pass. With `=l` alone the ExecuteIndirect flushes them as clear passes; with `=b` alone they are flushed at their own
+list's end, so the ExecuteIndirect rule never fires. Timestamps land in the same encoders in all four arms, and
+nothing in the replay (60 frames, M5 Max) hitches, so the root cause is not established; the replay doesn't cover
+the 49–58 s part of the live window where most spikes were. **The ExecuteIndirect rule is removed**: `=1` then flushes
+those clears at the ExecuteIndirect as one batched pass (as `=b` does at the list end). ret1 with `=1`: 5 clear
+passes per frame (was 2), 12 Clear load actions (was 20); hb1 unchanged (its G-buffer pass starts with a draw, 9 → 1);
+hzd4 unchanged (9.1).

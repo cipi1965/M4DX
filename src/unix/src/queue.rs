@@ -1996,13 +1996,11 @@ impl Encoder {
                 let keep = h.op as u32 == wire::M4DX_OP_BARRIER && {
                     let b = read::<wire::m4dx_cmd_barrier>(rec)?;
                     b.texture != 0 && !it.pending_clears.iter().any(|p| p.texture() == b.texture)
-                } || (matches!(h.op as u32, wire::M4DX_OP_CLEAR_RTV | wire::M4DX_OP_CLEAR_DSV) && defer_clears())
-                    // M4DX_CLEAR_FOLD=b: ExecuteIndirect draws, like draws, open the pass that may take the
-                    // clears over (prepare_draw); the argument kernel before them only touches buffers.
-                    || (h.op as u32 == wire::M4DX_OP_EXECUTE_INDIRECT && clear_batch() && it.pipeline.as_ref().is_some_and(|p| p.emu.is_none()) && {
-                        let c = read::<wire::m4dx_cmd_execute_indirect>(rec)?;
-                        matches!(c.kind, wire::M4DX_INDIRECT_DRAW | wire::M4DX_INDIRECT_DRAW_INDEXED)
-                    });
+                } || (matches!(h.op as u32, wire::M4DX_OP_CLEAR_RTV | wire::M4DX_OP_CLEAR_DSV) && defer_clears());
+                // (M4DX_CLEAR_FOLD's first version also kept clears pending across ExecuteIndirect draws, so the
+                // pass they open took them over. Only with `=1` did that happen at all on Returnal (clears handed
+                // on from the previous list, folded into its ExecuteIndirect G-buffer and depth passes), and
+                // only `=1` hitched on the live M2 Pro, so ExecuteIndirect flushes pending clears again.)
                 if !keep {
                     self.flush_clears(cb, &mut it);
                 }
