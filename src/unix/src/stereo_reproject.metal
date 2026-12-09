@@ -11,7 +11,8 @@
 // the scene snapshot (before the UI) fills what the UI hides at a shifted position, and a cursor.
 //
 // Sign convention (sfstereo's): disparity d > 0 behind the zero-parallax plane, < 0 in front. The left eye
-// shows source u + d/2, the right eye u - d/2: a near object (d < 0) moves right in the left eye and left in
+// shows source u + kL d, the right eye u - kR d (kL + kR = 1; default kL 0, kR 1: the left eye is the game's
+// camera, as in M4DX_STEREO=sbs; sfstereo's symmetric split is kL = kR = 0.5, M4DX_STEREO_LEFT_SHARE=0.5): a near object (d < 0) moves right in the left eye and left in
 // the right eye (towards the centre of the side-by-side frame: crossed, in front of the screen); a far one
 // moves outwards (uncrossed, behind the screen). Disparities are fractions of the eye's width.
 #include <metal_stdlib>
@@ -27,7 +28,7 @@ struct P {
     float2 cursor;    // cursor hot spot in eye pixels
     float cursorEye;  // -1 none, 0 left, 1 right, 2 both
     float cursorScale;
-    float hasSnap, reset, pad0, pad1;
+    float hasSnap, reset, eyeKL, eyeKR;   // each eye's share of the disparity: left = camera 0 / 1, symmetric 0.5 / 0.5
 };
 
 static float zdisp(constant P &p, float z) {
@@ -108,28 +109,29 @@ fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
     float half_ = uv.x >= 0.5f ? 1 : 0;
     float eyeR = half_; if (p.swapEyes > 0.5f) eyeR = 1 - eyeR;
     float2 u = float2(fract(uv.x * 2), uv.y);
-    float s = eyeR > 0.5f ? -0.5f : 0.5f;          // left eye: src = u + d/2 ; right eye: src = u - d/2
+    float k = eyeR > 0.5f ? p.eyeKR : p.eyeKL;     // this eye's share of the disparity (0: shows the game's image)
+    float sgn = eyeR > 0.5f ? -1.0f : 1.0f;        // left eye: src = u + kL d ; right eye: src = u - kR d
     float off = 0;
-    if (p.hasDepth > 0.5f) {
-        float oMin = -p.maxDisp * p.popOut * 0.5f, oMax = p.maxDisp * 0.5f; int n = int(p.steps);
+    if (p.hasDepth > 0.5f && k > 0) {
+        float oMin = -p.maxDisp * p.popOut * k, oMax = p.maxDisp * k; int n = int(p.steps);
         off = oMax; float prevF = 1, prevO = oMin; bool hit = false; float hitO = 0; int hk = 0;
         for (int k = 0; k <= n; k++) {
             float o = mix(oMin, oMax, k / float(n));
-            float f = dispAt(p, tDisp, sl, u + float2(s * 2 * o, 0), eyeR) * 0.5f - o;
+            float f = dispAt(p, tDisp, sl, u + float2(sgn * o, 0), eyeR) * k - o;
             if (f <= 0) { float t = prevF / max(prevF - f, 1e-6f); off = k == 0 ? o : mix(prevO, o, saturate(t)); hit = true; hitO = o; hk = k; break; }
             prevF = f; prevO = o;
         }
         if (p.envG > 0 && hit && hk > 0) {     // bisection refine
             float lo = prevO, hi = hitO, flo = prevF;
-            for (int b = 0; b < 6; b++) { float m = 0.5f * (lo + hi); float fm = dispAt(p, tDisp, sl, u + float2(s * 2 * m, 0), eyeR) * 0.5f - m; if (fm > 0) { lo = m; flo = fm; } else hi = m; }
-            float fhi = dispAt(p, tDisp, sl, u + float2(s * 2 * hi, 0), eyeR) * 0.5f - hi;
+            for (int b = 0; b < 6; b++) { float m = 0.5f * (lo + hi); float fm = dispAt(p, tDisp, sl, u + float2(sgn * m, 0), eyeR) * k - m; if (fm > 0) { lo = m; flo = fm; } else hi = m; }
+            float fhi = dispAt(p, tDisp, sl, u + float2(sgn * hi, 0), eyeR) * k - hi;
             off = mix(lo, hi, saturate(flo / max(flo - fhi, 1e-6f)));
         }
     }
-    float2 su = u + float2(s * 2 * off, 0);
+    float2 su = u + float2(sgn * off, 0);
     // tex_fill 2/3: the march landed on a steep part of this eye's map (the disocclusion next to a near object):
     // 2 mirrors the background about the ramp start, 3 clones the background strip just outside the foreground edge.
-    if (p.texFill > 1.5f && p.envG > 0 && p.hasDepth > 0.5f) {
+    if (p.texFill > 1.5f && p.envG > 0 && p.hasDepth > 0.5f && k > 0) {
         int W = int(p.srcSize.x); int y = min(int(uv.y * p.srcSize.y), int(p.srcSize.y) - 1); int xi = clamp(int(su.x * p.srcSize.x), 0, W - 1);
         int dirBg = eyeR > 0.5f ? 1 : -1; float T2 = 2.0f / p.srcSize.x;
         float2 eA = dl(tDisp, xi + dirBg, y, W), eB = dl(tDisp, xi - dirBg, y, W);
@@ -142,14 +144,14 @@ fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
             if (ax >= 0) {
                 float2 ea2 = dl(tDisp, ax, y, W); float Dbg = eyeR > 0.5f ? ea2.g : ea2.r;
                 if (Dbg - e0 > 2.0f / p.srcSize.x) {
-                    float au = (ax + 0.5f) / p.srcSize.x; float px = u.x + s * Dbg;
+                    float au = (ax + 0.5f) / p.srcSize.x; float px = u.x + sgn * k * Dbg;
                     if (p.texFill < 2.5f) su.x = saturate(2 * au - px);
                     else {
                         float2 hi2 = dl(tDisp, xi, y, W), mid2 = eB; int ex = -1; float Efg = e0;
                         for (int j = 1; j <= 48 && ex < 0; j++) { int q = clamp(xi - dirBg * j, 0, W - 1);
                             float2 lo2 = dl(tDisp, q - dirBg, y, W);
                             if ((eyeR > 0.5f ? hi2.g - lo2.g : hi2.r - lo2.r) <= T2) { ex = q; Efg = eyeR > 0.5f ? mid2.g : mid2.r; } hi2 = mid2; mid2 = lo2; }
-                        if (ex >= 0) su.x = saturate(px + dirBg * ((Dbg - Efg) * 0.5f + 1.0f / p.srcSize.x));
+                        if (ex >= 0) su.x = saturate(px + dirBg * ((Dbg - Efg) * k + 1.0f / p.srcSize.x));
                     }
                 }
             }
@@ -165,7 +167,7 @@ fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
         if (as0 > lim) {
             if (p.hasSnap > 0.5f) cw = float4(tScene.sample(sl, su).rgb, 1);
             else {
-                float2 st = float2(s * 4 / p.srcSize.x, 0); float2 q = su; bool ok = false;
+                float2 st = float2(sgn * 2 / p.srcSize.x, 0); float2 q = su; bool ok = false;
                 for (int h = 1; h <= 24 && !ok; h++) { q = su + st * h; if (tUi.sample(sl, q).a <= lim) ok = true; }
                 cw = ok ? tFinal.sample(sl, q) : tFinal.sample(sp, u);
             }

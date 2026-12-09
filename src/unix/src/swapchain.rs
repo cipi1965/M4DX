@@ -135,7 +135,7 @@ impl Swapchain {
         td.setMaxTextureBindCount(1);
         let table = device.mtl.newArgumentTableWithDescriptor_error(&td).map_err(|_| "argument table failed")?;
         // The UI cut runs for the modes whose present ends its frame (stereo_cut::end_frame).
-        if crate::stereo::eyes() == 2 && crate::stereo::mode() == crate::stereo::Mode::Reproject {
+        if crate::stereo::eyes() == 2 && (crate::stereo::mode() == crate::stereo::Mode::Reproject || crate::stereo_compare::frame().is_some()) {
             crate::stereo_cut::set_queue(Arc::as_ptr(queue) as usize);
         }
 
@@ -267,6 +267,13 @@ impl Swapchain {
         } else {
             self.present_pass(&ps, &cb, &drawable.texture(), back, eyes)?;
         }
+        // M4DX_STEREO_COMPARE (sbs only): reproject's compose of this frame next to the real right eye.
+        let compare = if eyes == 2 && crate::stereo_compare::frame().is_some() {
+            let bufs = self.back_buffers.lock().unwrap().clone();
+            crate::stereo_compare::encode(&self.queue.device, &cb, back, ps.drawable_format, &bufs)
+        } else {
+            None
+        };
         let slot = ps.verify.as_mut().map(|v| {
             let slot = (v.next as usize) % VERIFY_SLOTS;
             v.next += 1;
@@ -293,6 +300,9 @@ impl Swapchain {
         drawable.present();
         let (done, last) = q.timeline_values(&st);
         drop(st);
+        if let Some(c) = compare {
+            crate::stereo_compare::finish(c, last, || q.timeline_values(&q.lock_now()).0);
+        }
         if let (Some(slot), Some(v)) = (slot, ps.verify.as_mut()) {
             v.pending.push_back((v.next, slot, last));
             v.poll(done);
