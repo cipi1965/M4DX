@@ -184,3 +184,60 @@ struct Stub_IDXGISwapChain4 : public IDXGISwapChain4 {
 protected:
     m4dx::PrivateData private_data_;
 };
+
+struct Stub_IDXGIOutput6 : public IDXGIOutput6 {
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT data_size, const void *data) override
+        { return private_data_.set(guid, data_size, data); }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown *object) override
+        { return private_data_.set_interface(guid, object); }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *data_size, void *data) override
+        { return private_data_.get(guid, data_size, data); }
+    HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void **parent) override
+        { M4DX_STUB("IDXGIObject::GetParent"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDesc(DXGI_OUTPUT_DESC *desc) override
+        { M4DX_STUB("IDXGIOutput::GetDesc"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDisplayModeList(DXGI_FORMAT format, UINT flags, UINT *mode_count, DXGI_MODE_DESC *desc) override
+        { M4DX_STUB("IDXGIOutput::GetDisplayModeList"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE FindClosestMatchingMode(const DXGI_MODE_DESC *mode, DXGI_MODE_DESC *closest_match, IUnknown *device) override
+        { M4DX_STUB("IDXGIOutput::FindClosestMatchingMode"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE WaitForVBlank() override
+        { M4DX_STUB("IDXGIOutput::WaitForVBlank"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE TakeOwnership(IUnknown *device, WINBOOL exclusive) override
+        { M4DX_STUB("IDXGIOutput::TakeOwnership"); return E_NOTIMPL; }
+    void STDMETHODCALLTYPE ReleaseOwnership() override
+        { M4DX_STUB("IDXGIOutput::ReleaseOwnership"); }
+    HRESULT STDMETHODCALLTYPE GetGammaControlCapabilities(DXGI_GAMMA_CONTROL_CAPABILITIES *gamma_caps) override
+        { M4DX_STUB("IDXGIOutput::GetGammaControlCapabilities"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetGammaControl(const DXGI_GAMMA_CONTROL *gamma_control) override
+        { M4DX_STUB("IDXGIOutput::SetGammaControl"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetGammaControl(DXGI_GAMMA_CONTROL *gamma_control) override
+        { M4DX_STUB("IDXGIOutput::GetGammaControl"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetDisplaySurface(IDXGISurface *surface) override
+        { M4DX_STUB("IDXGIOutput::SetDisplaySurface"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDisplaySurfaceData(IDXGISurface *surface) override
+        { M4DX_STUB("IDXGIOutput::GetDisplaySurfaceData"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS *stats) override
+        { M4DX_STUB("IDXGIOutput::GetFrameStatistics"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDisplayModeList1(DXGI_FORMAT enum_format, UINT flags, UINT *num_modes, DXGI_MODE_DESC1 *desc) override
+        { M4DX_STUB("IDXGIOutput1::GetDisplayModeList1"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE FindClosestMatchingMode1(const DXGI_MODE_DESC1 *mode_to_match, DXGI_MODE_DESC1 *closest_match, IUnknown *concerned_device) override
+        { M4DX_STUB("IDXGIOutput1::FindClosestMatchingMode1"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDisplaySurfaceData1(IDXGIResource *destination) override
+        { M4DX_STUB("IDXGIOutput1::GetDisplaySurfaceData1"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE DuplicateOutput(IUnknown *device, IDXGIOutputDuplication **output_duplication) override
+        { M4DX_STUB("IDXGIOutput1::DuplicateOutput"); return E_NOTIMPL; }
+    WINBOOL STDMETHODCALLTYPE SupportsOverlays() override
+        { M4DX_STUB("IDXGIOutput2::SupportsOverlays"); return {}; }
+    HRESULT STDMETHODCALLTYPE CheckOverlaySupport(DXGI_FORMAT enum_format, IUnknown *concerned_device, UINT *flags) override
+        { M4DX_STUB("IDXGIOutput3::CheckOverlaySupport"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CheckOverlayColorSpaceSupport(DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE colour_space, IUnknown *device, UINT *flags) override
+        { M4DX_STUB("IDXGIOutput4::CheckOverlayColorSpaceSupport"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE DuplicateOutput1(IUnknown *device, UINT flags, UINT format_count, const DXGI_FORMAT *formats, IDXGIOutputDuplication **duplication) override
+        { M4DX_STUB("IDXGIOutput5::DuplicateOutput1"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_OUTPUT_DESC1 *desc) override
+        { M4DX_STUB("IDXGIOutput6::GetDesc1"); return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CheckHardwareCompositionSupport(UINT *flags) override
+        { M4DX_STUB("IDXGIOutput6::CheckHardwareCompositionSupport"); return E_NOTIMPL; }
+protected:
+    m4dx::PrivateData private_data_;
+};
