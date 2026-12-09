@@ -360,6 +360,51 @@ per resource/view/pipeline creation and handle release one cached mode check; sh
 Proof screenshots (kept out of git, in the worktree's `scratch/`): live sbs still and walking at 3840x1200, live mono
 still, a second live sbs run, hzd4 replay frame 30 left and right eye.
 
+### Velocity: the previous-frame clip position gets the shift too (#302)
+
+The twins give each eye its own TAA history and velocity target, but `STEREO_SHIFT` shifted only SV_Position. Engines with
+TAA or motion blur also pass the previous frame's clip position as an interpolant (a second mul() chain with last frame's
+matrices) and the pixel shader writes velocity = current - previous. Unshifted, the right eye's eye shift reads as motion
+of `w·K·clamp(1 − zpd/w)`: motion blur smears along it (worse with disparity) and TAA reprojects history off by it.
+
+`rw::STEREO_PREV` (m4dx_rewrite.cpp `stereoShift`, on with sbs; `M4DX_STEREO_PREV_SHIFT=0` turns it off, which gives the
+shaders of before byte for byte) shifts every other **clip position** the shader outputs, each with its own w (same
+formula, same w == 1 and w <= 0 rules). A clip position is a float4 user output (not a system value), each column stored
+once, w not a constant, whose x and w
+- read the rows of **one matrix product**: walking back through float arithmetic (fadd/fmul/fmad/dot, phi, select) to
+  cbufferLoadLegacy, x and w read the same rows (matrix stored one row per register: mul(v, M) row_major, mul(M, v)
+  column_major; at least 3 rows), or the same rows except one register each, w's 3 after x's (mul(M, v) row_major,
+  mul(v, M) column_major). Rows indexed per instance (base + k) count as rows; a single dynamically indexed row (colour
+  curves, palettes) doesn't;
+- read only constant buffers that SV_Position's x and w read too (the camera's: the previous view-projection sits next
+  to the current one; a light matrix in a buffer of its own is not taken).
+That leaves alone world/view positions with w == 1 (w constant, or exactly 1 at run time: d = 0), packed interpolants
+(a normal with a world coordinate in w: x and w read different rows), light-space positions from another buffer, and
+curve lookups. A copy of the current clip position is shifted too (right for velocity and for screen-space UVs). Not
+covered: a previous view-projection in a constant buffer SV_Position doesn't read (left alone, as before), and a
+perspective light matrix in the camera's buffer (would be shifted; none in HZD). Each right-eye variant logs its choice:
+`m4dx: shader <hash>: stereo prev: o1 STAGE_IO1` (or `no previous-position output`).
+
+HZD (hzd4, 107 right-eye vertex shaders): 60 get a previous position shifted (57 `STAGE_IO1`, 3 `STAGE_IO0`); in all of
+them its x/w read rows 8-11 of the camera buffer (or instance base + 8..11), next to SV_Position's rows 0-3. The 47 others
+output no previous position (depth/shadow-like passes, static geometry, UI); the float4 outputs the rule rejected in them are
+(packed normal + world coordinate, fog/colour, curve lookups). Unit tests: `dxilconv::tests::stereo_prev_*` (run with a
+dxilconv that has the pass, e.g. `M4DX_DXILCONV_PATH`; skipped otherwise).
+
+Result, hzd4 replay (`M4DX_STEREO=sbs M4DX_STEREO_SYNC=1`, eye 1728x1117, frames 40-59, tools/stereo/sharpness.py: right ÷
+left horizontal gradient energy, blocks matched by disparity; M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3; the
+capture has HZD's default motion blur + TAA):
+
+| disparity | < 5 px | 5–12 | 12–20 | 20–26 |
+|---|---|---|---|---|
+| before (`M4DX_STEREO_PREV_SHIFT=0`, same as main) | 0.99 | 0.53 | 0.58 | 0.63 |
+| after | 1.00 | 0.99 | 0.85 | 0.77 |
+
+(26+ px: under 120 blocks, not meaningful.) Some loss remains at large disparity; likely candidates are effects whose
+velocity doesn't come from these vertex outputs (to check live on the M2 Pro with motion blur off/on). The left eye moves
+by ±1-2 levels over many pixels (mean 0.15-0.5 of 255): shared non-twinned buffers (exposure and similar, "Buffers are
+shared between the eyes" below) now see a sharper right eye.
+
 ### Open issues (sbs)
 - **Buffers are shared between the eyes.** Only textures have twins. Compute that writes buffers (GPU culling, light
   lists, histograms, particles) runs again for the right eye and overwrites the left eye's results, so later left-eye

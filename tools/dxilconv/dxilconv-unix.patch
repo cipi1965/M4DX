@@ -428,10 +428,10 @@ index 0000000..fd0f3f8
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
 new file mode 100644
-index 0000000..47a6715
+index 0000000..0f1d0b3
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
-@@ -0,0 +1,1675 @@
+@@ -0,0 +1,1913 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -578,6 +578,7 @@ index 0000000..47a6715
 +#include <algorithm>
 +#include <cstdlib>
 +#include <cstring>
++#include <iterator>
 +#include <map>
 +#include <set>
 +#include <string>
@@ -696,6 +697,7 @@ index 0000000..47a6715
 +  const uint32_t *roots;
 +  uint32_t nroots;
 +  unsigned unsupported = 0;
++  bool stereoPrevShifted = false; // stereoShift shifted other clip positions too (STEREO_PREV)
 +
 +  Type *i32() { return Type::getInt32Ty(C); }
 +  Type *f32() { return Type::getFloatTy(C); }
@@ -1063,12 +1065,204 @@ index 0000000..47a6715
 +  // x' = x + w * d(w), d(w) = K * clamp(1 - zpd / w, -pop, 1) (or with knee > 0 a smooth roll-off
 +  // K * pop * t / (knee - t) for t = 1 - zpd / w < 0): sfstereo's disparity model on the vertex's
 +  // view depth w. d = 0 where w == 1 (full-screen and 2D draws) or w <= 0.
-+  bool stereoShift(const float *p) {
++  //
++  // With `prev` (M4DX_REWRITE_STEREO_PREV) the other clip positions the shader outputs get the same
++  // shift, each with its own w: TAA and motion blur take velocity = current clip position - previous
++  // one, and the previous position (an interpolant from a second mul() chain with last frame's
++  // matrices) left unshifted turns the eye's shift into fake motion (#302). A clip position is a
++  // float4 user output (not a system value) whose x and w are both computed (w not a constant) from
++  // rows of a constant buffer that SV_Position's x and w also read: the camera's constant buffer,
++  // where the previous view-projection sits next to the current one. World/view positions with
++  // w == 1 match only structurally and get d = 0 there (the w == 1 rule above).
++  // `note` gets one line naming the outputs shifted (or why none was).
++
++  // The single StoreOutput per column of every row-0 output element, by signature id; an element
++  // written more than once, with dynamic indices or outside `F` is marked !ok.
++  struct OutStores {
++    CallInst *c[4] = {nullptr, nullptr, nullptr, nullptr};
++    bool ok = true;
++  };
++  std::map<unsigned, OutStores> outputStores(Function *F) {
++    std::map<unsigned, OutStores> m;
++    for (CallInst *CI : callsOf(M, DXIL::OpCode::StoreOutput)) {
++      DxilInst_StoreOutput so(CI);
++      ConstantInt *id = dyn_cast<ConstantInt>(so.get_outputSigId());
++      if (!id)
++        continue;
++      OutStores &o = m[(unsigned)id->getZExtValue()];
++      ConstantInt *col = dyn_cast<ConstantInt>(so.get_colIndex());
++      ConstantInt *row = dyn_cast<ConstantInt>(so.get_rowIndex());
++      if (!col || !row || row->getZExtValue() != 0 || col->getZExtValue() > 3 ||
++          CI->getParent()->getParent() != F || o.c[col->getZExtValue()]) {
++        o.ok = false;
++        continue;
++      }
++      o.c[col->getZExtValue()] = CI;
++    }
++    return m;
++  }
++
++  // A constant buffer's identity: its binding when known, else the handle value.
++  static uint64_t cbKey(Value *h) {
++    if (isOp(h, DXIL::OpCode::CreateHandle)) {
++      DxilInst_CreateHandle ch(cast<CallInst>(h));
++      if (ConstantInt *rid = dyn_cast<ConstantInt>(ch.get_rangeId()))
++        return (1ull << 62) | rid->getZExtValue();
++    }
++    if (isOp(h, DXIL::OpCode::AnnotateHandle)) {
++      Value *src = DxilInst_AnnotateHandle(cast<CallInst>(h)).get_res();
++      if (isOp(src, DXIL::OpCode::CreateHandleFromBinding)) {
++        if (Constant *bc = dyn_cast<Constant>(DxilInst_CreateHandleFromBinding(cast<CallInst>(src)).get_bind())) {
++          DxilResourceBinding Bd = resource_helper::loadBindingFromConstant(*bc);
++          return (2ull << 62) | ((uint64_t)Bd.spaceID << 32) | Bd.rangeLowerBound;
++        }
++      }
++    }
++    return (uint64_t)(uintptr_t)h;
++  }
++
++  // A constant-buffer row: (buffer, dynamic base or null, constant offset). Arrays indexed per instance
++  // read rows base + k (HZD: instance * 37 + k).
++  struct CbRow {
++    uint64_t key;
++    Value *base;
++    int off;
++    bool operator<(const CbRow &o) const {
++      return key != o.key ? key < o.key : base != o.base ? std::less<Value *>()(base, o.base) : off < o.off;
++    }
++    bool operator==(const CbRow &o) const { return key == o.key && base == o.base && off == o.off; }
++  };
++  static CbRow cbRow(uint64_t key, Value *idx, unsigned scale) {
++    if (ConstantInt *c = dyn_cast<ConstantInt>(idx))
++      return {key, nullptr, (int)(c->getZExtValue() / scale)};
++    if (BinaryOperator *BO = dyn_cast<BinaryOperator>(idx))
++      if (BO->getOpcode() == Instruction::Add && scale == 1)
++        for (unsigned i = 0; i < 2; i++)
++          if (ConstantInt *c = dyn_cast<ConstantInt>(BO->getOperand(i)))
++            return {key, BO->getOperand(1 - i), (int)c->getSExtValue()};
++    return {key, idx, 0};
++  }
++
++  // The constant-buffer rows (buffer, 16-byte row) that `v` is computed from through float arithmetic
++  // (the coefficients of a mul() chain). Other loads (buffers, textures, inputs) end the walk.
++  void cbRows(Value *v, std::set<CbRow> &rows, std::set<Value *> &seen) {
++    // Float values only: integer index arithmetic (and int-to-float conversions) is not a matrix row.
++    if (!v->getType()->isFloatingPointTy() || seen.size() > 8192 || !seen.insert(v).second)
++      return;
++    if (ExtractValueInst *EV = dyn_cast<ExtractValueInst>(v)) {
++      Value *agg = EV->getAggregateOperand();
++      if (isOp(agg, DXIL::OpCode::CBufferLoadLegacy)) {
++        DxilInst_CBufferLoadLegacy cl(cast<CallInst>(agg));
++        rows.insert(cbRow(cbKey(cl.get_handle()), cl.get_regIndex(), 1));
++      }
++      return;
++    }
++    if (isOp(v, DXIL::OpCode::CBufferLoad)) {
++      DxilInst_CBufferLoad cl(cast<CallInst>(v));
++      rows.insert(cbRow(cbKey(cl.get_handle()), cl.get_byteOffset(), 16));
++      return;
++    }
++    if (BinaryOperator *BO = dyn_cast<BinaryOperator>(v)) {
++      cbRows(BO->getOperand(0), rows, seen);
++      cbRows(BO->getOperand(1), rows, seen);
++      return;
++    }
++    if (isa<FPExtInst>(v) || isa<FPTruncInst>(v)) {
++      cbRows(cast<Instruction>(v)->getOperand(0), rows, seen);
++      return;
++    }
++    if (PHINode *P = dyn_cast<PHINode>(v)) {
++      for (Value *in : P->incoming_values())
++        cbRows(in, rows, seen);
++      return;
++    }
++    if (SelectInst *S = dyn_cast<SelectInst>(v)) {
++      cbRows(S->getTrueValue(), rows, seen);
++      cbRows(S->getFalseValue(), rows, seen);
++      return;
++    }
++    if (isOp(v, DXIL::OpCode::FMad) || isOp(v, DXIL::OpCode::Fma) || isOp(v, DXIL::OpCode::Dot2) ||
++        isOp(v, DXIL::OpCode::Dot3) || isOp(v, DXIL::OpCode::Dot4)) {
++      CallInst *CI = cast<CallInst>(v);
++      for (unsigned i = 1; i < CI->getNumArgOperands(); i++)
++        cbRows(CI->getArgOperand(i), rows, seen);
++    }
++  }
++  // True when x and w read the constant-buffer rows of one matrix product: the same rows (x and w are
++  // two columns of matrices stored one row per register: mul(v, M) row_major, mul(M, v) column_major;
++  // at least 3 rows), or the same rows but one register each, w's 3 after x's (one register per output
++  // column: mul(M, v) row_major, mul(v, M) column_major). A single dynamically indexed row (curves,
++  // palettes) is no matrix.
++  static bool oneMatrix(const std::set<CbRow> &rx, const std::set<CbRow> &rw) {
++    if (rx == rw)
++      return rx.size() >= 3;
++    std::vector<CbRow> xo, wo;
++    std::set_difference(rx.begin(), rx.end(), rw.begin(), rw.end(), std::back_inserter(xo));
++    std::set_difference(rw.begin(), rw.end(), rx.begin(), rx.end(), std::back_inserter(wo));
++    return xo.size() == 1 && wo.size() == 1 && xo[0].key == wo[0].key && xo[0].base == wo[0].base &&
++           wo[0].off == xo[0].off + 3;
++  }
++
++  std::set<CbRow> cbRowSet(Value *v) {
++    std::set<CbRow> rows;
++    std::set<Value *> seen;
++    cbRows(v, rows, seen);
++    return rows;
++  }
++
++  // The later of two stores when one's block dominates the other's (there both stored values exist).
++  static CallInst *laterStore(CallInst *X, CallInst *W, DominatorTree &DT) {
++    if (X->getParent() == W->getParent()) {
++      for (Instruction &I : *X->getParent()) {
++        if (&I == X)
++          return W;
++        if (&I == W)
++          return X;
++      }
++    }
++    if (DT.dominates(X->getParent(), W->getParent()))
++      return W;
++    if (DT.dominates(W->getParent(), X->getParent()))
++      return X;
++    return nullptr;
++  }
++
++  // x + w * d(w), built before `at`.
++  Value *stereoX(CallInst *at, Value *x, Value *w, const float *p) {
++    float K = p[0], zpd = p[1], pop = p[2], knee = p[3];
++    IRBuilder<> B(at);
++    auto c = [&](float v) { return ConstantFP::get(f32(), v); };
++    Value *t = B.CreateFSub(c(1.0f), B.CreateFDiv(c(zpd), w));
++    Value *d;
++    Value *lin = B.CreateSelect(B.CreateFCmpOLT(t, c(1.0f)), t, c(1.0f));
++    if (knee > 0.0f) {
++      Value *roll = B.CreateFDiv(B.CreateFMul(c(pop), t), B.CreateFSub(c(knee), t));
++      d = B.CreateSelect(B.CreateFCmpOLT(t, c(0.0f)), roll, lin);
++    } else {
++      d = B.CreateSelect(B.CreateFCmpOLT(lin, c(-pop)), c(-pop), lin);
++    }
++    Value *valid = B.CreateAnd(B.CreateFCmpOGT(w, c(0.0f)), B.CreateFCmpONE(w, c(1.0f)));
++    d = B.CreateSelect(valid, B.CreateFMul(c(K), d), c(0.0f));
++    return B.CreateFAdd(x, B.CreateFMul(d, w), "m4dx.stereo.x");
++  }
++
++  // Stores `nx` as X's value at `at` (X itself when at == X, else a copy of X moved there).
++  static void storeAt(CallInst *X, CallInst *at, Value *nx) {
++    if (at == X) {
++      X->setArgOperand(DxilInst_StoreOutput::arg_value, nx);
++      return;
++    }
++    CallInst *S = cast<CallInst>(X->clone());
++    S->insertBefore(at);
++    S->setArgOperand(DxilInst_StoreOutput::arg_value, nx);
++    X->eraseFromParent();
++  }
++
++  bool stereoShift(const float *p, bool prev, std::string &note) {
 +    const ShaderModel *SM = DM.GetShaderModel();
 +    if (!SM->IsVS() && !SM->IsDS() && !SM->IsGS())
 +      return false;
-+    float K = p[0], zpd = p[1], pop = p[2], knee = p[3];
-+    if (K == 0.0f)
++    if (p[0] == 0.0f)
 +      return false;
 +    int posId = -1;
 +    for (auto &E : DM.GetOutputSignature().GetElements())
@@ -1101,18 +1295,8 @@ index 0000000..47a6715
 +    DominatorTree DT;
 +    DT.recalculate(*F);
 +    // Insert at the later store: both stored values are available there.
-+    CallInst *at;
-+    if (X->getParent() == Wst->getParent()) {
-+      at = X;
-+      for (Instruction &I : *X->getParent()) {
-+        if (&I == X) { at = Wst; break; }   // x first: the w store is later
-+        if (&I == Wst) { at = X; break; }
-+      }
-+    } else if (DT.dominates(X->getParent(), Wst->getParent())) {
-+      at = Wst;
-+    } else if (DT.dominates(Wst->getParent(), X->getParent())) {
-+      at = X;
-+    } else {
++    CallInst *at = laterStore(X, Wst, DT);
++    if (!at) {
 +      unsupported++;
 +      return false;
 +    }
@@ -1122,27 +1306,71 @@ index 0000000..47a6715
 +      unsupported++;
 +      return false;
 +    }
-+    IRBuilder<> B(at);
-+    auto c = [&](float v) { return ConstantFP::get(f32(), v); };
-+    Value *t = B.CreateFSub(c(1.0f), B.CreateFDiv(c(zpd), w));
-+    Value *d;
-+    Value *lin = B.CreateSelect(B.CreateFCmpOLT(t, c(1.0f)), t, c(1.0f));
-+    if (knee > 0.0f) {
-+      Value *roll = B.CreateFDiv(B.CreateFMul(c(pop), t), B.CreateFSub(c(knee), t));
-+      d = B.CreateSelect(B.CreateFCmpOLT(t, c(0.0f)), roll, lin);
-+    } else {
-+      d = B.CreateSelect(B.CreateFCmpOLT(lin, c(-pop)), c(-pop), lin);
++
++    // The other clip positions (before anything changes, so the walks see the original values).
++    struct Clip {
++      const DxilSignatureElement *E;
++      CallInst *X, *W;
++    };
++    std::vector<Clip> clips;
++    if (prev) {
++      std::set<uint64_t> pk; // the constant buffers SV_Position's x and w read
++      for (Value *v : {x, w})
++        for (auto &r : cbRowSet(v))
++          pk.insert(r.key);
++      auto stores = outputStores(F);
++      std::string skipped;
++      for (auto &E : DM.GetOutputSignature().GetElements()) {
++        if ((int)E->GetID() == posId || E->GetOutputStream() != 0 || E->GetKind() != Semantic::Kind::Arbitrary ||
++            E->GetRows() != 1 || E->GetCols() != 4 || !E->GetCompType().IsFloatTy())
++          continue;
++        auto it = stores.find(E->GetID());
++        if (it == stores.end())
++          continue;
++        OutStores &o = it->second;
++        if (!o.ok || !o.c[0] || !o.c[1] || !o.c[2] || !o.c[3])
++          continue;
++        Value *cx = DxilInst_StoreOutput(o.c[0]).get_value();
++        Value *cw = DxilInst_StoreOutput(o.c[3]).get_value();
++        if (!cx->getType()->isFloatTy() || !cw->getType()->isFloatTy() || isa<Constant>(cw))
++          continue;
++        // One matrix product, from constant buffers SV_Position reads too (a light's matrix in a buffer
++        // of its own is not the camera's).
++        std::set<CbRow> rx = cbRowSet(cx), rw = cbRowSet(cw);
++        bool camera = true;
++        for (auto *rs : {&rx, &rw})
++          for (auto &r : *rs)
++            camera &= pk.count(r.key) != 0;
++        if (!camera || !oneMatrix(rx, rw))
++          continue;
++        if (!laterStore(o.c[0], o.c[3], DT)) {
++          skipped += (skipped.empty() ? "" : ", ") + std::string(E->GetName()) + std::to_string(E->GetSemanticStartIndex());
++          unsupported++;
++          continue;
++        }
++        clips.push_back({E.get(), o.c[0], o.c[3]});
++      }
++      note = "stereo prev: ";
++      if (clips.empty())
++        note += "no previous-position output";
++      for (size_t i = 0; i < clips.size(); i++)
++        note += (i ? ", " : "") + std::string("o") + std::to_string(clips[i].E->GetID()) + " " +
++                clips[i].E->GetName() + std::to_string(clips[i].E->GetSemanticStartIndex()) +
++                (DxilInst_StoreOutput(clips[i].X).get_value() == x &&
++                         DxilInst_StoreOutput(clips[i].W).get_value() == w
++                     ? " (copy of SV_Position)"
++                     : "");
++      if (!skipped.empty())
++        note += "; left alone (x and w stored in unrelated blocks): " + skipped;
 +    }
-+    Value *valid = B.CreateAnd(B.CreateFCmpOGT(w, c(0.0f)), B.CreateFCmpONE(w, c(1.0f)));
-+    d = B.CreateSelect(valid, B.CreateFMul(c(K), d), c(0.0f));
-+    Value *nx = B.CreateFAdd(x, B.CreateFMul(d, w), "m4dx.stereo.x");
-+    if (at == X) {
-+      X->setArgOperand(DxilInst_StoreOutput::arg_value, nx);
-+    } else {
-+      CallInst *S = cast<CallInst>(X->clone());
-+      S->insertBefore(at);
-+      S->setArgOperand(DxilInst_StoreOutput::arg_value, nx);
-+      X->eraseFromParent();
++
++    storeAt(X, at, stereoX(at, x, w, p));
++    stereoPrevShifted = !clips.empty();
++    for (Clip &c : clips) {
++      CallInst *cat = laterStore(c.X, c.W, DT);
++      Value *cx = DxilInst_StoreOutput(c.X).get_value();
++      Value *cw = DxilInst_StoreOutput(c.W).get_value();
++      storeAt(c.X, cat, stereoX(cat, cx, cw, p));
 +    }
 +    return true;
 +  }
@@ -1971,7 +2199,8 @@ index 0000000..47a6715
 +         M4DX_REWRITE_RAW_BOUNDS | M4DX_REWRITE_RT_SAMPLES | M4DX_REWRITE_TEX1D_AS_2D |
 +         M4DX_REWRITE_CULL_TO_CLIP | M4DX_REWRITE_F16_RTZ | M4DX_REWRITE_MIN_LOD |
 +         M4DX_REWRITE_CUSTOM_BORDER | M4DX_REWRITE_TYPED_BOUNDS | M4DX_REWRITE_TYPED_UNTYPED |
-+         M4DX_REWRITE_HOIST_DERIVS | M4DX_REWRITE_STAGE_IO_SV | M4DX_REWRITE_STEREO_SHIFT;
++         M4DX_REWRITE_HOIST_DERIVS | M4DX_REWRITE_STAGE_IO_SV | M4DX_REWRITE_STEREO_SHIFT |
++         M4DX_REWRITE_STEREO_PREV;
 +}
 +
 +/// Runs the rewrites selected by `flags` (M4DX_REWRITE_*) on a DXIL container.
@@ -1979,7 +2208,8 @@ index 0000000..47a6715
 +/// signature's root descriptors (the raw-bounds rewrite skips handles that may be one).
 +/// Returns 1 and a malloc()ed container in *out when the shader changed (*applied: the passes
 +/// that changed it), 0 when nothing changed (*out stays null), and a negative value on error
-+/// (*diag may hold a malloc()ed message). *unsupported counts uses the passes left alone.
++/// (*diag may hold a malloc()ed message; on success too: STEREO_PREV's note). *unsupported counts uses the
++/// passes left alone.
 +extern "C" __attribute__((visibility("default"))) int32_t
 +m4dx_dxil_rewrite(const void *in, uint32_t size, uint32_t flags, const uint32_t *root_descs,
 +                  uint32_t n_root_descs, void **out, uint32_t *out_size, uint32_t *applied,
@@ -2032,8 +2262,13 @@ index 0000000..47a6715
 +    done |= M4DX_REWRITE_TEX1D_AS_2D;
 +  if ((flags & M4DX_REWRITE_CULL_TO_CLIP) && X.cullToClip())
 +    done |= M4DX_REWRITE_CULL_TO_CLIP;
-+  if ((flags & M4DX_REWRITE_STEREO_SHIFT) && X.stereoShift(g_stereo))
++  std::string stereoNote;
++  if ((flags & M4DX_REWRITE_STEREO_SHIFT) &&
++      X.stereoShift(g_stereo, (flags & M4DX_REWRITE_STEREO_PREV) != 0, stereoNote)) {
 +    done |= M4DX_REWRITE_STEREO_SHIFT;
++    if (X.stereoPrevShifted)
++      done |= M4DX_REWRITE_STEREO_PREV;
++  }
 +  if ((flags & M4DX_REWRITE_MIN_LOD) && X.viewMinLod())
 +    done |= M4DX_REWRITE_MIN_LOD;
 +  if ((flags & M4DX_REWRITE_CUSTOM_BORDER) && X.customBorder())
@@ -2059,6 +2294,9 @@ index 0000000..47a6715
 +    *unsupported = unsup;
 +  if (applied)
 +    *applied = done;
++  // A successful rewrite may still leave a note for the log (STEREO_PREV: the outputs it shifted).
++  if (diag && !stereoNote.empty())
++    *diag = strdup(stereoNote.c_str());
 +  if (!done)
 +    return 0;
 +
@@ -2109,10 +2347,10 @@ index 0000000..47a6715
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
 new file mode 100644
-index 0000000..b6facd3
+index 0000000..7e51102
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,56 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3 (see m4dx_rewrite.cpp).
 +#pragma once
@@ -2144,6 +2382,8 @@ index 0000000..b6facd3
 +  M4DX_REWRITE_HOIST_DERIVS = 1u << 22, // PS: ddx/ddy after an early return -> entry block
 +  M4DX_REWRITE_STAGE_IO_SV = 1u << 24, // HS/DS/GS SV_RenderTargetArrayIndex/SV_ViewportArrayIndex inputs -> arbitrary
 +  M4DX_REWRITE_STEREO_SHIFT = 1u << 25, // stereo: per-eye clip-space x shift of SV_Position (m4dx_dxil_set_stereo)
++  M4DX_REWRITE_STEREO_PREV = 1u << 26,  // with STEREO_SHIFT: the same shift for the other clip-position outputs
++                                        // (previous frame's, for velocity); *diag names them on success
 +};
 +// Register-space offset of the hidden resources of M4DX_REWRITE_CUSTOM_BORDER.
 +#define M4DX_BORDER_SPACE 0x20000000u

@@ -289,6 +289,12 @@ pub mod rw {
     /// the rasterizer gets the eye's disparity, x += w * K * clamp(1 - zpd / w, -pop, 1) (0 where w == 1),
     /// its parameters set per thread with `set_stereo`.
     pub const STEREO_SHIFT: u32 = 1 << 25;
+    /// With STEREO_SHIFT: the other clip positions the shader outputs (the previous frame's, which TAA and
+    /// motion blur subtract from the current one for velocity) get the same shift, each with its own w
+    /// (#302). A float4 user output whose x and w read the rows of one matrix (cbuffer rows SV_Position
+    /// also reads). The rewrite names the outputs it shifted in its note (`rewrite`).
+    /// `M4DX_STEREO_PREV_SHIFT=0` leaves them alone (`stereo_prev`).
+    pub const STEREO_PREV: u32 = 1 << 26;
     pub const ALL: u32 = TYPED_PAD
         | VIEW_ID
         | CALC_LOD
@@ -365,6 +371,19 @@ pub fn has_stereo() -> bool {
     get().is_ok_and(|c| c.rewrite.is_some() && c.set_stereo.is_some() && c.caps & rw::STEREO_SHIFT != 0)
 }
 
+/// rw::STEREO_PREV for the stereo variants: the loaded dxilconv has it and `M4DX_STEREO_PREV_SHIFT` isn't `0`.
+pub fn stereo_prev() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let has = get().is_ok_and(|c| c.caps & rw::STEREO_PREV != 0);
+        let off = std::env::var("M4DX_STEREO_PREV_SHIFT").is_ok_and(|v| v.trim() == "0");
+        if !has {
+            eprintln!("m4dx: stereo: this dxilconv has no STEREO_PREV rewrite: previous-frame clip positions stay unshifted (#302)");
+        }
+        has && !off
+    })
+}
+
 /// The {K, zpd, pop, knee} of rw::STEREO_SHIFT for the next `rewrite` on this thread.
 pub fn set_stereo(p: [f32; 4]) {
     if let Ok(c) = get() {
@@ -393,6 +412,11 @@ pub fn tex1d_as_2d() -> bool {
 /// rewrite leaves handles that may be one alone (a root descriptor has no size). Returns the
 /// rewritten container and the rewrites that changed it, or None when nothing changed.
 pub fn rewrite(dxil: &[u8], flags: u32, root_descs: &[[u32; 3]]) -> Result<Option<(Vec<u8>, u32)>, String> {
+    rewrite_noted(dxil, flags, root_descs).map(|(r, _)| r)
+}
+
+/// `rewrite`, plus the note a successful rewrite may leave (rw::STEREO_PREV: the outputs it shifted).
+pub fn rewrite_noted(dxil: &[u8], flags: u32, root_descs: &[[u32; 3]]) -> Result<(Option<(Vec<u8>, u32)>, String), String> {
     let c = get()?;
     let (mut out, mut out_size, mut applied, mut unsupported, mut diag) = (std::ptr::null_mut(), 0u32, 0u32, 0u32, std::ptr::null_mut());
     let r = match (c.rewrite, c.typed_pad) {
@@ -414,7 +438,7 @@ pub fn rewrite(dxil: &[u8], flags: u32, root_descs: &[[u32; 3]]) -> Result<Optio
             applied = rw::TYPED_PAD;
             unsafe { f(dxil.as_ptr() as *const c_void, dxil.len() as u32, &mut out, &mut out_size, &mut unsupported, &mut diag) }
         }
-        _ => return Ok(None),
+        _ => return Ok((None, String::new())),
     };
     let msg = if diag.is_null() {
         String::new()
@@ -431,16 +455,137 @@ pub fn rewrite(dxil: &[u8], flags: u32, root_descs: &[[u32; 3]]) -> Result<Optio
         return Err(format!("DXIL rewrite failed: {msg}"));
     }
     if r == 0 || out.is_null() {
-        return Ok(None);
+        return Ok((None, msg));
     }
     let v = unsafe { std::slice::from_raw_parts(out as *const u8, out_size as usize) }.to_vec();
     unsafe { (c.free)(out) };
-    Ok(Some((v, applied)))
+    Ok((Some((v, applied)), msg))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// rw::STEREO_PREV on HLSL vertex shaders (needs a dxilconv with the pass and dxcompiler; skipped
+    /// otherwise, e.g. with M4DX_DXILCONV_PATH unset and an older toolchain copy). Checks which outputs
+    /// the rewrite shifts besides SV_Position, and that MSC still takes the result.
+    fn prev_note(src: &str, flags: u32) -> Option<(String, u32)> {
+        if !get().is_ok_and(|c| c.rewrite.is_some() && c.caps & rw::STEREO_PREV != 0) {
+            eprintln!("skip: the loaded dxilconv has no STEREO_PREV");
+            return None;
+        }
+        let dxil = match crate::dxc::compile(src, "vs_6_0") {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skip: {e}");
+                return None;
+            }
+        };
+        set_stereo([0.0324, 4.0, 0.35, 1.0]);
+        let (r, note) = rewrite_noted(&dxil, flags, &[]).expect("rewrite");
+        let (out, applied) = r.expect("SV_Position shifted");
+        assert!(applied & rw::STEREO_SHIFT != 0);
+        if let Ok(m) = crate::msc::get() {
+            m.convert_with(&out, None, &crate::msc::Options { no_cache: true, ..Default::default() }).expect("MSC takes the rewrite");
+        }
+        Some((note, applied))
+    }
+
+    /// Outputs named in a STEREO_PREV note ("stereo prev: o0 TEXCOORD0, o6 TEXCOORD5 (copy of SV_Position)").
+    fn shifted(note: &str) -> Vec<String> {
+        note.strip_prefix("stereo prev: ")
+            .unwrap_or("")
+            .split(", ")
+            .filter(|o| o.starts_with('o') && o[1..].starts_with(|c: char| c.is_ascii_digit()))
+            .filter_map(|o| o.split(' ').nth(1).map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn stereo_prev_row_major() {
+        // HZD's layout: row_major matrices, mul(v, M); the previous view-projection next to the current
+        // one. Decoys: world position (w = 1), a normal packed with world x, a light-space position
+        // from another constant buffer, a colour from a dynamically indexed curve.
+        let src = r#"
+cbuffer View : register(b0) { row_major float4x4 ViewProj; row_major float4x4 PrevViewProj; float4 Fog; };
+cbuffer Obj : register(b1) { row_major float4x3 World; row_major float4x3 PrevWorld; };
+cbuffer Shadow : register(b2) { row_major float4x4 ShadowMat; };
+cbuffer Curve : register(b3) { float4 Colors[16]; };
+struct O {
+  float4 prev : TEXCOORD0; float4 pos : SV_Position; float4 world : TEXCOORD1; float4 packed : TEXCOORD2;
+  float4 shadow : TEXCOORD3; float4 color : TEXCOORD4; float4 cur : TEXCOORD5;
+};
+O main(float3 p : POSITION, float3 n : NORMAL, uint id : SV_VertexID) {
+  O o;
+  float3 wp = mul(float4(p, 1), World);
+  float3 pwp = mul(float4(p, 1), PrevWorld);
+  o.pos = mul(float4(wp, 1), ViewProj);
+  o.prev = mul(float4(pwp, 1), PrevViewProj);
+  o.world = float4(wp, 1);
+  o.packed = float4(mul(n, (float3x3)World), wp.x);
+  o.shadow = mul(float4(wp, 1), ShadowMat);
+  o.color = Colors[id & 15] * Colors[(id >> 4) & 15].w;
+  o.cur = o.pos;
+  return o;
+}"#;
+        let Some((note, applied)) = prev_note(src, rw::STEREO_SHIFT | rw::STEREO_PREV) else { return };
+        assert_eq!(shifted(&note), ["TEXCOORD0", "TEXCOORD5"], "{note}");
+        assert!(note.contains("TEXCOORD5 (copy of SV_Position)"), "{note}");
+        assert!(applied & rw::STEREO_PREV != 0);
+        // Without the flag: SV_Position only, no note.
+        let Some((note, applied)) = prev_note(src, rw::STEREO_SHIFT) else { return };
+        assert!(note.is_empty() && applied & rw::STEREO_PREV == 0, "{note}");
+    }
+
+    #[test]
+    fn stereo_prev_column_major() {
+        // Default (column_major) packing: mul(M, v) reads one component of four registers per output
+        // column (as row_major mul(v, M)); mul(v, M) reads one register per output column.
+        let src = r#"
+cbuffer View : register(b0) { float4x4 MVP; float4x4 PrevMVP; };
+struct O { float4 pos : SV_Position; float4 prev : TEXCOORD0; float4 prev2 : TEXCOORD1; float4 vpos : TEXCOORD2; };
+O main(float3 p : POSITION) {
+  O o;
+  o.pos = mul(MVP, float4(p, 1));
+  o.prev = mul(PrevMVP, float4(p, 1));
+  o.prev2 = mul(float4(p, 1), PrevMVP);
+  o.vpos = float4(p * 2, p.x);
+  return o;
+}"#;
+        let Some((note, _)) = prev_note(src, rw::STEREO_SHIFT | rw::STEREO_PREV) else { return };
+        assert_eq!(shifted(&note), ["TEXCOORD0", "TEXCOORD1"], "{note}");
+    }
+
+    #[test]
+    fn stereo_prev_instanced() {
+        // Per-instance matrices in a constant-buffer array: rows instance * 8 + k.
+        let src = r#"
+struct Inst { row_major float4x4 Mvp; row_major float4x4 PrevMvp; };
+cbuffer I : register(b0) { Inst Insts[64]; };
+struct O { float4 pos : SV_Position; float4 prev : TEXCOORD0; };
+O main(float3 p : POSITION, uint i : SV_InstanceID) {
+  O o;
+  o.pos = mul(float4(p, 1), Insts[i].Mvp);
+  o.prev = mul(float4(p, 1), Insts[i].PrevMvp);
+  return o;
+}"#;
+        let Some((note, _)) = prev_note(src, rw::STEREO_SHIFT | rw::STEREO_PREV) else { return };
+        assert_eq!(shifted(&note), ["TEXCOORD0"], "{note}");
+    }
+
+    #[test]
+    fn stereo_prev_none() {
+        // No previous position (a depth-only or UI-like shader): SV_Position only, said in the note.
+        let src = r#"
+cbuffer View : register(b0) { row_major float4x4 ViewProj; };
+struct O { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 col : COLOR0; };
+O main(float3 p : POSITION, float2 uv : TEXCOORD0, float4 c : COLOR0) {
+  O o; o.pos = mul(float4(p, 1), ViewProj); o.uv = uv; o.col = c; return o;
+}"#;
+        let Some((note, applied)) = prev_note(src, rw::STEREO_SHIFT | rw::STEREO_PREV) else { return };
+        assert!(shifted(&note).is_empty() && note.contains("no previous-position output"), "{note}");
+        assert!(applied & rw::STEREO_PREV == 0);
+    }
 
     #[test]
     fn own_dir_is_this_binary_dir() {

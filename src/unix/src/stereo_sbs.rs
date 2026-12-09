@@ -11,8 +11,11 @@
 //!   passes thereby keep one history per eye.
 //! - graphics pipelines drawing into a twin get a variant whose vertex shader shifts clip-space x by
 //!   the eye's disparity (dxilconv::rw::STEREO_SHIFT: x += w * K * clamp(1 - zpd / w, -pop, 1), 0 where
-//!   w == 1, i.e. full-screen and 2D draws). Variants are compiled on background threads; until one is
-//!   ready, its draws use the original pipeline (no parallax for them).
+//!   w == 1, i.e. full-screen and 2D draws). Other clip-position outputs of the shader (the previous
+//!   frame's, which TAA and motion blur subtract from the current one for velocity) get the same shift
+//!   with their own w (rw::STEREO_PREV, #302; `M4DX_STEREO_PREV_SHIFT=0` turns that off). Variants are
+//!   compiled on background threads; until one is ready, its draws use the original pipeline (no
+//!   parallax for them).
 //! - passes that write no twin (shadow maps, other non-camera targets) are left out: their result is
 //!   the same for both eyes and the left run made it. Queries are left out too. Compute dispatches
 //!   all run again (they may write twins through descriptors), and lists that name no twin at all
