@@ -38,8 +38,9 @@ Machine for every number here unless marked: **M5 Max 40-core GPU, macOS 27.2.1,
   sRGB, and Metal allows linear↔sRGB views without PFV.
 - **`M4DX_TEX_NARROW_SRGB=1` (new, opt-in)** leaves PFV off those (TYPELESS colour RT-only textures whose family
   differs only by sRGB). Images bit-identical; GPU busy on the M5 Max **hb1 −1.38 %** (paired, 7/7 rounds,
-  Mcycles −1.38 %), **ret1 RET1_RESULT**. Apple8 should gain more (compression matters more at a third of the
-  bandwidth); it needs the M2 Pro live A/B.
+  Mcycles −1.38 %), **ret1 neutral** (+1.2 % vs the identical-encoding `off` arm, inside ret1's ±2 % replay spread).
+  Apple8 should gain more (compression matters more at a third of the bandwidth, and §6 puts +0.3-0.6 ms of the
+  M2 Pro gap in matched fragment work); it needs the M2 Pro live A/B.
 
 ## 1. Method: per-encoder GPU time on a replay
 
@@ -161,10 +162,11 @@ arm; `main` = main 4d90261, `off`/`on` = this branch with the flag 0/1. Rounds w
 | capture | main busy ms | off vs main | on vs main (busy) | on vs main (Mcycles) | rounds |
 |---|---|---|---|---|---|
 | hb1 | 3.919 (1619 MHz) | +0.07 % | **−1.38 %** [IQR −1.60, −1.26] | −1.38 % | 7/8 |
-| ret1 | RET1_ROW |
+| ret1 | 7.186 (1620 MHz) | −1.19 % (identical encoding: noise) | +0.06 % [IQR −1.91, +1.49] | +0.06 % | 7/8 |
 
-Images: hb1 bit-identical (60/60 frames, 0.0000 %), ret1 IMG_RET1, hzd4 IMG_HZD (HZD has no typeless colour render
-target, so the flag changes nothing there).
+Images: hb1 bit-identical (60/60 frames, 0.0000 %), ret1 worst 0.68 % of pixels (frame 58; ret1's own replay noise is 0.62-0.74 % main vs main,
+research/clear_fold.md §5), hzd4 worst 0.0020 % (HZD has no typeless colour render target, so the flag changes
+nothing there).
 
 ## 5. Recipe (any machine)
 
@@ -172,13 +174,56 @@ See `$S/opt/pertime-recipe.txt` (also in the PR): record one replay with Metal S
 `M4DX_PASSLOG=...`, `M4DX_TEX_USAGE_NARROW=1`, then
 `tools/replay/pass_cost.py <trace> <out> <passlog> --csv pass.csv`. Compare machines by `pos`.
 
+## 6. Phase C: the live M2 Pro gap, D3DMetal 3.0 vs M4DX main, pass by pass
+
+Data: M2 Pro 16-core GPU (Apple8), macOS 27.0.1, CrossOver 26.3, live Hellblade 1814x1178 uncapped, 1390 MHz;
+D3DMetal 3.0 87.2 fps / HUD GPU 10.93 ms, M4DX 4d90261 72.0 fps / 12.90 ms. Metal System Trace interval rows of
+the still windows (runs s01-D, s04-D, s02-M, s03-M), analysed with `tools/trace/kick_match.py` (new). The export
+has no encoder ids; a Fragment interval with id n and the Vertex interval with id n+1 form one render kick (true
+for >99.9 % of fragment intervals in all four traces), compute intervals are kicks of their own. Frames are cut at
+the G-buffer kick (fragment 2.0-3.6 ms, exactly one per frame in both backends).
+
+| per frame (median) | D3DMetal s01 / s04 | M4DX s02 / s03 | M - D |
+|---|---|---|---|
+| frame period (anchor to anchor) | 11.16 / 11.28 | 12.91 / 12.95 | **+1.71** |
+| GPU idle inside the frame | 0.12 / 0.21 | 0.66 / 0.67 | **+0.50** |
+| Vertex channel | 2.21 / 2.12 | 2.11 / 2.06 | −0.08 |
+| Fragment channel | 8.63 / 8.37 | 8.95 / 8.95 | **+0.45** |
+| Compute channel | 2.22 / 2.38 | 2.99 / 3.01 | **+0.70** |
+| channel sum | 13.05 / 12.87 | 14.05 / 14.02 | +1.07 |
+| render kicks | 57 | 64 | +7 |
+| compute kicks | 15 | 45 | +30 |
+| ... of which < 30 us | 6 (0.07 ms) | **37 (0.34 ms)** | +31 (+0.27 ms) |
+
+Pass-by-pass (most common frame shape of each trace aligned; s04-D vs s03-M, s01/s02 alike):
+- **Compute +0.47-0.69 ms on matched kicks**, nearly all in one: the frame-start compute encoder before the
+  depth prepass, 886-970 us in M4DX vs 301 + 151 + ~45 us in three kicks under D3DMetal (+0.45 ms). On the M5 Max
+  replay this is compute encoder 0 of hb1: 75 dispatches (f7d9df50 x29, 2839b55c x13, 8407d048 x10, 7061e0df x6),
+  ~44 CopyBufferToTexture uploads and ~7 encoder barriers in one MTL4 compute encoder (645 us on the M5 Max).
+- **35-37 small compute kicks per frame that only M4DX has** (4.6-14.7 us each, 0.33 ms), interleaved with the
+  render passes after the G-buffer. The M5 Max replay of the same capture has 8 compute-channel intervals per
+  frame in all, so these are Apple8-only kicks. Candidates by count: the 23 in-encoder compute barriers
+  (`e`) and ~25 dispatch-stage queue barriers per frame in the passlog; m3vm4 measured MTL4 barriers and encoder
+  boundaries at 6-20 us each on Apple8 and ~0 on the M5 Max. Which one it is needs an Apple8 replay trace with the
+  passlog (recipe in §5).
+- **Fragment +0.32-0.63 ms on matched render kicks**, spread over the frame: the G-buffer kick +56 us, a
+  full-screen pass +75 us, the depth-prepass kicks +48 us, many 1-3 us; consistent with compression (PFV/
+  ShaderWrite) and Load/Store traffic rather than one pass.
+- Vertex is slightly cheaper in M4DX (−0.1 to −0.2 ms). The 7 extra render kicks carry about as much work as
+  D3DMetal's different split of the same passes (prepass/shadow region), so pass count is not the gap.
+- **The rest (+0.5 ms idle, ~0.3 ms less overlap) is serialisation**: M4DX's GPU idles 0.66 ms per frame
+  inside the frame vs 0.12-0.21 ms, between kicks, i.e. at barriers and encoder boundaries.
+
 ## Next candidates
 
-1. **Per-pass M2 Pro comparison with D3DMetal 3.0** (Phase C): the heavy passes above are shader-bound, so the
-   question is whether the same pass takes longer under M4DX on Apple8; match by pass order/size against the
-   live trace. Candidates for codegen overhead that is ours: the 16x2 reduction pass (F 209 us for one draw),
-   Returnal's 1-draw 512x512 pass with 117 us of vertex work, and the vertex-heavy depth/shadow passes (MSC
-   stage-in vertex fetch).
-2. **MSC BoundsCheck** (`M4DX_MSC_FLAGS=524`): −1.4 % on HZD (research/msc_flags_timed.md); not yet timed on UE4.
-3. **Compute matching on Returnal**: log the replay's helper encoders (qops, query_write) in the passlog so
+1. **The frame-start compute encoder on Apple8 (+0.45 ms):** split the ~44 texture uploads off the 75
+   dispatches (their own encoder ahead of the dispatches, or a side queue), and look at its barrier count; needs an
+   Apple8 replay trace first to see which part is slow.
+2. **The 37 small Apple8-only compute kicks (+0.33 ms, and the idle around them):** identify them with an M2 Pro
+   replay of hb1 recorded with the §5 recipe (pass_cost.py maps encoders to passlog lines); then fold or drop the
+   barriers behind them.
+3. **Fragment +0.3-0.6 ms:** `M4DX_TEX_NARROW_SRGB` (this branch) is the first piece; the RT+UAV targets that
+   `M4DX_RT_COMPRESS` doesn't cover are next.
+4. **MSC BoundsCheck** (`M4DX_MSC_FLAGS=524`): −1.4 % on HZD (research/msc_flags_timed.md); not yet timed on UE4.
+5. **Compute matching on Returnal**: log the replay's helper encoders (qops, query_write) in the passlog so
    compute encoders match in every frame.
