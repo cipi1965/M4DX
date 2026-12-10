@@ -36,9 +36,10 @@ pub fn rr_narrow() -> bool {
     *V.get_or_init(|| std::env::var("M4DX_RR_NARROW").map_or(true, |v| v != "0"))
 }
 
-/// The registry is kept: `enabled()`, or M4DX_RR_NARROW, or M4DX_STEREO=sbs (descriptor heaps by address).
+/// The registry is kept: `enabled()`, or M4DX_RR_NARROW, or M4DX_STEREO=sbs (descriptor heaps by address), or
+/// M4DX_UPLOAD_SPLIT.
 pub fn registry_on() -> bool {
-    enabled() || rr_narrow() || crate::stereo_sbs::enabled()
+    enabled() || rr_narrow() || crate::stereo_sbs::enabled() || crate::queue::upload_split() != 0
 }
 
 /// The one buffer containing `va` as (handle, start, end, cpu pointer).

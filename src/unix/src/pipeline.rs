@@ -142,9 +142,15 @@ impl RootSig {
     /// or UAVs (what Pipeline::geo_reads covers), resolved against this root signature where it can be
     /// (crate::uavres). SM 4/5 bytecode: its RDEF bindings. Off: unused (any).
     pub fn srv_uav_use(rs: Option<&RootSig>, stages: &[(&[u8], Option<u32>)]) -> crate::uavres::UavUse {
+        RootSig::srv_uav_use_with(rs, stages, false)
+    }
+
+    /// `srv_uav_use`; `decls`: SM 4/5 bytecode without RDEF (stripped reflection) by its resource declarations
+    /// (dxbc_scan::bindings; M4DX_UPLOAD_SPLIT's compute pipelines only).
+    pub fn srv_uav_use_with(rs: Option<&RootSig>, stages: &[(&[u8], Option<u32>)], decls: bool) -> crate::uavres::UavUse {
         use crate::sig::Class;
         let mut u = crate::uavres::UavUse { sig_hash: rs.map_or(0, |r| r.ir.1), ..Default::default() };
-        if !crate::uavres::rr_narrow() {
+        if !(crate::uavres::rr_narrow() || crate::queue::upload_split() != 0) {
             u.access = true;
             u.any = true;
             return u;
@@ -155,7 +161,8 @@ impl RootSig {
             }
             for (class, srv) in [(Class::Srv, true), (Class::Uav, false)] {
                 // None: the shader indexes the resource heap, or its bindings are unknown (no PSV0 or RDEF).
-                let bindings = crate::sig::class_bindings_rdef(code, class);
+                let bindings = crate::sig::class_bindings_rdef(code, class)
+                    .or_else(|| if decls { crate::dxbc_scan::bindings(code).map(|v| v.into_iter().filter(|b| b.class == class).collect()) } else { None });
                 if bindings.as_ref().is_some_and(|b| b.is_empty()) {
                     continue;
                 }
@@ -1658,6 +1665,8 @@ pub struct ComputePipeline {
     /// M4DX_UAV_RESOURCE / M4DX_DISPATCH_OVERLAP: the UAVs it may access, and the SRVs.
     pub uav: crate::uavres::UavUse,
     pub srv: crate::uavres::UavUse,
+    /// M4DX_UPLOAD_SPLIT: the SRVs and UAVs it may access (RootSig::srv_uav_use; unused otherwise).
+    pub rw: crate::uavres::UavUse,
 }
 
 impl ComputePipeline {
@@ -1703,6 +1712,7 @@ impl ComputePipeline {
         let [x, y, z] = cs.tg_size;
         let uav = RootSig::uav_use(rootsig.as_deref(), &[(code, None)], false);
         let srv = if crate::uavres::enabled() { RootSig::srv_use(rootsig.as_deref(), &[(code, None)]) } else { Default::default() };
+        let rw = if crate::queue::upload_split() != 0 { RootSig::srv_uav_use_with(rootsig.as_deref(), &[(code, None)], true) } else { Default::default() };
         Ok(ComputePipeline {
             state,
             tg_size: MTLSize { width: x.max(1) as _, height: y.max(1) as _, depth: z.max(1) as _ },
@@ -1711,6 +1721,7 @@ impl ComputePipeline {
             skip: skipped(cs.hash),
             uav,
             srv,
+            rw,
         })
     }
 }

@@ -145,7 +145,9 @@ pub const RTC_TWINS: usize = 76;
 // and pending clears handed on to the next command list.
 pub const CLEARS_BATCHED: usize = 77;
 pub const CLEARS_CARRIED: usize = 78;
-const N_SLOTS: usize = 79;
+// M4DX_UPLOAD_SPLIT (queue.rs, count only): texture uploads encoded ahead of their compute run.
+pub const UPLOAD_SPLIT: usize = 79;
+const N_SLOTS: usize = 80;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -156,7 +158,8 @@ const NAMES: [&str; N_SLOTS] = [
     "gpu_errors", "wait_gated", "wait_check_bad", "wait_long", "wait_unpromised", "ts_spec_miss", "inpass_uav", "inpass_split",
     "ts_at_compute", "ts_at_render", "ts_at_carry", "ts_at_none", "ts_inline", "ts_next", "ts_tail", "ts_kept",
     "shared_signals", "shared_waits", "gpu_event_signals", "gpu_event_waits", "gpu_event_empty_commits",
-    "stereo_present_gpu", "stereo_snap_gpu", "rtc_copies", "rtc_twins", "clears_batched", "clears_carried"];
+    "stereo_present_gpu", "stereo_snap_gpu", "rtc_copies", "rtc_twins", "clears_batched", "clears_carried",
+    "upload_split"];
 
 struct Slot {
     n: AtomicU64,
