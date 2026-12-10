@@ -269,7 +269,12 @@ unsafe extern "C" fn texture_create(args: *mut c_void) -> NTSTATUS {
         if std::env::var_os("M4DX_DUMP_TEXTURES").is_some() {
             device::LIVE_TEXTURES.lock().unwrap().push(Arc::downgrade(&t));
         }
+        let usage = crate::passlog::on().then(|| t.mtl.usage().0);
         p.texture = handles::into_handle(Object::Texture(t));
+        // M4DX_PASSLOG `Tc <texture> <DXGI format> <M4DX_TEXTURE_* flags> <MTLTextureUsage>` (pass_cost.py).
+        if let Some(u) = usage {
+            crate::passlog::write(&[format!("Tc {:x} {} {:x} {:x}", p.texture, p.dxgi_format, p.flags, u)]);
+        }
         uavres::add_id(p.resource_id, p.texture);
         // M4DX_RT_COMPRESS: the whole-texture ID is what descriptors of whole-texture views hold.
         if let Some(layers) = rtc_layers {
