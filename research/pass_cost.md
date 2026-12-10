@@ -168,6 +168,9 @@ Images: hb1 bit-identical (60/60 frames, 0.0000 %), ret1 worst 0.68 % of pixels 
 research/clear_fold.md §5), hzd4 worst 0.0020 % (HZD has no typeless colour render target, so the flag changes
 nothing there).
 
+Tests with the flag on: `tools/run-tests.sh` pass; vkd3d-proton 562/599 (baseline 562/599; only the known flaky
+`test_sdk_configuration*`/`test_device_factory` timeouts moved).
+
 ## 5. Recipe (any machine)
 
 See `$S/opt/pertime-recipe.txt` (also in the PR): record one replay with Metal System Trace and
