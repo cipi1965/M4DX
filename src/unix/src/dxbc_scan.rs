@@ -57,6 +57,76 @@ pub fn uav_use(container: &[u8]) -> Option<(bool, bool)> {
     Some((declares, declares && writes))
 }
 
+/// dcl_resource, dcl_resource_raw, dcl_resource_structured.
+const DCL_SRV: [u32; 3] = [88, 161, 162];
+/// Operand types: a shader resource view (t#), an unordered access view (u#).
+const OPERAND_RESOURCE: u32 = 7;
+const OPERAND_UAV: u32 = 30;
+
+/// The SRV and UAV registers SM 4.x / 5.0 bytecode declares (space 0, one register each): such a shader can
+/// access no other (no arrays of resources before SM 5.1, no descriptor-heap indexing). For bytecode whose RDEF
+/// was stripped (Hellblade's compute shaders). None for anything else, SM 5.1 (range declarations with spaces)
+/// included, or a declaration whose operand isn't a plain immediate register.
+pub fn bindings(container: &[u8]) -> Option<Vec<crate::sig::Binding>> {
+    use crate::dxilconv::find_part;
+    use crate::sig::{Binding, Class};
+    if find_part(container, b"DXIL").is_some() || find_part(container, b"PSV0").is_some() {
+        return None;
+    }
+    let code = find_part(container, b"SHEX").or_else(|| find_part(container, b"SHDR"))?;
+    let rd = |i: usize| -> Option<u32> { code.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())) };
+    let version = rd(0)?;
+    let (major, minor) = ((version >> 4) & 0xf, version & 0xf);
+    if major > 5 || (major == 5 && minor != 0) {
+        return None;
+    }
+    let total = (rd(1)? as usize).min(code.len() / 4);
+    let mut i = 2;
+    let mut v = Vec::new();
+    while i < total {
+        let tok = rd(i)?;
+        let op = tok & 0x7ff;
+        let len = if op == CUSTOMDATA { rd(i + 1)? as usize } else { ((tok >> 24) & 0x7f) as usize };
+        if len == 0 {
+            return None;
+        }
+        let class = if DCL_SRV.contains(&op) {
+            Some((Class::Srv, OPERAND_RESOURCE))
+        } else if DCL_UAV.contains(&op) {
+            Some((Class::Uav, OPERAND_UAV))
+        } else {
+            None
+        };
+        if let Some((class, want)) = class {
+            // Extended opcode tokens, then the operand token (and its extended tokens), then the register index.
+            let mut j = i + 1;
+            let mut t = tok;
+            while t & 0x8000_0000 != 0 {
+                t = rd(j)?;
+                j += 1;
+            }
+            let operand = rd(j)?;
+            j += 1;
+            let mut t = operand;
+            while t & 0x8000_0000 != 0 {
+                t = rd(j)?;
+                j += 1;
+            }
+            let (ty, dim, rep) = ((operand >> 12) & 0xff, (operand >> 20) & 3, (operand >> 22) & 7);
+            if ty != want || dim != 1 || rep != 0 || j >= i + len {
+                return None;
+            }
+            let reg = rd(j)?;
+            v.push(Binding { class, space: 0, lower: reg, upper: reg });
+        }
+        i += len;
+    }
+    if i != total {
+        return None;
+    }
+    Some(v)
+}
+
 /// M4DX_DXBC_SCAN: sig::accesses_uavs / writes_uavs read SM 4/5 bytecode with `uav_use`. On by default since
 /// 2026-12-09 (with M4DX_PASS_KEEP=l: M2 Pro Hellblade +8.4 %); `M4DX_DXBC_SCAN=0` turns it off.
 pub fn enabled() -> bool {
@@ -125,5 +195,31 @@ mod tests {
         bad[2] = 54; // length 0
         assert_eq!(uav_use(&container(b"SHEX", &bad)), None);
         assert_eq!(uav_use(&container(b"DXIL", &vs)), None);
+    }
+
+    #[test]
+    fn dxbc_decl_bindings() {
+        use crate::sig::Class;
+        // cs_5_0: dcl_resource_texture2d t3 (88: opcode, operand type 7 1D immediate, register, return type),
+        // dcl_resource_structured t5 (162), dcl_uav_typed u1 (156), dcl_constantbuffer cb0 (89, not a binding here).
+        let t = |r: u32| vec![(7 << 12) | (1 << 20), r];
+        let u = |r: u32| vec![(30 << 12) | (1 << 20), r];
+        let decl = |op: u32, operand: Vec<u32>, extra: u32| {
+            let mut v = vec![op | ((1 + operand.len() as u32 + extra) << 24)];
+            v.extend(operand);
+            v.extend(std::iter::repeat_n(0, extra as usize));
+            v
+        };
+        let mut p = program(&[decl(88, t(3), 1), decl(162, t(5), 1), decl(156, u(1), 1), decl(89, vec![(8 << 12) | (2 << 20), 0, 4], 0), ins(62, 1)]);
+        p[0] = 0x0005_0050;
+        let b = bindings(&container(b"SHEX", &p)).unwrap();
+        let got: Vec<(bool, u32)> = b.iter().map(|b| (b.class == Class::Uav, b.lower)).collect();
+        assert_eq!(got, vec![(false, 3), (false, 5), (true, 1)]);
+        // SM 5.1: unknown.
+        p[0] = 0x0005_0051;
+        assert!(bindings(&container(b"SHEX", &p)).is_none());
+        // A declaration whose operand isn't a 1D immediate register: unknown.
+        let q = program(&[decl(88, vec![(7 << 12) | (3 << 20), 0, 0, 0], 1), ins(62, 1)]);
+        assert!(bindings(&container(b"SHEX", &q)).is_none());
     }
 }

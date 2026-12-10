@@ -2929,6 +2929,7 @@ impl Encoder {
                 wire::M4DX_OP_DISPATCH => {
                     let c = read::<wire::m4dx_cmd_dispatch>(rec)?;
                     it.end_render();
+                    self.upload_hoist(cb, &mut it, bytes)?;
                     self.encode_dispatch(cb, &mut it, up, done, retire, &c)?;
                 }
                 wire::M4DX_OP_CLEAR_DSV => {
@@ -2957,31 +2958,7 @@ impl Encoder {
                 wire::M4DX_OP_SET_INDEX_BUFFER => it.ib = read::<wire::m4dx_cmd_set_index_buffer>(rec)?,
                 wire::M4DX_OP_SET_ROOT_SIGNATURE => {
                     let c = read::<wire::m4dx_cmd_root_handle>(rec)?;
-                    let rs = unsafe { handles::rootsig(c.handle) };
-                    let r = &mut it.root[(c.compute != 0) as usize];
-                    // D3D12 leaves root arguments undefined after a root signature change, but
-                    // native drivers keep each argument whose parameter has the same type in both
-                    // (constants: the values both hold), and apps rely on it (vkd3d-proton
-                    // test_update_descriptor_tables_after_root_signature_change,
-                    // test_uninit_root_parameters).
-                    let mut data = vec![0; rs.as_ref().map_or(0, |x| x.tlab_size as usize)];
-                    if let (Some(old), Some(new)) = (&r.sig, &rs) {
-                        for i in 0..old.offsets.len().min(new.offsets.len()) {
-                            if old.param_kind(i).map(|k| k.0) != new.param_kind(i).map(|k| k.0) {
-                                continue;
-                            }
-                            let n = old.param_size(i).min(new.param_size(i));
-                            let (a, b) = (old.offsets[i] as usize, new.offsets[i] as usize);
-                            if let (Some(src), Some(dst)) = (r.data.get(a..a + n), data.get_mut(b..b + n)) {
-                                dst.copy_from_slice(src);
-                            }
-                        }
-                    }
-                    r.data = data;
-                    if let Some((slot, va)) = rs.as_ref().and_then(|x| x.static_table) {
-                        r.data[slot as usize..slot as usize + 8].copy_from_slice(&va.to_le_bytes());
-                    }
-                    r.sig = rs;
+                    it.root[(c.compute != 0) as usize].set_sig(unsafe { handles::rootsig(c.handle) });
                 }
                 wire::M4DX_OP_SET_DESCRIPTOR_HEAPS => {
                     let c = read::<wire::m4dx_cmd_descriptor_heaps>(rec)?;
@@ -3000,6 +2977,9 @@ impl Encoder {
                 wire::M4DX_OP_COPY_BUFFER => {
                     let c = read::<wire::m4dx_cmd_copy_buffer>(rec)?;
                     it.end_render();
+                    if h.flags as u32 & wire::M4DX_CMD_UNPREDICATED == 0 {
+                        self.upload_hoist(cb, &mut it, bytes)?;
+                    }
                     let (Some(d), Some(s)) = (unsafe { handles::buffer(c.dst) }, unsafe { handles::buffer(c.src) }) else { return Err("bad copy buffer") };
                     // ResolveQueryData (unpredicated): the query heap's buffer is written by M4DX's own
                     // passes, which no D3D12 barrier orders: the full rule. Timestamps written
@@ -3049,6 +3029,8 @@ impl Encoder {
                         unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&s.mtl, c.src_offset as _, &d.mtl, c.dst_offset as _, c.size as _) };
                     }
                 }
+                // M4DX_UPLOAD_SPLIT: already encoded ahead of its compute run (Encoder::b2t_hoisted).
+                wire::M4DX_OP_COPY_BUFFER_TO_TEXTURE if upload_split() != 0 && self.b2t_hoisted(cb, &mut it, bytes)? => {}
                 wire::M4DX_OP_COPY_BUFFER_TO_TEXTURE => {
                     let c = read::<wire::m4dx_cmd_copy_buffer_to_texture>(rec)?;
                     it.end_render();
@@ -3102,20 +3084,7 @@ impl Encoder {
                     };
                     // Through a conversion kernel's scratch memory: the full rule (transfer_encoder).
                     let enc = if scratch.is_some() { self.transfer_encoder(cb, &mut it)? } else { self.copy_encoder(cb, &mut it, c.src, c.dst)? };
-                    unsafe {
-                        enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
-                            src_buf,
-                            src_off as _,
-                            c.row_pitch as _,
-                            (c.row_pitch as u64 * c.rows_per_image.max(1) as u64) as _,
-                            MTLSize { width: c.w as _, height: c.hgt.max(1) as _, depth: c.d.max(1) as _ },
-                            &t.mtl,
-                            c.slice as _,
-                            c.mip as _,
-                            MTLOrigin { x: c.x as _, y: c.y as _, z: c.z as _ },
-                            plane_option(&t, c.plane),
-                        )
-                    };
+                    copy_b2t(&enc, src_buf, src_off, &t, &c);
                 }
                 // Barriers are hints; hazards are tracked by the layer (P5). The reference
                 // interpreter puts a full queue barrier in front of every encoder instead.
@@ -4196,6 +4165,93 @@ impl Encoder {
         }
         crate::stats::count(crate::stats::RTC_COPIES, 1);
         Ok(())
+    }
+
+    /// M4DX_UPLOAD_SPLIT: at a dispatch, buffer copy or upload (the record at the start of `bytes`) that starts a
+    /// compute run (no compute encoder open, or the ExecuteCommandLists encoder still without work), encodes the
+    /// uploads `upload_scan` finds ahead of it, and notes them so their own records only order later work
+    /// (`Interp::hoisted`).
+    fn upload_hoist(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, bytes: &[u8]) -> Result<(), &'static str> {
+        if upload_split() == 0 || !(it.cenc.is_none() || (it.ecl_cenc && it.pl_cops == 0)) || !it.hoisted.is_empty() {
+            return Ok(());
+        }
+        let (ups, why) = upload_scan(it, bytes);
+        if ups.is_empty() {
+            crate::passlog::ev(|| format!("U n {why}"));
+            return Ok(());
+        }
+        let ecl = it.cenc.is_some();
+        let vis = MTL4VisibilityOptions::Device;
+        let enc = match &it.cenc {
+            // The ExecuteCommandLists encoder, still without work: its start waits for all earlier work already.
+            Some(e) => e.clone(),
+            None => {
+                let e = new_cenc(cb, "upload").ok_or("no compute encoder")?;
+                if upload_split() == 2 {
+                    // The run's encoder: the first dispatch continues it (app_continue).
+                    crate::passlog::ev(|| "C d".to_string());
+                    it.pl_cops = 0;
+                    it.sync.app(ProtocolObject::from_ref(&*e), None);
+                    it.cenc = Some(e.clone());
+                    it.ctab_bound = false;
+                    it.cpso = None;
+                } else {
+                    crate::passlog::ev(|| "C u".to_string());
+                    crate::stats::count(crate::stats::ENCODERS, 1);
+                    note_encoder(ProtocolObject::from_ref(&*e));
+                }
+                // The uploads move ahead of the run but not of anything before it: their blits wait for all of it.
+                crate::passlog::ev(|| format!("Q {:x} {:x}", MTLStages::All.0, MTLStages::Blit.0));
+                barrier("upload_split", ProtocolObject::from_ref(&*e), MTLStages::All, MTLStages::Blit);
+                e
+            }
+        };
+        // Copies are unordered inside the encoder: an encoder barrier only between two that write the same texels.
+        let mut since: Vec<wire::m4dx_cmd_copy_buffer_to_texture> = Vec::new();
+        let mut waits = 0u32;
+        for (addr, c) in &ups {
+            let (Some(t), Some(s)) = (unsafe { handles::texture(c.dst) }, unsafe { handles::buffer(c.src) }) else { return Err("bad copy texture") };
+            if since.iter().any(|p| b2t_overlap(p, c)) {
+                crate::stats::count(crate::stats::BARRIERS, 1);
+                crate::stats::barrier_kind("upload_waw", MTLStages::Blit.bits() as u64, MTLStages::Blit.bits() as u64);
+                enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Blit, MTLStages::Blit, vis);
+                since.clear();
+                waits += 1;
+            }
+            since.push(*c);
+            if crate::env_flags::trace() {
+                eprintln!("m4dx: copy b2t (upload split) src={:x} off={} -> tex={:x} mip={} slice={}", c.src, c.src_offset, c.dst, c.mip, c.slice);
+            }
+            copy_b2t(&enc, &s.mtl, c.src_offset as u64, &t, c);
+            it.hoisted.push(*addr);
+        }
+        crate::stats::count(crate::stats::UPLOAD_SPLIT, ups.len() as u64);
+        crate::passlog::ev(|| format!("U h {} {} {why}", ups.len(), waits));
+        if ecl || upload_split() == 2 {
+            it.pl_cops += ups.len() as u32;
+            if dispatch_overlap() {
+                it.sync.dov.unknown();
+            }
+        } else {
+            // Nothing waits for this encoder as a whole: work after each upload's own position waits for it there.
+            crate::passlog::ev(|| format!("c {} upload", ups.len()));
+            enc.endEncoding();
+        }
+        Ok(())
+    }
+
+    /// M4DX_UPLOAD_SPLIT: the CopyBufferToTexture record at the start of `bytes` (which may start a compute run itself)
+    /// was encoded ahead of its run. Work from here on that may read the texture then waits for it as for the copy
+    /// here: the Blit stage, for both kinds of encoder (a dispatch continuing the open compute encoder takes an
+    /// encoder barrier with it, app_continue).
+    fn b2t_hoisted(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, bytes: &[u8]) -> Result<bool, &'static str> {
+        it.end_render();
+        self.upload_hoist(cb, it, bytes)?;
+        let Some(i) = it.hoisted.iter().position(|a| *a == bytes.as_ptr() as usize) else { return Ok(false) };
+        it.hoisted.swap_remove(i);
+        crate::passlog::ev(|| "U s".to_string());
+        it.sync.need_int(MTLStages::Blit, Sync::COMPUTE | Sync::RENDER);
+        Ok(true)
     }
 
     /// A compute encoder for a copy (or a copy's fix-up kernel): the open one of consecutive
@@ -5321,6 +5377,9 @@ struct Interp {
     ecl_cenc: bool,
     /// M4DX_TS_INLINE: a timestamp went into the open ExecuteCommandLists encoder, which stayed open (stamp_inline).
     ecl_stamped: bool,
+    /// M4DX_UPLOAD_SPLIT: CopyBufferToTexture records (addresses in the stream) already encoded ahead of the
+    /// compute run they were recorded in (Encoder::upload_hoist); at their own position they only order later work.
+    hoisted: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -5423,13 +5482,38 @@ fn resolve_stores(
 }
 
 /// A root signature and the CPU copy of its top-level argument buffer.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct RootState {
     sig: Option<Arc<RootSig>>,
     data: Vec<u8>,
 }
 
 impl RootState {
+    /// SetGraphicsRootSignature / SetComputeRootSignature. D3D12 leaves root arguments undefined after a
+    /// root signature change, but native drivers keep each argument whose parameter has the same type in
+    /// both (constants: the values both hold), and apps rely on it (vkd3d-proton
+    /// test_update_descriptor_tables_after_root_signature_change, test_uninit_root_parameters).
+    fn set_sig(&mut self, rs: Option<Arc<RootSig>>) {
+        let mut data = vec![0; rs.as_ref().map_or(0, |x| x.tlab_size as usize)];
+        if let (Some(old), Some(new)) = (&self.sig, &rs) {
+            for i in 0..old.offsets.len().min(new.offsets.len()) {
+                if old.param_kind(i).map(|k| k.0) != new.param_kind(i).map(|k| k.0) {
+                    continue;
+                }
+                let n = old.param_size(i).min(new.param_size(i));
+                let (a, b) = (old.offsets[i] as usize, new.offsets[i] as usize);
+                if let (Some(src), Some(dst)) = (self.data.get(a..a + n), data.get_mut(b..b + n)) {
+                    dst.copy_from_slice(src);
+                }
+            }
+        }
+        self.data = data;
+        if let Some((slot, va)) = rs.as_ref().and_then(|x| x.static_table) {
+            self.data[slot as usize..slot as usize + 8].copy_from_slice(&va.to_le_bytes());
+        }
+        self.sig = rs;
+    }
+
     fn write(&mut self, index: u32, offset: u32, bytes: &[u8]) {
         let Some(sig) = &self.sig else { return };
         let Some(&base) = sig.offsets.get(index as usize) else { return };
@@ -5642,6 +5726,187 @@ fn flush_deferred_overlap(cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut I
 fn timestamp_ns() -> u64 {
     static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     BASE.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+}
+
+/// CopyTextureRegion from a buffer footprint: the blit (`src_off` into `src`, `c`'s footprint and destination).
+fn copy_b2t(enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>, src: &ProtocolObject<dyn MTLBuffer>, src_off: u64, t: &crate::device::Texture, c: &wire::m4dx_cmd_copy_buffer_to_texture) {
+    unsafe {
+        enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
+            src,
+            src_off as _,
+            c.row_pitch as _,
+            (c.row_pitch as u64 * c.rows_per_image.max(1) as u64) as _,
+            MTLSize { width: c.w as _, height: c.hgt.max(1) as _, depth: c.d.max(1) as _ },
+            &t.mtl,
+            c.slice as _,
+            c.mip as _,
+            MTLOrigin { x: c.x as _, y: c.y as _, z: c.z as _ },
+            plane_option(t, c.plane),
+        )
+    };
+}
+
+/// M4DX_UPLOAD_SPLIT: at most this many records are looked at ahead of a compute run.
+const UPLOAD_SCAN_MAX: usize = 4096;
+
+/// M4DX_UPLOAD_SPLIT: the CopyBufferToTexture records of `bytes` (the stream from the dispatch that starts a compute
+/// run) that can be encoded ahead of everything from that dispatch up to themselves, as (record address, command).
+/// An upload qualifies only if no command before it in the scanned stretch may access (read or write) its destination
+/// texture or its source buffer footprint: dispatches by the SRVs and UAVs their pipeline's bindings resolve to through
+/// the bound compute root arguments and the descriptor heap (RootSig::srv_uav_use_with, uavres::resolve; whole
+/// resources), buffer copies by their byte ranges, uploads that stay by their texture and footprint. The scan stops at anything else: a dispatch whose accesses can't be told (heap indexing, unknown
+/// descriptors), an aliasing barrier, predication, queries, clears, other copies, draws, ExecuteIndirect, the end of
+/// the list. Root state is followed from the list's current state. Returns the stop reason too (M4DX_PASSLOG).
+fn upload_scan(it: &Interp, bytes: &[u8]) -> (Vec<(usize, wire::m4dx_cmd_copy_buffer_to_texture)>, &'static str) {
+    let mut out = Vec::new();
+    if it.predicate_skip || crate::env_flags::verify_copies() {
+        return (out, "pred");
+    }
+    let mut root = it.root[1].clone();
+    let mut cp = it.compute.clone();
+    // What the scanned commands may access: (unix handle, byte range; 0..MAX for all of it). Dispatches by their
+    // resolved bindings (uavres keys), copies by their resources and buffer ranges.
+    let mut touched: Vec<(u64, u64, u64)> = Vec::new();
+    let mut keys: Vec<u64> = Vec::new();
+    let all = |k: u64| (k, 0, u64::MAX);
+    let hits = |t: &[(u64, u64, u64)], (k, lo, hi): (u64, u64, u64)| t.iter().any(|&(h, a, b)| h == k && a < hi && lo < b);
+    let rtc = crate::rtc::on();
+    let mut b = bytes;
+    let mut n = 0;
+    // Only worth it when an upload that moves was recorded after a dispatch (it no longer waits behind it).
+    let (mut dispatched, mut useful) = (false, false);
+    let why = loop {
+        if b.len() < size_of::<wire::m4dx_cmd_header>() {
+            break "end";
+        }
+        if n >= UPLOAD_SCAN_MAX {
+            break "max";
+        }
+        n += 1;
+        let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(b.as_ptr() as *const _) };
+        let size = h.size as usize;
+        if size < size_of::<wire::m4dx_cmd_header>() || size > b.len() {
+            break "end";
+        }
+        let rec = &b[..size];
+        match h.op as u32 {
+            wire::M4DX_OP_SET_PIPELINE => {
+                let Ok(c) = read::<wire::m4dx_cmd_set_handle>(rec) else { break "rec" };
+                if let Some(p) = unsafe { handles::compute_pipeline(c.handle) } {
+                    cp = Some(p);
+                }
+            }
+            wire::M4DX_OP_SET_ROOT_SIGNATURE => {
+                let Ok(c) = read::<wire::m4dx_cmd_root_handle>(rec) else { break "rec" };
+                if c.compute != 0 {
+                    root.set_sig(unsafe { handles::rootsig(c.handle) });
+                }
+            }
+            wire::M4DX_OP_SET_ROOT_TABLE | wire::M4DX_OP_SET_ROOT_DESCRIPTOR => {
+                let Ok(c) = read::<wire::m4dx_cmd_root_address>(rec) else { break "rec" };
+                if c.compute != 0 {
+                    root.write(c.index, 0, &c.gpu_va.to_le_bytes());
+                }
+            }
+            wire::M4DX_OP_SET_ROOT_CONSTANTS => {
+                let c = read_partial::<wire::m4dx_cmd_root_constants>(rec);
+                if c.compute != 0 {
+                    let k = c.count.min(64) as usize;
+                    let v: Vec<u8> = c.values[..k].iter().flat_map(|v| v.to_le_bytes()).collect();
+                    root.write(c.index, c.offset * 4, &v);
+                }
+            }
+            // State only: no memory access.
+            wire::M4DX_OP_SET_DESCRIPTOR_HEAPS
+            | wire::M4DX_OP_SET_VIEWPORTS
+            | wire::M4DX_OP_SET_SCISSORS
+            | wire::M4DX_OP_SET_TOPOLOGY
+            | wire::M4DX_OP_SET_VERTEX_BUFFERS
+            | wire::M4DX_OP_SET_INDEX_BUFFER
+            | wire::M4DX_OP_SET_RENDER_TARGETS
+            | wire::M4DX_OP_SET_BLEND_FACTOR
+            | wire::M4DX_OP_SET_STENCIL_REF
+            | wire::M4DX_OP_SET_STENCIL_REFS
+            | wire::M4DX_OP_SET_DEPTH_BIAS
+            | wire::M4DX_OP_NOP => {}
+            wire::M4DX_OP_BARRIER => {
+                let Ok(c) = read::<wire::m4dx_cmd_barrier>(rec) else { break "rec" };
+                // Aliasing (texture 0, not a UAV barrier): another resource in the same memory may be in use.
+                if c.texture == 0 && !(c.state_before == 0x8 && c.state_after == 0x8) {
+                    break "alias";
+                }
+                // M4DX_RT_COMPRESS copies textures at some transitions (rtc_barrier).
+                if c.texture != 0 && rtc {
+                    touched.push(all(c.texture));
+                }
+            }
+            wire::M4DX_OP_DISPATCH => {
+                let Ok(c) = read::<wire::m4dx_cmd_dispatch>(rec) else { break "rec" };
+                if let Some(p) = &cp {
+                    if c.x != 0 && c.y != 0 && c.z != 0 && !p.skip {
+                        let hash = root.sig.as_ref().map_or(0, |s| s.ir.1);
+                        dispatched = true;
+                        keys.clear();
+                        crate::uavres::resolve(&p.rw, hash, &root.data, &mut keys);
+                        touched.extend(keys.iter().map(|&k| all(k)));
+                        if keys.contains(&crate::uavres::ANY) {
+                            crate::passlog::ev(|| format!("U a {:x} {} {} {}", p.hash, p.rw.any as u8, (p.rw.sig_hash == hash) as u8, p.rw.slots.len()));
+                            break "any";
+                        }
+                    }
+                }
+            }
+            wire::M4DX_OP_COPY_BUFFER => {
+                // Unpredicated: ResolveQueryData (timestamps, M4DX's own query passes).
+                if h.flags as u32 & wire::M4DX_CMD_UNPREDICATED != 0 {
+                    break "resolve";
+                }
+                let Ok(c) = read::<wire::m4dx_cmd_copy_buffer>(rec) else { break "rec" };
+                touched.push((c.src, c.src_offset, c.src_offset.saturating_add(c.size)));
+                touched.push((c.dst, c.dst_offset, c.dst_offset.saturating_add(c.size)));
+            }
+            wire::M4DX_OP_COPY_BUFFER_TO_TEXTURE => {
+                let Ok(c) = read::<wire::m4dx_cmd_copy_buffer_to_texture>(rec) else { break "rec" };
+                let (Some(t), Some(_)) = (unsafe { handles::texture(c.dst) }, unsafe { handles::buffer(c.src) }) else { break "rec" };
+                if sub_ok(&t, c.mip, c.slice) {
+                    // D24 goes through a conversion kernel and scratch memory: it stays.
+                    let d24 = c.plane == 0 && matches!(t.dxgi_format, 44 | 45);
+                    // The source footprint (whole rows of every image; at least what the copy reads).
+                    let len = c.row_pitch as u64 * c.rows_per_image.max(1) as u64 * c.d.max(1) as u64;
+                    let src = (c.src, c.src_offset as u64, (c.src_offset as u64).saturating_add(len.max(1)));
+                    if !d24 && c.dst != 0 && c.src != 0 && !hits(&touched, all(c.dst)) && !hits(&touched, src) {
+                        out.push((rec.as_ptr() as usize, c));
+                        useful |= dispatched;
+                    } else {
+                        touched.push(all(c.dst));
+                        touched.push(src);
+                    }
+                }
+            }
+            op => {
+                crate::passlog::ev(|| format!("U o {op} {n}"));
+                break "op";
+            }
+        }
+        b = &b[size..];
+    };
+    if !useful {
+        out.clear();
+    }
+    (out, why)
+}
+
+/// M4DX_UPLOAD_SPLIT: two uploads write overlapping texels (same texture, mip, slice and plane, overlapping boxes).
+fn b2t_overlap(a: &wire::m4dx_cmd_copy_buffer_to_texture, b: &wire::m4dx_cmd_copy_buffer_to_texture) -> bool {
+    let span = |o: u32, n: u32| (o as u64, o as u64 + n.max(1) as u64);
+    let meet = |(a0, a1): (u64, u64), (b0, b1): (u64, u64)| a0 < b1 && b0 < a1;
+    a.dst == b.dst
+        && a.mip == b.mip
+        && a.slice == b.slice
+        && a.plane == b.plane
+        && meet(span(a.x, a.w), span(b.x, b.w))
+        && meet(span(a.y, a.hgt), span(b.y, b.hgt))
+        && meet(span(a.z, a.d), span(b.z, b.d))
 }
 
 /// Metal asserts on out-of-range copies; D3D12 calls them undefined. Skip them instead.
@@ -7040,6 +7305,24 @@ fn gate_wait(f: &crate::device::Fence, ev: &ProtocolObject<dyn MTLSharedEvent>, 
 pub(crate) fn enc_fold() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("M4DX_ENC_FOLD").is_ok_and(|v| v.trim() == "0") && barrier_mode() == 0)
+}
+
+/// M4DX_UPLOAD_SPLIT (opt-in, default off): texture uploads (CopyBufferToTexture) recorded inside a run of dispatches
+/// that no earlier command of the run may access (upload_scan) are encoded ahead of the run, so the dispatches no
+/// longer wait behind a full barrier per upload (each folded copy takes an encoder barrier and an All->All queue
+/// barrier, transfer_continue). `=1`: in an encoder of their own before the run's compute encoder, which waits for
+/// all earlier work on the queue (a queue barrier before its blits only) and makes nothing wait for it at its end;
+/// `=2`: at the start of the run's own compute encoder, behind a queue barrier that only its blits wait at. The
+/// ExecuteCommandLists encoder (ENC_FOLD) takes them at its start in both modes: it waits for everything already.
+/// At each upload's own position, later work waits for the Blit stage (Sync::need_int), as it did for the copy.
+/// Only with the default barrier mode. research/upload_split.md.
+pub(crate) fn upload_split() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("M4DX_UPLOAD_SPLIT").as_deref().map(str::trim) {
+        Ok("1") if barrier_mode() == 0 => 1,
+        Ok("2") if barrier_mode() == 0 => 2,
+        _ => 0,
+    })
 }
 
 fn ecl_idle_skip() -> bool {
