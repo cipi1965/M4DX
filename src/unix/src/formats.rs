@@ -209,7 +209,7 @@ pub fn needs_format_view(dxgi: u32, base: F, flags: u32) -> bool {
     family_views_differ(dxgi, base)
 }
 
-/// M4DX_TEX_NARROW_SRGB=1 (opt-in; needs M4DX_TEX_USAGE_NARROW level 1, the default): level 1 also
+/// M4DX_TEX_NARROW_SRGB (default on since 2026-12-11, `=0` turns it off; needs M4DX_TEX_USAGE_NARROW level 1, the default): level 1 also
 /// leaves PixelFormatView off TYPELESS colour render targets without UNORDERED_ACCESS whose family
 /// members differ only by sRGB encoding (B8G8R8A8/X8 and BC1/2/3/7 families: `family_views_differ`
 /// is false for them). Metal allows a linear<->sRGB view without PFV, so these keep lossless
@@ -218,7 +218,7 @@ pub fn needs_format_view(dxgi: u32, base: F, flags: u32) -> bool {
 /// part of it (no UAV-only textures, no staged UAV clears).
 pub fn narrow_srgb() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_TEX_NARROW_SRGB").is_ok_and(|v| v == "1"))
+    *V.get_or_init(|| std::env::var("M4DX_TEX_NARROW_SRGB").map_or(true, |v| v.trim() != "0"))
 }
 
 /// The same format up to sRGB encoding: a view Metal allows without MTLTextureUsagePixelFormatView.
