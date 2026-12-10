@@ -83,6 +83,9 @@ done
 check depthtest     "$RUN" "$T/depthtest.exe" "Z:$ROOT/tests/triangle"
 check heapstest     "$RUN" "$T/heapstest.exe"
 check misctest      "$RUN" "$T/misctest.exe" "Z:$ROOT/tests/compute"
+# Pass-through "write to slice" GS: emulated (default), and dropped for the VS (M4DX_GS_PASSTHRU=1, gs_passthru.rs).
+check layertest     env M4DX_GS_PASSTHRU=0 "$RUN" "$T/layertest.exe" "Z:$ROOT/tests/layer"
+check layertest-passthru env M4DX_GS_PASSTHRU=1 "$RUN" "$T/layertest.exe" "Z:$ROOT/tests/layer"
 check typedtest     "$RUN" "$T/typedtest.exe" "Z:$ROOT/tests/typed"
 check typedtest-unaligned env TYPED_FIRST=7 "$RUN" "$T/typedtest.exe" "Z:$ROOT/tests/typed"
 check bctest        "$RUN" "$T/bctest.exe" "Z:$ROOT/tests/bc"

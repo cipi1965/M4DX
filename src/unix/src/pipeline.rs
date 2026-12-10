@@ -1257,6 +1257,27 @@ impl Pipeline {
         if let Some(g) = &so_gs {
             gs_code = g;
         }
+        // M4DX_GS_PASSTHRU: a GS that only routes triangles to a render-target slice is dropped, the VS
+        // writing the slice index itself (gs_passthru.rs). D3D12's checks above ran on the original stages.
+        let passthru_vs;
+        let mut vs_code = vs_code;
+        if !gs_code.is_empty() && so_gs.is_none() && p.hs_size == 0 && p.topology_type == 3 && crate::gs_passthru::enabled() {
+            match crate::gs_passthru::rewrite(vs_code, gs_code, ps_code) {
+                Ok(v) => {
+                    if crate::env_flags::trace() {
+                        eprintln!("m4dx: GS {:016x} dropped (pass-through to a slice; VS {:016x} writes the index)", shader_hash(gs_code), shader_hash(vs_code));
+                    }
+                    passthru_vs = v;
+                    vs_code = &passthru_vs;
+                    gs_code = &[];
+                }
+                Err(why) => {
+                    if crate::env_flags::trace() {
+                        eprintln!("m4dx: GS {:016x} kept: {why}", shader_hash(gs_code));
+                    }
+                }
+            }
+        }
         let hs_code: &[u8] = slice(p.hs, p.hs_size as u32);
         let ds_code: &[u8] = slice(p.ds, p.ds_size as u32);
         if vs_code.is_empty() {
