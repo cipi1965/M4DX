@@ -203,10 +203,22 @@ pub fn needs_format_view(dxgi: u32, base: F, flags: u32) -> bool {
     if uav && (level < 2 || (rt && level < 3) || dxgi == 67) {
         return true;
     }
-    if is_typeless(dxgi) && (level < 2 || is_depth(base)) {
+    if is_typeless(dxgi) && (level < 2 || is_depth(base)) && !(level == 1 && !uav && !is_depth(base) && narrow_srgb()) {
         return true;
     }
     family_views_differ(dxgi, base)
+}
+
+/// M4DX_TEX_NARROW_SRGB=1 (opt-in; needs M4DX_TEX_USAGE_NARROW level 1, the default): level 1 also
+/// leaves PixelFormatView off TYPELESS colour render targets without UNORDERED_ACCESS whose family
+/// members differ only by sRGB encoding (B8G8R8A8/X8 and BC1/2/3/7 families: `family_views_differ`
+/// is false for them). Metal allows a linear<->sRGB view without PFV, so these keep lossless
+/// compression. Unreal Engine 4 creates most of its 8-bit colour targets B8G8R8A8_TYPELESS
+/// (Hellblade: 38, 4 of them in the G-buffer). Level 2 includes this; this flag takes only this
+/// part of it (no UAV-only textures, no staged UAV clears).
+pub fn narrow_srgb() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_TEX_NARROW_SRGB").is_ok_and(|v| v == "1"))
 }
 
 /// The same format up to sRGB encoding: a view Metal allows without MTLTextureUsagePixelFormatView.

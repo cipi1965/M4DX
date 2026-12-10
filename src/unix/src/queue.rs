@@ -3047,6 +3047,7 @@ impl Encoder {
                         flush_deferred_overlap(cb, &mut it, d.gpu_va + c.dst_offset, c.size)?;
                         let enc = if unpredicated { self.transfer_encoder(cb, &mut it)? } else { self.copy_encoder(cb, &mut it, c.src, c.dst)? };
                         unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&s.mtl, c.src_offset as _, &d.mtl, c.dst_offset as _, c.size as _) };
+                        crate::passlog::ev(|| format!("Tb {} {} {} {:x}", c.size, s.mtl.storageMode().0, d.mtl.storageMode().0, h.flags));
                     }
                 }
                 wire::M4DX_OP_COPY_BUFFER_TO_TEXTURE => {
@@ -4607,6 +4608,9 @@ impl Encoder {
         }
         if crate::passlog::on() {
             let mut l = format!("R {w} {h}");
+            // `Ra`: each attachment texture's sample count, storage mode, compression type, usage and size.
+            let tx = |t: &ProtocolObject<dyn MTLTexture>| format!("{}:{}:{}:{:x}:{}x{}", t.sampleCount(), t.storageMode().0, t.compressionType().0, t.usage().0, t.width(), t.height());
+            let mut x = String::from("Ra");
             let la = |a: MTLLoadAction| match a { MTLLoadAction::Load => "L", MTLLoadAction::Clear => "C", _ => "D" };
             let sa = |a: MTLStoreAction| match a { MTLStoreAction::Store => "S", MTLStoreAction::Unknown => "?", _ => "D" };
             for i in 0..8 {
@@ -4614,11 +4618,13 @@ impl Encoder {
                 if let Some(t) = att.texture() {
                     let tex = if i < rts.count.min(8) as usize && mask & (1 << i) != 0 { rts.rt[i].texture } else { 0 };
                     l += &format!(" c{i}:{tex:x}:{}:{}:{}:{}{}", att.level(), att.slice() + att.depthPlane(), t.pixelFormat().0, la(att.loadAction()), sa(att.storeAction()));
+                    x += &format!(" c{i}:{}", tx(&t));
                 }
             }
             let da = rp.depthAttachment();
             if let Some(t) = da.texture() {
                 l += &format!(" d:{:x}:{}:{}:{}:{}{}", rts.depth.texture, da.level(), da.slice(), t.pixelFormat().0, la(da.loadAction()), sa(da.storeAction()));
+                x += &format!(" d:{}", tx(&t));
             }
             let st = rp.stencilAttachment();
             if st.texture().is_some() {
@@ -4628,6 +4634,8 @@ impl Encoder {
                 l += " ro";
             }
             crate::passlog::ev(|| l);
+            crate::passlog::ev(|| x);
+            crate::passlog::pass_start();
         }
         it.pl_draws = 0;
         it.sync.pass(ProtocolObject::from_ref(&*enc), &attachments(it.rts.as_ref()));
@@ -4886,6 +4894,7 @@ impl Encoder {
             crate::passlog::ev(|| format!("Du {:016x} {:016x} {} {} {}", p.shader_hashes[0], p.shader_hashes[1], p.geo_uav_access as u8, p.geo_writes_uavs as u8, p.writes_uavs as u8));
         }
         it.pass_uav_any |= p.uav_access;
+        crate::passlog::draw_pso(p.shader_hashes);
         let t_state = crate::stats::ops_enabled().then(std::time::Instant::now);
         let enc = it.enc.as_ref().unwrap();
         let any_args = it.rr_any_args;

@@ -16,7 +16,10 @@
 //! later in the pass, 2 discarded after the pass with nothing in between), `J b|i|k|d` (an EndQuery
 //! timestamp: at command-buffer level, inside the open encoder, inside it with the encoder kept open (M4DX_ENC_FOLD's
 //! ExecuteCommandLists encoder), or deferred to the next encoder: M4DX_TS_INLINE),
-//! `J n <count>` (deferred timestamps written at the start of this encoder), `J e <count>` (in an encoder of their own).
+//! `J n <count>` (deferred timestamps written at the start of this encoder), `J e <count>` (in an encoder of their own),
+//! `Ra` (after `R`: each attachment texture's sample count, storage mode, compression type, usage, size), `Dp <vs> <ps>`
+//! (a draw whose shaders differ from the previous draw's in the pass), `Tc <texture> <dxgi> <flags> <usage>` (texture created),
+//! `Tb <bytes> <src storage> <dst storage> <cmd flags>` (a CopyBufferRegion encoded).
 use std::cell::RefCell;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
@@ -32,6 +35,19 @@ pub fn on() -> bool {
 
 thread_local! {
     static BUF: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static LAST_PSO: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0, 0]) };
+}
+
+/// `Dp <vs> <ps>`: a draw whose pipeline's shaders (FNV-1a of the VS and PS bytecode) differ from the
+/// previous draw's in this pass (tools/replay/pass_cost.py). `pass_start` resets it at each `R` line.
+pub fn draw_pso(h: [u64; 2]) {
+    if on() && LAST_PSO.with(|l| l.replace(h)) != h {
+        ev(|| format!("Dp {:016x} {:016x}", h[0], h[1]));
+    }
+}
+
+pub fn pass_start() {
+    LAST_PSO.with(|l| l.set([0, 0]));
 }
 
 /// Adds a line to the list being encoded on this thread.

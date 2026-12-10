@@ -38,7 +38,9 @@ pipeline creation, bridge ms, encode ms), `gpu.csv` (every commit: GPU start/end
 `--no-images` skips the readbacks.
 `--dealias-rt` makes placed RT/UAV/typed-DS textures committed (research/tex_compression.md). Without it the replay
 sets `M4DX_TEX_USAGE_NARROW=0` unless the variable is set: hzd3/hzd4 were captured with PixelFormatView on every
-texture, and the narrowed textures of the default level 1 (since 2026-12-07) don't fit their placements. The other
+texture, and the narrowed textures of the default level 1 (since 2026-12-07) don't fit their placements. hb1 and
+ret1 replay fine with `M4DX_TEX_USAGE_NARROW=1` and should use it, or they run with PFV on every texture, unlike the
+live game (research/pass_cost.md). The other
 defaults of that date (`M4DX_ENC_FOLD`, `M4DX_TS_INLINE`, `M4DX_GPU_EVENT`) apply to replays as to live runs: an A/B
 against a build from before them needs `=0` on the newer arm to compare like with like.
 CPU ms is the frame's wall time: it includes the replayer's own work (reading the capture, patching streams, about
