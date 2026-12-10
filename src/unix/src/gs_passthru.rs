@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-//! `M4DX_GS_PASSTHRU=1` (opt-in): graphics pipelines whose geometry shader only routes each triangle to a
+//! `M4DX_GS_PASSTHRU` (default on since 2026-12-11, `=0` turns it off): graphics pipelines whose geometry shader only routes each triangle to a
 //! render-target array slice are drawn without it. The slice index moves into the vertex shader
 //! (SV_RenderTargetArrayIndex, Metal's vertex-stage `[[render_target_array_index]]`), so the pipeline is a
 //! plain render pipeline instead of MSC's geometry emulation (object + mesh stages). On Apple GPUs without
@@ -30,10 +30,10 @@
 //! copied.
 use crate::sig::{Element, Kind};
 
-/// `M4DX_GS_PASSTHRU=1` turns it on (default off).
+/// On unless `M4DX_GS_PASSTHRU=0` (default on since 2026-12-11).
 pub fn enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_GS_PASSTHRU").is_ok_and(|v| v.trim() == "1"))
+    *V.get_or_init(|| std::env::var("M4DX_GS_PASSTHRU").map_or(true, |v| v.trim() != "0"))
 }
 
 /// D3D_NAME_RENDER_TARGET_ARRAY_INDEX (also the tokenized format's name for it).
