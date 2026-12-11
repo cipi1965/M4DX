@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // rrnarrowtest shaders (M4DX_RR_NARROW): a slow pixel shader writes a render target only at the end of a
-// loop; later passes read it in the pixel shader only, or in the vertex shader.
+// loop; later passes read it in the pixel shader only, or in the vertex shader (or a geometry shader).
+// rrnarrowtest's `dxbc` modes compile this file at run time (vs_5_0/gs_5_0/ps_5_0) and strip its reflection.
 cbuffer K : register(b0) { uint value; uint iters; };
 ByteAddressBuffer t0 : register(t0);   // unrelated buffer (all zeros), read by vertex shaders
 Texture2D<uint> t1 : register(t1);     // the texture the slow pass rendered
@@ -17,6 +18,14 @@ float4 corner(uint id)
 VSOut VSOther(uint id : SV_VertexID) { VSOut o; o.pos = corner(id); o.v = t0.Load(0); return o; }
 // Reads the rendered texture t1 in the vertex shader.
 VSOut VSTex(uint id : SV_VertexID) { VSOut o; o.pos = corner(id); o.v = t1.Load(int3(0, 0, 0)); return o; }
+
+// Reads the rendered texture t1 in a geometry shader (after VSOther): an emulated GS.
+[maxvertexcount(3)]
+void GSTex(triangle VSOut i[3], inout TriangleStream<VSOut> s)
+{
+    uint v = t1.Load(int3(0, 0, 0));
+    for (uint k = 0; k < 3; k++) { VSOut o = i[k]; o.v += v; s.Append(o); }
+}
 
 // Writes value + 1 after a slow loop (iters iterations).
 uint PSSlow(VSOut i) : SV_Target

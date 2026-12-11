@@ -40,6 +40,14 @@
 //! test of the twin path; still records). `M4DX_RT_COMPRESS_PROFILE=<file>` sets the profile path
 //! (default `~/Library/Caches/M4DX/rtc/<exe>.txt`). `M4DX_RT_COMPRESS_LOG=1` logs each candidate's
 //! decision with the heap size and alignment of both layouts (the reliable compression signal).
+//!
+//! Profiles and M4DX_DXBC_BINDINGS: feedback bits are sticky, and what the feedback check can resolve depends
+//! on that flag (sig::dxbc_decl_bindings). Without it, every pixel shader whose SM 4/5 bytecode has no RDEF
+//! (Unreal Engine 4) counts as sampling every attachment, so a profile learned without it marks nearly every
+//! candidate of such a game as a feedback target, for good. With `M4DX_DXBC_BINDINGS` >= 1 the default profile
+//! is therefore a separate file, `<exe>.decl.txt`, learned from scratch (its first session only learns); turning
+//! the flag off again goes back to `<exe>.txt`, whose bits are still right for that mode. An explicit
+//! `M4DX_RT_COMPRESS_PROFILE` is used as given: give each mode its own file (A/B arms).
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
@@ -201,7 +209,9 @@ fn profile_path() -> Option<PathBuf> {
         .or_else(|| std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())))
         .unwrap_or_else(|| "unknown".into());
     let name: String = exe.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect();
-    Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Caches/M4DX/rtc").join(format!("{name}.txt")))
+    // M4DX_DXBC_BINDINGS: its own profile (module doc, "Profiles and M4DX_DXBC_BINDINGS").
+    let mode = if crate::sig::dxbc_decl_bindings() >= 1 { ".decl" } else { "" };
+    Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Caches/M4DX/rtc").join(format!("{name}{mode}.txt")))
 }
 
 fn profile() -> &'static Mutex<Profile> {

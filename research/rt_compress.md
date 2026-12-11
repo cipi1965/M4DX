@@ -210,3 +210,9 @@ Live HZD (popcheck, M2 Pro):
 
 ### M5 Max
 The device check finds that ShaderWrite keeps compression there, so the default does nothing.
+
+## UE4 shaders without RDEF (2026-12-12)
+Hellblade and Returnal strip RDEF from their SM 5.0 shaders, so the feedback check above can't resolve their pixel
+shaders' bindings and flags almost every candidate (hb1 6 of 8). `M4DX_DXBC_BINDINGS` (opt-in) reads the bindings
+from the declarations instead, and keeps its RT_COMPRESS profile in a separate file (`<exe>.decl.txt`) so the
+sticky feedback bits learned without it don't carry over: research/dxbc_bindings.md.

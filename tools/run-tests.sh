@@ -42,6 +42,15 @@ check synctest      "$RUN" "$T/synctest.exe" "Z:$ROOT/tests/sync"
 check copysynctest  "$RUN" "$T/copysynctest.exe" "Z:$ROOT/tests/sync"
 check rrnarrowtest   "$RUN" "$T/rrnarrowtest.exe" "Z:$ROOT/tests/sync"
 check rrnarrowtest-keep env M4DX_PASS_KEEP=1 "$RUN" "$T/rrnarrowtest.exe" "Z:$ROOT/tests/sync"
+# Stripped SM 5.0 DXBC (no RDEF, as Unreal Engine 4 ships it), compiled at run time: the vertex-side reads
+# resolved from the declarations (M4DX_DXBC_BINDINGS=2) or not (unset); the read of T in a VS or in an emulated GS.
+if [ -f "$DXILCONV_LIB" ]; then
+  for db in 0 2; do
+    check "rrnarrowtest-dxbc-db$db" env M4DX_DXBC_BINDINGS=$db "$RUN" "$T/rrnarrowtest.exe" "Z:$ROOT/tests/sync" dxbc
+    check "rrnarrowtest-dxbc-gs-db$db" env M4DX_DXBC_BINDINGS=$db "$RUN" "$T/rrnarrowtest.exe" "Z:$ROOT/tests/sync" dxbc-gs
+  done
+  check rrnarrowtest-dxbc-keep-db2 env M4DX_DXBC_BINDINGS=2 M4DX_PASS_KEEP=1 "$RUN" "$T/rrnarrowtest.exe" "Z:$ROOT/tests/sync" dxbc
+fi
 # UAV barriers between draws of one render pass, cross-pixel: without M4DX_INPASS_SPLIT=1 scenario E (write
 # after read in a pass continued from the previous list) fails, so the default run leaves it out.
 check inpasstest    "$RUN" "$T/inpasstest.exe" "Z:$ROOT/tests/sync" 64 ABCDFG
@@ -100,6 +109,18 @@ check clearfoldtest-fold env M4DX_CLEAR_FOLD=1 "$RUN" "$T/clearfoldtest.exe"
 check clearfoldtest-fold-qt1 env M4DX_CLEAR_FOLD=1 M4DX_QUEUE_THREADS=1 M4DX_QUEUE_CHUNK=1 "$RUN" "$T/clearfoldtest.exe"
 check rtctest       "$RUN" "$T/rtctest.exe"
 check rtctest-forced env M4DX_RT_COMPRESS=3 M4DX_RT_COMPRESS_PROFILE="${TMPDIR:-/tmp}/m4dx-rtctest.profile" "$RUN" "$T/rtctest.exe"
+# RT_COMPRESS's feedback check with stripped SM 5.0 DXBC: a draw sampling its own render target is a feedback
+# target with M4DX_DXBC_BINDINGS (declarations) and without it (unresolved = any); with it, one sampling another
+# texture is not. A fresh profile per run.
+if [ -f "$DXILCONV_LIB" ]; then
+  RTCFB="${TMPDIR:-/tmp}/m4dx-rtcfeedback.profile"
+  for db in 0 1 2; do
+    [ $db = 0 ] && want=any || want=decl
+    rm -f "$RTCFB"
+    check "rtcfeedbacktest-db$db" env M4DX_RT_COMPRESS=2 M4DX_RT_COMPRESS_PROFILE="$RTCFB" M4DX_DXBC_BINDINGS=$db "$RUN" "$T/rtcfeedbacktest.exe" "Z:$RTCFB" $want
+  done
+  rm -f "$RTCFB"
+fi
 check discardtest   "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
 check discardtest-queue env M4DX_ENCODE_ASYNC=queue "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
 check discardtest-off env M4DX_DISCARD=0 "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
