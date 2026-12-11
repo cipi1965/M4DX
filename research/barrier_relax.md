@@ -151,6 +151,25 @@ all windows summed) `f` changes neither render nor compute encoder counts (R 854
 compute encoder, within run-to-run variation of timestamp/query work) and removes 352 producer barriers and
 352 `Q 2 2` over the replay.
 
+**Second counter pitfall: speculative chunk encodes (fixed in stats.rs / submit_chunks).** With
+`M4DX_QUEUE_THREADS` (default 2) a helper encodes a chunk of a call from a *predicted* start state (the
+SyncTail that chunk began with last time); when the previous chunk actually ends in another state (or the chunk
+has to wait for the GPU, DEFERRED), the helper's encode is dropped and the queue thread encodes the chunk again.
+The dropped encode's `encoders`, `barriers`, `barrier_kinds`, `cenc`, `cfold` and `pass_end` were counted
+anyway; the passlog only keeps the committed encode. On hzd4 (M5 Max) 62 of 240 helper chunks missed, and
+6872 of the 17958 encoders counted over the replay came from dropped encodes. That is why the Mac mini saw
+`f` raise `encoders` (+11/frame) and `barriers` (+17/frame) on m4c1 with an identical passlog: on that
+capture `f` presumably changes which chunks miss their prediction (the tail's `attachments` is part of the
+predicted state), so more work is encoded twice; not reproduced on hzd4/hb1 here (hb1 has no helper chunks),
+the new `spec_miss_<why>` census on m4c1 will say. The second encode is a CPU cost on the queue thread, not
+extra GPU work. Now a helper's counts are held on its thread (`stats::Held`) and counted only when its chunk
+is committed; dropped ones go to `spec_dropped_encoders` / `spec_dropped_barriers`, and each miss is
+classified in `barrier_kinds` as `spec_miss_<why>` (carried, pending, attachments, geo, uav, states, undef,
+timestamps). hzd4 after the change: `encoders` 11088 = render 8549 + compute 1869 + clear passes 670 (the
+passlog's count), misses all `spec_miss_geo` (59) / `spec_miss_pending` (3), the same with `f`. The tail's
+attachments are now kept sorted (a set; order never mattered to the encoding), so order alone can't make a
+prediction miss. Encoding is unchanged: hb1 images byte-identical to the previous build for `0`, `f`, `=1`.
+
 hzd4 short m2ab with the fixed agg (4 rounds; round 4 dropped, `f` ran at 1193 MHz there): encoders/frame off
 299.1, `f` 299.0, `=1` 299.0; barriers/frame 715.5 / 701.8 / 597.8; GPU busy `f` +0.05 % [IQR −0.26, +0.21],
 `=1` −0.7 % (Mcycles −0.8 %). `f` stays in `=1`: it only removes barriers; on the M5 Max it is time-neutral,

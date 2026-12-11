@@ -798,9 +798,9 @@ impl Queue {
                 }
                 std::mem::replace(&mut *g, ChunkState::Taken)
             };
-            let (ctx, res, ts) = match taken {
-                ChunkState::Queued(ctx) => (ctx, None, None),
-                ChunkState::Done(ctx, res, ts) => (ctx, Some(res), ts),
+            let (ctx, res, ts, held) = match taken {
+                ChunkState::Queued(ctx) => (ctx, None, None, None),
+                ChunkState::Done(ctx, res, ts, held) => (ctx, Some(res), ts, Some(held)),
                 ChunkState::Running | ChunkState::Taken => continue,
             };
             back.push(ctx);
@@ -813,6 +813,15 @@ impl Queue {
             };
             // M4DX_TS_MODE=cpu: the chunk's timestamp work applied in queue order, if it still holds.
             let spec_ok = matches!(res, Some(Ok(_))) && !prev.carried && input == job.input && crate::timestamps::spec_apply(ts);
+            if matches!(res, Some(Ok(_))) && !spec_ok {
+                crate::stats::barrier_kind(Self::spec_miss_why(prev.carried, &input, &job.input), 0, 0);
+            }
+            // M4DX_STATS: count the helper's encode only if it is committed.
+            match held {
+                Some(h) if spec_ok => h.apply(),
+                Some(h) => h.drop_counts(),
+                None => {}
+            }
             err = match res {
                 Some(Ok((groups, log, out))) if spec_ok => {
                     crate::stats::count(crate::stats::QUEUE_SPEC_HIT, 1);
@@ -850,7 +859,33 @@ impl Queue {
         err.map(|_| ())
     }
 
-    /// One chunk of `submit_chunks` on the queue's thread: its lists in one command buffer, committed (and
+    /// M4DX_STATS: why a helper's chunk was encoded again (as a `barrier_kinds` entry `spec_miss_<why>:0x0>0x0`): the
+/// previous chunk carried a pass into it, or the first part of its predicted start state that differed.
+fn spec_miss_why(carried: bool, actual: &ChunkIn, guess: &ChunkIn) -> &'static str {
+    if carried {
+        return "spec_miss_carried";
+    }
+    match (&actual.tail, &guess.tail) {
+        (Some(a), Some(g)) if a != g => {
+            if a.pending != g.pending {
+                "spec_miss_pending"
+            } else if a.attachments != g.attachments {
+                "spec_miss_attachments"
+            } else if a.geo_wait != g.geo_wait || a.geo_res != g.geo_res {
+                "spec_miss_geo"
+            } else if a.uav_access != g.uav_access || a.uav_geo_deferred != g.uav_geo_deferred {
+                "spec_miss_uav"
+            } else {
+                "spec_miss_states"
+            }
+        }
+        (a, g) if a != g => "spec_miss_tail",
+        _ if actual.undef != guess.undef => "spec_miss_undef",
+        _ => "spec_miss_timestamps",
+    }
+}
+
+/// One chunk of `submit_chunks` on the queue's thread: its lists in one command buffer, committed (and
     /// at list boundaries where `chunk_due`, as `submit_now`). `ecl_barrier`: the ExecuteCommandLists
     /// barrier first. `tail` / `ecl`: the state the chunk starts from (`ChunkIn`); `last`: the call's last
     /// chunk. Returns the state it ends with.
@@ -1310,7 +1345,8 @@ enum ChunkState {
     Queued(EncodeContext),
     Running,
     /// With the chunk's M4DX_TS_MODE=cpu log (timestamps::spec_apply).
-    Done(EncodeContext, Result<(Vec<Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>>>, Vec<String>, ChunkOut), &'static str>, Option<crate::timestamps::SpecLog>),
+    /// And its M4DX_STATS counts, held until it is committed (stats::Held).
+    Done(EncodeContext, Result<(Vec<Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>>>, Vec<String>, ChunkOut), &'static str>, Option<crate::timestamps::SpecLog>, crate::stats::Held),
     Taken,
 }
 
@@ -1332,9 +1368,13 @@ impl ChunkJob {
         };
         let lists: Vec<&[u8]> = self.lists.iter().map(|&(p, n)| unsafe { std::slice::from_raw_parts(p as *const u8, n) }).collect();
         crate::timestamps::spec_begin();
-        let r = crate::stats::timed_cpu(crate::stats::QUEUE_PAR_CHUNKS, crate::stats::QUEUE_PAR_CPU, || ctx.encode_lists(&lists, self.window, self.input.tail.clone(), self.ecl.clone(), self.last));
+        let (r, held) = crate::stats::timed_cpu(crate::stats::QUEUE_PAR_CHUNKS, crate::stats::QUEUE_PAR_CPU, || {
+            crate::stats::hold_begin();
+            let r = ctx.encode_lists(&lists, self.window, self.input.tail.clone(), self.ecl.clone(), self.last);
+            (r, crate::stats::hold_take())
+        });
         let ts = crate::timestamps::spec_take();
-        *self.st.lock().unwrap_or_else(|e| e.into_inner()) = ChunkState::Done(ctx, r, ts);
+        *self.st.lock().unwrap_or_else(|e| e.into_inner()) = ChunkState::Done(ctx, r, ts, held);
         self.cv.notify_all();
     }
 }
@@ -5984,9 +6024,12 @@ impl Sync {
 
     /// What the next list of the call starts from (after the list's encoders ended).
     fn take_tail(&mut self) -> SyncTail {
+        // A set: sorted, so a helper's predicted start state (submit_chunks) doesn't miss on order alone.
+        let mut attachments = std::mem::take(&mut self.attachments);
+        attachments.sort_unstable();
         SyncTail {
             pending: std::mem::take(&mut self.app),
-            attachments: std::mem::take(&mut self.attachments),
+            attachments,
             geo_wait: self.geo_wait,
             geo_res: std::mem::take(&mut self.geo_res),
             uav_access: self.uav_access,
