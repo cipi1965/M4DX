@@ -1235,7 +1235,7 @@ fn may_adopt_carry(mut bytes: &[u8]) -> bool {
             return true;
         }
         let op = h.op as u32;
-        if op == wire::M4DX_OP_DRAW || op == wire::M4DX_OP_DRAW_INDEXED {
+        if op == wire::M4DX_OP_DRAW || op == wire::M4DX_OP_DRAW_INDEXED || indirect_draw(op, &bytes[..size]) {
             return true;
         }
         if !(clear_neutral(op) || op == wire::M4DX_OP_BARRIER) {
@@ -1258,7 +1258,7 @@ fn may_leave_pass(mut bytes: &[u8]) -> bool {
             return true;
         }
         let op = h.op as u32;
-        if op == wire::M4DX_OP_DRAW || op == wire::M4DX_OP_DRAW_INDEXED {
+        if op == wire::M4DX_OP_DRAW || op == wire::M4DX_OP_DRAW_INDEXED || indirect_draw(op, &bytes[..size]) {
             draw = true;
         } else if !(clear_neutral(op) || op == wire::M4DX_OP_BARRIER) {
             draw = false;
@@ -1266,6 +1266,27 @@ fn may_leave_pass(mut bytes: &[u8]) -> bool {
         bytes = &bytes[size..];
     }
     draw
+}
+
+/// M4DX_CHUNK_EI=1 (opt-in): `may_adopt_carry` / `may_leave_pass` count an ExecuteIndirect of draws as a draw.
+/// Such a list can leave its render pass open for the next list (Carry) just like a plain draw, so without
+/// this the plan can cut a call between two lists that carry a pass: the previous chunk then ends with
+/// `carried` set and the helper's encode of the next chunk is always dropped and encoded again on the
+/// queue thread (queue_spec_miss; ret1: ~4.3 of ~6.2 helper chunks per frame, spec_miss_carried in #308's
+/// census), after the queue thread waited for it (queue_par_wait). Only the choice of cut points changes;
+/// the encoding is the same either way. Read once.
+fn chunk_ei() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_CHUNK_EI").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// M4DX_CHUNK_EI: the record `rec` is an ExecuteIndirect whose commands are draws.
+fn indirect_draw(op: u32, rec: &[u8]) -> bool {
+    if op != wire::M4DX_OP_EXECUTE_INDIRECT || !chunk_ei() {
+        return false;
+    }
+    let c: wire::m4dx_cmd_execute_indirect = read_partial(rec);
+    c.kind == wire::M4DX_INDIRECT_DRAW || c.kind == wire::M4DX_INDIRECT_DRAW_INDEXED
 }
 
 /// M4DX_CLEAR_FOLD=l: the list may end with clears pending (Interp::pending_clears), which go on to the next
