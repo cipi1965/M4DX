@@ -5,6 +5,9 @@ Per run: mean GPU busy / span / CPU ms per frame over frames >= --first (frames.
 run's last `m4dx stats:` window (M4DX_STATS_GPUFREQ), Mcycles/frame = busy x MHz. A round is dropped when its
 arms' MHz differ by more than --mhz-tol (default 10 %), since busy time then mostly measures the clock.
 Paired per-round deltas of every arm against the baseline (the first arm in runs.txt, or --base), median and IQR.
+Counters (--count): summed over all of the run's `m4dx stats:` windows, per replayed frame (all frames). The stats
+windows are ~2 s of wall time, so the last one covers a different share of the replay from run to run; dividing
+only its count by the frames (as before) made e.g. hb1's encoders/frame read 45.5 or 56.3 for identical encodings.
 Generalised from out/m3vm4/fix-gpuevent/ana.py.
 
 usage: python3 tools/replay/m2ab_agg.py OUTDIR [--first 5] [--mhz-tol 0.10] [--base NAME] [--count KEY ...]
@@ -17,7 +20,7 @@ ap.add_argument("--first", type=int, default=5)
 ap.add_argument("--mhz-tol", type=float, default=0.10)
 ap.add_argument("--base")
 ap.add_argument("--count", nargs="*", default=["commits", "encoders", "barriers"],
-                help="stats counters reported per frame (last stats window)")
+                help="stats counters reported per frame (all stats windows / all frames)")
 a = ap.parse_args()
 
 order = []
@@ -37,7 +40,8 @@ for f in sorted(os.listdir(a.dir)):
     fc = os.path.join(a.dir, f"{arm}-{r}", "frames.csv")
     if not os.path.exists(fc):
         continue
-    rows = [x for x in csv.DictReader(open(fc)) if int(x["frame"]) >= a.first]
+    allrows = list(csv.DictReader(open(fc)))
+    rows = [x for x in allrows if int(x["frame"]) >= a.first]
     if not rows:
         continue
     stats = [l for l in open(os.path.join(a.dir, f), errors="replace") if l.startswith("m4dx stats")]
@@ -46,8 +50,8 @@ for f in sorted(os.listdir(a.dir)):
         mm = re.search(r"gpu_clock mhz=(\d+)", stats[-1])
         mhz = float(mm.group(1)) if mm else None
         for k in a.count:
-            mm = re.search(r"\| " + re.escape(k) + r" n=(\d+)", stats[-1])
-            cnt[k] = int(mm.group(1)) / len(rows) if mm else 0.0
+            total = sum(int(mm.group(1)) for l in stats for mm in [re.search(r"\| " + re.escape(k) + r" n=(\d+)", l)] if mm)
+            cnt[k] = total / len(allrows)
     busy = st.mean(float(x["gpu_busy_ms"]) for x in rows)
     runs[r][arm] = dict(busy=busy, span=st.mean(float(x["gpu_span_ms"]) for x in rows),
                         cpu=st.mean(float(x["cpu_ms"]) for x in rows), mhz=mhz,

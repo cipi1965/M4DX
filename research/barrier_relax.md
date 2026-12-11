@@ -140,6 +140,22 @@ frame) at no measurable cost or gain here, which is what the M5 Max shows for qu
 (research/dispatch_overlap.md); on Apple8 each costs 6–20 µs live (research/m3vm4_sync.md), so they are
 the part that needs the M2 Pro.
 
+**Counter pitfall (fixed in tools/replay/m2ab_agg.py):** the agg's per-frame `encoders` / `barriers` /
+`commits` used to be the *last* `m4dx stats:` window's counts divided by all frames. The windows are ~2 s of
+wall time, so the last one covers 3 or 4 windows' worth of the replay depending on timing: hb1's identical
+encodings read 45.5 or 56.3 encoders/frame in different runs (last-window counts 2504 vs 3685, run totals 4021
+in every run of every arm). The Mac mini's m4c1 report of `f` raising encoders 249.9 → 262.0 and barriers
+630 → 650 per frame has that signature (both rise together). The agg now sums every window and divides by all
+frames: hb1 encoders/frame 67.0 in all six arms, barriers off 451 / `f` 439 / `=1` 176. On hzd4 (single runs,
+all windows summed) `f` changes neither render nor compute encoder counts (R 8549, C 1866 vs 1867: one
+compute encoder, within run-to-run variation of timestamp/query work) and removes 352 producer barriers and
+352 `Q 2 2` over the replay.
+
+hzd4 short m2ab with the fixed agg (4 rounds; round 4 dropped, `f` ran at 1193 MHz there): encoders/frame off
+299.1, `f` 299.0, `=1` 299.0; barriers/frame 715.5 / 701.8 / 597.8; GPU busy `f` +0.05 % [IQR −0.26, +0.21],
+`=1` −0.7 % (Mcycles −0.8 %). `f` stays in `=1`: it only removes barriers; on the M5 Max it is time-neutral,
+and the Mac mini's paired Mcycles for it were −0.35 %.
+
 ### Conformance
 
 With `M4DX_BARRIER_RELAX=1` exported for everything (bottle m4dx-conf-m, PE DLLs reinstalled from this tree):
