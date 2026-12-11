@@ -27,7 +27,8 @@
 //! a gpuEvent report's fault address (hex): `Ha <address> <size> <kind>` / `Hr <address>` / `Hf <address> <size>` (a heap,
 //! or a committed buffer's own: created, released by the app, freed), `Ba` / `Br` / `Bf` (the same for buffers; `Br` alone
 //! is a placed one), `Ta` / `Tr` / `Tf` (committed textures, by resource ID: Metal gives them no address). faultlog.rs keeps
-//! the same lines in memory without the pass log.
+//! the same lines in memory without the pass log. `Dz <use> <write masks> <ro> <scissor>`
+//! (what the draw's pipeline does to the attachments, Pipeline::att_use; when it changes within the pass).
 use std::cell::RefCell;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
@@ -44,6 +45,7 @@ pub fn on() -> bool {
 thread_local! {
     static BUF: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static LAST_PSO: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0, 0]) };
+    static LAST_USE: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /// `Dp <vs> <ps>`: a draw whose pipeline's shaders (FNV-1a of the VS and PS bytecode) differ from the
@@ -56,6 +58,15 @@ pub fn draw_pso(h: [u64; 2]) {
 
 pub fn pass_start() {
     LAST_PSO.with(|l| l.set([0, 0]));
+    LAST_USE.with(|l| l.borrow_mut().clear());
+}
+
+/// `Dz <att_use> <write masks> <ro> <scissor x,y,w,h>`: logged when it differs from the pass's previous draw.
+pub fn draw_use(s: String) {
+    if on() && LAST_USE.with(|l| *l.borrow() != s) {
+        LAST_USE.with(|l| *l.borrow_mut() = s.clone());
+        ev(|| s);
+    }
 }
 
 /// Adds a line to the list being encoded on this thread.

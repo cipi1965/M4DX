@@ -584,6 +584,10 @@ pub struct Pipeline {
     pub uav_access: bool,
     /// FNV-1a of the VS and PS bytecode (the M4DX_SHADER_DUMP names), for M4DX_PASSLOG only (0 without it).
     pub shader_hashes: [u64; 2],
+    /// What its draws do to the attachments (`att_use`): bit 0 depth test (not ALWAYS), 1 depth write,
+    /// 2 stencil test, 3 stencil write, 4 alpha-to-coverage, 5 sample mask, bits 8-15 colour RT i blends
+    /// with the destination; `[1]`: RT i's write mask in bits 4i..4i+3. Passlog `Dz` and M4DX_ATT_TRIM.
+    pub att_use: [u32; 2],
     /// M4DX_RR_NARROW: the resources its vertex-side stages may read through SRVs or UAVs.
     pub rr_geo: crate::uavres::UavUse,
     /// M4DX_RT_COMPRESS: the resources its pixel shader may read (feedback check, queue.rs
@@ -1688,8 +1692,53 @@ impl Pipeline {
             rr_geo,
             rtc_ps,
             shader_hashes: if crate::passlog::on() { [shader_hash(vs_code), shader_hash(ps_code)] } else { [0, 0] },
+            att_use: att_use(p),
         })
     }
+}
+
+/// `Pipeline::att_use` from the D3D12 description.
+pub fn att_use(p: &wire::m4dx_pipeline_create_graphics_params) -> [u32; 2] {
+    const ZERO: u32 = 1;
+    const ALWAYS: u32 = 8;
+    const KEEP: u32 = 1;
+    let mut a = 0u32;
+    if p.depth_enable != 0 && p.depth_func != ALWAYS {
+        a |= 1;
+    }
+    if p.depth_enable != 0 && p.depth_write != 0 {
+        a |= 2;
+    }
+    if p.stencil_enable != 0 {
+        let tests = |s: &[u32; 4]| s[3] != ALWAYS;
+        let writes = |s: &[u32; 4]| s[..3].iter().any(|&o| o != KEEP);
+        if tests(&p.stencil_front) || tests(&p.stencil_back) {
+            a |= 4;
+        }
+        if p.stencil_write_mask & 0xffff != 0 && (writes(&p.stencil_front) || writes(&p.stencil_back)) {
+            a |= 8;
+        }
+    }
+    if p.alpha_to_coverage != 0 {
+        a |= 16;
+    }
+    if p.sample_mask != u32::MAX && p.sample_mask & ((1u32 << p.sample_count.clamp(1, 31)) - 1) != (1u32 << p.sample_count.clamp(1, 31)) - 1 {
+        a |= 32;
+    }
+    let mut m = 0u32;
+    for i in 0..(p.rt_count as usize).min(8) {
+        let b = &p.blend[i];
+        // D3D12_BLEND: DEST_ALPHA 7, INV_DEST_ALPHA 8, DEST_COLOR 9, INV_DEST_COLOR 10, SRC_ALPHA_SAT 11;
+        // D3D12_BLEND_OP MIN 4, MAX 5.
+        let dst_src = |f: u32| (7..=11).contains(&f);
+        if b.enable != 0
+            && (b.dst != ZERO || b.dst_alpha != ZERO || dst_src(b.src) || dst_src(b.src_alpha) || matches!(b.op, 4 | 5) || matches!(b.op_alpha, 4 | 5))
+        {
+            a |= 1 << (8 + i);
+        }
+        m |= (b.write_mask & 0xf) << (4 * i);
+    }
+    [a, m]
 }
 
 pub fn cstr_pub(b: &[core::ffi::c_char]) -> &str {
