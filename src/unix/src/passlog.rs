@@ -19,7 +19,9 @@
 //! `J n <count>` (deferred timestamps written at the start of this encoder), `J e <count>` (in an encoder of their own),
 //! `Ra` (after `R`: each attachment texture's sample count, storage mode, compression type, usage, size), `Dp <vs> <ps>`
 //! (a draw whose shaders differ from the previous draw's in the pass), `Tc <texture> <dxgi> <flags> <usage>` (texture created),
-//! `Tb <bytes> <src storage> <dst storage> <cmd flags>` (a CopyBufferRegion encoded).
+//! `Tb <bytes> <src storage> <dst storage> <cmd flags>` (a CopyBufferRegion encoded), `te` / `tq` (a copy's encoder barrier /
+//! All->All queue barrier in the open compute encoder), `tes` / `tqs` / `Qs <after> <before>` (one left out by
+//! M4DX_BARRIER_RELAX c / q), `fa <n>` (M4DX_BARRIER_RELAX=f: a pass ordered all earlier fragment work, n attachments forgotten).
 use std::cell::RefCell;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};

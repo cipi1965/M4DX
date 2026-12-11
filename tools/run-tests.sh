@@ -48,6 +48,15 @@ check inpasstest    "$RUN" "$T/inpasstest.exe" "Z:$ROOT/tests/sync" 64 ABCDFG
 check inpasstest-split env M4DX_INPASS_SPLIT=1 "$RUN" "$T/inpasstest.exe" "Z:$ROOT/tests/sync"
 check inpasstest-keep env M4DX_PASS_KEEP=1 "$RUN" "$T/inpasstest.exe" "Z:$ROOT/tests/sync" 64 ABCDFG
 check dispatchordertest "$RUN" "$T/dispatchordertest.exe" "Z:$ROOT/tests/sync"
+# M4DX_BARRIER_RELAX=1 (q: queue barriers an open compute encoder already took, c: encoder barriers between
+# independent copies, f: render-target order already covered by a later pass's barriers): the sync tests with it.
+for t in synctest copysynctest rrnarrowtest dispatchordertest readbacktest; do
+  check "$t-relax" env M4DX_BARRIER_RELAX=1 "$RUN" "$T/$t.exe" "Z:$ROOT/tests/sync"
+done
+check computetest-relax env M4DX_BARRIER_RELAX=1 "$RUN" "$T/computetest.exe" "Z:$ROOT/tests/compute"
+check depthtest-relax env M4DX_BARRIER_RELAX=1 "$RUN" "$T/depthtest.exe" "Z:$ROOT/tests/triangle"
+check bctest-relax  env M4DX_BARRIER_RELAX=1 "$RUN" "$T/bctest.exe" "Z:$ROOT/tests/bc"
+check gathertest-relax env M4DX_BARRIER_RELAX=1 "$RUN" "$T/gathertest.exe" "Z:$ROOT/tests/gather"
 check dispatchordertest-overlap env M4DX_DISPATCH_OVERLAP=1 "$RUN" "$T/dispatchordertest.exe" "Z:$ROOT/tests/sync"
 # DXGI outputs, 0x0 swapchains, windowed ResizeTarget and fullscreen state (#289, #296); fs covers the screen ~1 s.
 check windowtest     "$RUN" "$T/windowtest.exe" caption

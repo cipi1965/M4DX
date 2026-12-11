@@ -1906,6 +1906,7 @@ impl Encoder {
         // its end passes the wait for all earlier work on to everything after it, as encode_ecl_barrier's.
         if let Some(e) = ecl_take(&cur) {
             it.sync.producer |= MTLStages::All;
+            it.sync.qcov_all(ProtocolObject::from_ref(&*e));
             it.cenc = Some(e);
             it.ecl_cenc = true;
             it.pl_cops = 0;
@@ -2170,7 +2171,9 @@ impl Encoder {
                     }
                     flush_deferred_overlap(cb, &mut it, b.gpu_va, b.mtl.length() as u64)?;
                     // The texture (c.dst here) is the source, the buffer (c.src) the destination.
-                    let enc = self.copy_encoder(cb, &mut it, c.dst, c.src)?;
+                    let ext = c.row_pitch as u64 * c.rows_per_image.max(c.hgt).max(1) as u64 * c.d.max(1) as u64;
+                    let acc = CopyAccess { src: CopyAccess::sub(c.dst, c.mip, c.slice, c.plane), dst: CopyAccess::range(c.src, c.src_offset, ext) };
+                    let enc = self.copy_encoder(cb, &mut it, acc)?;
                     unsafe {
                         enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
                             &t.mtl,
@@ -2355,16 +2358,22 @@ impl Encoder {
                         bytes = &bytes[size..];
                         continue;
                     }
+                    // Depth-stencil copies move both planes: whole textures for M4DX_BARRIER_RELAX=c.
+                    let acc = if depth_involved {
+                        CopyAccess::handles(c.src, c.dst)
+                    } else {
+                        CopyAccess { src: CopyAccess::sub(c.src, c.src_mip, c.src_slice, 0), dst: CopyAccess::sub(c.dst, c.dst_mip, c.dst_slice, 0) }
+                    };
                     let enc = if fold {
                         if it.folds_into() {
                             fold_noted("copy_tex");
                         }
-                        self.copy_encoder(cb, &mut it, c.src, c.dst)?
+                        self.copy_encoder(cb, &mut it, acc)?
                     } else {
                         let enc = new_cenc(cb, "copy_tex").ok_or("no compute encoder")?;
                         if it.sync.copy_known(c.src, c.dst) {
                             crate::passlog::ev(|| "C t copy_texture n".to_string());
-                            it.sync.copy(ProtocolObject::from_ref(&*enc), false);
+                            it.sync.copy(ProtocolObject::from_ref(&*enc), false, &acc);
                         } else {
                             it.sync.transfer(ProtocolObject::from_ref(&*enc));
                         }
@@ -3045,7 +3054,8 @@ impl Encoder {
                     if !deferred {
                         // A CopyBufferRegion into the range of a deferred ResolveQueryData copy.
                         flush_deferred_overlap(cb, &mut it, d.gpu_va + c.dst_offset, c.size)?;
-                        let enc = if unpredicated { self.transfer_encoder(cb, &mut it)? } else { self.copy_encoder(cb, &mut it, c.src, c.dst)? };
+                        let acc = CopyAccess { src: CopyAccess::range(c.src, c.src_offset, c.size), dst: CopyAccess::range(c.dst, c.dst_offset, c.size) };
+                        let enc = if unpredicated { self.transfer_encoder(cb, &mut it)? } else { self.copy_encoder(cb, &mut it, acc)? };
                         unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&s.mtl, c.src_offset as _, &d.mtl, c.dst_offset as _, c.size as _) };
                         crate::passlog::ev(|| format!("Tb {} {} {} {:x}", c.size, s.mtl.storageMode().0, d.mtl.storageMode().0, h.flags));
                     }
@@ -3102,7 +3112,9 @@ impl Encoder {
                         None => (&s.mtl, c.src_offset as u64),
                     };
                     // Through a conversion kernel's scratch memory: the full rule (transfer_encoder).
-                    let enc = if scratch.is_some() { self.transfer_encoder(cb, &mut it)? } else { self.copy_encoder(cb, &mut it, c.src, c.dst)? };
+                    // The source is read only: the whole buffer (reads never conflict with reads).
+                    let acc = CopyAccess { src: CopyAccess::handles(c.src, c.dst).src, dst: CopyAccess::sub(c.dst, c.mip, c.slice, c.plane) };
+                    let enc = if scratch.is_some() { self.transfer_encoder(cb, &mut it)? } else { self.copy_encoder(cb, &mut it, acc)? };
                     unsafe {
                         enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
                             src_buf,
@@ -4203,18 +4215,20 @@ impl Encoder {
     /// dispatches/copies, or a new one. Copies stay fully ordered (Sync::transfer); between work in
     /// one encoder that takes an encoder barrier as well, not a new encoder.
     fn transfer_encoder(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp) -> Result<Retained<ProtocolObject<dyn MTL4ComputeCommandEncoder>>, &'static str> {
-        self.copy_encoder(cb, it, 0, 0)
+        self.copy_encoder(cb, it, CopyAccess::default())
     }
 
     /// `transfer_encoder` for a blit copy reading resource `src` and writing `dst` (handles as in the
     /// D3D12 barriers): with M4DX_COPY_NARROW and both in copy states by recorded barriers, it takes
-    /// Sync::copy instead of a full barrier on both sides.
-    fn copy_encoder(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, src: u64, dst: u64) -> Result<Retained<ProtocolObject<dyn MTL4ComputeCommandEncoder>>, &'static str> {
+    /// Sync::copy instead of a full barrier on both sides. `acc`: what the copy reads and writes (the handles,
+    /// plus ranges for M4DX_BARRIER_RELAX=c).
+    fn copy_encoder(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, acc: CopyAccess) -> Result<Retained<ProtocolObject<dyn MTL4ComputeCommandEncoder>>, &'static str> {
+        let (src, dst) = (acc.src.0, acc.dst.0);
         if it.sync.copy_known(src, dst) {
             if let Some(e) = &it.cenc {
                 let e = e.clone();
                 crate::passlog::ev(|| format!("T {} n", crate::stats::pass_end_name(it.op)));
-                it.sync.copy(ProtocolObject::from_ref(&*e), true);
+                it.sync.copy(ProtocolObject::from_ref(&*e), true, &acc);
                 it.pl_cops += 1;
                 it.cpso = None;
                 return Ok(e);
@@ -4222,7 +4236,7 @@ impl Encoder {
             let e = new_cenc(cb, "copy_n").ok_or("no compute encoder")?;
             crate::passlog::ev(|| format!("C t {} n", crate::stats::pass_end_name(it.op)));
             it.pl_cops = 1;
-            it.sync.copy(ProtocolObject::from_ref(&*e), false);
+            it.sync.copy(ProtocolObject::from_ref(&*e), false, &acc);
             it.cenc = Some(e.clone());
             it.ctab_bound = false;
             it.cpso = None;
@@ -4231,7 +4245,7 @@ impl Encoder {
         if let Some(e) = &it.cenc {
             let e = e.clone();
             crate::passlog::ev(|| format!("T {}", crate::stats::pass_end_name(it.op)));
-            it.sync.transfer_continue(ProtocolObject::from_ref(&*e));
+            it.sync.transfer_continue(ProtocolObject::from_ref(&*e), &acc);
             it.pl_cops += 1;
             it.cpso = None;
             return Ok(e);
@@ -4240,6 +4254,7 @@ impl Encoder {
         crate::passlog::ev(|| format!("C t {}", crate::stats::pass_end_name(it.op)));
         it.pl_cops = 1;
         it.sync.transfer(ProtocolObject::from_ref(&*e));
+        it.sync.copy_start(ProtocolObject::from_ref(&*e), &acc);
         it.cenc = Some(e.clone());
         it.ctab_bound = false;
         it.cpso = None;
@@ -5567,6 +5582,7 @@ impl Interp {
             if !self.dstore.is_empty() {
                 resolve_stores(&e, std::mem::take(&mut self.dstore), &self.scan, self.pos, &mut self.undef);
             }
+            self.sync.rt_fence(self.pl_draws);
             self.sync.end(ProtocolObject::from_ref(&*e), Sync::RENDER);
             e.endEncoding();
             self.pass_vis = false;
@@ -5788,6 +5804,15 @@ struct Sync {
     dov: DispatchDeps,
     /// M4DX_RR_NARROW: `draw`'s buffer for a draw's resources, kept so draws don't allocate.
     rr_keys: Vec<u64>,
+    /// M4DX_BARRIER_RELAX=q: the open compute encoder (its address) and, for its Dispatch and Blit stages, the
+    /// stages of earlier encoders its queue barriers so far made them wait for (Sync::qbar).
+    qcov: Option<(usize, [MTLStages; 2])>,
+    /// M4DX_BARRIER_RELAX=c: the copies encoded in the open compute encoder (its address) since its last encoder
+    /// barrier or its start, when nothing else was (Sync::transfer_continue).
+    crun: Option<(usize, Vec<CopyAccess>)>,
+    /// M4DX_BARRIER_RELAX=f: the open render pass began with a queue barrier ordering its fragment work after all
+    /// earlier fragment work: its attachments (Sync::rt_fence).
+    rtf: Option<Vec<u64>>,
 }
 
 /// The resources one dispatch may access and write (crate::uavres keys: unix handles, ANY = unknown).
@@ -5919,7 +5944,7 @@ impl Default for Sync {
         let geo_wait = if narrow_stages() { MTLStages::All } else { MTLStages::empty() };
         let uav_access = if uav_track() { Sync::SHADERS } else { MTLStages::empty() };
         let start = Sync::slots(start.0, start.1);
-        Sync { inpass_rr: false, inpass_last: (MTLStages::empty(), MTLStages::empty()), pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_res: Vec::new(), rr: false, geo_drawn: false, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, uav_geo_deferred: true, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None, dov: DispatchDeps::default(), rr_keys: Vec::new() }
+        Sync { inpass_rr: false, inpass_last: (MTLStages::empty(), MTLStages::empty()), pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_res: Vec::new(), rr: false, geo_drawn: false, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, uav_geo_deferred: true, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None, dov: DispatchDeps::default(), rr_keys: Vec::new(), qcov: None, crun: None, rtf: None }
     }
 }
 
@@ -6091,19 +6116,25 @@ impl Sync {
     /// overlap it. Later work still waits for the copy itself (its Blit stage only, an own wait that
     /// ends with the list), for applications that use a copy's result without the barrier D3D12
     /// requires. `cont`: it follows other work in the open compute encoder.
-    fn copy(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, cont: bool) {
+    fn copy(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, cont: bool, acc: &CopyAccess) {
         crate::passlog::ev(|| "Y".to_string());
-        if cont {
+        if cont && self.copy_follows(enc, acc) {
+            crate::passlog::ev(|| "tes".to_string());
+            crate::stats::barrier_kind("relax_c", 0, 0);
+        } else if cont {
             if barrier_mode() != 2 {
                 // M4DX_DISPATCH_OVERLAP: a deferred barrier may still order earlier dispatches.
                 let compute_pending = self.pending[0].is_some() || self.dov.pre;
                 let after = if compute_pending { MTLStages::Dispatch | MTLStages::Blit } else { MTLStages::Blit };
+                crate::passlog::ev(|| "te".to_string());
                 crate::stats::barrier_kind("enc_copy", after.bits() as u64, MTLStages::Blit.bits() as u64);
                 enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(after, MTLStages::Blit, MTL4VisibilityOptions::Device);
             }
         } else {
             crate::stats::count(crate::stats::ENCODERS, 1);
             note_encoder(enc);
+            self.qcov = None;
+            self.copy_start(enc, acc);
         }
         self.need(MTLStages::Blit, MTLStages::Blit);
         self.emit(enc, Sync::COMPUTE);
@@ -6188,6 +6219,10 @@ impl Sync {
 
     /// A recorded D3D12 barrier: a transition of `resource` (0 for UAV/aliasing barriers).
     fn barrier(&mut self, resource: u64, before: u32, after: u32) {
+        if resource == 0 {
+            // M4DX_BARRIER_RELAX=c: an aliasing (or UAV) barrier: the next copy waits for the earlier ones.
+            self.crun = None;
+        }
         if dispatch_overlap() {
             let tracked = |st: u32| st != 0 && st & !(0x8 | 0x40 | 0x80) == 0;
             if resource != 0 && tracked(before) && tracked(after) {
@@ -6375,21 +6410,28 @@ impl Sync {
     /// Applies the pending barrier to a new or continuing encoder running `stages`. It takes only the
     /// stages it runs; the rest stays pending for the next encoder of the other kind. It then passes
     /// the ordering on to all later work with a producer barrier when it ends (end_encoder).
-    fn emit(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, stages: MTLStages) {
+    /// Returns the queue barrier it issued, (after, before).
+    fn emit(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, stages: MTLStages) -> Option<(MTLStages, MTLStages)> {
         if Sync::full() {
             barrier("emit_full", enc, MTLStages::All, MTLStages::All);
             self.pending = [None, None];
             self.app = [None, None];
             self.int_before = MTLStages::empty();
             self.recorded = None;
-            return;
+            return Some((MTLStages::All, MTLStages::All));
         }
         let k = Sync::kind(stages);
+        let mut issued = None;
         if let Some((after, before)) = self.view(k) {
             let now = before & stages;
             if !now.is_empty() {
-                crate::passlog::ev(|| format!("Q {:x} {:x}", after.0, now.0));
-                barrier("emit", enc, after, now);
+                if stages != Sync::COMPUTE || self.qbar(enc, after, now) {
+                    crate::passlog::ev(|| format!("Q {:x} {:x}", after.0, now.0));
+                    barrier("emit", enc, after, now);
+                    issued = Some((after, now));
+                } else {
+                    crate::passlog::ev(|| format!("Qs {:x} {:x}", after.0, now.0));
+                }
             }
             if now.intersects(MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh) {
                 self.geo_drawn = false;
@@ -6398,10 +6440,94 @@ impl Sync {
             // The rest (the other kind's stages) stays pending for the next encoder of that kind.
             self.taken(k, after);
         }
+        issued
+    }
+
+    /// M4DX_BARRIER_RELAX=q: whether the compute encoder `enc` needs a queue barrier (after, before) now, and if
+    /// so, notes it as issued (the caller issues it). A consumer queue barrier orders the encoder's later commands
+    /// in `before` after the `after` stages of the work committed to the queue before the encoder, which doesn't
+    /// change while the encoder is open: once one made the encoder's Dispatch (Blit) stage wait for `after`, a
+    /// later one waits for nothing more there, and the first one's Device visibility already covered those
+    /// writes. The work earlier in the encoder is ordered by encoder barriers, which stay. Only barriers noted
+    /// here count (others in the encoder are ignored: fewer barriers are taken for covered, never more).
+    fn qbar(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, after: MTLStages, before: MTLStages) -> bool {
+        if !relax(RELAX_Q) {
+            return true;
+        }
+        let addr = enc as *const _ as *const u8 as usize;
+        let here = [MTLStages::Dispatch, MTLStages::Blit];
+        let mut cov = match self.qcov {
+            Some((a, c)) if a == addr => c,
+            _ => [MTLStages::empty(); 2],
+        };
+        let covered = here.iter().zip(&cov).all(|(s, c)| !before.contains(*s) || c.contains(after));
+        if covered && before.intersects(Sync::COMPUTE) {
+            crate::stats::barrier_kind("relax_q", after.bits() as u64, before.bits() as u64);
+            return false;
+        }
+        for (s, c) in here.iter().zip(cov.iter_mut()) {
+            if before.contains(*s) {
+                *c |= after;
+            }
+        }
+        self.qcov = Some((addr, cov));
+        true
+    }
+
+    /// The compute encoder `enc` began with a queue barrier on everything earlier (Sync::internal, the
+    /// ExecuteCommandLists barrier's encoder): M4DX_BARRIER_RELAX=q's coverage.
+    fn qcov_all(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
+        self.qcov = Some((enc as *const _ as *const u8 as usize, [MTLStages::All; 2]));
+    }
+
+    /// M4DX_BARRIER_RELAX=c: the copy `acc` about to be encoded in compute encoder `enc` needs no encoder barrier.
+    /// Only copies were encoded in the encoder since its last encoder barrier (or its start; earlier encoders are
+    /// ordered by queue barriers, unchanged), and none of them writes what this one reads or writes, or reads
+    /// what this one writes (CopyAccess::conflicts: same buffer range or texture subresource). Copies of
+    /// different resources need no order between them (D3D12 orders even those only by barriers); aliasing and
+    /// UAV barriers end the run (Sync::barrier). Otherwise the caller issues the encoder barrier and the copy
+    /// starts a new run.
+    fn copy_follows(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, acc: &CopyAccess) -> bool {
+        let addr = enc as *const _ as *const u8 as usize;
+        if !(relax(RELAX_C) && acc.known()) {
+            self.crun = None;
+            return false;
+        }
+        if let Some((a, run)) = &mut self.crun {
+            if *a == addr && !run.iter().any(|e| acc.conflicts(e)) {
+                run.push(*acc);
+                return true;
+            }
+        }
+        self.crun = Some((addr, vec![*acc]));
+        false
+    }
+
+    /// M4DX_BARRIER_RELAX=c: a copy `acc` opened compute encoder `enc`: the first of a run.
+    fn copy_start(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, acc: &CopyAccess) {
+        self.crun = (relax(RELAX_C) && acc.known()).then(|| (enc as *const _ as *const u8 as usize, vec![*acc]));
+    }
+
+    /// M4DX_BARRIER_RELAX=f: the open render pass ends after `draws` draws. If it began with a queue barrier
+    /// making its fragment work wait for all earlier fragment work (`rtf`), drew something after it, and ends
+    /// with a producer barrier that makes later fragment work wait for it (Sync::end), every later pass's
+    /// fragment work is ordered after the fragment work before this pass: the render-target order rule
+    /// (Sync::pass) needs to remember only the attachments written since, this pass's own.
+    fn rt_fence(&mut self, draws: u32) {
+        let Some(keep) = self.rtf.take() else { return };
+        if draws == 0 || !self.producer.contains(MTLStages::Fragment) || !relax(RELAX_F) || Sync::full() {
+            return;
+        }
+        let n = self.attachments.len();
+        self.attachments.retain(|a| keep.contains(a));
+        crate::passlog::ev(|| format!("fa {}", n - self.attachments.len()));
     }
 
     /// The open app encoder (running `stages`) ends: the producer barrier, if it waited for one.
     fn end(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, stages: MTLStages) {
+        self.qcov = None;
+        self.crun = None;
+        self.rtf = None;
         let mut before = std::mem::replace(&mut self.producer, MTLStages::empty());
         let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
         if self.rr && stages == Sync::RENDER && before.intersects(geometry) && std::mem::take(&mut self.geo_drawn) && !Sync::full() && barrier_mode() == 0 {
@@ -6568,6 +6694,8 @@ impl Sync {
     fn app(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, access: Option<&DispatchAccess>) {
         crate::stats::count(crate::stats::ENCODERS, 1);
         note_encoder(enc);
+        self.qcov = None;
+        self.crun = None;
         if dispatch_overlap() {
             self.dov.reset();
             self.dov.add(access.unwrap_or(&DispatchAccess::any()));
@@ -6584,6 +6712,7 @@ impl Sync {
         // Only when the pending barrier concerns compute work: render stages left pending for the
         // next render encoder don't order the dispatches of this one (emit leaves them pending).
         // M4DX_CONT_ANY=1: the old rule, an encoder barrier whenever any barrier is pending.
+        self.crun = None;
         let compute_pending = self.pending[0].is_some();
         let mut need = Sync::full() || compute_pending || (cont_any() && self.union().is_some());
         if dispatch_overlap() && !Sync::full() && barrier_mode() == 0 && !cont_any() {
@@ -6634,16 +6763,27 @@ impl Sync {
     }
 
     /// `transfer` for a copy following other work in the same compute encoder.
-    fn transfer_continue(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
+    /// `acc`: what the copy accesses (CopyAccess::default() when unknown or not a plain copy).
+    fn transfer_continue(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, acc: &CopyAccess) {
         if dispatch_overlap() {
             self.dov.unknown();
         }
-        if barrier_mode() != 2 {
+        if self.copy_follows(enc, acc) {
+            crate::passlog::ev(|| "tes".to_string());
+            crate::stats::barrier_kind("relax_c", 0, 0);
+        } else if barrier_mode() != 2 {
             let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
             let stages = MTLStages::Dispatch | MTLStages::Blit;
+            crate::passlog::ev(|| "te".to_string());
+            crate::stats::barrier_kind("enc_transfer_cont", stages.bits() as u64, stages.bits() as u64);
             enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(stages, stages, vis);
         }
-        barrier("transfer_cont", enc, MTLStages::All, MTLStages::All);
+        if self.qbar(enc, MTLStages::All, MTLStages::All) {
+            crate::passlog::ev(|| "tq".to_string());
+            barrier("transfer_cont", enc, MTLStages::All, MTLStages::All);
+        } else {
+            crate::passlog::ev(|| "tqs".to_string());
+        }
         self.attachments.clear();
         self.geo_clear();
         self.pending_all();
@@ -6662,7 +6802,9 @@ impl Sync {
         }
         crate::stats::count(crate::stats::ENCODERS, 1);
         note_encoder(enc);
-        self.emit(enc, Sync::RENDER);
+        let q = self.emit(enc, Sync::RENDER);
+        // M4DX_BARRIER_RELAX=f: the pass's fragment work waits for all earlier fragment work (rt_fence).
+        self.rtf = q.filter(|(a, b)| a.contains(MTLStages::Fragment) && b.contains(MTLStages::Fragment) && relax(RELAX_F)).map(|_| attachments.iter().copied().filter(|a| *a != 0).collect());
         self.geo_recent = MTLStages::empty();
         self.recent_other = false;
         for a in attachments {
@@ -6679,6 +6821,8 @@ impl Sync {
             self.dov.unknown();
         }
         full_barrier(enc);
+        self.qcov_all(enc);
+        self.crun = None;
         self.attachments.clear();
         self.geo_clear();
         self.pending_all();
@@ -6888,6 +7032,78 @@ fn list_carry() -> bool {
 fn copy_narrow() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_COPY_NARROW").is_ok_and(|v| v == "1"))
+}
+
+/// M4DX_BARRIER_RELAX (opt-in, research/barrier_relax.md): drop barriers that order nothing new. `1` = all of
+/// them, or letters: `q` no queue barrier in an open compute encoder whose earlier queue barriers already
+/// waited for those stages of earlier encoders (Sync::qbar); `c` no encoder barrier between copies of one
+/// compute encoder that touch different resources / subresources / buffer ranges (Sync::transfer_continue);
+/// `f` no render-target-order wait for an attachment whose writer a later pass's start barrier and producer
+/// already ordered (Sync::rt_fence). Only in the default barrier mode.
+fn relax(bit: u8) -> bool {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let v = *V.get_or_init(|| {
+        let s = std::env::var("M4DX_BARRIER_RELAX").unwrap_or_default();
+        let s = s.trim();
+        if s == "1" {
+            return RELAX_Q | RELAX_C | RELAX_F;
+        }
+        s.chars().fold(0, |m, c| match c {
+            'q' => m | RELAX_Q,
+            'c' => m | RELAX_C,
+            'f' => m | RELAX_F,
+            _ => m,
+        })
+    });
+    v & bit != 0 && barrier_mode() == 0 && !list_sync_full()
+}
+
+const RELAX_Q: u8 = 1;
+const RELAX_C: u8 = 2;
+const RELAX_F: u8 = 4;
+
+/// M4DX_BARRIER_RELAX=c: what one copy reads (`src`) and writes (`dst`): (resource handle, first, end), first..end
+/// a byte range of a buffer or a subresource key range of a texture (CopyAccess::sub); handle 0: unknown.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CopyAccess {
+    src: (u64, u64, u64),
+    dst: (u64, u64, u64),
+}
+
+impl CopyAccess {
+    const WHOLE: (u64, u64) = (0, u64::MAX);
+
+    /// Handles only (copy_known's arguments), whole resources.
+    fn handles(src: u64, dst: u64) -> CopyAccess {
+        CopyAccess { src: (src, Self::WHOLE.0, Self::WHOLE.1), dst: (dst, Self::WHOLE.0, Self::WHOLE.1) }
+    }
+
+    /// One texture subresource (mip, array slice, plane) as a key range.
+    fn sub(tex: u64, mip: u32, slice: u32, plane: u32) -> (u64, u64, u64) {
+        let k = (plane as u64) << 48 | (slice as u64) << 16 | mip as u64;
+        (tex, k, k + 1)
+    }
+
+    /// A byte range of a buffer (the whole buffer if it would overflow).
+    fn range(buf: u64, offset: u64, len: u64) -> (u64, u64, u64) {
+        match offset.checked_add(len.max(1)) {
+            Some(end) => (buf, offset, end),
+            None => (buf, Self::WHOLE.0, Self::WHOLE.1),
+        }
+    }
+
+    fn known(&self) -> bool {
+        self.src.0 != 0 && self.dst.0 != 0
+    }
+
+    fn overlap(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
+        a.0 == b.0 && a.1 < b.2 && b.1 < a.2
+    }
+
+    /// `self` must be ordered after `earlier`: one writes what the other reads or writes.
+    fn conflicts(&self, earlier: &CopyAccess) -> bool {
+        Self::overlap(self.dst, earlier.dst) || Self::overlap(self.dst, earlier.src) || Self::overlap(self.src, earlier.dst)
+    }
 }
 
 /// M4DX_PRODUCER_NARROW (queue mode, on by default since 2026-12-06; `=0` turns it off): an encoder that took part of a pending barrier passes it on
@@ -7173,6 +7389,33 @@ mod tests {
         for (b, a) in [(0x0, 0x1), (0x400, 0x0), (0x100, 0x1), (0x1, 0x100), (0x8, 0x0)] {
             assert!(!keep_states(b, a, false), "{b:#x} -> {a:#x}");
         }
+    }
+
+    #[test]
+    fn relax_copy_conflicts() {
+        // M4DX_BARRIER_RELAX=c: Hellblade's mip/slice uploads from one upload buffer into one texture don't
+        // conflict; the same subresource, overlapping buffer ranges and read-after-write do.
+        let up = 0x10;
+        let a = CopyAccess { src: CopyAccess::range(up, 0, 4096), dst: CopyAccess::sub(0x20, 0, 3, 0) };
+        let b = CopyAccess { src: CopyAccess::range(up, 4096, 1024), dst: CopyAccess::sub(0x20, 1, 3, 0) };
+        let c = CopyAccess { src: CopyAccess::range(up, 8192, 64), dst: CopyAccess::sub(0x20, 0, 4, 0) };
+        assert!(!b.conflicts(&a) && !c.conflicts(&a) && !c.conflicts(&b));
+        let same = CopyAccess { src: CopyAccess::range(up, 9000, 64), dst: CopyAccess::sub(0x20, 0, 3, 0) };
+        assert!(same.conflicts(&a));
+        // Stencil plane vs depth plane of one subresource: different keys.
+        let st = CopyAccess { src: CopyAccess::range(up, 0, 64), dst: CopyAccess::sub(0x20, 0, 3, 1) };
+        assert!(!st.conflicts(&a));
+        // Buffer -> buffer: overlapping destination ranges, or reading what an earlier copy wrote.
+        let w = CopyAccess { src: CopyAccess::range(up, 0, 256), dst: CopyAccess::range(0x30, 256, 256) };
+        let w2 = CopyAccess { src: CopyAccess::range(up, 0, 256), dst: CopyAccess::range(0x30, 511, 8) };
+        let w3 = CopyAccess { src: CopyAccess::range(up, 0, 256), dst: CopyAccess::range(0x30, 512, 8) };
+        let r = CopyAccess { src: CopyAccess::range(0x30, 300, 4), dst: CopyAccess::range(0x40, 0, 4) };
+        let war = CopyAccess { src: CopyAccess::range(up, 0, 4), dst: CopyAccess::range(0x30, 300, 4) };
+        assert!(w2.conflicts(&w) && !w3.conflicts(&w) && r.conflicts(&w) && war.conflicts(&r));
+        // Whole resources (handles only) conflict with any range of the same resource.
+        let whole = CopyAccess::handles(up, 0x30);
+        assert!(whole.conflicts(&w3) && !whole.conflicts(&a));
+        assert!(!CopyAccess::default().known() && CopyAccess::range(1, u64::MAX - 1, 8) == (1, 0, u64::MAX));
     }
 
     #[test]
