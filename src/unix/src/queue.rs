@@ -7077,8 +7077,8 @@ fn copy_narrow() -> bool {
     *V.get_or_init(|| std::env::var("M4DX_COPY_NARROW").is_ok_and(|v| v == "1"))
 }
 
-/// M4DX_BARRIER_RELAX (opt-in, research/barrier_relax.md): drop barriers that order nothing new. `1` = all of
-/// them, or letters: `q` no queue barrier in an open compute encoder whose earlier queue barriers already
+/// M4DX_BARRIER_RELAX (default on; `0` off; research/barrier_relax.md): drop barriers that order nothing new.
+/// Unset or `1` = all of them, or letters: `q` no queue barrier in an open compute encoder whose earlier queue barriers already
 /// waited for those stages of earlier encoders (Sync::qbar); `c` no encoder barrier between copies of one
 /// compute encoder that touch different resources / subresources / buffer ranges (Sync::transfer_continue);
 /// `f` no render-target-order wait for an attachment whose writer a later pass's start barrier and producer
@@ -7086,9 +7086,10 @@ fn copy_narrow() -> bool {
 fn relax(bit: u8) -> bool {
     static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     let v = *V.get_or_init(|| {
-        let s = std::env::var("M4DX_BARRIER_RELAX").unwrap_or_default();
+        // Default on (2026-12-11, M2 Pro live A/B); `0` = main's old encoding, letters pick a subset.
+        let s = std::env::var("M4DX_BARRIER_RELAX").unwrap_or_else(|_| "1".into());
         let s = s.trim();
-        if s == "1" {
+        if s == "1" || s.is_empty() {
             return RELAX_Q | RELAX_C | RELAX_F;
         }
         s.chars().fold(0, |m, c| match c {

@@ -1,8 +1,8 @@
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
 # M4DX_BARRIER_RELAX: barriers that order nothing new (2026-12-11)
 
-Opt-in (`M4DX_BARRIER_RELAX=1`, or any of the letters `q`, `c`, `f`; unset/`0` = main's encoding, byte for
-byte). Only in the default barrier mode (not `M4DX_BARRIERS=novis|none|always`, not `M4DX_LIST_SYNC=1`).
+Default on since 2026-12-11 (unset or `1` = all three; letters `q`, `c`, `f` pick a subset; `0` = the old encoding,
+byte for byte), after the M2 Pro live A/B in §"Apple8 live" below. Only in the default barrier mode (not `M4DX_BARRIERS=novis|none|always`, not `M4DX_LIST_SYNC=1`).
 
 Motivation: the live Hellblade passlog on the M2 Pro (Apple8, where an MTL4 barrier or encoder boundary costs
 6–20 µs; ~0 on the M5 Max) left two serialisation targets after #305: the frame-start compute encoder (~75
@@ -202,3 +202,13 @@ With `M4DX_BARRIER_RELAX=1` exported for everything (bottle m4dx-conf-m, PE DLLs
   D3D12 barriers) and on the pass having drawn after its start barrier.
 - The M5 Max timing does not predict Apple8: the M2 Pro may gain from `q`/`f` where the M5 Max shows nothing, and
   `c` may be worth less where blits overlap less.
+
+## Apple8 live (M2 Pro 16-core GPU, macOS 27.0.1, CrossOver 26.3, 2026-12-11)
+
+- **Hellblade** (hb5o.sh, run-20261211-195153, b331e2f, 1814x1178, untraced standing window, B R R B R B; B = off,
+  R = `=1`): B 80.3 fps (80.2, 80.3, 80.8), HUD GPU 12.36 ms, 17.25 Mcycles/frame; R 84.8 fps (84.8, 84.2, 84.9),
+  11.74 ms, 16.41 Mcycles/frame: **+5.6 % fps, -0.62 ms GPU (-5.0 %), -4.9 % cycles**. Every R run beat every B run.
+- **HZD** (live9.sh, run-20261211-214938, M X X M, X = `=1`): speed M 49.8 fps / 20.29 ms / 20.48 Mcycles,
+  X 49.6 fps / 20.41 ms / 20.18 Mcycles: neutral. Popcheck: every run minor, 0 major events; no stutter >= 50 ms.
+- **HZD on the Mac mini** (M4, Apple9, macOS 27.0.1, 38c0fb4): `=1` and `q`-only series, 0 popscan majors that weren't
+  eye-checked as scene (smoke plume, ground fade).
