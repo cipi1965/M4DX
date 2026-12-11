@@ -66,10 +66,16 @@ RT_COMPRESS state emulated with `M4DX_RT_COMPRESS=2` and a profile learned per a
   among them.
 - hb1 RR_NARROW (`=2`): passlog `V` (vertex-side resolution of deferred waits, 60 frames) 1,950 any -> 180 hit /
   35,891 miss; deferred Fragment->Vertex waits `v` **34 -> 7 per frame** (median, frames 5-59).
-- ret1 (x-texfmt prototype, same reader): feedback 14 -> 0 (4 real UAV users kept), uncompressed 163 -> 50 MB/frame;
-  `v` 52 -> 15 per frame.
-- Images: hb1 byte-identical (60/60 PNGs) `=2` vs unset, both in the default state and in the RT_COMPRESS state
-  (each arm with its own learned profile). ret1: see the PR (its replay is nondeterministic from frame 2 on).
+- ret1: feedback targets 14 -> **0** (18 candidates, 4 real UAV users kept); uncompressed colour attachment traffic
+  **163.1 -> 49.9 MB/frame** (the rest is an RG11B10F scene colour that really is a UAV); `V` 3,059 any -> 420 hit /
+  82,934 miss; `v` **52 -> 15 per frame**.
+- Images, hb1: byte-identical (60/60 PNGs) `=2` vs unset, in the default state and in the RT_COMPRESS state (each
+  arm with its own learned profile), and the `=2` RT_COMPRESS run vs the unset default run.
+- Images, ret1: its replay isn't deterministic (GPU particle sim allocating with atomics), not even in frames 0-1
+  (max |d| 2-4 between two runs of the same build, 0 pixels off by more than 8). Every pair, `=2` vs unset in both
+  states and unset vs unset / `=2` vs `=2`: frames 0-1 max |d| 2-4 and 0.0000 % off by more than 8; frames 2-59
+  mean 0.22-0.30 % and worst 0.63-0.72 % for `=2` vs unset, against 0.34-0.38 % / 0.81-0.96 % for the same-flag
+  controls.
 
 Live (M2 Pro 16-core GPU, macOS 27.0.1, CrossOver 26.3; Hellblade untraced, build main + #307 + #308): `=2`
 -0.43 ms GPU (11.49 -> 11.06 ms), +3.6 % fps, every run better than every baseline run; `=1` -0.10 ms.
