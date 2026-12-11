@@ -23,6 +23,7 @@ pub mod encode_pool;
 pub mod formats;
 pub mod gpufreq;
 pub mod gpuevent;
+pub mod gs_passthru;
 pub mod gsemu;
 pub mod handles;
 pub mod idle;
