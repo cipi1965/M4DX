@@ -19,7 +19,8 @@
 //! `J n <count>` (deferred timestamps written at the start of this encoder), `J e <count>` (in an encoder of their own),
 //! `Ra` (after `R`: each attachment texture's sample count, storage mode, compression type, usage, size), `Dp <vs> <ps>`
 //! (a draw whose shaders differ from the previous draw's in the pass), `Tc <texture> <dxgi> <flags> <usage>` (texture created),
-//! `Tb <bytes> <src storage> <dst storage> <cmd flags>` (a CopyBufferRegion encoded).
+//! `Tb <bytes> <src storage> <dst storage> <cmd flags>` (a CopyBufferRegion encoded), `Dz <use> <write masks> <ro> <scissor>`
+//! (what the draw's pipeline does to the attachments, Pipeline::att_use; when it changes within the pass).
 use std::cell::RefCell;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
@@ -36,6 +37,7 @@ pub fn on() -> bool {
 thread_local! {
     static BUF: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static LAST_PSO: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0, 0]) };
+    static LAST_USE: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /// `Dp <vs> <ps>`: a draw whose pipeline's shaders (FNV-1a of the VS and PS bytecode) differ from the
@@ -48,6 +50,15 @@ pub fn draw_pso(h: [u64; 2]) {
 
 pub fn pass_start() {
     LAST_PSO.with(|l| l.set([0, 0]));
+    LAST_USE.with(|l| l.borrow_mut().clear());
+}
+
+/// `Dz <att_use> <write masks> <ro> <scissor x,y,w,h>`: logged when it differs from the pass's previous draw.
+pub fn draw_use(s: String) {
+    if on() && LAST_USE.with(|l| *l.borrow() != s) {
+        LAST_USE.with(|l| *l.borrow_mut() = s.clone());
+        ev(|| s);
+    }
 }
 
 /// Adds a line to the list being encoded on this thread.
