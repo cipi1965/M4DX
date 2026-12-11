@@ -168,7 +168,10 @@ classified in `barrier_kinds` as `spec_miss_<why>` (carried, pending, attachment
 timestamps). hzd4 after the change: `encoders` 11088 = render 8549 + compute 1869 + clear passes 670 (the
 passlog's count), misses all `spec_miss_geo` (59) / `spec_miss_pending` (3), the same with `f`. The tail's
 attachments are now kept sorted (a set; order never mattered to the encoding), so order alone can't make a
-prediction miss. Encoding is unchanged: hb1 images byte-identical to the previous build for `0`, `f`, `=1`.
+prediction miss. Encoding is unchanged: hb1 images byte-identical to the previous build for `0`, `f`, `=1`. Counters now match the passlog exactly on hzd4: `barriers` 28154 (off) / 22863 (`=1`) = the passlog's
+Q+q+P+p+v+tq+I lines. Before and after the sort, hzd4's misses are the same with and without `f` (59 geo, 3
+pending, 62 of 240 chunks): `f` caused no extra miss there. vkd3d with `=1` on this build: 564/599 (the two
+sdk_configuration timeout flakes passed), run-tests 85/85 with `=1` and unset.
 
 hzd4 short m2ab with the fixed agg (4 rounds; round 4 dropped, `f` ran at 1193 MHz there): encoders/frame off
 299.1, `f` 299.0, `=1` 299.0; barriers/frame 715.5 / 701.8 / 597.8; GPU busy `f` +0.05 % [IQR −0.26, +0.21],
