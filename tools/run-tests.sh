@@ -75,6 +75,11 @@ check dispatchordertest-overlap env M4DX_DISPATCH_OVERLAP=1 "$RUN" "$T/dispatcho
 check windowtest     "$RUN" "$T/windowtest.exe" caption
 check windowtest-popup "$RUN" "$T/windowtest.exe" popup
 check windowtest-fs  "$RUN" "$T/windowtest.exe" caption fs
+# HDR output (M4DX_HDR, opt-in, research/hdr.md): without it the outputs, swapchains and layers are SDR as before
+# (hdrtest off); with it GetDesc1 reports HDR10 on a screen with EDR headroom, SetColorSpace1/SetHDRMetaData set up the
+# CAMetalLayer (read back through the unix side, and in the M4DX_HDR_LOG lines). Each run shows a window ~3 s.
+check hdrtest-off    env -u M4DX_HDR "$RUN" "$T/hdrtest.exe" off
+check hdrtest        sh -c "o=\"\$(M4DX_HDR=1 M4DX_HDR_LOG=1 \"$RUN\" \"$T/hdrtest.exe\" on 2>&1)\"; printf '%s\n' \"\$o\" | grep -v '^PASS' | grep -E 'MISMATCH|FAIL|hdr: (output|layer)'; printf '%s\n' \"\$o\" | grep -q '^PASS' && printf '%s\n' \"\$o\" | grep -q 'colorspace ITUR_2100_PQ wantsEDR true EDRMetadata set' && printf '%s\n' \"\$o\" | grep -q 'colorspace ExtendedLinearSRGB wantsEDR true' && echo PASS"
 check timestamptest "$RUN" "$T/timestamptest.exe" "Z:$ROOT/tests/sync"
 check tsordertest  "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
 check readbacktest  "$RUN" "$T/readbacktest.exe" "Z:$ROOT/tests/sync"

@@ -28,6 +28,31 @@ namespace {
 
 class Factory;
 
+/* M4DX_HDR=1 (opt-in, research/hdr.md): HDR10 and scRGB output through CAMetalLayer EDR. Without it the
+ * outputs report SDR, swapchains accept only G22_NONE_P709 and SetHDRMetaData is ignored, as before.
+ * M4DX_HDR_LOG=1: what GetDesc1 reports and what each colour-space call does (the unix side logs the layer). */
+bool hdr_enabled()
+{
+    static const bool on = [] { const char *e = std::getenv("M4DX_HDR"); return e && !std::strcmp(e, "1"); }();
+    return on;
+}
+bool hdr_log()
+{
+    static const bool on = [] { const char *e = std::getenv("M4DX_HDR_LOG"); return e && !std::strcmp(e, "1"); }();
+    return on;
+}
+/* The swapchain colour spaces M4DX_HDR presents, per back buffer format: HDR10 (PQ, BT.2020) needs
+ * R10G10B10A2 (an RGB10A2Unorm drawable), scRGB (linear, BT.709) needs R16G16B16A16_FLOAT (RGBA16Float). */
+bool hdr_color_space_ok(DXGI_COLOR_SPACE_TYPE cs, DXGI_FORMAT f)
+{
+    switch (cs) {
+    case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709: return true;
+    case DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: return f == DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709: return f == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    default: return false;
+    }
+}
+
 /* ---------------------------------------------------------------- adapter */
 
 class Adapter final : public ComObject<Stub_IDXGIAdapter4> {
@@ -208,6 +233,8 @@ public:
         d->MinLuminance = 0.5f;
         d->MaxLuminance = 270.0f;
         d->MaxFullFrameLuminance = 270.0f;
+        if (hdr_enabled())
+            hdr_desc(d);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetDisplayModeList1(DXGI_FORMAT format, UINT, UINT *count, DXGI_MODE_DESC1 *modes) override
@@ -371,6 +398,55 @@ protected:
     }
 
 private:
+    /* M4DX_HDR=1: an HDR10 description when the macOS screen of this monitor has EDR headroom (NSScreen
+     * maximumPotentialExtendedDynamicRangeColorComponentValue > 1), else the SDR one stays. EDR 1.0 is
+     * 100 nits (the reference white the layer's CAEDRMetadata uses), so MaxLuminance = potential headroom x 100
+     * (e.g. 16 -> 1600 nits on a MacBook Pro XDR display); with a reference preset active, the full-frame level
+     * is its headroom x 100. Primaries from the screen's ICC profile (Display P3 if it has none). macOS gives no
+     * black level: MinLuminance is a typical 0.005 nits. M4DX_HDR_MAX_NITS=<n> overrides MaxLuminance (and
+     * MaxFullFrameLuminance), e.g. to match a game's own peak setting. */
+    void hdr_desc(DXGI_OUTPUT_DESC1 *d) const
+    {
+        MONITORINFO mi = { sizeof(mi) };
+        if (!GetMonitorInfoW(monitor_, &mi))
+            return;
+        m4dx_output_hdr_params p = {};
+        p.x = mi.rcMonitor.left;
+        p.y = mi.rcMonitor.top;
+        p.w = (uint32_t)(mi.rcMonitor.right - mi.rcMonitor.left);
+        p.h = (uint32_t)(mi.rcMonitor.bottom - mi.rcMonitor.top);
+        LONG st = call(M4DX_CALL_OUTPUT_HDR, &p);
+        bool hdr = !st && (p.flags & M4DX_OUTPUT_HDR_EDR);
+        if (hdr) {
+            d->BitsPerColor = 10;
+            d->ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+            static const FLOAT p3[8] = { 0.680f, 0.320f, 0.265f, 0.690f, 0.150f, 0.060f, 0.3127f, 0.3290f };
+            const FLOAT *prim = (p.flags & M4DX_OUTPUT_HDR_PRIMARIES) ? p.primaries : p3;
+            std::memcpy(d->RedPrimary, prim + 0, sizeof(d->RedPrimary));
+            std::memcpy(d->GreenPrimary, prim + 2, sizeof(d->GreenPrimary));
+            std::memcpy(d->BluePrimary, prim + 4, sizeof(d->BluePrimary));
+            std::memcpy(d->WhitePoint, prim + 6, sizeof(d->WhitePoint));
+            FLOAT peak = p.max_potential_edr * 100.0f;
+            static const FLOAT forced = [] { const char *e = std::getenv("M4DX_HDR_MAX_NITS"); return e ? (FLOAT)std::atof(e) : 0.0f; }();
+            if (forced > 0)
+                peak = forced;
+            d->MinLuminance = 0.005f;
+            d->MaxLuminance = peak;
+            d->MaxFullFrameLuminance = forced <= 0 && p.max_reference_edr > 1 ? std::min(peak, p.max_reference_edr * 100.0f) : peak;
+        }
+        if (hdr_log()) {
+            static LONG last = -1; /* log on change */
+            LONG key = hdr ? (LONG)(d->MaxLuminance * 16) : 0;
+            if (InterlockedExchange(&last, key) != key)
+                M4DX_LOG("hdr: output (%ld,%ld) %ux%u: screen %u flags %#x status %#lx, EDR potential %.2f reference %.2f now %.2f -> %s, %u bits, "
+                         "luminance %.3f..%.0f nits (full frame %.0f), primaries R %.4f,%.4f G %.4f,%.4f B %.4f,%.4f W %.4f,%.4f",
+                         mi.rcMonitor.left, mi.rcMonitor.top, p.w, p.h, p.screen_index, p.flags, (unsigned long)st, p.max_potential_edr,
+                         p.max_reference_edr, p.max_edr, hdr ? "G2084_NONE_P2020 (HDR10)" : "G22_NONE_P709 (SDR, no EDR headroom)",
+                         d->BitsPerColor, d->MinLuminance, d->MaxLuminance, d->MaxFullFrameLuminance, d->RedPrimary[0], d->RedPrimary[1],
+                         d->GreenPrimary[0], d->GreenPrimary[1], d->BluePrimary[0], d->BluePrimary[1], d->WhitePoint[0], d->WhitePoint[1]);
+        }
+    }
+
     /* The 32-bit desktop modes, ascending by width, height and refresh rate, without duplicates. */
     void list_modes(DXGI_FORMAT format, std::vector<DXGI_MODE_DESC1> &v) const
     {
@@ -425,8 +501,14 @@ private:
 
 /* ---------------------------------------------------------------- swapchain */
 
-class SwapChain final : public ComObject<Stub_IDXGISwapChain4> {
+class SwapChain final : public ComObject<Stub_IDXGISwapChain4>, public IM4DXUnixObject {
 public:
+    ULONG STDMETHODCALLTYPE AddRef() override { return ComObject::AddRef(); }
+    ULONG STDMETHODCALLTYPE Release() override { return ComObject::Release(); }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **out) override { return ComObject::QueryInterface(riid, out); }
+    /* The unix swapchain (tests/hdr reads its layer back with M4DX_CALL_SWAPCHAIN_COLORSPACE); M4DX_HDR=1 only. */
+    uint64_t STDMETHODCALLTYPE UnixHandle() override { return sc_; }
+
     SwapChain(Factory *f, ID3D12CommandQueue *queue, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1 &desc, uint64_t sc,
               std::vector<ID3D12Resource *> buffers, IM4DXDevice *device);
     ~SwapChain() override;
@@ -509,6 +591,12 @@ public:
         desc_.Format = fmt;
         desc_.BufferCount = count;
         desc_.Flags = flags;
+        if (hdr_enabled() && !hdr_color_space_ok(color_space_, fmt)) {
+            /* The unix side has put the layer back to SDR (Swapchain::resize). */
+            if (hdr_log())
+                M4DX_LOG("hdr: ResizeBuffers to format %u: colour space %u -> G22_NONE_P709 (SDR)", (unsigned)fmt, (unsigned)color_space_);
+            color_space_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        }
         M4DX_LOG("swapchain: ResizeBuffers %ux%u, %u buffers, format %u, flags %#x", p.width, p.height, count, (unsigned)fmt, flags);
         log_window("ResizeBuffers");
         D3D12_RESOURCE_DESC rd = {};
@@ -643,14 +731,75 @@ public:
     HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT *c) override { *c = present_count_; return S_OK; }
     HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE cs, UINT *support) override
     {
-        *support = cs == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT : 0;
+        if (!hdr_enabled()) {
+            *support = cs == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT : 0;
+            return S_OK;
+        }
+        /* M4DX_HDR: by the back buffer format alone, whatever the screen (macOS tone-maps HDR content to an SDR
+         * screen's headroom; games decide on HDR from the output's GetDesc1). */
+        if (!support)
+            return E_INVALIDARG;
+        *support = hdr_color_space_ok(cs, desc_.Format) ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT : 0;
+        if (hdr_log())
+            M4DX_LOG("hdr: CheckColorSpaceSupport(%u) on format %u: %#x", (unsigned)cs, (unsigned)desc_.Format, *support);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE cs) override
     {
-        return cs == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ? S_OK : E_INVALIDARG;
+        if (!hdr_enabled())
+            return cs == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ? S_OK : E_INVALIDARG;
+        if (!hdr_color_space_ok(cs, desc_.Format)) {
+            if (hdr_log())
+                M4DX_LOG("hdr: SetColorSpace1(%u) on format %u: E_INVALIDARG", (unsigned)cs, (unsigned)desc_.Format);
+            return E_INVALIDARG;
+        }
+        m4dx_swapchain_colorspace_params p = {};
+        p.swapchain = sc_;
+        p.op = M4DX_COLORSPACE_OP_SET;
+        p.color_space = (uint32_t)cs;
+        if (call(M4DX_CALL_SWAPCHAIN_COLORSPACE, &p))
+            return E_INVALIDARG;
+        color_space_ = cs;
+        if (hdr_log())
+            M4DX_LOG("hdr: SetColorSpace1(%u) on format %u: layer pixelFormat %u colorspace %u wantsEDR %u EDRMetadata %u", (unsigned)cs,
+                     (unsigned)desc_.Format, p.pixel_format, p.layer_cs, p.wants_edr, p.edr_metadata);
+        return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE, UINT, void *) override { return S_OK; }
+    /* M4DX_HDR: HDR10 metadata goes to the layer's CAEDRMetadata (used while the colour space is HDR10);
+     * NONE clears it. HDR10+ is accepted and not used. */
+    HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE type, UINT size, void *data) override
+    {
+        if (!hdr_enabled())
+            return S_OK;
+        m4dx_swapchain_colorspace_params p = {};
+        p.swapchain = sc_;
+        p.op = M4DX_COLORSPACE_OP_HDR10;
+        if (type == DXGI_HDR_METADATA_TYPE_HDR10) {
+            if (!data || size < sizeof(DXGI_HDR_METADATA_HDR10))
+                return E_INVALIDARG;
+            DXGI_HDR_METADATA_HDR10 m;
+            std::memcpy(&m, data, sizeof(m));
+            p.has_hdr10 = 1;
+            const UINT16 prim[8] = { m.RedPrimary[0], m.RedPrimary[1], m.GreenPrimary[0], m.GreenPrimary[1],
+                                     m.BluePrimary[0], m.BluePrimary[1], m.WhitePoint[0], m.WhitePoint[1] };
+            std::memcpy(p.hdr10_primaries, prim, sizeof(prim));
+            p.max_mastering = m.MaxMasteringLuminance;
+            p.min_mastering = m.MinMasteringLuminance;
+            p.max_cll = m.MaxContentLightLevel;
+            p.max_fall = m.MaxFrameAverageLightLevel;
+        } else if (type == DXGI_HDR_METADATA_TYPE_HDR10PLUS) {
+            M4DX_STUB("SetHDRMetaData(HDR10PLUS) (accepted, not used)");
+            return S_OK;
+        } else if (type != DXGI_HDR_METADATA_TYPE_NONE) {
+            return E_INVALIDARG;
+        }
+        if (call(M4DX_CALL_SWAPCHAIN_COLORSPACE, &p))
+            return E_INVALIDARG;
+        if (hdr_log())
+            M4DX_LOG("hdr: SetHDRMetaData(%u): mastering %.4f..%u nits, MaxCLL %u, MaxFALL %u -> EDRMetadata %u", (unsigned)type,
+                     p.min_mastering * 0.0001, p.max_mastering, p.max_cll, p.max_fall, p.edr_metadata);
+        return S_OK;
+    }
     /* Frame latency: how many presented frames may still be running on the GPU. Waitable swapchains
      * (DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, default 1) hand the app a semaphore with
      * that many slots, one given back as each presented frame retires; the others (default 3)
@@ -794,6 +943,8 @@ protected:
             riid == __uuidof(IDXGISwapChain) || riid == __uuidof(IDXGISwapChain1) || riid == __uuidof(IDXGISwapChain2) ||
             riid == __uuidof(IDXGISwapChain3) || riid == __uuidof(IDXGISwapChain4))
             return static_cast<IDXGISwapChain3 *>(this);
+        if (riid == __uuidof(IM4DXUnixObject) && hdr_enabled())
+            return static_cast<IM4DXUnixObject *>(this);
         return nullptr;
     }
 
@@ -807,6 +958,7 @@ private:
     UINT current_ = 0;
     UINT present_count_ = 0;
     IM4DXDevice *device_;
+    DXGI_COLOR_SPACE_TYPE color_space_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709; /* M4DX_HDR */
 };
 
 /* ---------------------------------------------------------------- factory */
