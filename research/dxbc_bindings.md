@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
 # M4DX_DXBC_BINDINGS: SM 4/5.0 bindings from declarations when RDEF is stripped (2026-12-12)
 
-Opt-in, off by default. Code: `dxbc_scan::bindings` (one private declaration walk, `scan_decls`),
+Default `2` since 2026-12-12 (`0` = off, main's old behaviour), after the M2 Pro live A/B of #310 itself (below). Code: `dxbc_scan::bindings` (one private declaration walk, `scan_decls`),
 `sig::class_bindings_rdef_decl`, `sig::dxbc_decl_bindings`, `RootSig::srv_uav_use(.., decl)` and its two callers
 in pipeline.rs, the profile file name in `rtc::profile_path`.
 
@@ -26,9 +26,9 @@ exact stand-in for RDEF.
 
 | value | RT_COMPRESS feedback check (pixel shader) | RR_NARROW (VS/HS/DS/GS) | RT_COMPRESS default profile |
 |---|---|---|---|
-| unset / 0 | RDEF or "any" (as main) | RDEF or "any" (as main) | `~/Library/Caches/M4DX/rtc/<exe>.txt` |
+| 0 | RDEF or "any" (the old behaviour) | RDEF or "any" (the old behaviour) | `~/Library/Caches/M4DX/rtc/<exe>.txt` |
 | 1 | RDEF, else declarations | as main | `<exe>.decl.txt` |
-| 2 | RDEF, else declarations | RDEF, else declarations | `<exe>.decl.txt` |
+| 2 (default; also unset or anything else) | RDEF, else declarations | RDEF, else declarations | `<exe>.decl.txt` |
 
 `dxbc_scan::bindings` returns None, which the callers take as "reads anything" exactly as without the flag, for:
 DXIL or PSV0 containers, SM 5.1 or later, class linkage (`interface_call`, `dcl_function_body`,
@@ -91,3 +91,14 @@ Live (M2 Pro 16-core GPU, macOS 27.0.1, CrossOver 26.3; Hellblade untraced, buil
   DXIL run's pattern (30 hit / 51 miss), with `=0` 42 any; all scenarios pass both ways.
 - `rtcfeedbacktest decl|any`: a stripped ps_5_0 that samples its own render target's texture through an SRV must be
   a feedback target with and without the flag; with it, a draw that samples another texture must not be.
+
+## Live A/B of #310 itself (M2 Pro 16-core GPU, Apple8, macOS 27.0.1, CrossOver 26.3; build 27ada8f, main + #307 + #308; untraced; B = off, X = `2`)
+
+- Hellblade (hb6, run-20261212-032442, B X X B X B, default profiles): B 11.75 ms HUD GPU (11.79, 11.71, 11.76), 16.43 Mcycles/frame,
+  84.6 fps; X 11.14 ms (10.60, 11.13, 11.20), 15.49 Mcycles/frame, 87.7 fps: **-0.61 ms (-5.2 %), -5.7 % cycles, +3.7 % fps**;
+  every X run faster than every B run (s02-X was disturbed by mouse input; without it X is 11.17 ms). RT_COMPRESS: the
+  `<exe>.decl.txt` profile learned 0 feedback targets, `<exe>.txt` 8.
+- Returnal (ret4, run-20261212-034031, B X X B X B): B 19.38 ms (19.38, 19.34, 19.41), 52.4 fps; X 18.69 ms (18.70, 18.69,
+  18.50), 53.9 fps: **-0.69 ms (-3.6 %), +2.9 % fps**; every X run faster than every B run.
+- HZD (live10, wt-combo, run-20261212-021140): neutral (21.31 vs 21.26 ms), popcheck 4/4 minor, 0 major.
+- vkd3d-proton with `=2`: 565/599 (564 on main), no regressions. run-tests 95/95 with the default (`2`) and with `=0`.

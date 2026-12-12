@@ -338,16 +338,17 @@ pub fn class_bindings_rdef_decl(container: &[u8], class: Class, decl: bool) -> O
     class_bindings(container, class)
 }
 
-/// M4DX_DXBC_BINDINGS (opt-in, research/dxbc_bindings.md): SM 4/5.0 shaders without RDEF get their bindings
+/// M4DX_DXBC_BINDINGS (default 2; `0` off; research/dxbc_bindings.md): SM 4/5.0 shaders without RDEF get their bindings
 /// from their declarations instead of counting as reading every resource. `1`: for M4DX_RT_COMPRESS's
 /// pixel-shader feedback check (and its profile moves to a file of its own, rtc::profile_path); `2`: also for
-/// M4DX_RR_NARROW's vertex-side reads. Unset/0 (or anything else): neither.
+/// M4DX_RR_NARROW's vertex-side reads (the default, also for unset or anything else). `0`: neither.
 pub fn dxbc_decl_bindings() -> u8 {
     static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *V.get_or_init(|| match std::env::var("M4DX_DXBC_BINDINGS").as_deref().map(str::trim) {
+        Ok("0") => 0,
         Ok("1") => 1,
-        Ok("2") => 2,
-        _ => 0,
+        // Default 2 (2026-12-12, M2 Pro live: Hellblade -0.43 ms, Returnal -0.74 ms GPU per frame).
+        _ => 2,
     })
 }
 

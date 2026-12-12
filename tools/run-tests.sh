@@ -43,7 +43,7 @@ check copysynctest  "$RUN" "$T/copysynctest.exe" "Z:$ROOT/tests/sync"
 check rrnarrowtest   "$RUN" "$T/rrnarrowtest.exe" "Z:$ROOT/tests/sync"
 check rrnarrowtest-keep env M4DX_PASS_KEEP=1 "$RUN" "$T/rrnarrowtest.exe" "Z:$ROOT/tests/sync"
 # Stripped SM 5.0 DXBC (no RDEF, as Unreal Engine 4 ships it), compiled at run time: the vertex-side reads
-# resolved from the declarations (M4DX_DXBC_BINDINGS=2) or not (unset); the read of T in a VS or in an emulated GS.
+# resolved from the declarations (M4DX_DXBC_BINDINGS=2, the default) or not (=0); the read of T in a VS or in an emulated GS.
 if [ -f "$DXILCONV_LIB" ]; then
   for db in 0 2; do
     check "rrnarrowtest-dxbc-db$db" env M4DX_DXBC_BINDINGS=$db "$RUN" "$T/rrnarrowtest.exe" "Z:$ROOT/tests/sync" dxbc
