@@ -6992,11 +6992,11 @@ fn inpass_split() -> bool {
     *V.get_or_init(|| std::env::var("M4DX_INPASS_SPLIT").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// M4DX_PASS_KEEP=1 (opt-in): a resource transition recorded while a render pass is open, that no draw
+/// M4DX_PASS_KEEP=1 (the default): a resource transition recorded while a render pass is open, that no draw
 /// of the pass can depend on inside it (Interp::keep_ok), no longer ends the pass when it makes
-/// vertex-side work wait for earlier fragment work (Sync::keep_in_pass). Off: main's encoding exactly.
-/// `=b`: only the barrier rule; `=l` (the default): only the pass-through of barrier-only lists
-/// (encode_stream_carry); `=0`: neither.
+/// vertex-side work wait for earlier fragment work (Sync::keep_in_pass); and a list of only state, barriers
+/// and discards passes the open pass on (encode_stream_carry). `=b`: only the barrier rule; `=l` (the
+/// default before 2026-12-12): only the list rule; `=0`: neither, the encoding before #297.
 fn pass_keep() -> bool {
     pass_keep_mode() & 1 != 0
 }
@@ -7038,8 +7038,10 @@ fn pass_keep_mode() -> u8 {
         Ok("1") => 3,
         Ok("b") => 1,
         Ok("0") => 0,
-        // Unset (or anything else): `l`, the default since 2026-12-09 (M2 Pro Hellblade +8.4 %).
-        _ => 2,
+        Ok("l") => 2,
+        // Unset (or anything else): `1`, the default since 2026-12-12 (M2 Pro Hellblade -0.15 ms GPU, +2.5 % fps on
+        // top of `l`; passbench: in-pass barriers cost nothing on Apple8, a D32S8 split about 89 us).
+        _ => 3,
     })
 }
 

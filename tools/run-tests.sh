@@ -41,7 +41,7 @@ check computetest   "$RUN" "$T/computetest.exe" "Z:$ROOT/tests/compute"
 check synctest      "$RUN" "$T/synctest.exe" "Z:$ROOT/tests/sync"
 check copysynctest  "$RUN" "$T/copysynctest.exe" "Z:$ROOT/tests/sync"
 check rrnarrowtest   "$RUN" "$T/rrnarrowtest.exe" "Z:$ROOT/tests/sync"
-check rrnarrowtest-keep env M4DX_PASS_KEEP=1 "$RUN" "$T/rrnarrowtest.exe" "Z:$ROOT/tests/sync"
+check rrnarrowtest-keepl env M4DX_PASS_KEEP=l "$RUN" "$T/rrnarrowtest.exe" "Z:$ROOT/tests/sync"
 # Stripped SM 5.0 DXBC (no RDEF, as Unreal Engine 4 ships it), compiled at run time: the vertex-side reads
 # resolved from the declarations (M4DX_DXBC_BINDINGS=2, the default) or not (=0); the read of T in a VS or in an emulated GS.
 if [ -f "$DXILCONV_LIB" ]; then
@@ -49,13 +49,16 @@ if [ -f "$DXILCONV_LIB" ]; then
     check "rrnarrowtest-dxbc-db$db" env M4DX_DXBC_BINDINGS=$db "$RUN" "$T/rrnarrowtest.exe" "Z:$ROOT/tests/sync" dxbc
     check "rrnarrowtest-dxbc-gs-db$db" env M4DX_DXBC_BINDINGS=$db "$RUN" "$T/rrnarrowtest.exe" "Z:$ROOT/tests/sync" dxbc-gs
   done
-  check rrnarrowtest-dxbc-keep-db2 env M4DX_DXBC_BINDINGS=2 M4DX_PASS_KEEP=1 "$RUN" "$T/rrnarrowtest.exe" "Z:$ROOT/tests/sync" dxbc
+  check rrnarrowtest-dxbc-keepl-db2 env M4DX_DXBC_BINDINGS=2 M4DX_PASS_KEEP=l "$RUN" "$T/rrnarrowtest.exe" "Z:$ROOT/tests/sync" dxbc
 fi
+# M4DX_PASS_KEEP=1 (both rules) is the default since 2026-12-12; the `-keepl` checks run the list rule alone (`l`, the
+# default before), `-nokeep` neither.
 # UAV barriers between draws of one render pass, cross-pixel: without M4DX_INPASS_SPLIT=1 scenario E (write
 # after read in a pass continued from the previous list) fails, so the default run leaves it out.
 check inpasstest    "$RUN" "$T/inpasstest.exe" "Z:$ROOT/tests/sync" 64 ABCDFG
 check inpasstest-split env M4DX_INPASS_SPLIT=1 "$RUN" "$T/inpasstest.exe" "Z:$ROOT/tests/sync"
-check inpasstest-keep env M4DX_PASS_KEEP=1 "$RUN" "$T/inpasstest.exe" "Z:$ROOT/tests/sync" 64 ABCDFG
+check inpasstest-keepl env M4DX_PASS_KEEP=l "$RUN" "$T/inpasstest.exe" "Z:$ROOT/tests/sync" 64 ABCDFG
+check inpasstest-nokeep env M4DX_PASS_KEEP=0 "$RUN" "$T/inpasstest.exe" "Z:$ROOT/tests/sync" 64 ABCDFG
 check dispatchordertest "$RUN" "$T/dispatchordertest.exe" "Z:$ROOT/tests/sync"
 # M4DX_BARRIER_RELAX (default on since 2026-12-11; q: queue barriers an open compute encoder already took, c: encoder
 # barriers between independent copies, f: render-target order already covered by a later pass's barriers): the
