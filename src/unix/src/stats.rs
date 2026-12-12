@@ -145,7 +145,12 @@ pub const RTC_TWINS: usize = 76;
 // and pending clears handed on to the next command list.
 pub const CLEARS_BATCHED: usize = 77;
 pub const CLEARS_CARRIED: usize = 78;
-const N_SLOTS: usize = 79;
+// M4DX_QUEUE_THREADS (count only): encoders and queue barriers of helper chunks that were dropped and encoded again
+// on the queue thread (QUEUE_SPEC_MISS, or DEFERRED). They are not in `encoders` / `barriers`, which count only
+// what is committed (Held).
+pub const SPEC_DROPPED_ENCODERS: usize = 79;
+pub const SPEC_DROPPED_BARRIERS: usize = 80;
+const N_SLOTS: usize = 81;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -156,7 +161,8 @@ const NAMES: [&str; N_SLOTS] = [
     "gpu_errors", "wait_gated", "wait_check_bad", "wait_long", "wait_unpromised", "ts_spec_miss", "inpass_uav", "inpass_split",
     "ts_at_compute", "ts_at_render", "ts_at_carry", "ts_at_none", "ts_inline", "ts_next", "ts_tail", "ts_kept",
     "shared_signals", "shared_waits", "gpu_event_signals", "gpu_event_waits", "gpu_event_empty_commits",
-    "stereo_present_gpu", "stereo_snap_gpu", "rtc_copies", "rtc_twins", "clears_batched", "clears_carried"];
+    "stereo_present_gpu", "stereo_snap_gpu", "rtc_copies", "rtc_twins", "clears_batched", "clears_carried",
+    "spec_dropped_encoders", "spec_dropped_barriers"];
 
 struct Slot {
     n: AtomicU64,
@@ -193,8 +199,76 @@ pub fn ops_enabled() -> bool {
 }
 
 pub fn count(slot: usize, n: u64) {
-    if enabled() {
+    if enabled() && !hold(|h| h.n.push((slot, n))) {
         SLOTS[slot].n.fetch_add(n, Relaxed);
+    }
+}
+
+/// The counts of a speculative encode (an M4DX_QUEUE_THREADS helper's chunk), held on its thread between
+/// `hold_begin` and `hold_take` instead of being counted: `apply` counts them when the chunk is committed as
+/// encoded; a chunk encoded again from another start state drops them, so `encoders`, `barriers`,
+/// `barrier_kinds`, `cenc`, `cfold` and `pass_end` describe the work committed (the CPU timings still count
+/// both encodes).
+#[derive(Default)]
+pub struct Held {
+    n: Vec<(usize, u64)>,
+    kinds: Vec<(&'static str, u64, u64)>,
+    cenc: Vec<(&'static str, &'static str)>,
+    cfold: Vec<&'static str>,
+    ends: Vec<u32>,
+}
+
+thread_local! {
+    static HELD: std::cell::RefCell<Option<Held>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Adds to this thread's held counts, if it holds them.
+fn hold(f: impl FnOnce(&mut Held)) -> bool {
+    HELD.with(|h| h.borrow_mut().as_mut().map(f).is_some())
+}
+
+pub fn hold_begin() {
+    if enabled() {
+        HELD.with(|h| *h.borrow_mut() = Some(Held::default()));
+    }
+}
+
+pub fn hold_take() -> Held {
+    HELD.with(|h| h.borrow_mut().take()).unwrap_or_default()
+}
+
+impl Held {
+    /// The held count of `slot`.
+    pub fn get(&self, slot: usize) -> u64 {
+        self.n.iter().filter(|(s, _)| *s == slot).map(|(_, n)| n).sum()
+    }
+
+    /// The chunk was committed: count it.
+    pub fn apply(self) {
+        if !enabled() {
+            return;
+        }
+        for (slot, n) in self.n {
+            count(slot, n);
+        }
+        for (k, a, b) in self.kinds {
+            barrier_kind(k, a, b);
+        }
+        for (prev, src) in self.cenc {
+            *CENC.lock().unwrap().get_or_insert_with(Default::default).entry((prev, src)).or_default() += 1;
+        }
+        for src in self.cfold {
+            enc_fold(src);
+        }
+        for op in self.ends {
+            pass_end(op);
+        }
+    }
+
+    /// The chunk was dropped: only how much was thrown away.
+    pub fn drop_counts(self) {
+        count(SPEC_DROPPED_ENCODERS, self.get(ENCODERS));
+        count(SPEC_DROPPED_BARRIERS, self.get(BARRIERS));
     }
 }
 
@@ -202,7 +276,7 @@ pub fn count(slot: usize, n: u64) {
 static KINDS: std::sync::Mutex<Option<std::collections::HashMap<(&'static str, u64, u64), u64>>> = std::sync::Mutex::new(None);
 
 pub fn barrier_kind(kind: &'static str, after: u64, before: u64) {
-    if enabled() {
+    if enabled() && !hold(|h| h.kinds.push((kind, after, before))) {
         *KINDS.lock().unwrap().get_or_insert_with(Default::default).entry((kind, after, before)).or_default() += 1;
     }
 }
@@ -227,13 +301,16 @@ pub fn enc_open(cb: usize, src: &'static str) {
     let (last, prev) = LAST_ENC.with(|c| c.replace((cb, src)));
     if src != "R" {
         let prev = if last == cb { prev } else { "-" };
+        if hold(|h| h.cenc.push((prev, src))) {
+            return;
+        }
         *CENC.lock().unwrap().get_or_insert_with(Default::default).entry((prev, src)).or_default() += 1;
     }
 }
 
 /// Work of `src` went into the open compute encoder instead of an encoder of its own (M4DX_ENC_FOLD).
 pub fn enc_fold(src: &'static str) {
-    if enabled() {
+    if enabled() && !hold(|h| h.cfold.push(src)) {
         *CFOLD.lock().unwrap().get_or_insert_with(Default::default).entry(src).or_default() += 1;
     }
 }
@@ -467,7 +544,7 @@ static PASS_ENDS: [AtomicU64; 64] = [ZERO_N; 64];
 
 /// Counts a render pass ended while encoding `op` (an M4DX_OP_* or PASS_END_*).
 pub fn pass_end(op: u32) {
-    if enabled() {
+    if enabled() && !hold(|h| h.ends.push(op)) {
         PASS_ENDS[op.min(63) as usize].fetch_add(1, Relaxed);
     }
 }

@@ -14,12 +14,17 @@
  *   D: slow write X | barrier X UAV->COPY_SOURCE, V VERTEX_AND_CONSTANT_BUFFER->COPY_DEST | copy X -> V |
  *      barrier V COPY_DEST->VERTEX_AND_CONSTANT_BUFFER | an unrelated dispatch | draw with V as its
  *      vertex buffer into a 1x1 target | copy the pixel -> readback[k]
+ *   E: (all iterations in one list, so the copies share one compute encoder: M4DX_BARRIER_RELAX=c)
+ *      slow write X | barrier X UAV->COPY_SOURCE, Y UAV->COPY_DEST | copy zeros (upload) -> readback[k] |
+ *      copy X -> Y | barrier Y COPY_DEST->COPY_SOURCE | copy Y -> readback[k] (reads what the copy before
+ *      wrote, writes over the zeros) | barriers back
  * Timing races: a PASS with broken ordering is possible, a FAIL is a real bug.
  * Usage: copysynctest.exe <dir with sync_*.dxil>
  */
 #include <windows.h>
 #include <d3d12.h>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -135,9 +140,15 @@ int main(int argc, char **argv)
     ID3D12Resource *v = make_buffer(dev, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
     ID3D12Resource *scratch = make_buffer(dev, D3D12_HEAP_TYPE_DEFAULT, 256, UAV, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     ID3D12Resource *out = make_buffer(dev, D3D12_HEAP_TYPE_DEFAULT, 256, UAV, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    ID3D12Resource *rb[4];
+    ID3D12Resource *rb[5];
     for (auto &r : rb) r = make_buffer(dev, D3D12_HEAP_TYPE_READBACK, ITER * PITCH, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
-    if (!x || !y || !v || !scratch || !out || !rb[0] || !rb[1] || !rb[2] || !rb[3]) { std::printf("FAIL: buffer creation\n"); return 1; }
+    ID3D12Resource *zeros = make_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+    if (!x || !y || !v || !scratch || !out || !rb[0] || !rb[1] || !rb[2] || !rb[3] || !rb[4] || !zeros) { std::printf("FAIL: buffer creation\n"); return 1; }
+    {
+        void *m; CHECK(zeros->Map(0, nullptr, &m));
+        std::memset(m, 0, 256);
+        zeros->Unmap(0, nullptr);
+    }
 
     D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC td = {}; td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; td.Width = 1; td.Height = 1; td.DepthOrArraySize = 1;
@@ -250,21 +261,37 @@ int main(int argc, char **argv)
         transition(l, x, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
     if (!submit()) { std::printf("FAIL: GPU timeout (D)\n"); return 1; }
+    // E
+    {
+        auto *l = L.next();
+        for (UINT k = 1; k <= ITER; k++) {
+            slow_write(l, k);
+            transition(l, x, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            transition(l, y, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+            l->CopyBufferRegion(rb[4], (k - 1) * PITCH, zeros, 0, 72);
+            l->CopyBufferRegion(y, 0, x, 0, 72);
+            transition(l, y, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            l->CopyBufferRegion(rb[4], (k - 1) * PITCH, y, 0, 72);
+            transition(l, x, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            transition(l, y, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+    }
+    if (!submit()) { std::printf("FAIL: GPU timeout (E)\n"); return 1; }
 
     UINT bad = 0;
-    const char *names[4] = { "A copy", "B copy after copy", "C dispatch after copy", "D draw after copy" };
-    for (int s = 0; s < 4; s++) {
+    const char *names[5] = { "A copy", "B copy after copy", "C dispatch after copy", "D draw after copy", "E copies in one encoder" };
+    for (int s = 0; s < 5; s++) {
         uint8_t *m; CHECK(rb[s]->Map(0, nullptr, (void **)&m));
         for (UINT k = 1; k <= ITER; k++) {
             UINT got;
-            if (s < 2) got = (UINT)(*(float *)(m + (k - 1) * PITCH + 8) * 255.0f + 0.5f);
+            if (s < 2 || s == 4) got = (UINT)(*(float *)(m + (k - 1) * PITCH + 8) * 255.0f + 0.5f);
             else if (s == 2) got = (UINT)(((float *)m)[k - 1] * 255.0f + 0.5f);
             else got = m[(k - 1) * PITCH];
             if (got != k * 20) { std::printf("  %s, iteration %u: %u, expected %u\n", names[s], k, got, k * 20); bad++; }
         }
         rb[s]->Unmap(0, nullptr);
     }
-    if (bad) { std::printf("FAIL (%u of %u)\n", bad, 4 * ITER); return 1; }
+    if (bad) { std::printf("FAIL (%u of %u)\n", bad, 5 * ITER); return 1; }
     std::printf("PASS\n");
     return 0;
 }
