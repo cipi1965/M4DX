@@ -295,6 +295,14 @@ pub mod rw {
     /// also reads). The rewrite names the outputs it shifted in its note (`rewrite`).
     /// `M4DX_STEREO_PREV_SHIFT=0` leaves them alone (`stereo_prev`).
     pub const STEREO_PREV: u32 = 1 << 26;
+    /// With RAW_BOUNDS (`M4DX_RAW_BOUNDS=lite`, opt-in): structured-buffer accesses get the cheap form. Loads are
+    /// left to MSC's start check, stores that don't fit whole are dropped whole (one compare and select, no
+    /// branch). Exact for every defined D3D12 access: with the shader's stride equal to the view's, MSC's start
+    /// check already bounds the whole element. Only a raw view (or one of another stride) read or written as
+    /// structured (undefined) changes: the tail of a straddling load reads past the view, a straddling store
+    /// writes nothing instead of its in-range components (never past the view). Raw accesses keep the
+    /// per-component checks.
+    pub const RAW_LITE: u32 = 1 << 27;
     pub const ALL: u32 = TYPED_PAD
         | VIEW_ID
         | CALC_LOD
@@ -331,7 +339,9 @@ pub mod rw {
 /// The rewrites that run: all of them except the opt-in ones (`rw::OPT_IN`, each turned on by its
 /// switch in `rw::OPT_IN_ENV` set to `1`), or exactly the mask in `M4DX_DXIL_REWRITE` (decimal or
 /// 0x hex; it wins over the switches, so a mask that names an opt-in bit turns that rewrite on).
-/// `M4DX_TYPED_PAD=0` still turns the typed pad off. An older dxilconv without
+/// `M4DX_TYPED_PAD=0` still turns the typed pad off. `M4DX_RAW_BOUNDS=lite` adds RAW_LITE (with RAW_BOUNDS on),
+/// `M4DX_RAW_BOUNDS=0` turns RAW_BOUNDS off (A/B only: drops D3D12's robust raw/structured buffer access).
+/// An older dxilconv without
 /// `m4dx_dxil_rewrite` only has the typed pad.
 pub fn rewrite_flags() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
@@ -355,6 +365,11 @@ pub fn rewrite_flags() -> u32 {
         };
         if std::env::var("M4DX_TYPED_PAD").map(|v| v == "0").unwrap_or(false) {
             f &= !rw::TYPED_PAD;
+        }
+        match std::env::var("M4DX_RAW_BOUNDS").as_deref().map(str::trim) {
+            Ok("lite") if f & rw::RAW_BOUNDS != 0 => f |= rw::RAW_LITE,
+            Ok("0") => f &= !(rw::RAW_BOUNDS | rw::RAW_LITE),
+            _ => {}
         }
         if c.rewrite.is_none() {
             f &= if c.typed_pad.is_some() { rw::TYPED_PAD } else { 0 };

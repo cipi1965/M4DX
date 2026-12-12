@@ -38,6 +38,13 @@ check triangletest  "$RUN" "$T/triangletest.exe" "Z:$ROOT/tests/triangle"
 [ -f "$DXILCONV_LIB" ] && check triangle-dxbc  "$RUN" "$T/triangletest.exe" "Z:$ROOT/tests/triangle" d3dcompile
 check quadtest      "$RUN" "$T/quadtest.exe" "Z:$ROOT/tests/quad"
 check computetest   "$RUN" "$T/computetest.exe" "Z:$ROOT/tests/compute"
+# Out-of-bounds raw/structured loads, stores and atomics (D3D12 robust buffer access: MSC's start check plus the
+# RAW_BOUNDS DXIL rewrite in libdxilconv), with the default rewrite and the opt-in M4DX_RAW_BOUNDS=lite (structured
+# accesses left to MSC's start check, straddling structured stores dropped whole).
+if [ -f "$DXILCONV_LIB" ]; then
+  check rawboundstest      "$RUN" "$T/rawboundstest.exe" "Z:$ROOT/tests/rawbounds"
+  check rawboundstest-lite env M4DX_RAW_BOUNDS=lite "$RUN" "$T/rawboundstest.exe" "Z:$ROOT/tests/rawbounds"
+fi
 check synctest      "$RUN" "$T/synctest.exe" "Z:$ROOT/tests/sync"
 check copysynctest  "$RUN" "$T/copysynctest.exe" "Z:$ROOT/tests/sync"
 check rrnarrowtest   "$RUN" "$T/rrnarrowtest.exe" "Z:$ROOT/tests/sync"

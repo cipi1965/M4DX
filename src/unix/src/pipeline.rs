@@ -820,7 +820,7 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
         None => {
             // Both need the root signature: raw bounds its root descriptors, custom borders its
             // hidden table ranges.
-            flags &= !(crate::dxilconv::rw::RAW_BOUNDS | crate::dxilconv::rw::CUSTOM_BORDER);
+            flags &= !(crate::dxilconv::rw::RAW_BOUNDS | crate::dxilconv::rw::RAW_LITE | crate::dxilconv::rw::CUSTOM_BORDER);
             Vec::new()
         }
     };
