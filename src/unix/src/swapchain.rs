@@ -55,6 +55,8 @@ struct PresentState {
     verify: Option<Verify>,
     /// M4DX_STEREO=reproject: the per-eye compose (made at the first stereo present).
     reproject: Option<crate::stereo_reproject::Reproject>,
+    /// SetColorSpace1/SetHDRMetaData with M4DX_HDR=1 (hdr.rs); SDR otherwise.
+    hdr: crate::hdr::State,
 }
 
 /// M4DX_PRESENT_VERIFY=1 (tests): the present command buffer also copies the back buffer's centre texel
@@ -152,6 +154,7 @@ impl Swapchain {
                 drawable_format: dfmt,
                 verify: if present_verify() { Verify::new(device) } else { None },
                 reproject: None,
+                hdr: Default::default(),
             }),
         })
     }
@@ -170,7 +173,16 @@ impl Swapchain {
             back_buffers: Mutex::new(back_buffers),
             layer: None,
             view: None,
-            present: Mutex::new(PresentState { pipeline: Mtl(pipeline), table: Mtl(table), display_sync: true, frame: 0, drawable_format: dfmt, verify: None, reproject: None }),
+            present: Mutex::new(PresentState {
+                pipeline: Mtl(pipeline),
+                table: Mtl(table),
+                display_sync: true,
+                frame: 0,
+                drawable_format: dfmt,
+                verify: None,
+                reproject: None,
+                hdr: Default::default(),
+            }),
         })
     }
 
@@ -403,7 +415,8 @@ impl Swapchain {
         let bufs = make_back_buffers(device, w, h, dxgi_format, count)?;
         let dfmt = drawable_format(dxgi_format);
         let mut ps = self.present.lock().unwrap();
-        if ps.drawable_format != dfmt {
+        let format_changed = ps.drawable_format != dfmt;
+        if format_changed {
             ps.pipeline = Mtl(present_pipeline(device, dfmt)?);
             ps.drawable_format = dfmt;
             if let Some(layer) = &self.layer {
@@ -413,8 +426,68 @@ impl Swapchain {
         if let Some(layer) = &self.layer {
             layer.setDrawableSize(CGSize { width: (w * crate::stereo::eyes()) as f64, height: h as f64 });
         }
+        // M4DX_HDR (`touched` is never set without it): an HDR colour space whose drawable format is gone
+        // (ResizeBuffers to 8-bit, or between RGB10A2 and RGBA16F) falls back to SDR, as dxgi.dll does; and the
+        // layer's colorspace, set explicitly, survives setPixelFormat, so it is set again for the new format.
+        if ps.hdr.touched && format_changed {
+            if crate::hdr::needs_format(ps.hdr.color_space).is_some_and(|f| f != dfmt) {
+                ps.hdr.color_space = crate::hdr::CS_G22_P709;
+            }
+            if let Some(layer) = &self.layer {
+                crate::hdr::apply(layer, dfmt, &ps.hdr);
+            }
+        }
         *self.back_buffers.lock().unwrap() = bufs.clone();
         Ok(bufs)
+    }
+
+    /// M4DX_CALL_SWAPCHAIN_COLORSPACE (M4DX_HDR=1 only): SetColorSpace1 / SetHDRMetaData on the layer, and the
+    /// layer read back. Holds the present lock, so it falls between two presents.
+    pub fn colorspace(&self, p: &mut crate::wire::m4dx_swapchain_colorspace_params) -> Result<(), &'static str> {
+        use crate::hdr;
+        let mut ps = self.present.lock().unwrap();
+        match p.op {
+            crate::wire::M4DX_COLORSPACE_OP_QUERY => {}
+            crate::wire::M4DX_COLORSPACE_OP_SET => {
+                if !matches!(p.color_space, hdr::CS_G22_P709 | hdr::CS_G10_P709 | hdr::CS_G2084_P2020) {
+                    return Err("unsupported colour space");
+                }
+                if hdr::needs_format(p.color_space).is_some_and(|f| f != ps.drawable_format) {
+                    return Err("colour space does not match the back buffer format");
+                }
+                ps.hdr.color_space = p.color_space;
+            }
+            crate::wire::M4DX_COLORSPACE_OP_HDR10 => {
+                ps.hdr.hdr10 = (p.has_hdr10 != 0).then(|| hdr::Hdr10 {
+                    primaries: p.hdr10_primaries,
+                    max_mastering: p.max_mastering,
+                    min_mastering: p.min_mastering,
+                    max_cll: p.max_cll,
+                    max_fall: p.max_fall,
+                });
+            }
+            _ => return Err("bad colour space op"),
+        }
+        if p.op != crate::wire::M4DX_COLORSPACE_OP_QUERY {
+            ps.hdr.touched = true;
+        }
+        if let Some(layer) = &self.layer {
+            if p.op != crate::wire::M4DX_COLORSPACE_OP_QUERY {
+                hdr::apply(layer, ps.drawable_format, &ps.hdr);
+            }
+            let r = hdr::read_back(layer);
+            p.pixel_format = r.pixel_format;
+            p.wants_edr = r.wants_edr as u32;
+            p.layer_cs = r.layer_cs;
+            p.edr_metadata = r.edr_metadata;
+        } else {
+            p.pixel_format = ps.drawable_format.0 as u32;
+            p.wants_edr = 0;
+            p.layer_cs = crate::wire::M4DX_LAYER_CS_NONE;
+            p.edr_metadata = 0;
+        }
+        p.color_space = ps.hdr.color_space;
+        Ok(())
     }
 }
 

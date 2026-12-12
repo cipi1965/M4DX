@@ -26,6 +26,7 @@ pub mod gpuevent;
 pub mod gs_passthru;
 pub mod gsemu;
 pub mod handles;
+pub mod hdr;
 pub mod idle;
 pub mod macview;
 pub mod msc;
@@ -312,6 +313,34 @@ unsafe extern "C" fn stereo_output(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_stereo_output_params| {
         stereo::set_output(p);
         STATUS_SUCCESS
+    })
+}
+
+/// Wire v33 (M4DX_HDR=1, research/hdr.md): the EDR capabilities of the screen showing a DXGI output.
+unsafe extern "C" fn output_hdr(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_output_hdr_params| {
+        let i = hdr::screen_info([p.x as f64, p.y as f64, p.w as f64, p.h as f64]);
+        p.flags = i.flags;
+        p.max_potential_edr = i.max_potential_edr;
+        p.max_reference_edr = i.max_reference_edr;
+        p.max_edr = i.max_edr;
+        p.primaries = i.primaries;
+        p.screen_index = i.index;
+        STATUS_SUCCESS
+    })
+}
+
+/// Wire v33 (M4DX_HDR=1): SetColorSpace1 / SetHDRMetaData on the swapchain's layer, or its state (test hook).
+unsafe extern "C" fn swapchain_colorspace(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_swapchain_colorspace_params| {
+        let Some(sc) = (unsafe { handles::swapchain(p.swapchain) }) else { return STATUS_INVALID_HANDLE };
+        match sc.colorspace(p) {
+            Ok(()) => STATUS_SUCCESS,
+            Err(e) => {
+                log(&format!("swapchain colour space: {e}"));
+                STATUS_INVALID_PARAMETER
+            }
+        }
     })
 }
 
@@ -706,7 +735,7 @@ pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] =
     entry::<0>, entry::<1>, entry::<2>, entry::<3>, entry::<4>, entry::<5>, entry::<6>, entry::<7>, entry::<8>, entry::<9>,
     entry::<10>, entry::<11>, entry::<12>, entry::<13>, entry::<14>, entry::<15>, entry::<16>, entry::<17>, entry::<18>,
     entry::<19>, entry::<20>, entry::<21>, entry::<22>, entry::<23>, entry::<24>, entry::<25>, entry::<26>, entry::<27>,
-    entry::<28>, entry::<29>, entry::<30>, entry::<31>, entry::<32>,
+    entry::<28>, entry::<29>, entry::<30>, entry::<31>, entry::<32>, entry::<33>, entry::<34>,
 ];
 
 unsafe extern "C" fn entry<const ID: usize>(args: *mut c_void) -> NTSTATUS {
@@ -714,7 +743,8 @@ unsafe extern "C" fn entry<const ID: usize>(args: *mut c_void) -> NTSTATUS {
         return capture::call(ID as u32, args, REAL[ID]);
     }
     // M4DX_IDLE_PROBE: what each app thread is doing, for the GPU-idle attribution. Its states name calls
-    // 0..32 only; later calls (STEREO_OUTPUT, once per process) are not probed (ID is a constant here).
+    // 0..32 only; later calls (STEREO_OUTPUT, once per process; OUTPUT_HDR and SWAPCHAIN_COLORSPACE, M4DX_HDR=1
+    // only) are not probed (ID is a constant here).
     let _probe = (ID < 32 && idle::on()).then(|| idle::call(ID as u32));
     unsafe { REAL[ID](args) }
 }
@@ -755,6 +785,8 @@ pub static REAL: [UnixEntry; wire::M4DX_CALL_COUNT as usize] = [
     fence_notify,
     fence_notify_wait,
     stereo_output,
+    output_hdr,
+    swapchain_colorspace,
 ];
 
 // Wire v20, encode at Close (perf plan item A).

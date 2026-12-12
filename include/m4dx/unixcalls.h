@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 32u
+#define M4DX_WIRE_VERSION 33u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -52,6 +52,8 @@ enum m4dx_unix_call {
     M4DX_CALL_FENCE_NOTIFY,         /* wire v29 */
     M4DX_CALL_FENCE_NOTIFY_WAIT,    /* wire v29 */
     M4DX_CALL_STEREO_OUTPUT,        /* wire v32 */
+    M4DX_CALL_OUTPUT_HDR,           /* wire v33 */
+    M4DX_CALL_SWAPCHAIN_COLORSPACE, /* wire v33 */
     M4DX_CALL_COUNT
 };
 
@@ -174,6 +176,56 @@ struct m4dx_stereo_output_params {
     uint32_t monitor_w, monitor_h;
     uint32_t eye_w;             /* in: the width the game is told */
     uint32_t pad;
+};
+
+/* M4DX_CALL_OUTPUT_HDR (wire v33, research/hdr.md): the EDR capabilities of the macOS screen showing a DXGI
+ * output, for IDXGIOutput6::GetDesc1 with M4DX_HDR=1 (never made without it). The screen is the NSScreen whose
+ * frame, in Wine's virtual-screen coordinates (points or pixels), is `x, y, w, h`; else the main screen. Without
+ * AppKit in the process (frame replay) nothing is found. Not recorded by frame capture. */
+#define M4DX_OUTPUT_HDR_FOUND 1u        /* a screen was found */
+#define M4DX_OUTPUT_HDR_MATCHED 2u      /* ... by its frame (else the main screen) */
+#define M4DX_OUTPUT_HDR_EDR 4u          /* it can show EDR values above 1.0 (max_potential_edr > 1) */
+#define M4DX_OUTPUT_HDR_PRIMARIES 8u    /* primaries/white come from the screen's ICC profile */
+struct m4dx_output_hdr_params {
+    int32_t x, y;               /* in: the monitor rect */
+    uint32_t w, h;
+    uint32_t flags;             /* out: M4DX_OUTPUT_HDR_* */
+    float max_potential_edr;    /* out: NSScreen maximumPotentialExtendedDynamicRangeColorComponentValue */
+    float max_reference_edr;    /* out: maximumReferenceExtendedDynamicRangeColorComponentValue (0: no reference preset) */
+    float max_edr;              /* out: maximumExtendedDynamicRangeColorComponentValue (the headroom right now) */
+    float primaries[8];         /* out: CIE 1931 xy of red, green, blue, white */
+    uint32_t screen_index;      /* out: index in NSScreen.screens */
+    uint32_t pad;
+};
+
+/* M4DX_CALL_SWAPCHAIN_COLORSPACE (wire v33, research/hdr.md): IDXGISwapChain3::SetColorSpace1 and
+ * IDXGISwapChain4::SetHDRMetaData with M4DX_HDR=1 (never made without it). Configures the swapchain's
+ * CAMetalLayer: G22_NONE_P709 = SDR (no EDR, and the colorspace CAMetalLayer itself picks for the pixel format:
+ * sRGB, or extended linear sRGB for RGBA16Float; i.e. as without the call); G2084_NONE_P2020 (RGB10A2
+ * drawable) = kCGColorSpaceITUR_2100_PQ + EDR + CAEDRMetadata from the HDR10 metadata, if any;
+ * G10_NONE_P709 (RGBA16Float drawable) = kCGColorSpaceExtendedLinearSRGB + EDR. The out fields read the layer
+ * back after every op (QUERY changes nothing: the test hook). Not recorded by frame capture. */
+#define M4DX_COLORSPACE_OP_QUERY 0u
+#define M4DX_COLORSPACE_OP_SET 1u       /* color_space */
+#define M4DX_COLORSPACE_OP_HDR10 2u     /* has_hdr10 + the HDR10 fields (has_hdr10 0: no metadata) */
+#define M4DX_LAYER_CS_NONE 0u           /* layer colorspace nil */
+#define M4DX_LAYER_CS_PQ 1u             /* kCGColorSpaceITUR_2100_PQ */
+#define M4DX_LAYER_CS_LINEAR_SRGB 2u    /* kCGColorSpaceExtendedLinearSRGB */
+#define M4DX_LAYER_CS_SRGB 3u           /* kCGColorSpaceSRGB */
+#define M4DX_LAYER_CS_OTHER 4u
+struct m4dx_swapchain_colorspace_params {
+    uint64_t swapchain;         /* in */
+    uint32_t op;                /* in: M4DX_COLORSPACE_OP_* */
+    uint32_t color_space;       /* in (SET): DXGI_COLOR_SPACE_TYPE; out: the swapchain's (G22 after a reset) */
+    uint32_t has_hdr10;         /* in (HDR10) */
+    uint16_t hdr10_primaries[8];/* in: DXGI_HDR_METADATA_HDR10 Red, Green, Blue, WhitePoint xy (units of 0.00002) */
+    uint32_t max_mastering;     /* in: nits */
+    uint32_t min_mastering;     /* in: 0.0001 nits */
+    uint16_t max_cll, max_fall; /* in: nits */
+    uint32_t pixel_format;      /* out: the layer's MTLPixelFormat */
+    uint32_t wants_edr;         /* out: wantsExtendedDynamicRangeContent */
+    uint32_t layer_cs;          /* out: M4DX_LAYER_CS_* */
+    uint32_t edr_metadata;      /* out: 1 when EDRMetadata is set */
 };
 
 /* M4DX_CALL_SWAPCHAIN_PRESENT: copies back buffer `index` to the next drawable and presents it. */
@@ -795,6 +847,8 @@ struct m4dx_cmd_clear_rtv {
 #endif
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_probe_params) == 1048, "m4dx_probe_params layout");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_swapchain_create_params) == 176, "m4dx_swapchain_create_params layout");
+M4DX_STATIC_ASSERT(sizeof(struct m4dx_output_hdr_params) == 72, "m4dx_output_hdr_params layout");
+M4DX_STATIC_ASSERT(sizeof(struct m4dx_swapchain_colorspace_params) == 64, "m4dx_swapchain_colorspace_params layout");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_header) == 8, "m4dx_cmd_header layout");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_clear_rtv) == 64, "m4dx_cmd_clear_rtv layout");
 M4DX_STATIC_ASSERT(sizeof(struct m4dx_cmd_clear_dsv) == 56, "m4dx_cmd_clear_dsv layout");
