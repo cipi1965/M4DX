@@ -295,7 +295,7 @@ pub mod rw {
     /// also reads). The rewrite names the outputs it shifted in its note (`rewrite`).
     /// `M4DX_STEREO_PREV_SHIFT=0` leaves them alone (`stereo_prev`).
     pub const STEREO_PREV: u32 = 1 << 26;
-    /// With RAW_BOUNDS (`M4DX_RAW_BOUNDS=lite`, opt-in): structured-buffer accesses get the cheap form. Loads are
+    /// With RAW_BOUNDS (the default; `M4DX_RAW_BOUNDS=full` turns it off): structured-buffer accesses get the cheap form. Loads are
     /// left to MSC's start check, stores that don't fit whole are dropped whole (one compare and select, no
     /// branch). Exact for every defined D3D12 access: with the shader's stride equal to the view's, MSC's start
     /// check already bounds the whole element. Only a raw view (or one of another stride) read or written as
@@ -339,7 +339,8 @@ pub mod rw {
 /// The rewrites that run: all of them except the opt-in ones (`rw::OPT_IN`, each turned on by its
 /// switch in `rw::OPT_IN_ENV` set to `1`), or exactly the mask in `M4DX_DXIL_REWRITE` (decimal or
 /// 0x hex; it wins over the switches, so a mask that names an opt-in bit turns that rewrite on).
-/// `M4DX_TYPED_PAD=0` still turns the typed pad off. `M4DX_RAW_BOUNDS=lite` adds RAW_LITE (with RAW_BOUNDS on),
+/// `M4DX_TYPED_PAD=0` still turns the typed pad off. RAW_LITE is on with RAW_BOUNDS unless an explicit mask leaves
+/// it out; `M4DX_RAW_BOUNDS=full` keeps the per-component structured checks (the encoding before 2026-12-12),
 /// `M4DX_RAW_BOUNDS=0` turns RAW_BOUNDS off (A/B only: drops D3D12's robust raw/structured buffer access).
 /// An older dxilconv without
 /// `m4dx_dxil_rewrite` only has the typed pad.
@@ -366,9 +367,15 @@ pub fn rewrite_flags() -> u32 {
         if std::env::var("M4DX_TYPED_PAD").map(|v| v == "0").unwrap_or(false) {
             f &= !rw::TYPED_PAD;
         }
+        let explicit_mask = std::env::var("M4DX_DXIL_REWRITE").is_ok();
         match std::env::var("M4DX_RAW_BOUNDS").as_deref().map(str::trim) {
-            Ok("lite") if f & rw::RAW_BOUNDS != 0 => f |= rw::RAW_LITE,
+            Ok("full") => f &= !rw::RAW_LITE,
             Ok("0") => f &= !(rw::RAW_BOUNDS | rw::RAW_LITE),
+            Ok("lite") if f & rw::RAW_BOUNDS != 0 => f |= rw::RAW_LITE,
+            // An explicit mask is the exact set: RAW_LITE only when it names the bit.
+            _ if explicit_mask => {}
+            // Unset (or anything else): `lite`, the default since 2026-12-12 (M2 Pro Returnal live A/B).
+            _ if f & rw::RAW_BOUNDS != 0 => f |= rw::RAW_LITE,
             _ => {}
         }
         if c.rewrite.is_none() {
