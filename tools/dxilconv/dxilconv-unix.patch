@@ -431,7 +431,7 @@ new file mode 100644
 index 0000000..0f1d0b3
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
-@@ -0,0 +1,1913 @@
+@@ -0,0 +1,1932 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -462,6 +462,14 @@ index 0000000..0f1d0b3
 +//                            the shader's stride: a raw view (or one of another stride) read as
 +//                            structured (vkd3d-proton test_undefined_structured_raw_alias).
 +//                            Handles that may be root descriptors (no size) are left alone.
++//                            With M4DX_REWRITE_RAW_LITE, structured accesses get the cheap form: MSC's
++//                            start check already bounds a whole element when the shader's stride is the
++//                            view's (every defined D3D12 access), so loads are left alone and a store
++//                            that doesn't fit whole gets an out-of-range index (dropped whole: one
++//                            compare and select, no branch or scalar slow path). Only the undefined
++//                            stride-mismatch aliasing changes (a straddling load's tail reads past the
++//                            view; a straddling store writes nothing, never past the view). Raw
++//                            accesses keep the per-component checks (defined behaviour).
 +//   M4DX_REWRITE_RT_SAMPLES  MSC rejects dx.op.renderTargetGetSampleCount. The sample count is
 +//                            the graphics PSO's SampleDesc.Count, known when the pixel shader is
 +//                            converted: it comes in flag bits 8-15 and the op becomes that constant
@@ -1480,6 +1488,7 @@ index 0000000..0f1d0b3
 +
 +  // ---- raw- and structured-buffer bounds -----------------------------------------------------
 +  std::map<Value *, Value *> sizeOf;
++  bool rawLite = false; // M4DX_REWRITE_RAW_LITE
 +  std::map<std::pair<unsigned, unsigned>, unsigned> sbAlias; // (class, structured range id) -> raw alias range id
 +  bool addedResources = false;
 +
@@ -1610,6 +1619,8 @@ index 0000000..0f1d0b3
 +    }
 +    if (maxc == 0)
 +      return false;
++    if (rawLite && I.kind == DXIL::ResourceKind::StructuredBuffer)
++      return false; // MSC's start check bounds the whole element (see RAW_LITE above)
 +    Type *ET = CI->getType()->getStructElementType(0);
 +    unsigned es = elemBytes(ET);
 +    (void)rawOp;
@@ -1652,6 +1663,13 @@ index 0000000..0f1d0b3
 +    Value *size = byteSize(h, I);
 +    IRBuilder<> B(CI);
 +    Value *off = byteOffset(B, CI, I);
++    if (rawLite && structured) {
++      // Dropped whole when it doesn't fit: index ~0 (MSC's start check then drops it). A wrapped
++      // off + n * es only happens for an element MSC already finds out of range.
++      Value *in1 = B.CreateICmpULE(B.CreateAdd(off, k((int)(n * es))), size);
++      CI->setArgOperand(2, B.CreateSelect(in1, CI->getArgOperand(2), k(-1), "m4dx.sbst"));
++      return true;
++    }
 +    Value *in = fits(B, off, size, n * es);
 +    TerminatorInst *thenT = nullptr, *elseT = nullptr;
 +    SplitBlockAndInsertIfThenElse(in, CI, &thenT, &elseT);
@@ -1693,7 +1711,8 @@ index 0000000..0f1d0b3
 +    return true;
 +  }
 +
-+  bool rawBounds() {
++  bool rawBounds(bool lite) {
++    rawLite = lite;
 +    bool changed = false;
 +    for (CallInst *CI : callsOf(M, DXIL::OpCode::BufferLoad))
 +      changed |= rawLoad(CI, false);
@@ -2200,7 +2219,7 @@ index 0000000..0f1d0b3
 +         M4DX_REWRITE_CULL_TO_CLIP | M4DX_REWRITE_F16_RTZ | M4DX_REWRITE_MIN_LOD |
 +         M4DX_REWRITE_CUSTOM_BORDER | M4DX_REWRITE_TYPED_BOUNDS | M4DX_REWRITE_TYPED_UNTYPED |
 +         M4DX_REWRITE_HOIST_DERIVS | M4DX_REWRITE_STAGE_IO_SV | M4DX_REWRITE_STEREO_SHIFT |
-+         M4DX_REWRITE_STEREO_PREV;
++         M4DX_REWRITE_STEREO_PREV | M4DX_REWRITE_RAW_LITE;
 +}
 +
 +/// Runs the rewrites selected by `flags` (M4DX_REWRITE_*) on a DXIL container.
@@ -2277,7 +2296,7 @@ index 0000000..0f1d0b3
 +    done |= M4DX_REWRITE_CALC_LOD;
 +  if ((flags & M4DX_REWRITE_F16_RTZ) && X.f16RTZ())
 +    done |= M4DX_REWRITE_F16_RTZ;
-+  if ((flags & M4DX_REWRITE_RAW_BOUNDS) && X.rawBounds())
++  if ((flags & M4DX_REWRITE_RAW_BOUNDS) && X.rawBounds((flags & M4DX_REWRITE_RAW_LITE) != 0))
 +    done |= M4DX_REWRITE_RAW_BOUNDS;
 +  if ((flags & M4DX_REWRITE_HOIST_DERIVS) && X.hoistDerivs())
 +    done |= M4DX_REWRITE_HOIST_DERIVS;
@@ -2350,7 +2369,7 @@ new file mode 100644
 index 0000000..7e51102
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,58 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3 (see m4dx_rewrite.cpp).
 +#pragma once
@@ -2384,6 +2403,8 @@ index 0000000..7e51102
 +  M4DX_REWRITE_STEREO_SHIFT = 1u << 25, // stereo: per-eye clip-space x shift of SV_Position (m4dx_dxil_set_stereo)
 +  M4DX_REWRITE_STEREO_PREV = 1u << 26,  // with STEREO_SHIFT: the same shift for the other clip-position outputs
 +                                        // (previous frame's, for velocity); *diag names them on success
++  M4DX_REWRITE_RAW_LITE = 1u << 27,     // with RAW_BOUNDS: structured loads left to MSC, straddling structured
++                                        // stores dropped whole (exact for matching strides)
 +};
 +// Register-space offset of the hidden resources of M4DX_REWRITE_CUSTOM_BORDER.
 +#define M4DX_BORDER_SPACE 0x20000000u
