@@ -15,7 +15,11 @@
  *       reads T in the pixel shader into the same target (M4DX_PASS_KEEP keeps that pass open), one list
  *   N7  N6 with B reading T in the vertex shader
  * Timing races: a PASS with broken ordering is possible, a FAIL is a real bug.
- * Usage: rrnarrowtest.exe <dir with rrnarrow_*.dxil> [pixel loop iterations]
+ * Usage: rrnarrowtest.exe <dir with rrnarrow_*.dxil> [pixel loop iterations] [dxbc | dxbc-gs]
+ *   dxbc: every shader is SM 5.0 DXBC compiled from rrnarrow.hlsl at run time (D3DCompile) with its reflection
+ *   stripped (D3DStripShader: no RDEF, as Unreal Engine 4 ships its shaders), so M4DX_DXBC_BINDINGS=2 resolves
+ *   the vertex-side reads from the bytecode's declarations;
+ *   dxbc-gs: the same, and the vertex-side read of T is in a geometry shader (GSTex after VSOther), emulated.
  */
 #include <windows.h>
 #include <d3d12.h>
@@ -37,6 +41,55 @@ static std::vector<char> read_file(const std::string &p)
         std::fclose(f);
     }
     return v;
+}
+
+typedef HRESULT(WINAPI *D3DCompileFn)(const void *, SIZE_T, const char *, const void *, void *, const char *, const char *, UINT, UINT,
+                                       ID3DBlob **, ID3DBlob **);
+typedef HRESULT(WINAPI *D3DStripShaderFn)(const void *, SIZE_T, UINT, ID3DBlob **);
+
+/* The fourccs of a DXBC container's parts, e.g. "ISGN OSGN SHEX". */
+static std::string dxbc_parts(const std::vector<char> &c)
+{
+    std::string s;
+    uint32_t n = 0;
+    if (c.size() < 32 || std::memcmp(c.data(), "DXBC", 4)) return "?";
+    std::memcpy(&n, c.data() + 28, 4);
+    for (uint32_t i = 0; i < n && 32 + 4 * i + 4 <= c.size(); i++) {
+        uint32_t off; std::memcpy(&off, c.data() + 32 + 4 * i, 4);
+        if (off + 4 > c.size()) return s + " ?";
+        s += (s.empty() ? "" : " ") + std::string(c.data() + off, 4);
+    }
+    return s;
+}
+
+/* `entry` of `src` compiled for `target` (SM 5.0 DXBC), reflection stripped; empty on failure. */
+static std::vector<char> compile_stripped(const std::string &src, const char *entry, const char *target)
+{
+    static D3DCompileFn compile;
+    static D3DStripShaderFn strip;
+    if (!compile) {
+        HMODULE m = LoadLibraryA("d3dcompiler_47.dll");
+        compile = m ? (D3DCompileFn)(void *)GetProcAddress(m, "D3DCompile") : nullptr;
+        strip = m ? (D3DStripShaderFn)(void *)GetProcAddress(m, "D3DStripShader") : nullptr;
+    }
+    std::vector<char> out;
+    ID3DBlob *code = nullptr, *err = nullptr, *stripped = nullptr;
+    if (!compile || !strip || FAILED(compile(src.data(), src.size(), "rrnarrow.hlsl", nullptr, nullptr, entry, target, 0, 0, &code, &err))) {
+        std::printf("D3DCompile(%s) failed: %s\n", entry, err ? (const char *)err->GetBufferPointer() : "no d3dcompiler_47");
+        return out;
+    }
+    /* D3DCOMPILER_STRIP_REFLECTION_DATA | D3DCOMPILER_STRIP_DEBUG_INFO */
+    if (FAILED(strip(code->GetBufferPointer(), code->GetBufferSize(), 3, &stripped))) {
+        std::printf("D3DStripShader(%s) failed\n", entry);
+        return out;
+    }
+    const char *p = (const char *)stripped->GetBufferPointer();
+    out.assign(p, p + stripped->GetBufferSize());
+    std::string parts = dxbc_parts(out);
+    std::printf("%s %s: %zu bytes, parts %s\n", entry, target, out.size(), parts.c_str());
+    if (parts.find("RDEF") != std::string::npos || (parts.find("SHEX") == std::string::npos && parts.find("SHDR") == std::string::npos))
+        out.clear();
+    return out;
 }
 
 static ID3D12Resource *make_buffer(ID3D12Device *dev, D3D12_HEAP_TYPE type, UINT64 size, D3D12_RESOURCE_STATES state)
@@ -80,13 +133,30 @@ struct Lists {
 int main(int argc, char **argv)
 {
     std::string dir = argc > 1 ? argv[1] : ".";
-    const UINT SLOW = argc > 2 ? (UINT)std::strtoul(argv[2], nullptr, 0) : 2000000;
-    enum { VS_OTHER, VS_TEX, PS_SLOW, PS_TEX, PS_ATTR, PS_CONST, NSH };
-    const char *names[NSH] = { "vs_other", "vs_tex", "ps_slow", "ps_tex", "ps_attr", "ps_const" };
+    UINT SLOW = 2000000;
+    bool dxbc = false, gs_read = false;
+    for (int a = 2; a < argc; a++) {
+        if (!std::strcmp(argv[a], "dxbc")) dxbc = true;
+        else if (!std::strcmp(argv[a], "dxbc-gs")) dxbc = gs_read = true;
+        else SLOW = (UINT)std::strtoul(argv[a], nullptr, 0);
+    }
+    enum { VS_OTHER, VS_TEX, PS_SLOW, PS_TEX, PS_ATTR, PS_CONST, GS_TEX, NSH };
+    const char *names[NSH] = { "vs_other", "vs_tex", "ps_slow", "ps_tex", "ps_attr", "ps_const", "gs_tex" };
+    const char *entries[NSH] = { "VSOther", "VSTex", "PSSlow", "PSTex", "PSAttr", "PSConst", "GSTex" };
     std::vector<char> sh[NSH];
-    for (int i = 0; i < NSH; i++) {
-        sh[i] = read_file(dir + "/rrnarrow_" + names[i] + ".dxil");
-        if (sh[i].empty()) { std::printf("FAIL: cannot read rrnarrow_%s.dxil from %s\n", names[i], dir.c_str()); return 1; }
+    if (dxbc) {
+        std::vector<char> src = read_file(dir + "/rrnarrow.hlsl");
+        if (src.empty()) { std::printf("FAIL: cannot read rrnarrow.hlsl from %s\n", dir.c_str()); return 1; }
+        std::string s(src.begin(), src.end());
+        for (int i = 0; i < NSH; i++) {
+            sh[i] = compile_stripped(s, entries[i], names[i][0] == 'v' ? "vs_5_0" : names[i][0] == 'g' ? "gs_5_0" : "ps_5_0");
+            if (sh[i].empty()) { std::printf("FAIL: %s: no stripped SM 5.0 DXBC\n", entries[i]); return 1; }
+        }
+    } else {
+        for (int i = 0; i < GS_TEX; i++) {
+            sh[i] = read_file(dir + "/rrnarrow_" + names[i] + ".dxil");
+            if (sh[i].empty()) { std::printf("FAIL: cannot read rrnarrow_%s.dxil from %s\n", names[i], dir.c_str()); return 1; }
+        }
     }
 
     ID3D12Device *dev; CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void **)&dev));
@@ -109,10 +179,11 @@ int main(int argc, char **argv)
     CHECK(D3D12SerializeVersionedRootSignature(&rsd, &sig, &err));
     ID3D12RootSignature *rs; CHECK(dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), __uuidof(ID3D12RootSignature), (void **)&rs));
 
-    auto gfx = [&](int vs, int ps, ID3D12PipelineState **out) -> HRESULT {
+    auto gfx = [&](int vs, int ps, ID3D12PipelineState **out, int gs = -1) -> HRESULT {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC gd = {};
         gd.pRootSignature = rs;
         gd.VS = { sh[vs].data(), sh[vs].size() };
+        if (gs >= 0) gd.GS = { sh[gs].data(), sh[gs].size() };
         gd.PS = { sh[ps].data(), sh[ps].size() };
         gd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
         gd.SampleMask = UINT_MAX;
@@ -127,7 +198,9 @@ int main(int argc, char **argv)
     ID3D12PipelineState *p_slow, *p_pstex, *p_vstex, *p_const;
     CHECK(gfx(VS_OTHER, PS_SLOW, &p_slow));
     CHECK(gfx(VS_OTHER, PS_TEX, &p_pstex));
-    CHECK(gfx(VS_TEX, PS_ATTR, &p_vstex));
+    /* The vertex-side reader of T: in the vertex shader, or (dxbc-gs) in a geometry shader. */
+    if (gs_read) CHECK(gfx(VS_OTHER, PS_ATTR, &p_vstex, GS_TEX));
+    else CHECK(gfx(VS_TEX, PS_ATTR, &p_vstex));
     CHECK(gfx(VS_OTHER, PS_CONST, &p_const));
 
     const UINT ITER = 6, NS = 7, W = 4, PITCH = 256;
@@ -258,6 +331,6 @@ int main(int argc, char **argv)
         }
     rb->Unmap(0, nullptr);
     if (bad) { std::printf("FAIL: %d wrong reads\n", bad); return 1; }
-    std::printf("PASS: %u scenarios x %u iterations\n", NS, ITER);
+    std::printf("PASS: %u scenarios x %u iterations%s\n", NS, ITER, gs_read ? " (stripped SM 5.0 DXBC, T read in the GS)" : dxbc ? " (stripped SM 5.0 DXBC)" : "");
     return 0;
 }

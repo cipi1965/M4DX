@@ -325,10 +325,31 @@ pub fn class_bindings(container: &[u8], class: Class) -> Option<Vec<Binding>> {
 
 /// M4DX_RR_NARROW: `class_bindings`, and for SM 4/5 (FXC) bytecode, which has no PSV0, its RDEF part.
 pub fn class_bindings_rdef(container: &[u8], class: Class) -> Option<Vec<Binding>> {
+    class_bindings_rdef_decl(container, class, false)
+}
+
+/// `class_bindings_rdef`; with `decl`, SM 4/5.0 bytecode without RDEF (reflection stripped, as in Unreal Engine
+/// 4's cooked shaders) gets its bindings from its declarations (dxbc_scan::bindings). RDEF wins when present.
+pub fn class_bindings_rdef_decl(container: &[u8], class: Class, decl: bool) -> Option<Vec<Binding>> {
     if bindings(container).is_none() && crate::dxilconv::find_part(container, b"DXIL").is_none() {
-        return Some(rdef_bindings(container)?.into_iter().filter(|b| b.class == class).collect());
+        let all = rdef_bindings(container).or_else(|| if decl && crate::dxbc_scan::enabled() { crate::dxbc_scan::bindings(container) } else { None })?;
+        return Some(all.into_iter().filter(|b| b.class == class).collect());
     }
     class_bindings(container, class)
+}
+
+/// M4DX_DXBC_BINDINGS (default 2; `0` off; research/dxbc_bindings.md): SM 4/5.0 shaders without RDEF get their bindings
+/// from their declarations instead of counting as reading every resource. `1`: for M4DX_RT_COMPRESS's
+/// pixel-shader feedback check (and its profile moves to a file of its own, rtc::profile_path); `2`: also for
+/// M4DX_RR_NARROW's vertex-side reads (the default, also for unset or anything else). `0`: neither.
+pub fn dxbc_decl_bindings() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("M4DX_DXBC_BINDINGS").as_deref().map(str::trim) {
+        Ok("0") => 0,
+        Ok("1") => 1,
+        // Default 2 (2026-12-12, M2 Pro live: Hellblade -0.43 ms, Returnal -0.74 ms GPU per frame).
+        _ => 2,
+    })
 }
 
 /// The resource bindings of SM 4/5 bytecode, from its RDEF part (D3D12_SHADER_INPUT_BIND_DESC entries:
