@@ -226,3 +226,48 @@ and test_sdk_configuration_set_sdk_path (timeout → pass).
 
 See the PR body ("Recipes": exact commands for the Mac mini M4 with the m4c1 capture and live HZD, and the M2 Pro live
 Hellblade/HZD).
+
+## 6. Apple8: the barrier rule becomes the default (2026-12-12)
+
+`M4DX_PASS_KEEP` unset now means `1` (both rules); `l` is the old default, `0` the encoding before #297. On 12-09 the
+barrier rule measured nothing on Apple8, but that was before #307/#308/#310. Since then fewer other splits hide the
+ones it removes, and x-frag measured what a depth reload costs on Apple8.
+
+**Why it pays on Apple8: passbench `keep`** (`bench/passbench.m keep ds --rounds 7`; M2 Pro 16-core GPU, macOS 27.0.1,
+AC, 1398 MHz, MTL4). 16 draws on 1816x1180 RG11B10F + D32S8:
+
+| structure | µs |
+|---|---|
+| one pass | 258.1 |
+| 16 passes, load/store | 1590.6 (about 89 µs per split) |
+| one pass, 15 in-pass queue + encoder barriers (what `PASS_KEEP=1` emits) | 258.1 |
+| one pass, 15 in-pass queue barriers only | 258.1 |
+| one pass, 15 in-pass encoder barriers only | 258.1 |
+
+In-pass barriers cost nothing on Apple8 either (the M5 Max also gives 180.9 vs 180.8 µs). Every split the barrier rule
+removes saves the reload and store of the attachments.
+
+**Census, hb1** (x-depth `tools/replay/depth_reload.py`, M5 Max replay): 11.0 → 8.0 depth/stencil reloads per frame,
+58 → 55 render encoders. The three removed are the prepass split on a UAV→VCB transition and the RT→SRV / VCB→SRV
+splits at passes 34–36. The other 8 are real dependencies, or need reordering. ret1: 37.0 → 35.0. hb1 images are
+byte-identical.
+
+**Live, M2 Pro 16-core GPU (Apple8), macOS 27.0.1, CrossOver 26.3, untraced, main + #310**:
+- Hellblade, hb6 run-20261212-132931, B K K B K B: still 88.0 → 90.2 fps (+2.5 %), walk 88.9 → 90.3, HUD GPU
+  11.19 → 11.04 ms, 15.56 → 15.40 Mcycles/frame. For reference, the same build was level with D3DMetal 3.0 (11.06 vs
+  11.05 ms, run-20261212-122347).
+- HZD, live10 run-20261212-140813 (x-depth 1e85b2e = main + #310 + opt-in QUERY_CAP), B K C C K B:
+  - Speed: neutral, HUD GPU 20.77 (B) / 20.73 (K) ms.
+  - Popcheck: B 0 major. K: one run 0 major, one run 7 major. That run's frames show a machine walking into the still
+    view and attacking, so the events are combat effects, not rendering faults; the other `POPS` run is the companion
+    moving. No corruption.
+
+- Returnal, ret4 run-20261212-143915 (x-depth 1e85b2e, save pinned to returnal/save-pristine, a heavier scene of about 26 ms),
+  B Q K C C K Q B: HUD GPU median B 26.04 / 26.05 → K 25.87 / 25.60 ms (**−0.31 ms**; both K runs beat both B runs), app fps
+  38.75 → 39.25 (+1.3 %). `QUERY_CAP=1024` −0.13 ms and C (both) +0.15 ms are within noise.
+
+**Conformance** (M5 Max, bottle m4dx-conf-m): run-tests 96/96 with the variable unset. The `-keepl` checks run the old
+default and `-nokeep` runs `0`. vkd3d-proton 563/599 against #310's 565. The difference:
+- `test_device_factory` timed out once and passes 5/5 on rerun.
+- `test_vs_instance_input_nonuniform_workarounds` fails with `=l` too, and in earlier runs (#308's relax1/relax2), so
+  it is flaky and pre-existing.
