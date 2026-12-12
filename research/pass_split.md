@@ -262,6 +262,10 @@ byte-identical.
     view and attacking, so the events are combat effects, not rendering faults; the other `POPS` run is the companion
     moving. No corruption.
 
+- Returnal, ret4 run-20261212-143915 (x-depth 1e85b2e, save pinned to returnal/save-pristine, a heavier scene of about 26 ms),
+  B Q K C C K Q B: HUD GPU median B 26.04 / 26.05 → K 25.87 / 25.60 ms (**−0.31 ms**; both K runs beat both B runs), app fps
+  38.75 → 39.25 (+1.3 %). `QUERY_CAP=1024` −0.13 ms and C (both) +0.15 ms are within noise.
+
 **Conformance** (M5 Max, bottle m4dx-conf-m): run-tests 96/96 with the variable unset. The `-keepl` checks run the old
 default and `-nokeep` runs `0`. vkd3d-proton 563/599 against #310's 565. The difference:
 - `test_device_factory` timed out once and passes 5/5 on rerun.
