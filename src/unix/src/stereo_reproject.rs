@@ -9,7 +9,8 @@
 //! - The disparity model (max disparity, zero-parallax distance, pop-out, knee, IPD / screen / depth strength) is
 //!   shared with sbs: see `stereo::model`. `M4DX_STEREO_LEFT_SHARE=<0..1>` the left eye's share of the disparity
 //!   (default 0: the left eye is the game's image and the right eye carries the whole disparity, as in sbs; 0.5 is
-//!   sfstereo's symmetric split). `M4DX_STEREO_NEAR_CM` the near plane used to linearise the scene depth (10).
+//!   sfstereo's symmetric split). `M4DX_STEREO_NEAR_CM` the near plane used to linearise the scene depth (10);
+//!   `M4DX_STEREO_NEAR_AUTO=1` replaces it with the one read from the game's projection (stereo_near.rs).
 //! - `M4DX_STEREO_DEPTH_REVERSED=0|1`: default auto, from the depth's clear value (HZD: 1.0, not reversed).
 //! - `M4DX_STEREO_FILL=0|2|3` hole fill (3: clone the background next to the edge), `M4DX_STEREO_ENVG` envelope
 //!   slope (16), `M4DX_STEREO_EMA` temporal weight (0.15), `M4DX_STEREO_STEPS` march steps (16),
@@ -262,7 +263,7 @@ impl Reproject {
             src_size: [w as f32, h as f32],
             max_disp: c.max_disp,
             zpd: c.zpd,
-            near_cm: c.near_cm,
+            near_cm: crate::stereo_near::near_cm().unwrap_or(c.near_cm),
             pop_out: c.pop_out,
             has_depth: if depth.is_some() { 1.0 } else { 0.0 },
             has_scene,

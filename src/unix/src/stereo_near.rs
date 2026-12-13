@@ -28,7 +28,31 @@ const WIN: u64 = 1024;
 
 pub fn enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_STEREO_NEAR_SCAN").is_ok_and(|v| v.trim() == "1"))
+    *V.get_or_init(|| auto() || std::env::var("M4DX_STEREO_NEAR_SCAN").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `M4DX_STEREO_NEAR_AUTO=1`: reproject uses the scanned near plane (implies the scan).
+pub fn auto() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_STEREO_NEAR_AUTO").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Centimetres per view-space unit (`M4DX_STEREO_UNIT_CM`, 100: the game's unit is the metre).
+fn unit_cm() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_STEREO_UNIT_CM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(100.0))
+}
+
+/// The near plane in micro-units, as f32 bits of centimetres; 0 = none yet.
+static NEAR_CM: AtomicU32 = AtomicU32::new(0);
+
+/// With `M4DX_STEREO_NEAR_AUTO=1`: the scanned near plane in centimetres, once two scans in a row agreed.
+pub fn near_cm() -> Option<f32> {
+    if !auto() {
+        return None;
+    }
+    let b = NEAR_CM.load(Ordering::Relaxed);
+    (b != 0).then(|| f32::from_bits(b))
 }
 
 static FRAME: AtomicU64 = AtomicU64::new(0);
@@ -82,6 +106,13 @@ fn report(st: &mut State, s: Scan, f: u64, reversed: Option<bool>) {
     v.sort_by(|a, b| (b.1 .1, b.1 .0).cmp(&(a.1 .1, a.1 .0)));
     let best = v.first().map(|x| x.0);
     let changed = best != st.last;
+    if let (Some(n), false) = (best, changed) {
+        // Two scans in a row agree: take it.
+        let cm = (n as f64 * 1e-6 * unit_cm()) as f32;
+        if NEAR_CM.swap(cm.to_bits(), Ordering::Relaxed) != cm.to_bits() && auto() {
+            eprintln!("m4dx: stereo near scan: reproject near plane now {cm} cm");
+        }
+    }
     st.last = best;
     if !(changed || st.logged < 4 || f % (EVERY * 10) == 0) {
         return;
