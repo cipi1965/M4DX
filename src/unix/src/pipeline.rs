@@ -36,6 +36,29 @@ pub struct RootSig {
 }
 
 impl RootSig {
+    /// Descriptor-table parameter `param`: the indices (from the table's start) of its CBV descriptors, at most
+    /// `max` of them; empty for any other parameter type (stereo near scan).
+    pub fn table_cbvs(&self, param: usize, max: usize) -> Vec<u32> {
+        let mut out = Vec::new();
+        let Some(p) = self.src.params.get(param).filter(|p| p.type_ == 0) else { return out };
+        let mut next = 0u32;
+        for r in self.src.ranges.iter().skip(p.first_range as usize).take(p.range_count as usize) {
+            let start = if r.offset == u32::MAX { next } else { r.offset };
+            if r.type_ == 2 {
+                let n = if r.count == u32::MAX { 1 } else { r.count };
+                out.extend((start..start.saturating_add(n)).take(max - out.len()));
+                if out.len() >= max {
+                    break;
+                }
+            }
+            if r.count == u32::MAX {
+                break;
+            }
+            next = start.saturating_add(r.count);
+        }
+        out
+    }
+
     /// Root descriptors as [DXIL resource class (0 SRV, 1 UAV, 2 CBV), space, register], for the
     /// DXIL rewrites (`dxilconv::rewrite`).
     pub fn root_descriptors(&self) -> Vec<[u32; 3]> {

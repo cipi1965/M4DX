@@ -29,6 +29,7 @@ struct P {
     float cursorEye;  // -1 none, 0 left, 1 right, 2 both
     float cursorScale;
     float hasSnap, reset, eyeKL, eyeKR;   // each eye's share of the disparity: left = camera 0 / 1, symmetric 0.5 / 0.5
+    float edgeClamp, pad0;                // 1: a source x outside the image takes the edge texel; 0: black
 };
 
 static float zdisp(constant P &p, float z) {
@@ -158,6 +159,9 @@ fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
         }
     }
     float4 c;
+    // Screen edge (ideas §3): the band the right eye sees past the left image's edge takes the edge texel instead of
+    // black (a black bar in one eye reads as a window violation and flickers; offline haze 0.5022 -> 0.4968).
+    if (p.edgeClamp > 0.5f) su.x = clamp(su.x, 0.5f / p.srcSize.x, 1 - 0.5f / p.srcSize.x);
     if (p.hasScene > 1.5f) {
         // UI layer (alpha): solid UI (a > uiThresh) stays flat at screen depth in both eyes; translucent UI is warped
         // with the scene. A shifted sample may not carry more UI than this pixel has: there the scene snapshot
@@ -174,7 +178,7 @@ fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
         }
         c = mix(cw, tFinal.sample(sp, u), smoothstep(p.uiThresh * 0.75f, p.uiThresh * 1.25f, au));
     } else c = p.hasScene > 0.5f ? tScene.sample(sl, su) : tFinal.sample(sl, su);
-    if (su.x < 0 || su.x > 1) c = float4(0, 0, 0, 1);
+    if ((su.x < 0 || su.x > 1) && p.edgeClamp < 0.5f) c = float4(0, 0, 0, 1);
     if (p.hasScene > 0.5f && p.hasScene < 1.5f) {   // back-buffer snapshot: what differs from it is UI, kept flat
         float4 f0 = tFinal.sample(sp, u); float4 s0 = tScene.sample(sp, u);
         float3 dd = abs(f0.rgb - s0.rgb); if (max(dd.r, max(dd.g, dd.b)) > p.uiThresh) c = f0;
