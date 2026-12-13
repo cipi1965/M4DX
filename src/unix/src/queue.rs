@@ -376,11 +376,15 @@ impl Queue {
             if let Some(ev) = f.gpu_wait_event(event, value) {
                 crate::stats::count(crate::stats::GPU_EVENT_WAITS, 1);
                 crate::passlog::line(|| format!("Wg {value}"));
+                self.flush_before_wait(st);
                 self.mtl.waitForEvent_value(&ev, value);
                 return;
             }
             crate::passlog::line(|| format!("Ws {value} {}", event.signaledValue()));
             f.note_shared_wait(event, value);
+            if event.signaledValue() < value {
+                self.flush_before_wait(st);
+            }
         }
         crate::stats::count(crate::stats::SHARED_WAITS, 1);
         self.mtl.waitForEvent_value(ProtocolObject::from_ref(event), value);
@@ -502,33 +506,59 @@ impl Queue {
                 st.tl.forward(st.next_value, f.forward_target(value), value);
                 return;
             }
-            // The timeline first, so a CPU observer of the value finds the timestamp jobs of these commits due.
-            if st.tl_signalled < st.next_value {
-                st.tl_signalled = st.next_value;
-                self.mtl.signalEvent_value(ProtocolObject::from_ref(&*st.timeline.0), st.next_value);
-                crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
-            }
             // Fence values this queue signalled earlier and forwards from the CPU (feedback handler) must not become
             // visible after this one, which the GPU sets as soon as it gets here: signal them on the GPU first
             // (the forwards still land, as no-ops). Without this, vkd3d test_fence_signal_ordering_raced_signal
             // saw fence = 2 with fence_alt = 0 after Signal(fence_alt, 1), Signal(fence, 2) on one queue
             // (fence also signalled by a second queue, so shared). M4DX_FORWARD_ORDER=0: off.
-            if forward_order() {
-                for (target, v) in st.tl.pending_forwards() {
-                    if let Some(ev) = crate::device::Fence::forward_event(&target, v) {
-                        self.mtl.signalEvent_value(ProtocolObject::from_ref(&*ev), v);
-                        crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
-                        crate::device::Fence::note_gpu_signal_state(&target, &ev, v);
-                        crate::passlog::line(|| format!("Gf {v}"));
-                    }
-                }
-            }
+            self.signal_pending_on_gpu(st, forward_order());
             crate::passlog::line(|| format!("Gs {value}"));
         }
         let ev = f.event();
         self.mtl.signalEvent_value(ProtocolObject::from_ref(&*ev), value);
         crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
         f.note_gpu_signal(&ev, value);
+    }
+
+    /// M4DX_GPU_EVENT: GPU signals of the queue's shared timeline (to the last commit) and, with `forwards`, of the shared
+    /// events of the forwards still pending on it, encoded now: they run when the commits before them complete. The
+    /// timeline first, so a CPU observer of a fence value finds the timestamp jobs of those commits due (timestamps::drain).
+    fn signal_pending_on_gpu(&self, st: &mut QueueState, forwards: bool) {
+        if st.tl_signalled < st.next_value {
+            st.tl_signalled = st.next_value;
+            self.mtl.signalEvent_value(ProtocolObject::from_ref(&*st.timeline.0), st.next_value);
+            crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
+        }
+        if !forwards {
+            return;
+        }
+        for (target, v) in st.tl.take_unsignalled_forwards() {
+            if let Some(ev) = crate::device::Fence::forward_event(&target, v) {
+                self.mtl.signalEvent_value(ProtocolObject::from_ref(&*ev), v);
+                crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
+                crate::device::Fence::note_gpu_signal_state(&target, &ev, v);
+                crate::passlog::line(|| format!("Gf {v}"));
+            }
+        }
+        st.tl.gpu_signalled(st.next_value);
+    }
+
+    /// M4DX_GPU_EVENT: called before encoding a queue Wait that may block. Metal 4 holds back the commit feedback of a
+    /// command buffer still running when a waitForEvent is encoded after it on the same queue, until the wait ends
+    /// (bench/fwdhold.m). Fence values forwarded from that feedback (Signals before the Wait) and the
+    /// timeline would then wait for the Wait, and when the app needs one of those values to provide the waited one, the
+    /// queues deadlock until Metal drops the wait after 4 s and lets the work behind it run early (tests/sync/
+    /// waitfeedback.cpp; likely Hellblade's async compute GPU page faults on Apple8). So the timeline and the pending forwards
+    /// are signalled on the GPU first, as without M4DX_GPU_EVENT; only if a forward is still pending and not signalled
+    /// on the GPU yet (whatever else waits for held-back feedback, allocator and upload-ring reuse, deferred releases,
+    /// only waits longer). M4DX_GPU_EVENT_FLUSH=0: off.
+    fn flush_before_wait(&self, st: &mut QueueState) {
+        if !crate::gpuevent::flush_on() || st.tl.value() >= st.next_value || !st.tl.has_unsignalled_forwards() {
+            return;
+        }
+        crate::stats::count(crate::stats::GPU_EVENT_WAIT_FLUSHES, 1);
+        crate::passlog::line(|| format!("Wf {}", st.next_value));
+        self.signal_pending_on_gpu(st, true);
     }
 
     /// Starts a command buffer on a free allocator. Call with the queue state locked.

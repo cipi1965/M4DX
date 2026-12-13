@@ -67,6 +67,20 @@ check inpasstest-split env M4DX_INPASS_SPLIT=1 "$RUN" "$T/inpasstest.exe" "Z:$RO
 check inpasstest-keepl env M4DX_PASS_KEEP=l "$RUN" "$T/inpasstest.exe" "Z:$ROOT/tests/sync" 64 ABCDFG
 check inpasstest-nokeep env M4DX_PASS_KEEP=0 "$RUN" "$T/inpasstest.exe" "Z:$ROOT/tests/sync" 64 ABCDFG
 check dispatchordertest "$RUN" "$T/dispatchordertest.exe" "Z:$ROOT/tests/sync"
+# M4DX_GPU_EVENT: a Signal followed on its queue by a Wait the app satisfies only after seeing that Signal (Metal 4 holds
+# back the feedback of commits before a pending queue wait; main faulted it: 4 s per round, stale reads).
+check waitfeedbacktest "$RUN" "$T/waitfeedbacktest.exe" "Z:$ROOT/tests/sync" 8
+check waitfeedbacktest-nogpuevent env M4DX_GPU_EVENT=0 "$RUN" "$T/waitfeedbacktest.exe" "Z:$ROOT/tests/sync" 8
+# DIRECT + COMPUTE queues ordered by Signal/Wait both ways every frame (UE4 async compute; fences kept: the fence-release
+# case is a separate fix), with the fences' GPU event waits and with M4DX_GPU_EVENT=0 (shared events only).
+check asynccomputetest-keep "$RUN" "$T/asynccomputetest.exe" "Z:$ROOT/tests/sync" 48 keep
+check asynccomputetest-keep-nogpuevent env M4DX_GPU_EVENT=0 "$RUN" "$T/asynccomputetest.exe" "Z:$ROOT/tests/sync" 48 keep
+# UE4 4.25's async translucency-lighting-volume clear: COMPUTE clears 3D UAV textures, DIRECT draws into them through a
+# slice-routing GS (SM 5.0 DXBC compiled at run time); persistent fences, and pooled ones signalled by both queues.
+if [ -f "$DXILCONV_LIB" ]; then
+  check tlvasynctest "$RUN" "$T/tlvasynctest.exe" 32
+  check tlvasynctest-pool "$RUN" "$T/tlvasynctest.exe" 32 pool heavy
+fi
 # M4DX_BARRIER_RELAX (default on since 2026-12-11; q: queue barriers an open compute encoder already took, c: encoder
 # barriers between independent copies, f: render-target order already covered by a later pass's barriers): the
 # default runs above cover it; these run the sync tests with it off (=0), the old encoding.
