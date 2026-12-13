@@ -7,6 +7,32 @@
 //!
 //! The CAMetalLayer and the view that shows it come from `macview` (CrossOver's `macdrv_functions`, or
 //! AppKit on a winemac without them).
+//!
+//! Present queue (`M4DX_PRESENT_QUEUE`, on by default; `0` = the old path, everything on the app's queue and
+//! thread): the display's pace never holds back the app's queue or the presenting thread. In the old path the
+//! app's queue waited for the drawable (`waitForDrawable`) and the presenting thread for `nextDrawable`; with
+//! display sync both wait for the display, so a frame slower than the refresh interval was held to the vblank
+//! grid (a 13.7 ms frame at 16.7 ms on 120 Hz).
+//!
+//! Per present `n` the app's queue signals `ready` = n after the frame's work and Present returns; a present
+//! thread of the swapchain's own waits (CPU, on the app queue's timeline) for that work, takes a drawable (`nextDrawable`: this is where the
+//! display's back-pressure lands), and on the present queue (an MTL4CommandQueue of its own) waits for the
+//! drawable, draws the back buffer into it, presents and signals `shown` = n. The app's queue waits only for
+//! `shown` = n - (buffers - 1), before any work of the next frame: the frame that last used the back buffer the
+//! app renders into next (DXGI rotates back buffers in order) must be drawn first. So rendering runs up to
+//! buffers - 1 frames ahead of the display and never writes a back buffer the present queue may still read; when
+//! it runs ahead, DXGI's frame-latency fence (signalled on the app's queue after Present) is held with it.
+//! SyncInterval 0 is the flip-model "newest frame at the next vblank": the thread presents the newest frame
+//! whose work has completed and drops older SyncInterval-0 frames still waiting (counted as `present_dropped`;
+//! `shown` = n releases every older back buffer too). SyncInterval >= 1 frames are all presented, in order.
+//! Display sync stays on (no tearing): every drawable reaches the display whole, at a vblank.
+//! `ready` and `shown` are plain MTLEvents (GPU to GPU): no shared-event signal or wait on the app's queue, which cost
+//! on Apple8 (M4DX_GPU_EVENT).
+//!
+//! Stereo (two eyes), M4DX_STEREO_COMPARE and frame capture keep presenting from the calling thread
+//! (`present_inline`), on the present queue: the app's queue waits for `shown` = n - (buffers - 1), or = n for
+//! reproject and compare, which read per-frame snapshot textures the next frame rewrites.
+//! `M4DX_PRESENT_QUEUE=inline` uses that path for every swapchain (A/B: present queue without the thread).
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
@@ -43,6 +69,89 @@ pub struct Swapchain {
     /// The view holding `layer` (None offscreen); dropped after `Drop::drop`, so after the verify check.
     view: Option<crate::macview::MetalView>,
     present: Mutex<PresentState>,
+    /// M4DX_PRESENT_QUEUE (windowed swapchains): the present pass's own queue and events.
+    pq: Option<PresentQueue>,
+}
+
+/// See the module comment.
+struct PresentQueue {
+    queue: Arc<Queue>,
+    /// Signalled by the app's queue with the present number after the frame's work.
+    ready: Mtl<ProtocolObject<dyn MTLEvent>>,
+    /// Signalled by the present queue with the present number once the back buffer has been drawn (or skipped):
+    /// every back buffer of that present and earlier is free.
+    shown: Mtl<ProtocolObject<dyn MTLEvent>>,
+    /// The app queue's timeline as the CPU sees it (the present thread waits for a frame's commits on it).
+    main_tl: Arc<crate::gpuevent::Timeline>,
+    /// Presents handed over so far (the `ready`/`shown` values); counted with the app queue's state locked.
+    frames: std::sync::atomic::AtomicU64,
+    /// The newest present the present thread has committed (or skipped): `PRESENT_BACKPRESSURE`.
+    drawn: std::sync::atomic::AtomicU64,
+    /// Present thread (None: `present_inline` from the caller's thread).
+    mail: Option<Arc<Mailbox>>,
+}
+
+/// Frames waiting for the present thread.
+#[derive(Default)]
+struct Mailbox {
+    st: Mutex<MailState>,
+    cv: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct MailState {
+    jobs: std::collections::VecDeque<Job>,
+    /// The thread is presenting a frame it took off `jobs`.
+    busy: bool,
+    started: bool,
+    /// The swapchain is gone: the thread exits.
+    stop: bool,
+    thread: Option<std::thread::ThreadId>,
+}
+
+struct Job {
+    n: u64,
+    /// The app queue's timeline value of the frame's last commit.
+    tl: u64,
+    back: Arc<Texture>,
+    sync_interval: u32,
+}
+
+impl PresentQueue {
+    fn create(main: &Queue, layer: &CAMetalLayer, threaded: bool) -> Option<PresentQueue> {
+        let device = &main.device;
+        let queue = Queue::create(device)?;
+        queue.mtl.addResidencySet(&layer.residencySet());
+        Some(PresentQueue {
+            queue: Arc::new(queue),
+            ready: Mtl(device.mtl.newEvent()?),
+            shown: Mtl(device.mtl.newEvent()?),
+            main_tl: main.timeline(&main.lock_now()),
+            frames: Default::default(),
+            drawn: Default::default(),
+            mail: threaded.then(Default::default),
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PresentMode {
+    /// `M4DX_PRESENT_QUEUE=0`: the old path (app's queue, calling thread).
+    Old,
+    /// `inline`: the present queue, from the calling thread.
+    Inline,
+    /// Default: the present queue and thread.
+    Thread,
+}
+
+/// `M4DX_PRESENT_QUEUE`: `0`, `inline`, or anything else / unset = the present thread. Read once.
+pub fn present_mode() -> PresentMode {
+    static M: std::sync::OnceLock<PresentMode> = std::sync::OnceLock::new();
+    *M.get_or_init(|| match std::env::var("M4DX_PRESENT_QUEUE").as_deref().map(str::trim) {
+        Ok("0") => PresentMode::Old,
+        Ok("inline") => PresentMode::Inline,
+        _ => PresentMode::Thread,
+    })
 }
 
 struct PresentState {
@@ -70,6 +179,10 @@ struct Verify {
     last: Option<u32>,
     checked: u64,
     bad: u64,
+    /// The present thread may drop SyncInterval-0 frames: a present may skip frames, but never show an older one
+    /// or the same one again.
+    skip_ok: bool,
+    skipped: u64,
 }
 
 const VERIFY_SLOTS: usize = 256;
@@ -80,9 +193,9 @@ fn present_verify() -> bool {
 }
 
 impl Verify {
-    fn new(device: &Arc<crate::device::Device>) -> Option<Verify> {
+    fn new(device: &Arc<crate::device::Device>, skip_ok: bool) -> Option<Verify> {
         let buf = crate::device::Buffer::create(device, (VERIFY_SLOTS * 4) as u64, crate::wire::M4DX_HEAP_READBACK)?;
-        Some(Verify { buf, pending: Default::default(), next: 0, last: None, checked: 0, bad: 0 })
+        Some(Verify { buf, pending: Default::default(), next: 0, last: None, checked: 0, bad: 0, skip_ok, skipped: 0 })
     }
 
     /// Checks every present whose command buffer the GPU has passed (`done`).
@@ -97,7 +210,10 @@ impl Verify {
             self.checked += 1;
             if let Some(prev) = self.last {
                 let want = (prev + 1) & 0xffff;
-                if val != want {
+                let ahead = val.wrapping_sub(prev) & 0xffff;
+                if val != want && self.skip_ok && ahead > 1 && ahead < 0x8000 {
+                    self.skipped += u64::from(ahead - 1);
+                } else if val != want {
                     self.bad += 1;
                     if self.bad <= 20 {
                         eprintln!("m4dx: present-verify: present {n} shows frame {val}, expected {want} (texel {px:#010x})");
@@ -129,6 +245,18 @@ impl Swapchain {
         view.layer_configured();
         queue.mtl.addResidencySet(&layer.residencySet());
 
+        let pq = if present_mode() != PresentMode::Old {
+            // The thread presents mono frames only (module comment).
+            let threaded = present_mode() == PresentMode::Thread && crate::stereo::eyes() == 1 && crate::stereo_compare::frame().is_none() && !crate::capture::on();
+            let pq = PresentQueue::create(queue, &layer, threaded);
+            if pq.is_none() {
+                eprintln!("m4dx: present queue unavailable, presenting on the app's queue");
+            }
+            pq
+        } else {
+            None
+        };
+
         let back_buffers = make_back_buffers(device, w, h, dxgi_format, count)?;
         let pipeline = present_pipeline(device, dfmt)?;
         let td = MTL4ArgumentTableDescriptor::new();
@@ -150,9 +278,10 @@ impl Swapchain {
                 display_sync: true,
                 frame: 0,
                 drawable_format: dfmt,
-                verify: if present_verify() { Verify::new(device) } else { None },
+                verify: if present_verify() { Verify::new(device, pq.as_ref().is_some_and(|p| p.mail.is_some())) } else { None },
                 reproject: None,
             }),
+            pq,
         })
     }
 
@@ -171,6 +300,7 @@ impl Swapchain {
             layer: None,
             view: None,
             present: Mutex::new(PresentState { pipeline: Mtl(pipeline), table: Mtl(table), display_sync: true, frame: 0, drawable_format: dfmt, verify: None, reproject: None }),
+            pq: None,
         })
     }
 
@@ -234,7 +364,139 @@ impl Swapchain {
 
     /// Draws `back` into the layer's next drawable and presents it, in order on the queue. `on_queue_thread`:
     /// called by the queue's own thread (M4DX_PRESENT_ASYNC), which must not drain itself.
-    pub(crate) fn present_now(&self, back: &Texture, sync_interval: u32, on_queue_thread: bool) -> Result<(), &'static str> {
+    pub(crate) fn present_now(self: &Arc<Self>, back: &Arc<Texture>, sync_interval: u32, on_queue_thread: bool) -> Result<(), &'static str> {
+        if let Some((pq, mail)) = self.pq.as_ref().and_then(|p| Some((p, p.mail.as_ref()?))) {
+            return self.hand_over(pq, mail, back, sync_interval, on_queue_thread);
+        }
+        self.present_inline(back, sync_interval, on_queue_thread)
+    }
+
+    /// The present thread's part of Present on the calling thread (module comment): the app's queue signals
+    /// `ready` and waits for the back buffer it renders into next, and the frame goes to the thread.
+    fn hand_over(self: &Arc<Self>, pq: &PresentQueue, mail: &Arc<Mailbox>, back: &Arc<Texture>, sync_interval: u32, on_queue_thread: bool) -> Result<(), &'static str> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let main = &self.queue;
+        let mut st = if on_queue_thread {
+            main.lock_now()
+        } else {
+            crate::stats::timed(crate::stats::PRESENT_DRAIN, || main.drain());
+            main.lock()
+        };
+        let n = pq.frames.fetch_add(1, Relaxed) + 1;
+        let tl = main.timeline_values(&st).1;
+        main.mtl.signalEvent_value(&pq.ready, n);
+        let lag = (self.back_buffers.lock().unwrap().len() as u64).saturating_sub(1);
+        if n > lag {
+            main.wait_event_locked(&mut st, &pq.shown, n - lag);
+            // The present it waits for isn't even committed: the display is behind.
+            if pq.drawn.load(Relaxed) < n - lag {
+                crate::stats::count(crate::stats::PRESENT_BACKPRESSURE, 1);
+            }
+        }
+        drop(st);
+        let mut m = mail.st.lock().unwrap();
+        m.jobs.push_back(Job { n, tl, back: back.clone(), sync_interval });
+        if !m.started {
+            m.started = true;
+            // SAFETY: a Swapchain is already used from any app thread and the queue's thread (its state is behind
+            // mutexes); the Metal objects in it are thread-safe.
+            struct SendRefs(std::sync::Weak<Swapchain>, Arc<Mailbox>);
+            unsafe impl Send for SendRefs {}
+            let refs = SendRefs(Arc::downgrade(self), mail.clone());
+            if let Err(e) = std::thread::Builder::new().name("m4dx-present".into()).spawn(move || {
+                let r = refs;
+                present_thread(r.0, r.1)
+            }) {
+                eprintln!("m4dx: present thread: {e}");
+                m.started = false;
+                m.jobs.clear();
+                drop(m);
+                // Nothing will draw it: release the back buffer.
+                pq.queue.mtl.signalEvent_value(&pq.shown, n);
+                return Err("no present thread");
+            }
+        }
+        drop(m);
+        mail.cv.notify_all();
+        crate::stereo::on_present(&self.back_buffers);
+        Ok(())
+    }
+
+    /// The present thread's frame: the oldest waiting one, or for SyncInterval 0 the newest whose work has completed.
+    fn present_job(&self, pq: &PresentQueue, mail: &Mailbox) {
+        let Some(layer) = &self.layer else { return };
+        // The oldest waiting frame's work must complete first (frames complete in order).
+        let Some((first, first_tl)) = mail.st.lock().unwrap().jobs.front().map(|j| (j.n, j.tl)) else { return };
+        let mut waited_ms = 0u64;
+        while !pq.main_tl.wait(first_tl, 1000) {
+            waited_ms += 1000;
+            if waited_ms % 10_000 == 0 {
+                eprintln!("m4dx: present thread: frame {first} not rendered after {} s", waited_ms / 1000);
+            }
+        }
+        let mut job = take_newest(pq, mail, None);
+        let drawable = {
+            let _probe = crate::idle::scope(crate::idle::NEXT_DRAWABLE);
+            crate::stats::timed(crate::stats::DRAWABLE_WAIT, || {
+                let mut ps = self.present.lock().unwrap();
+                // In D3D12's flip model, SyncInterval 0 doesn't tear (present_inline). M4DX_ALLOW_TEARING=1: no sync.
+                let want_sync = job.as_ref().is_none_or(|j| j.sync_interval > 0) || !allow_tearing();
+                if ps.display_sync != want_sync {
+                    layer.setDisplaySyncEnabled(want_sync);
+                    ps.display_sync = want_sync;
+                }
+                drop(ps);
+                layer.nextDrawable()
+            })
+        };
+        // Frames that completed while the thread waited for the drawable replace a SyncInterval-0 frame.
+        job = take_newest(pq, mail, job);
+        let Some(job) = job else { return };
+        let q = &pq.queue;
+        let mut ps = self.present.lock().unwrap();
+        let mut st = q.lock_now();
+        let release = |st: &mut std::sync::MutexGuard<'_, crate::queue::QueueState>| {
+            let _ = st;
+            q.mtl.signalEvent_value(&pq.shown, job.n);
+            pq.drawn.store(job.n, std::sync::atomic::Ordering::Relaxed);
+        };
+        let Some(drawable) = drawable else {
+            // Window occluded or minimised (1 s timeout): the frame isn't shown.
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                eprintln!("m4dx: present thread: no drawable");
+            }
+            release(&mut st);
+            return;
+        };
+        let as_drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
+        q.mtl.waitForEvent_value(&pq.ready, job.n);
+        q.mtl.waitForDrawable(as_drawable);
+        let Some(cb) = q.begin(&mut st) else {
+            release(&mut st);
+            return;
+        };
+        if let Err(e) = self.present_pass(&ps, &cb, &drawable.texture(), &job.back, 1) {
+            eprintln!("m4dx: present thread: {e}");
+            release(&mut st);
+            return;
+        }
+        let slot = verify_encode(&mut ps, &cb, &job.back);
+        q.end_and_commit(&mut st, &cb);
+        q.mtl.signalDrawable(as_drawable);
+        if present_log() {
+            log_presented(as_drawable);
+        }
+        drawable.present();
+        release(&mut st);
+        let (done, last) = q.timeline_values(&st);
+        drop(st);
+        verify_after(&mut ps, slot, done, last, q);
+    }
+
+    /// Draws `back` into the layer's next drawable and presents it, from the calling thread: on the app's queue
+    /// (M4DX_PRESENT_QUEUE=0), or on the present queue (module comment).
+    fn present_inline(&self, back: &Texture, sync_interval: u32, on_queue_thread: bool) -> Result<(), &'static str> {
         let Some(layer) = &self.layer else { return Ok(()) };
         let mut ps = self.present.lock().unwrap();
         // In D3D12's flip model, SyncInterval 0 doesn't tear: the newest frame is shown at the next vblank.
@@ -252,67 +514,77 @@ impl Swapchain {
         };
         let as_drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
 
-        let q = &self.queue;
         let mut st = if on_queue_thread {
-            q.lock_now()
+            self.queue.lock_now()
         } else {
-            crate::stats::timed(crate::stats::PRESENT_DRAIN, || q.drain());
-            q.lock()
+            crate::stats::timed(crate::stats::PRESENT_DRAIN, || self.queue.drain());
+            self.queue.lock()
+        };
+        let eyes = crate::stereo::eyes();
+        // M4DX_PRESENT_QUEUE: hand the frame to the present queue (module comment); `q` is the queue the present
+        // pass is committed on from here.
+        let mut shown = None;
+        let q = if let Some(pq) = &self.pq {
+            let n = pq.frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let main = &self.queue;
+            main.mtl.signalEvent_value(&pq.ready, n);
+            let strict = eyes == 2 && (crate::stereo::mode() == crate::stereo::Mode::Reproject || crate::stereo_compare::frame().is_some());
+            let lag = if strict { 0 } else { (self.back_buffers.lock().unwrap().len() as u64).saturating_sub(1) };
+            if n > lag {
+                main.wait_event_locked(&mut st, &pq.shown, n - lag);
+            }
+            drop(st);
+            st = pq.queue.lock_now();
+            pq.queue.mtl.waitForEvent_value(&pq.ready, n);
+            shown = Some((&pq.shown, n));
+            &pq.queue
+        } else {
+            &self.queue
+        };
+        // A present that fails from here still signals `shown`, or the app's queue would wait for it.
+        let fail = |e: &'static str| {
+            if let Some((ev, n)) = shown {
+                q.mtl.signalEvent_value(ev, n);
+            }
+            Err(e)
         };
         q.mtl.waitForDrawable(as_drawable);
-        let cb = q.begin(&mut st).ok_or("no command buffer")?;
-        let eyes = crate::stereo::eyes();
-        if eyes == 2 && crate::stereo::mode() == crate::stereo::Mode::Reproject {
-            self.present_reproject(&mut ps, &cb, &drawable.texture(), back)?;
+        let Some(cb) = q.begin(&mut st) else { return fail("no command buffer") };
+        let r = if eyes == 2 && crate::stereo::mode() == crate::stereo::Mode::Reproject {
+            self.present_reproject(&mut ps, &cb, &drawable.texture(), back)
         } else {
-            self.present_pass(&ps, &cb, &drawable.texture(), back, eyes)?;
+            self.present_pass(&ps, &cb, &drawable.texture(), back, eyes)
+        };
+        if let Err(e) = r {
+            return fail(e);
         }
         // M4DX_STEREO_COMPARE (sbs only): reproject's compose of this frame next to the real right eye.
         let compare = if eyes == 2 && crate::stereo_compare::frame().is_some() {
             let bufs = self.back_buffers.lock().unwrap().clone();
-            crate::stereo_compare::encode(&self.queue.device, &cb, back, ps.drawable_format, &bufs)
+            crate::stereo_compare::encode(&q.device, &cb, back, ps.drawable_format, &bufs)
         } else {
             None
         };
-        let slot = ps.verify.as_mut().map(|v| {
-            let slot = (v.next as usize) % VERIFY_SLOTS;
-            v.next += 1;
-            slot
-        });
-        if let (Some(slot), Some(v)) = (slot, ps.verify.as_ref()) {
-            if let Some(ce) = cb.computeCommandEncoder() {
-                full_barrier(ProtocolObject::from_ref(&*ce));
-                let o = MTLOrigin { x: (back.width / 2) as _, y: (back.height / 2) as _, z: 0 };
-                unsafe {
-                    ce.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
-                        &back.mtl, 0, 0, o, MTLSize { width: 1, height: 1, depth: 1 }, &v.buf.mtl, (slot * 4) as _, 4, 4,
-                    );
-                }
-                ce.endEncoding();
-            }
-        }
+        let slot = verify_encode(&mut ps, &cb, back);
         if eyes == 2 {
             q.end_and_commit_span(&mut st, &cb, crate::stats::STEREO_PRESENT_GPU);
         } else {
             q.end_and_commit(&mut st, &cb);
         }
         q.mtl.signalDrawable(as_drawable);
+        if present_log() {
+            log_presented(as_drawable);
+        }
         drawable.present();
+        if let Some((ev, n)) = shown {
+            q.mtl.signalEvent_value(ev, n);
+        }
         let (done, last) = q.timeline_values(&st);
         drop(st);
         if let Some(c) = compare {
             crate::stereo_compare::finish(c, last, || q.timeline_values(&q.lock_now()).0);
         }
-        if let (Some(slot), Some(v)) = (slot, ps.verify.as_mut()) {
-            v.pending.push_back((v.next, slot, last));
-            v.poll(done);
-            // Never more than the ring in flight.
-            while v.pending.len() >= VERIFY_SLOTS - 8 {
-                std::thread::yield_now();
-                let d = q.timeline_values(&q.lock_now()).0;
-                v.poll(d);
-            }
-        }
+        verify_after(&mut ps, slot, done, last, q);
         crate::stereo::on_present(&self.back_buffers);
         Ok(())
     }
@@ -396,7 +668,142 @@ pub fn present_async() -> bool {
     *ON.get_or_init(|| std::env::var("M4DX_PRESENT_ASYNC").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// M4DX_PRESENT_QUEUE: the swapchain's present thread (module comment). It holds the swapchain only while it
+/// presents a frame, so the swapchain's last reference may go away here (then `Drop` runs on this thread).
+fn present_thread(weak: std::sync::Weak<Swapchain>, mail: Arc<Mailbox>) {
+    mail.st.lock().unwrap().thread = Some(std::thread::current().id());
+    loop {
+        let mut m = mail.st.lock().unwrap();
+        while m.jobs.is_empty() && !m.stop {
+            m = mail.cv.wait(m).unwrap();
+        }
+        if m.jobs.is_empty() {
+            return;
+        }
+        m.busy = true;
+        drop(m);
+        let sc = weak.upgrade();
+        if let Some(sc) = &sc {
+            if let Some(pq) = &sc.pq {
+                objc2::rc::autoreleasepool(|_| crate::stats::timed(crate::stats::PRESENT_THREAD, || sc.present_job(pq, &mail)));
+            }
+        } else {
+            mail.st.lock().unwrap().jobs.clear();
+        }
+        // The reference goes first: whoever waits for the thread to be idle may then drop the last one.
+        drop(sc);
+        mail.st.lock().unwrap().busy = false;
+        mail.cv.notify_all();
+    }
+}
+
+/// The present thread's next frame: `cur` if it is set and not a SyncInterval-0 frame, else the newest frame from the
+/// front of the queue on whose work has completed, as long as every frame passed over is SyncInterval 0 (dropped).
+/// Takes the front frame when `cur` is None, completed or not.
+fn take_newest(pq: &PresentQueue, mail: &Mailbox, mut cur: Option<Job>) -> Option<Job> {
+    let mut m = mail.st.lock().unwrap();
+    if cur.is_none() {
+        cur = m.jobs.pop_front();
+    }
+    let done = pq.main_tl.value();
+    while cur.as_ref().is_some_and(|c| c.sync_interval == 0) && m.jobs.front().is_some_and(|j| j.tl <= done && j.sync_interval == 0) {
+        cur = m.jobs.pop_front();
+        crate::stats::count(crate::stats::PRESENT_DROPPED, 1);
+    }
+    cur
+}
+
+/// M4DX_PRESENT_VERIFY: copies the back buffer's centre texel into the next ring slot, in the present command buffer.
+fn verify_encode(ps: &mut PresentState, cb: &ProtocolObject<dyn MTL4CommandBuffer>, back: &Texture) -> Option<usize> {
+    let v = ps.verify.as_mut()?;
+    let slot = (v.next as usize) % VERIFY_SLOTS;
+    v.next += 1;
+    if let Some(ce) = cb.computeCommandEncoder() {
+        full_barrier(ProtocolObject::from_ref(&*ce));
+        let o = MTLOrigin { x: (back.width / 2) as _, y: (back.height / 2) as _, z: 0 };
+        unsafe {
+            ce.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                &back.mtl, 0, 0, o, MTLSize { width: 1, height: 1, depth: 1 }, &v.buf.mtl, (slot * 4) as _, 4, 4,
+            );
+        }
+        ce.endEncoding();
+    }
+    Some(slot)
+}
+
+/// M4DX_PRESENT_VERIFY: after the commit of the present (`last` on `q`'s timeline, which has passed `done`).
+fn verify_after(ps: &mut PresentState, slot: Option<usize>, done: u64, last: u64, q: &Queue) {
+    let (Some(slot), Some(v)) = (slot, ps.verify.as_mut()) else { return };
+    v.pending.push_back((v.next, slot, last));
+    v.poll(done);
+    // Never more than the ring in flight.
+    while v.pending.len() >= VERIFY_SLOTS - 8 {
+        std::thread::yield_now();
+        let d = q.timeline_values(&q.lock_now()).0;
+        v.poll(d);
+    }
+}
+
+/// `M4DX_PRESENT_LOG=1` (diagnostic): when each drawable reached the display (`presentedTime`), summarised on
+/// stderr every 240 presents: display intervals and drawables never shown. Read once.
+fn present_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M4DX_PRESENT_LOG").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cold]
+fn log_presented(d: &ProtocolObject<dyn MTLDrawable>) {
+    // (last presentedTime, intervals in ms, drawables not shown)
+    static LOG: Mutex<(f64, Vec<f64>, u32)> = Mutex::new((0.0, Vec::new(), 0));
+    let block = block2::RcBlock::new(|d: std::ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
+        let t = unsafe { d.as_ref().presentedTime() };
+        let mut g = LOG.lock().unwrap();
+        if t <= 0.0 {
+            g.2 += 1;
+        } else {
+            if g.0 > 0.0 {
+                let ms = (t - g.0) * 1e3;
+                g.1.push(ms);
+            }
+            g.0 = t;
+        }
+        if g.1.len() + g.2 as usize >= 240 {
+            let mut v = std::mem::take(&mut g.1);
+            let dropped = std::mem::take(&mut g.2);
+            v.sort_by(|a, b| a.total_cmp(b));
+            let pct = |p: f64| v.get(((v.len().max(1) - 1) as f64 * p).round() as usize).copied().unwrap_or(0.0);
+            let mean = v.iter().sum::<f64>() / v.len().max(1) as f64;
+            let near = |c: f64| v.iter().filter(|&&x| (x - c).abs() < 1.5).count();
+            eprintln!(
+                "m4dx: present log: {} shown, {dropped} not shown; display interval ms mean {mean:.2} p10 {:.2} median {:.2} p90 {:.2}; ~8.3 ms {}, ~16.7 ms {}, ~25 ms {}",
+                v.len(), pct(0.1), pct(0.5), pct(0.9), near(8.33), near(16.67), near(25.0)
+            );
+        }
+    });
+    unsafe { d.addPresentedHandler(block2::RcBlock::as_ptr(&block)) };
+}
+
 impl Swapchain {
+    /// Waits until the present queue (M4DX_PRESENT_QUEUE) has finished every present pass committed so far.
+    /// The app's queue is the caller's business.
+    pub fn wait_present_idle(&self) {
+        if let Some(mail) = self.pq.as_ref().and_then(|p| p.mail.as_ref()) {
+            let mut m = mail.st.lock().unwrap();
+            // Not on the present thread itself (Drop of the swapchain's last reference there).
+            if m.thread != Some(std::thread::current().id()) {
+                while m.busy || !m.jobs.is_empty() {
+                    m = mail.cv.wait(m).unwrap();
+                }
+            }
+        }
+        if let Some(pq) = &self.pq {
+            let st = pq.queue.lock_now();
+            if !pq.queue.wait_idle(&st) {
+                eprintln!("m4dx: present queue didn't go idle within 5 s");
+            }
+        }
+    }
+
     /// ResizeBuffers: new back buffers and drawable size/format. The caller has drained the queue.
     pub fn resize(&self, w: u32, h: u32, dxgi_format: u32, count: u32) -> Result<Vec<Arc<Texture>>, &'static str> {
         let device = &self.queue.device;
@@ -449,11 +856,23 @@ impl Drop for Swapchain {
         if self.layer.is_none() {
             return;
         }
+        // The present queue may still read back buffers and drawables.
+        self.wait_present_idle();
+        if let Some(mail) = self.pq.as_ref().and_then(|p| p.mail.as_ref()) {
+            mail.st.lock().unwrap().stop = true;
+            mail.cv.notify_all();
+        }
+        // Frames still waiting (the last reference went away on the present thread) are never drawn: the app's queue
+        // may wait for them.
+        if let Some(pq) = &self.pq {
+            pq.queue.mtl.signalEvent_value(&pq.shown, u64::MAX);
+        }
+        let q = self.pq.as_ref().map_or(&self.queue, |p| &p.queue);
         if let Some(v) = self.present.get_mut().unwrap().verify.as_mut() {
-            let st = self.queue.lock_now();
-            self.queue.wait_idle(&st);
-            v.poll(self.queue.timeline_values(&st).0);
-            eprintln!("m4dx: present-verify: {} presents checked, {} out of sequence", v.checked, v.bad);
+            let st = q.lock_now();
+            q.wait_idle(&st);
+            v.poll(q.timeline_values(&st).0);
+            eprintln!("m4dx: present-verify: {} presents checked, {} out of sequence, {} frames dropped", v.checked, v.bad, v.skipped);
         }
     }
 }
