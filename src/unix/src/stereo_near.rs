@@ -6,25 +6,32 @@
 //! the depth buffer alone can't give it (scene and near plane scale together), so this reads it where the game
 //! keeps it: the projection in the constants of the depth pass's draws.
 //!
-//! For draws into the depth texture `stereo_cut` picked (depth writes on), the 16-float windows of the bound
-//! root CBVs (CPU-visible upload memory only) and root constants are tested as 4x4 matrices, both layouts. Any
-//! perspective P, VP or WVP (affine W·V) has its z vector equal to A·(w vector) + B·e4 in its first three
-//! components, with the same A, B as P; depth = A + B/w_view. Standard depth (near -> 0): n = -B/A; reversed
-//! (near -> 1): n = B/(1-A) (A = 0 for reversed infinite). Orthographic matrices (w vector = e4) are rejected.
-//! The w vector of P or a rigid VP has unit length in its first three components; those votes count more.
+//! For draws into the depth texture `stereo_cut` picked (depth writes on), the constant buffers they reference
+//! (root CBVs, and the CBV ranges of bound descriptor tables: HZD has no root CBVs at all) are read when
+//! CPU-visible, and they and the root constants are tested as 4x4 matrices in 16-float windows, both layouts.
+//! Any perspective P, VP or WVP (affine W·V) has its z vector equal to A·(w vector) + B·e4 in its first three
+//! components, with the same A, B as P. Orthographic matrices (w vector = e4) are rejected. Reversed depth
+//! (near -> 1): n = B/(1-A). Standard depth: n = -B/A for a D3D-style projection, -B/(1+A) for a GL-style one
+//! whose vertex shader remaps z (HZD); see `Clip` for how the two are told apart. The w vector of P or a rigid
+//! VP has unit length in its first three components; those votes count more.
 //!
-//! CPU only, sampled: one frame in `EVERY` (60), at most `MAX_VAS` buffers and `WIN` bytes each (upload heaps
-//! are write-combined: reads are slow, keep them to a few KB). Log-only for now: one line per scanned frame
-//! while the result changes, then every ~10 s.
+//! CPU only, sampled: one frame in `M4DX_STEREO_NEAR_EVERY` (60), at most `MAX_VAS` buffers and `WIN` bytes
+//! each. Logs one line per scanned frame while the result changes, then every ~10 s. `M4DX_STEREO_NEAR_DUMP=dir`
+//! writes every window read (offline analysis).
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use crate::wire;
 
-const EVERY: u64 = 60;
-const MAX_VAS: usize = 48;
-const WIN: u64 = 1024;
+/// Scan one frame in this many (`M4DX_STEREO_NEAR_EVERY`, 60; replays use a smaller one).
+fn every() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_STEREO_NEAR_EVERY").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(60))
+}
+const MAX_VAS: usize = 64;
+const WIN: u64 = 4096;
 
 pub fn enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -64,10 +71,24 @@ struct Scan {
     /// Buffers already read this frame (by root CBV address).
     seen: Vec<u64>,
     /// Near plane candidates in micro-units of view space (rounded to 0.1 mm if the unit is the metre): count
-    /// and how many came from a unit-length w vector.
-    votes: HashMap<i64, (u32, u32)>,
+    /// and how many came from a unit-length w vector. One map per clip-space convention (`Clip`); reversed-Z
+    /// candidates go in both (the conventions agree there).
+    votes: [HashMap<i64, (u32, u32)>; 2],
+    /// Pure projections (unit w vector, no translation along it) whose near plane is round in one
+    /// convention only: evidence for D3D / GL.
+    evidence: [u32; 2],
     mats: u32,
     draws: u32,
+    /// Constant buffer addresses looked up / not in any known buffer / in GPU-only memory / read.
+    cbv_seen: u32,
+    cbv_nobuf: u32,
+    cbv_gpu: u32,
+    cbv_read: u32,
+    /// Root-constant blocks of 16+ floats tested.
+    const_blocks: u32,
+    /// CBV descriptors in bound tables at depth draws, and those not readable (heap not CPU-visible, null).
+    table_cbvs: u32,
+    table_bad: u32,
 }
 
 #[derive(Default)]
@@ -84,6 +105,12 @@ pub fn end_frame(reversed: Option<bool>) {
     if !enabled() {
         return;
     }
+    // M4DX_STEREO_DEPTH_REVERSED=0|1 overrides the cut's guess, as for reproject.
+    let reversed = match std::env::var("M4DX_STEREO_DEPTH_REVERSED").ok().as_deref().map(str::trim) {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => reversed,
+    };
     REVERSED.store(match reversed {
         Some(true) => 2,
         Some(false) => 1,
@@ -95,15 +122,13 @@ pub fn end_frame(reversed: Option<bool>) {
     if let Some(s) = st.scan.take() {
         report(st, s, f, reversed);
     }
-    if f % EVERY == 0 {
+    if f % every() == 0 {
         st.scan = Some(Scan::default());
     }
 }
 
 fn report(st: &mut State, s: Scan, f: u64, reversed: Option<bool>) {
-    let mut v: Vec<(i64, (u32, u32))> = s.votes.into_iter().collect();
-    // Unit-length w votes first, then all votes.
-    v.sort_by(|a, b| (b.1 .1, b.1 .0).cmp(&(a.1 .1, a.1 .0)));
+    let (clip, v) = ranked(&s);
     let best = v.first().map(|x| x.0);
     let changed = best != st.last;
     if let (Some(n), false) = (best, changed) {
@@ -114,24 +139,46 @@ fn report(st: &mut State, s: Scan, f: u64, reversed: Option<bool>) {
         }
     }
     st.last = best;
-    // The scan armed at a multiple of EVERY reports one present later.
-    if !(changed || st.logged < 4 || (f - 1) % (EVERY * 10) == 0) {
+    // The scan armed at a multiple of every() reports one present later.
+    if !(changed || st.logged < 4 || (f - 1) % (every() * 10) == 0) {
         return;
     }
     st.logged += 1;
     let top: Vec<String> = v.iter().take(5).map(|(n, (c, u))| format!("{:.4}x{c}({u})", *n as f64 * 1e-6)).collect();
     eprintln!(
-        "m4dx: stereo near scan (present {f}): near {} (view units; depth {}), {} draws, {} perspective matrices; top {}",
+        "m4dx: stereo near scan (present {f}): near {} (view units; depth {}, clip {:?}{}: evidence d3d {} gl {}), {} draws, \
+         {} perspective matrices; top {}; constant buffers {} (no buffer {}, GPU-only {}, read {}), table CBV refs {} \
+         ({} unreadable), root constant blocks {}",
         best.map(|n| format!("{:.4}", n as f64 * 1e-6)).unwrap_or_else(|| "-".into()),
         match reversed {
             Some(true) => "reversed",
             Some(false) => "standard",
             None => "unknown",
         },
+        clip,
+        if clip_override().is_some() { " (M4DX_STEREO_CLIP)" } else { "" },
+        s.evidence[0],
+        s.evidence[1],
         s.draws,
         s.mats,
-        top.join(" ")
+        top.join(" "),
+        s.cbv_seen,
+        s.cbv_nobuf,
+        s.cbv_gpu,
+        s.cbv_read,
+        s.table_cbvs,
+        s.table_bad,
+        s.const_blocks
     );
+}
+
+/// The convention (override, else the one with more evidence, D3D on a tie) and its near-plane votes, best
+/// first: unit-length w votes first, then all votes.
+fn ranked(s: &Scan) -> (Clip, Vec<(i64, (u32, u32))>) {
+    let clip = clip_override().unwrap_or(if s.evidence[Clip::Gl as usize] > s.evidence[Clip::D3d as usize] { Clip::Gl } else { Clip::D3d });
+    let mut v: Vec<(i64, (u32, u32))> = s.votes[clip as usize].iter().map(|(k, x)| (*k, *x)).collect();
+    v.sort_by(|a, b| (b.1 .1, b.1 .0, a.0).cmp(&(a.1 .1, a.1 .0, b.0)));
+    (clip, v)
 }
 
 fn read<T: Copy>(rec: &[u8]) -> Option<T> {
@@ -139,16 +186,32 @@ fn read<T: Copy>(rec: &[u8]) -> Option<T> {
 }
 
 /// One list on the presenting queue, during a scan frame. `depth_tex`: the cut's depth texture identity
-/// (Arc pointer, as stereo_cut's rules), 0 = none known yet (then any depth-writing pass counts).
+/// (Arc pointer, as stereo_cut's rules), 0 = none known yet (then any depth-writing pass counts). Skipped
+/// while the depth convention is unknown.
+///
+/// Constant buffers come from root CBVs and from the CBV ranges of bound descriptor tables (HZD binds all of
+/// its CBVs through tables: no root CBV at all). A table's descriptors are MSC's 24-byte IRDescriptorTableEntry
+/// (GPU address first) in the shader-visible heap, which is CPU-visible. The buffers the depth pass's draws
+/// reference most often are read first (per-view constants: the projection), within `MAX_VAS` per frame.
 pub fn scan_list(bytes: &[u8], depth_tex: usize) {
     let mut g = STATE.lock().unwrap();
     let Some(s) = g.as_mut().and_then(|st| st.scan.as_mut()) else { return };
     let rev = REVERSED.load(Ordering::Relaxed);
+    if rev == 0 {
+        // No depth pass picked yet (menus, loading): its convention is unknown and anything could vote.
+        return;
+    }
     let mut cbv: [u64; 16] = [0; 16];
+    let mut table: [u64; 16] = [0; 16];
+    let mut sig: Option<std::sync::Arc<crate::pipeline::RootSig>> = None;
+    // CBV descriptor indices of each table parameter of `sig` (computed on first use).
+    let mut sig_cbvs: [Option<Vec<u32>>; 16] = Default::default();
     let mut consts: [[f32; 64]; 4] = [[0.0; 64]; 4];
     let mut consts_n: [u32; 4] = [0; 4];
     let mut consts_dirty: [bool; 4] = [false; 4];
     let mut in_depth = false;
+    // Candidate constant buffer addresses of this list's depth draws: how many draws referenced each.
+    let mut refs: HashMap<u64, u32> = HashMap::new();
     let mut rest = bytes;
     while let Some(h) = read::<wire::m4dx_cmd_header>(rest) {
         let size = h.size as usize;
@@ -164,6 +227,21 @@ pub fn scan_list(bytes: &[u8], depth_tex: usize) {
                     let t = if c.depth.texture != 0 { unsafe { crate::handles::texture(c.depth.texture) } } else { None };
                     t.is_some_and(|t| depth_tex == 0 || std::sync::Arc::as_ptr(&t) as usize == depth_tex)
                 };
+            }
+            wire::M4DX_OP_SET_ROOT_SIGNATURE => {
+                let Some(c) = read::<wire::m4dx_cmd_root_handle>(rec) else { continue };
+                if c.compute == 0 {
+                    sig = if c.handle != 0 { unsafe { crate::handles::rootsig(c.handle) } } else { None };
+                    sig_cbvs = Default::default();
+                    cbv = [0; 16];
+                    table = [0; 16];
+                }
+            }
+            wire::M4DX_OP_SET_ROOT_TABLE => {
+                let Some(c) = read::<wire::m4dx_cmd_root_address>(rec) else { continue };
+                if c.compute == 0 && (c.index as usize) < table.len() {
+                    table[c.index as usize] = c.gpu_va;
+                }
             }
             wire::M4DX_OP_SET_ROOT_DESCRIPTOR => {
                 let Some(c) = read::<wire::m4dx_cmd_root_address>(rec) else { continue };
@@ -188,29 +266,30 @@ pub fn scan_list(bytes: &[u8], depth_tex: usize) {
             }
             wire::M4DX_OP_DRAW | wire::M4DX_OP_DRAW_INDEXED | wire::M4DX_OP_EXECUTE_INDIRECT if in_depth => {
                 s.draws += 1;
-                for &va in cbv.iter() {
-                    if va == 0 || s.seen.len() >= MAX_VAS || s.seen.contains(&va) {
-                        continue;
+                for &va in cbv.iter().filter(|&&va| va != 0) {
+                    *refs.entry(va).or_default() += 1;
+                }
+                if let Some(rs) = &sig {
+                    for (i, &t) in table.iter().enumerate() {
+                        if t == 0 {
+                            continue;
+                        }
+                        let idx = sig_cbvs[i].get_or_insert_with(|| rs.table_cbvs(i, 8));
+                        for &k in idx.iter() {
+                            s.table_cbvs += 1;
+                            match descriptor_va(t + k as u64 * 24) {
+                                Some(va) if va != 0 => *refs.entry(va).or_default() += 1,
+                                _ => s.table_bad += 1,
+                            }
+                        }
                     }
-                    s.seen.push(va);
-                    let Some((_, start, end, cpu_base)) = crate::uavres::buffer_range(va) else { continue };
-                    if cpu_base == 0 {
-                        continue;
-                    }
-                    let len = (end - va).min(WIN) as usize & !63;
-                    if len < 64 {
-                        continue;
-                    }
-                    let mut buf = vec![0f32; len / 4];
-                    unsafe {
-                        std::ptr::copy_nonoverlapping((cpu_base + (va - start)) as *const u8, buf.as_mut_ptr() as *mut u8, len);
-                    }
-                    test_windows(s, &buf, rev);
                 }
                 for i in 0..consts.len() {
                     if consts_dirty[i] && consts_n[i] >= 16 {
                         consts_dirty[i] = false;
+                        s.const_blocks += 1;
                         let v = consts[i][..consts_n[i] as usize].to_vec();
+                        dump(0xc0_0000 + i as u64, &v);
                         test_windows(s, &v, rev);
                     }
                 }
@@ -218,6 +297,55 @@ pub fn scan_list(bytes: &[u8], depth_tex: usize) {
             _ => {}
         }
     }
+    let mut refs: Vec<(u64, u32)> = refs.into_iter().filter(|(va, _)| !s.seen.contains(va)).collect();
+    refs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    for (va, _) in refs {
+        if s.seen.len() >= MAX_VAS {
+            break;
+        }
+        s.seen.push(va);
+        s.cbv_seen += 1;
+        let Some((_, start, end, cpu_base)) = crate::uavres::buffer_range(va) else {
+            s.cbv_nobuf += 1;
+            continue;
+        };
+        if cpu_base == 0 {
+            s.cbv_gpu += 1;
+            continue;
+        }
+        let len = (end - va).min(WIN) as usize & !63;
+        if len < 64 {
+            continue;
+        }
+        let mut buf = vec![0f32; len / 4];
+        unsafe {
+            std::ptr::copy_nonoverlapping((cpu_base + (va - start)) as *const u8, buf.as_mut_ptr() as *mut u8, len);
+        }
+        s.cbv_read += 1;
+        dump(va, &buf);
+        test_windows(s, &buf, rev);
+    }
+}
+
+/// The GPU address in the descriptor (MSC IRDescriptorTableEntry) at heap address `entry`, if the heap is
+/// CPU-visible.
+fn descriptor_va(entry: u64) -> Option<u64> {
+    let (_, start, end, cpu) = crate::uavres::buffer_range(entry)?;
+    if cpu == 0 || entry + 24 > end {
+        return None;
+    }
+    Some(unsafe { std::ptr::read_unaligned((cpu + (entry - start)) as *const u64) })
+}
+
+/// `M4DX_STEREO_NEAR_DUMP=dir` (offline analysis, replays): every window read goes to `dir/<present>-<va>.f32`.
+fn dump(va: u64, f: &[f32]) {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(d) = DIR.get_or_init(|| std::env::var_os("M4DX_STEREO_NEAR_DUMP").filter(|v| !v.is_empty()).map(Into::into)) else {
+        return;
+    };
+    let bytes: Vec<u8> = f.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let _ = std::fs::create_dir_all(d);
+    let _ = std::fs::write(d.join(format!("{}-{va:x}.f32", FRAME.load(Ordering::Relaxed))), bytes);
 }
 
 /// Tests every 16-float window at a 4-float step (cbuffer registers), both layouts.
@@ -237,19 +365,80 @@ fn test_windows(s: &mut Scan, f: &[f32], rev: u32) {
             let at = |r: usize, c: usize| if layout == 0 { m[r * 4 + c] } else { m[c * 4 + r] };
             let z = [at(0, 2), at(1, 2), at(2, 2), at(3, 2)];
             let w = [at(0, 3), at(1, 3), at(2, 3), at(3, 3)];
-            if let Some((n, unit)) = near_of(z, w, rev) {
-                s.mats += 1;
-                let e = s.votes.entry((n * 1e4).round() as i64 * 100).or_default();
+            let Some(fit) = fit(z, w) else { continue };
+            let Some(n) = near_of(&fit, rev) else { continue };
+            s.mats += 1;
+            for (c, &n) in n.iter().enumerate() {
+                let e = s.votes[c].entry((n * 1e4).round() as i64 * 100).or_default();
                 e.0 += 1;
-                e.1 += unit as u32;
+                e.1 += fit.unit as u32;
+            }
+            if fit.pure && n[0] != n[1] {
+                if let Some(c) = round_convention(n) {
+                    s.evidence[c as usize] += 1;
+                }
             }
         }
         i += 4;
     }
 }
 
-/// z = A·w + B·e4 (first three components exact up to 1e-3 relative): the near plane, and whether |w.xyz| ≈ 1.
-fn near_of(z: [f32; 4], w: [f32; 4], rev: u32) -> Option<(f64, bool)> {
+/// Clip-space convention of a standard-Z projection. D3D: z_clip/w in [0, 1] goes to the depth buffer;
+/// n = -B/A. GL: z_clip/w in [-1, 1], which the vertex shader remaps with z' = (z + w)/2 (D3D clips z < 0);
+/// the depth then is (1 + A)/2 + B/(2·w_view), so n = -B/(1+A). HZD's depth-pass projection is GL style:
+/// A = 1.0000978, B = -0.40002 (n 0.2, far 4096). The matrix alone can't tell the two (A ≈ 1 either way: the
+/// near planes differ by a factor (1+A)/A ≈ 2); `round_convention` decides on the roundness of the near plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Clip {
+    D3d = 0,
+    Gl = 1,
+}
+
+/// `M4DX_STEREO_CLIP=d3d|gl` forces the convention (default: from the evidence, D3D when there is none).
+fn clip_override() -> Option<Clip> {
+    static V: std::sync::OnceLock<Option<Clip>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("M4DX_STEREO_CLIP").ok()?.trim() {
+        "d3d" => Some(Clip::D3d),
+        "gl" => Some(Clip::Gl),
+        _ => None,
+    })
+}
+
+/// Relative distance of `x` from the nearest number with two significant digits (0.2, 0.25, 0.1, 4096 -> 4100).
+fn roundness(x: f64) -> f64 {
+    let e = 10f64.powf(x.log10().floor() - 1.0);
+    let q = x / e;
+    (q - q.round()).abs() / q
+}
+
+/// From a pure projection's two near planes [d3d, gl]: the convention in which it is round (2 significant
+/// digits to 2e-5) while the other is clearly not (8x further off). Engines pick near planes like 0.1, 0.2,
+/// 0.05; the other convention is off by (A-1)/(A+1) = n/f relative, which float32 resolves for f/n < ~1e5.
+/// With an infinite far plane (A = 1) both are round: no evidence.
+fn round_convention(n: [f64; 2]) -> Option<Clip> {
+    let (d, g) = (roundness(n[0]), roundness(n[1]));
+    if g < 2e-5 && g * 8.0 < d {
+        Some(Clip::Gl)
+    } else if d < 2e-5 && d * 8.0 < g {
+        Some(Clip::D3d)
+    } else {
+        None
+    }
+}
+
+/// A perspective z/w vector pair: z = A·w + B·e4.
+struct Fit {
+    a: f64,
+    b: f64,
+    /// |w.xyz| ≈ 1: P itself or a rigid VP.
+    unit: bool,
+    /// Also no translation along w (P itself, or a camera-relative rotation-only VP): A and B come out at float
+    /// precision, good enough to judge the convention.
+    pure: bool,
+}
+
+/// z = A·w + B·e4 (first three components exact up to 1e-3 relative), else None.
+fn fit(z: [f32; 4], w: [f32; 4]) -> Option<Fit> {
     if z.iter().chain(w.iter()).any(|x| !x.is_finite()) {
         return None;
     }
@@ -265,22 +454,28 @@ fn near_of(z: [f32; 4], w: [f32; 4], rev: u32) -> Option<(f64, bool)> {
         return None;
     }
     let b = z[3] - a * w[3];
-    if b.abs() < 1e-6 || !(-0.01..=1.01).contains(&a) {
+    let unit = (ww.sqrt() - 1.0).abs() < 1e-3;
+    Some(Fit { a, b, unit, pure: unit && w[3].abs() < 1e-6 })
+}
+
+/// The near plane of a fit as [D3D, GL] (`Clip`), for the depth convention `rev` (0 unknown, 1 standard,
+/// 2 reversed). Reversed: n = B/(1-A) in both (reversed GL with the remap gives the same depth).
+fn near_of(f: &Fit, rev: u32) -> Option<[f64; 2]> {
+    let (a, b) = (f.a, f.b);
+    if b.abs() < 1e-6 {
         return None;
     }
-    // Standard: A in (0,1], B < 0, n = -B/A. Reversed: A in [-0.01, 0.5), B > 0, n = B/(1-A).
+    // Standard: A >= ~1 (f/(f-n), or (f+n)/(f-n) for GL; f >= 2n), B < 0. Reversed: A in [-0.01, 0.5), B > 0.
     let n = match rev {
-        2 if b > 0.0 => b / (1.0 - a),
-        1 if b < 0.0 && a > 0.0 => -b / a,
-        0 if b > 0.0 => b / (1.0 - a),
-        0 if b < 0.0 && a > 0.0 => -b / a,
+        2 | 0 if b > 0.0 && (-0.01..0.5).contains(&a) => [b / (1.0 - a); 2],
+        1 | 0 if b < 0.0 && (0.99..=3.0).contains(&a) => [-b / a, -b / (1.0 + a)],
         _ => return None,
     };
-    // A real camera: near between 1 mm and 100 m in metres-like units; the whole range is plausible otherwise.
-    if !(1e-4..=1e4).contains(&n) {
+    // A real camera: near between 0.1 mm and 10 km in metre-like units.
+    if !(1e-4..=1e4).contains(&n[0]) {
         return None;
     }
-    Some((n, (ww.sqrt() - 1.0).abs() < 1e-3))
+    Some(n)
 }
 
 #[cfg(test)]
@@ -312,7 +507,37 @@ mod tests {
     fn best(f: &[f32], rev: u32) -> Option<f64> {
         let mut s = Scan::default();
         test_windows(&mut s, f, rev);
-        s.votes.into_iter().max_by_key(|x| (x.1 .1, x.1 .0)).map(|x| x.0 as f64 * 1e-6)
+        ranked(&s).1.first().map(|x| x.0 as f64 * 1e-6)
+    }
+
+    /// HZD's depth-pass projection (hzd4 capture, row-vector, memory row-major, right-handed, TAA jitter in
+    /// [2][1]): GL style, near 0.2, far 4096. The D3D reading would say 0.39998.
+    #[test]
+    fn hzd_gl_projection() {
+        let p = [1.6411948, 0., 0., 0., 0., 2.5389299, 0., 0., -0., 1.25e-3, -1.0000978, -1., 0., 0., -0.40001953, 0.];
+        let mut s = Scan::default();
+        test_windows(&mut s, &p, 1);
+        assert_eq!(s.evidence, [0, 1]);
+        let (clip, v) = ranked(&s);
+        assert_eq!(clip, Clip::Gl);
+        assert!((v[0].0 as f64 * 1e-6 - 0.2).abs() < 2e-4);
+        // A view-projection built from it votes for the same near plane, but is no evidence.
+        let (c, sn) = (0.6f32, 0.8f32);
+        let view = [c, 0., -sn, 0., 0., 1., 0., 0., sn, 0., c, 0., 3., -2., 7., 1.];
+        let mut s2 = Scan::default();
+        test_windows(&mut s2, &mul(&view, &p), 1);
+        assert_eq!(s2.evidence, [0, 0]);
+        assert!((s2.votes[1].keys().next().copied().unwrap() as f64 * 1e-6 - 0.2).abs() < 2e-4);
+    }
+
+    /// A finite D3D projection (near 0.1, far 1000) is evidence for D3D.
+    #[test]
+    fn d3d_finite_projection() {
+        let (n, f) = (0.1f32, 1000.0f32);
+        let mut s = Scan::default();
+        test_windows(&mut s, &persp(f / (f - n), -n * f / (f - n)), 1);
+        assert_eq!(s.evidence, [1, 0]);
+        assert!((best(&persp(f / (f - n), -n * f / (f - n)), 1).unwrap() - 0.1).abs() < 2e-4);
     }
 
     #[test]
