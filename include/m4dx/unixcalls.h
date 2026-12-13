@@ -291,7 +291,9 @@ struct m4dx_fence_create_params {
     uint64_t fence;             /* out */
 };
 
-/* M4DX_CALL_QUEUE_SIGNAL / M4DX_CALL_QUEUE_WAIT: GPU-timeline signal / wait. */
+/* M4DX_CALL_QUEUE_SIGNAL / M4DX_CALL_QUEUE_WAIT: GPU-timeline signal / wait. SIGNAL with queue 0: a CPU
+ * ID3D12Fence::Signal. WAIT with queue 0: the app released its last reference to the fence; the unix side lets every
+ * waiter go once the GPU signals already issued on the fence have landed (value unused). */
 struct m4dx_queue_fence_params {
     uint64_t queue;             /* in */
     uint64_t fence;             /* in */

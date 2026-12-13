@@ -36,6 +36,29 @@ pub struct RootSig {
 }
 
 impl RootSig {
+    /// Descriptor-table parameter `param`: the indices (from the table's start) of its CBV descriptors, at most
+    /// `max` of them; empty for any other parameter type (stereo near scan).
+    pub fn table_cbvs(&self, param: usize, max: usize) -> Vec<u32> {
+        let mut out = Vec::new();
+        let Some(p) = self.src.params.get(param).filter(|p| p.type_ == 0) else { return out };
+        let mut next = 0u32;
+        for r in self.src.ranges.iter().skip(p.first_range as usize).take(p.range_count as usize) {
+            let start = if r.offset == u32::MAX { next } else { r.offset };
+            if r.type_ == 2 {
+                let n = if r.count == u32::MAX { 1 } else { r.count };
+                out.extend((start..start.saturating_add(n)).take(max - out.len()));
+                if out.len() >= max {
+                    break;
+                }
+            }
+            if r.count == u32::MAX {
+                break;
+            }
+            next = start.saturating_add(r.count);
+        }
+        out
+    }
+
     /// Root descriptors as [DXIL resource class (0 SRV, 1 UAV, 2 CBV), space, register], for the
     /// DXIL rewrites (`dxilconv::rewrite`).
     pub fn root_descriptors(&self) -> Vec<[u32; 3]> {
@@ -820,7 +843,7 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
         None => {
             // Both need the root signature: raw bounds its root descriptors, custom borders its
             // hidden table ranges.
-            flags &= !(crate::dxilconv::rw::RAW_BOUNDS | crate::dxilconv::rw::CUSTOM_BORDER);
+            flags &= !(crate::dxilconv::rw::RAW_BOUNDS | crate::dxilconv::rw::RAW_LITE | crate::dxilconv::rw::CUSTOM_BORDER);
             Vec::new()
         }
     };

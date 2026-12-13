@@ -291,6 +291,9 @@ pub fn on_submit(queue: usize, lists: &[wire::m4dx_cmd_list]) -> Option<Vec<(usi
         let list = f.lists;
         f.lists += 1;
         scan(&mut f.evs, list, bytes);
+        if crate::stereo_near::enabled() {
+            crate::stereo_near::scan_list(bytes, depth_rule.map_or(0, |r| r.tex));
+        }
         let mut snap = Snap { scene: None, depth: None };
         for e in &f.evs[start..] {
             let Kind::Pass(p) = &e.kind else { continue };
@@ -428,6 +431,7 @@ pub fn end_frame(back: &[Tex]) -> Option<FrameCut> {
     let bb = back.first()?;
     let mut roles = analyze(&f.evs, bb.width, bb.height);
     roles.lists = f.lists;
+    crate::stereo_near::end_frame(roles.depth_reversed);
     st.plan = (roles.scene_rule, roles.depth_rule);
     let scene_ok = roles.scene_ok && roles.scene_rule.is_some() && f.scene_done == roles.scene_rule;
     let depth_ok = roles.depth_ok && roles.depth_rule.is_some() && f.depth_done == roles.depth_rule;
