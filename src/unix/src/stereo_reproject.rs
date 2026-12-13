@@ -11,6 +11,7 @@
 //!   (default 0: the left eye is the game's image and the right eye carries the whole disparity, as in sbs; 0.5 is
 //!   sfstereo's symmetric split). `M4DX_STEREO_NEAR_CM` the near plane used to linearise the scene depth (10);
 //!   `M4DX_STEREO_NEAR_AUTO=1` replaces it with the one read from the game's projection (stereo_near.rs).
+//! - `M4DX_STEREO_EDGE=black`: the band past the image edge is black (default: the edge texel, clamped).
 //! - `M4DX_STEREO_DEPTH_REVERSED=0|1`: default auto, from the depth's clear value (HZD: 1.0, not reversed).
 //! - `M4DX_STEREO_FILL=0|2|3` hole fill (3: clone the background next to the edge), `M4DX_STEREO_ENVG` envelope
 //!   slope (16), `M4DX_STEREO_EMA` temporal weight (0.15), `M4DX_STEREO_STEPS` march steps (16),
@@ -78,6 +79,8 @@ struct Params {
     has_snap: f32,
     reset: f32,
     eye_k: [f32; 2],
+    edge_clamp: f32,
+    pad0: f32,
 }
 
 struct Cfg {
@@ -97,6 +100,7 @@ struct Cfg {
     debug: f32,
     depth_rev: Option<bool>,
     cursor: bool,
+    edge_clamp: f32,
 }
 
 fn envf(k: &str, d: f32) -> f32 {
@@ -125,6 +129,7 @@ fn cfg() -> &'static Cfg {
             debug: envf("M4DX_STEREO_DEBUG", 0.0),
             depth_rev: std::env::var("M4DX_STEREO_DEPTH_REVERSED").ok().map(|v| v.trim() == "1"),
             cursor: std::env::var("M4DX_STEREO_CURSOR").map_or(true, |v| v.trim() != "0"),
+            edge_clamp: if std::env::var("M4DX_STEREO_EDGE").is_ok_and(|v| v.trim() == "black") { 0.0 } else { 1.0 },
         };
         eprintln!(
             "m4dx: stereo reproject: near {} cm, eye shares {:?}, fill {}, env_g {}, ema {}, steps {}, depth reversed {:?}",
@@ -283,6 +288,8 @@ impl Reproject {
             has_snap: if scene.is_some() { 1.0 } else { 0.0 },
             reset: if self.resets == 0 { 1.0 } else { 0.0 },
             eye_k: c.eye_k,
+            edge_clamp: c.edge_clamp,
+            pad0: 0.0,
         };
         if let (Some(k), true) = (cursor, c.cursor) {
             p.cursor = [k.x, k.y];
