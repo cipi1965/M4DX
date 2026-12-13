@@ -616,6 +616,9 @@ pub struct FenceState {
     /// M4DX_GPU_EVENT: events a rewind replaced while forwards were outstanding. Forwards set them too, and
     /// the last one takes them to u64::MAX (as the old event's pending GPU signals do without the flag).
     retired: Vec<Mtl<ProtocolObject<dyn MTLSharedEvent>>>,
+    /// Values of queue Signals called but not encoded yet (M4DX_ENCODE_ASYNC=queue: on the queue's thread), one entry
+    /// each (`release_waiters` waits for them too).
+    queued: Vec<u64>,
 }
 
 /// M4DX_GPU_EVENT: a fence's non-shared event. Only one queue (`owner`) signals it, so its signals land in
@@ -704,6 +707,12 @@ pub(crate) fn fence_listener() -> &'static Mtl<MTLSharedEventListener> {
     L.get_or_init(|| Mtl(MTLSharedEventListener::new()))
 }
 
+/// How long `Fence::release_waiters` waits for a released fence's pending GPU signals before letting its waiters go
+/// anyway: only a backstop against a deadlock (a pending Signal behind a GPU Wait only the release ends; Metal drops
+/// such a wait after ~4 s itself). Shorter, it fired under a long GPU backlog and let Waits through early again
+/// (asynccomputetest queues 48 frames at once).
+const RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// ID3D12Fences alive (each holds one MTLSharedEvent; M4DX_WAIT_CHECK's census).
 pub static FENCES_LIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -718,7 +727,7 @@ impl Fence {
         let event = device.mtl.newSharedEvent()?;
         FENCES_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         event.setSignaledValue(initial);
-        let st = FenceState { event: Mtl(event), pending: Vec::new(), watches: Vec::new(), gpu: None, fwd: Vec::new(), gpu_waits: Vec::new(), retired: Vec::new() };
+        let st = FenceState { event: Mtl(event), pending: Vec::new(), watches: Vec::new(), gpu: None, fwd: Vec::new(), gpu_waits: Vec::new(), retired: Vec::new(), queued: Vec::new() };
         Some(Fence { state: std::sync::Arc::new(Mutex::new(st)), device: Mtl(device.mtl.0.clone()) })
     }
 
@@ -884,6 +893,65 @@ impl Fence {
         // Registered under the lock, so a rewind either sees this watch or runs after it is on `event`.
         // The block only takes WAKE_SEQ, never the fence lock.
         watch(&st.event, value);
+    }
+
+    /// The app released its last public reference to the fence (QUEUE_WAIT with queue 0, from the PE side's
+    /// Fence::Release). D3D12 lets every waiter go then (vkd3d-proton test_fence_wait_robustness: a queue Wait for a
+    /// value nobody signals ends). But a Wait for a value a queue Signal already issued will reach must still come
+    /// after the work that Signal follows: setting u64::MAX at once let such Waits through early, so the other queue's
+    /// work ran before what it depended on (asynccomputetest: a DIRECT queue reading a COMPUTE queue's output). So the
+    /// fence goes to u64::MAX once the GPU signals issued on it so far have landed, or after RELEASE_TIMEOUT if they
+    /// don't (a pending Signal behind a Wait only the release can end).
+    pub fn release_waiters(&self) {
+        crate::stats::count(crate::stats::FENCE_RELEASES, 1);
+        let st = self.lock();
+        let done = st.event.signaledValue();
+        let last = st.pending.iter().chain(&st.fwd).chain(&st.queued).chain(st.gpu.iter().flat_map(|g| g.promised.iter())).copied().filter(|&v| v > done).max();
+        let Some(last) = last.filter(|&v| v != u64::MAX) else {
+            drop(st);
+            self.cpu_signal(u64::MAX);
+            return;
+        };
+        crate::stats::count(crate::stats::FENCE_RELEASE_DEFERRED, 1);
+        // The listener's block holds the state (and so the events) until it has run.
+        let state = self.state.clone();
+        let block = block2::RcBlock::new(move |_ev: std::ptr::NonNull<ProtocolObject<dyn MTLSharedEvent>>, _value: u64| Self::release_landed(&state));
+        unsafe { st.event.notifyListener_atValue_block(&fence_listener().0, last, block2::RcBlock::as_ptr(&block)) };
+        drop(st);
+        let weak = std::sync::Arc::downgrade(&self.state);
+        let when = dispatch2::DispatchTime::try_from(RELEASE_TIMEOUT).unwrap_or(dispatch2::DispatchTime::NOW);
+        let q = dispatch2::DispatchQueue::global_queue(dispatch2::GlobalQueueIdentifier::QualityOfService(dispatch2::DispatchQoS::Utility));
+        let _ = q.after(when, move || {
+            let Some(state) = weak.upgrade() else { return };
+            if state.lock().unwrap_or_else(|e| e.into_inner()).event.signaledValue() != u64::MAX {
+                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                    eprintln!("m4dx: a released fence's pending GPU signals didn't land within {} ms; its waiters are let go now", RELEASE_TIMEOUT.as_millis());
+                }
+                Self::release_landed(&state);
+            }
+        });
+    }
+
+    /// A queue Signal of `value` was queued for the queue's thread (`dequeued` once encoded).
+    pub fn queued(&self, value: u64) {
+        self.lock().queued.push(value);
+    }
+
+    pub fn dequeued(&self, value: u64) {
+        let mut st = self.lock();
+        if let Some(i) = st.queued.iter().position(|&v| v == value) {
+            st.queued.swap_remove(i);
+        }
+    }
+
+    /// `release_waiters`' u64::MAX, on the event the fence has now.
+    fn release_landed(state: &crate::gpuevent::FenceTarget) {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.gpu = None;
+        st.event.setSignaledValue(u64::MAX);
+        drop(st);
+        gate_wake();
     }
 
     /// ID3D12Fence::Signal from the CPU. A lower value (a rewind) can't be set on an

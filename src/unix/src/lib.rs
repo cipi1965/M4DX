@@ -376,6 +376,7 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
         if encode_pool::deferred_submit() && !capture::on() && p.value >= f.event().signaledValue() {
             // M4DX_GPU_EVENT: promised on the fence's GPU event now, so a Wait on another queue can wait there.
             let promised = if gpuevent::on() { f.gpu_promise(p.value, Arc::as_ptr(&q) as usize) } else { None };
+            f.queued(p.value);
             q.enqueue(queue::DeferredOp::Signal(f, p.value, promised));
             return STATUS_SUCCESS;
         }
@@ -388,6 +389,13 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
 unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_queue_fence_params| {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
+        // queue == 0: the app released its last reference to the fence; every waiter goes once the GPU signals
+        // already issued on it have landed (Fence::release_waiters).
+        if p.queue == 0 {
+            passlog::line(|| format!("W- 0 {:x} release", p.fence));
+            f.release_waiters();
+            return STATUS_SUCCESS;
+        }
         let Some(q) = (unsafe { handles::queue(p.queue) }) else { return STATUS_INVALID_HANDLE };
         passlog::line(|| format!("W {:x} {:x} {}", p.queue, p.fence, p.value));
         // M4DX_ENCODE_ASYNC=queue: not queued. The queue's thread first runs what was queued before

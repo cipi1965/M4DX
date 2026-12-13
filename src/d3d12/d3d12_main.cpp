@@ -1240,9 +1240,10 @@ public:
 
     /* The app's references (public_) and ours (total_ counts both): the waiting list and
      * SetEventOnCompletion threads (M4DX_FENCE_THREAD_PER_WAIT=1) keep the unix fence alive
-     * without changing what Release returns. When the last public reference goes, the fence is
-     * signalled to UINT64_MAX: that unblocks everything still waiting on it, on the CPU and on the
-     * GPU (queue Waits), as on Windows (vkd3d-proton test_fence_wait_robustness). */
+     * without changing what Release returns. When the last public reference goes, everything still
+     * waiting on it is unblocked, on the CPU at once and on the GPU (queue Waits) once the GPU signals
+     * already issued on it have landed (the unix side then sets UINT64_MAX), as on Windows (vkd3d-proton
+     * test_fence_wait_robustness). */
     ULONG STDMETHODCALLTYPE AddRef() override
     {
         ++total_;
@@ -1278,8 +1279,11 @@ public:
         if (!r && !last) {
             device_.reset(); /* a sibling still holds the fence: its waiters keep waiting */
         } else if (!r) {
+            /* QUEUE_WAIT with no queue: the unix side lets GPU waiters go once the GPU signals already issued on
+               the fence have landed (a queue Wait for a value one of them reaches stays behind it), then sets
+               UINT64_MAX. A CPU signal here let the other queue's work run early (UE4 async compute). */
             m4dx_queue_fence_params p = { 0, fence_, UINT64_MAX };
-            call(M4DX_CALL_QUEUE_SIGNAL, &p);
+            call(M4DX_CALL_QUEUE_WAIT, &p);
             fire_waiters(UINT64_MAX);
             /* Waiter threads and the waiting list may keep the fence a moment longer; the app
              * sees the device reference go now, as on Windows. */
