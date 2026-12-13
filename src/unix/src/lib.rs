@@ -43,6 +43,7 @@ pub mod so;
 pub mod stereo;
 pub mod stereo_compare;
 pub mod stereo_cut;
+pub mod stereo_near;
 pub mod stereo_reproject;
 pub mod stereo_sbs;
 pub mod stats;
@@ -685,6 +686,7 @@ unsafe extern "C" fn swapchain_resize(args: *mut c_void) -> NTSTATUS {
             let st = sc.queue.lock();
             sc.queue.wait_idle(&st);
         }
+        sc.wait_present_idle();
         match sc.resize(p.width, p.height, p.dxgi_format, p.buffer_count) {
             Ok(bufs) => {
                 for (i, bb) in bufs.iter().enumerate() {

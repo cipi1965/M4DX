@@ -820,6 +820,11 @@ impl Replay {
                 q.wait_idle(&st);
             }
         }
+        // M4DX_STEREO=reproject: the offscreen swapchain doesn't compose, but the UI cut's frame analysis (and the
+        // near scan, M4DX_STEREO_NEAR_SCAN) still runs once per present.
+        if m4dxbridge::stereo::mode() == m4dxbridge::stereo::Mode::Reproject {
+            let _ = m4dxbridge::stereo_cut::end_frame(&sc.back_buffers.lock().unwrap());
+        }
         let cpu = self.frame_t0.elapsed().as_secs_f64() - self.frame_excluded;
         self.frame_cpu.push(cpu);
         self.frame_bridge_all.push(std::mem::take(&mut self.frame_bridge));
