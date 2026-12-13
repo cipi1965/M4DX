@@ -42,6 +42,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use objc2::rc::Retained;
+use objc2::Message;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 
@@ -51,6 +52,68 @@ use crate::device::Mtl;
 pub fn on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("M4DX_GPU_EVENT").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// `M4DX_GPU_EVENT_LEAN=1` (default off): shorthand for `M4DX_GPU_EVENT_HANDOFF=1`, `M4DX_GPU_EVENT_SIGNAL_NARROW=1` and
+/// `M4DX_GPU_EVENT_FLUSH=2`, the three ways below to encode fewer `MTLSharedEvent` signals and waits (10-35 µs of GPU
+/// idle each on Apple8, research/m3vm4_copyts.md §3) with UE4's async compute. Each variable set on its own wins.
+fn lean() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_GPU_EVENT_LEAN").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0"))
+}
+
+fn flag(name: &str) -> Option<String> {
+    std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// `M4DX_GPU_EVENT_HANDOFF=1` (`Fence::gpu_event_locked`): a fence signalled by a queue other than its GPU event's owner
+/// while no GPU signal of it is outstanding gets a fresh GPU event owned by that queue, instead of turning multi-queue
+/// (every later Signal and Wait on the shared event) for good. UE4's FD3D12FenceCorePool hands a fence back out to
+/// whichever queue needs one once GetCompletedValue has reached its last value. Read once.
+pub fn handoff_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| flag("M4DX_GPU_EVENT_HANDOFF").map_or(lean(), |v| v != "0"))
+}
+
+/// `M4DX_GPU_EVENT_SIGNAL_NARROW=1` (`Fence::shared_signal_wanted`): a pending queue Wait on the shared event makes a
+/// Signal go to the shared event on the GPU only if the Signal's value reaches the Wait's; lower values are forwarded
+/// as usual (the shared signal that releases the Wait signals the earlier forwards on the GPU first). Read once.
+pub fn signal_narrow() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| flag("M4DX_GPU_EVENT_SIGNAL_NARROW").map_or(lean(), |v| v != "0"))
+}
+
+/// `M4DX_GPU_EVENT_FLUSH=2` (`Queue::flush_before_wait`): flush before a Wait only while some queue has a Wait
+/// outstanding whose value no GPU signal was asked for (`note_unpromised`), this one included. Read once.
+pub fn flush_narrow() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| flag("M4DX_GPU_EVENT_FLUSH").map_or(lean(), |v| v == "2"))
+}
+
+/// Queue Waits encoded on a shared event for a value no Signal had been asked for (the CPU, or a Signal not called
+/// yet, provides it), with when they were encoded. The feedback held back behind a pending Wait (`flush_before_wait`)
+/// can only deadlock through one of these: a Wait whose value a GPU signal was asked for ends once that queue gets
+/// there, and that queue's own Waits are GPU-promised too unless one of them is listed here.
+static UNPROMISED: Mutex<Vec<(Mtl<ProtocolObject<dyn MTLSharedEvent>>, u64, std::time::Instant)>> = Mutex::new(Vec::new());
+
+/// Metal 4 lets a queue go past a Wait that hasn't resolved after ~4 s; entries older than this are dropped.
+const UNPROMISED_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// `M4DX_GPU_EVENT_FLUSH=2`: a queue Wait for `value` was encoded on `ev`, which hasn't reached it, and no GPU
+/// signal of it was asked for.
+pub fn note_unpromised(ev: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+    UNPROMISED.lock().unwrap_or_else(|e| e.into_inner()).push((Mtl(ev.retain()), value, std::time::Instant::now()));
+}
+
+/// `M4DX_GPU_EVENT_FLUSH=2`: whether a Wait `note_unpromised` listed is still outstanding (its event below the value).
+pub fn unpromised_outstanding() -> bool {
+    let mut w = UNPROMISED.lock().unwrap_or_else(|e| e.into_inner());
+    if w.is_empty() {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    w.retain(|(ev, v, t)| ev.signaledValue() < *v && now.duration_since(*t) < UNPROMISED_MAX_AGE);
+    !w.is_empty()
 }
 
 /// `M4DX_GPU_EVENT_FLUSH`: on unless `=0` (`Queue::flush_before_wait`). Read once.

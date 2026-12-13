@@ -401,6 +401,15 @@ impl Queue {
             crate::passlog::line(|| format!("Ws {value} {}", event.signaledValue()));
             f.note_shared_wait(event, value);
             if event.signaledValue() < value {
+                let narrow = crate::gpuevent::flush_narrow();
+                if narrow || crate::stats::enabled() {
+                    let asked = f.signal_asked(event, value);
+                    crate::stats::count(if asked { crate::stats::SHARED_WAIT_ASKED } else { crate::stats::SHARED_WAIT_UNASKED }, 1);
+                    if narrow && !asked {
+                        crate::passlog::line(|| format!("Wu {value}"));
+                        crate::gpuevent::note_unpromised(event, value);
+                    }
+                }
                 self.flush_before_wait(st);
             }
         }
@@ -508,7 +517,7 @@ impl Queue {
             let evs = f.gpu_signal_events(value, promised, self as *const Queue as usize);
             // A GPU Wait on the shared event is pending, or several queues signal the fence: signal the shared
             // event on the GPU as without the flag (a forward would put a CPU round trip between the queues).
-            let shared = f.shared_signal_wanted();
+            let shared = f.shared_signal_wanted(value);
             // A Wait encoded since the last commit: a queue signalEvent waits only for earlier commits, not for a
             // waitForEvent no commit follows (research/compute_sideq.md), so commit an empty command buffer first,
             // for the GPU signals below as for the forward (whose commit must come after the Wait).
@@ -593,6 +602,12 @@ impl Queue {
     /// only waits longer). M4DX_GPU_EVENT_FLUSH=0: off.
     fn flush_before_wait(&self, st: &mut QueueState) {
         if !crate::gpuevent::flush_on() || st.tl.value() >= st.next_value || !st.tl.has_unsignalled_forwards() {
+            return;
+        }
+        // M4DX_GPU_EVENT_FLUSH=2: with every outstanding Wait's value asked of a GPU signal, the held-back feedback
+        // only comes later, once those GPU signals run; nothing the CPU must do first can depend on it.
+        if crate::gpuevent::flush_narrow() && !crate::gpuevent::unpromised_outstanding() {
+            crate::stats::count(crate::stats::GPU_EVENT_FLUSHES_SKIPPED, 1);
             return;
         }
         crate::stats::count(crate::stats::GPU_EVENT_WAIT_FLUSHES, 1);

@@ -84,7 +84,17 @@ check asynccomputetest-keep-nogpuevent env M4DX_GPU_EVENT=0 "$RUN" "$T/asynccomp
 if [ -f "$DXILCONV_LIB" ]; then
   check tlvasynctest "$RUN" "$T/tlvasynctest.exe" 32
   check tlvasynctest-pool "$RUN" "$T/tlvasynctest.exe" 32 pool heavy
+  # Signals always called before their Waits (UE4's RHI order): the pool's reused fences change signalling queue.
+  check tlvasynctest-pool-ordered "$RUN" "$T/tlvasynctest.exe" 200 pool heavy ordered
+  # M4DX_GPU_EVENT_LEAN=1 (handoff of pooled fences, shared signals only for the Waits they release, flushes only
+  # with an unpromised Wait outstanding): the same sync tests.
+  check tlvasynctest-lean env M4DX_GPU_EVENT_LEAN=1 "$RUN" "$T/tlvasynctest.exe" 32
+  check tlvasynctest-pool-lean env M4DX_GPU_EVENT_LEAN=1 "$RUN" "$T/tlvasynctest.exe" 32 pool heavy
+  check tlvasynctest-pool-ordered-lean env M4DX_GPU_EVENT_LEAN=1 "$RUN" "$T/tlvasynctest.exe" 200 pool heavy ordered
 fi
+check asynccomputetest-lean env M4DX_GPU_EVENT_LEAN=1 "$RUN" "$T/asynccomputetest.exe" "Z:$ROOT/tests/sync"
+check asynccomputetest-keep-lean env M4DX_GPU_EVENT_LEAN=1 "$RUN" "$T/asynccomputetest.exe" "Z:$ROOT/tests/sync" 48 keep
+check waitfeedbacktest-lean env M4DX_GPU_EVENT_LEAN=1 "$RUN" "$T/waitfeedbacktest.exe" "Z:$ROOT/tests/sync" 8
 # M4DX_BARRIER_RELAX (default on since 2026-12-11; q: queue barriers an open compute encoder already took, c: encoder
 # barriers between independent copies, f: render-target order already covered by a later pass's barriers): the
 # default runs above cover it; these run the sync tests with it off (=0), the old encoding.

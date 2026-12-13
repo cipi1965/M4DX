@@ -781,6 +781,14 @@ impl Fence {
         if st.gpu.is_none() {
             st.gpu = Some(GpuEvent { ev: Mtl(device.newEvent()?), promised: Vec::new(), owner: queue, multi: false });
         }
+        if st.gpu.as_ref().is_some_and(|g| g.owner != queue || g.multi) && crate::gpuevent::handoff_on() && Self::quiescent(st, done) {
+            // Pooled fences (UE4's FD3D12FenceCorePool hands a fence back out once GetCompletedValue reached its last
+            // value, to whichever queue needs one): the earlier signaller has nothing outstanding on the fence, so
+            // its signals can't land after this queue's. A fresh event (old Waits keep the old one, which the old
+            // owner's encoded signals still satisfy) owned by this queue keeps the one-signaller rule.
+            st.gpu = Some(GpuEvent { ev: Mtl(device.newEvent()?), promised: Vec::new(), owner: queue, multi: false });
+            crate::stats::count(crate::stats::GPU_EVENT_HANDOFFS, 1);
+        }
         let g = st.gpu.as_mut()?;
         if g.owner != queue {
             g.multi = true;
@@ -789,6 +797,12 @@ impl Fence {
         g.promised.retain(|&v| v > done);
         g.promised.push(value);
         Some(Mtl(g.ev.0.clone()))
+    }
+
+    /// M4DX_GPU_EVENT_HANDOFF: no GPU signal of the fence above `done` (its shared event's value) is outstanding:
+    /// none encoded on the GPU (`pending`), forwarded (`fwd`), promised on the GPU event, or queued on a queue thread.
+    fn quiescent(st: &FenceState, done: u64) -> bool {
+        st.pending.iter().chain(&st.fwd).chain(&st.queued).chain(st.gpu.iter().flat_map(|g| g.promised.iter())).all(|&v| v <= done)
     }
 
     /// M4DX_GPU_EVENT: the GPU events queue `queue` signals `value` on when it encodes the Signal: `promised` (from
@@ -831,11 +845,27 @@ impl Fence {
 
     /// M4DX_GPU_EVENT: whether a queue Signal should also signal the shared event on the GPU (as without the flag):
     /// a queue Wait on it hasn't been satisfied yet, or more than one queue signals the fence.
-    pub fn shared_signal_wanted(&self) -> bool {
+    /// M4DX_GPU_EVENT_SIGNAL_NARROW: only Waits a Signal of `value` releases count.
+    pub fn shared_signal_wanted(&self, value: u64) -> bool {
         let mut st = self.lock();
         let done = st.event.signaledValue();
         st.gpu_waits.retain(|&v| v > done);
-        !st.gpu_waits.is_empty() || st.gpu.as_ref().is_some_and(|g| g.multi)
+        let waits = if crate::gpuevent::signal_narrow() { st.gpu_waits.iter().any(|&w| w <= value) } else { !st.gpu_waits.is_empty() };
+        let multi = st.gpu.as_ref().is_some_and(|g| g.multi);
+        if multi {
+            crate::stats::count(crate::stats::SHARED_SIG_MULTI, 1);
+        } else if waits {
+            crate::stats::count(crate::stats::SHARED_SIG_WAITS, 1);
+        }
+        waits || multi
+    }
+
+    /// M4DX_GPU_EVENT_FLUSH=2: `gpu_promised`, or a queue Signal of at least `value` was called and not encoded yet.
+    pub fn signal_asked(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) -> bool {
+        self.gpu_promised(event, value) || {
+            let st = self.lock();
+            std::ptr::eq(&*st.event.0, event) && st.queued.iter().any(|&v| v >= value)
+        }
     }
 
     /// M4DX_GPU_EVENT: a queue will forward `value` into the shared event (`forward_landed`).

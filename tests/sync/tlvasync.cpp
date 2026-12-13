@@ -15,7 +15,9 @@
  * given back with its last value; a pooled fence is reused once GetCompletedValue reaches that value, with higher
  * values, and by whichever queue the new use has it signalled on (so one ID3D12Fence is signalled by both queues).
  * heavy: 128^3 volumes, cleared and drawn into 4 times a frame (expected k + 4), so the GPU waits are pending.
- * Usage: tlvasynctest.exe [frames] [pool] [heavy]
+ * ordered: every frame calls each Signal before its Wait (UE4's RHI checks the write is enqueued before a cross-queue
+ * wait), so with pool the only multi-queue fences are the pool's reused ones (M4DX_GPU_EVENT_HANDOFF).
+ * Usage: tlvasynctest.exe [frames] [pool] [heavy] [ordered]
  */
 #include <windows.h>
 #include <d3d12.h>
@@ -93,7 +95,11 @@ int main(int argc, char **argv)
     const UINT N = argc > 1 ? (UINT)std::atoi(argv[1]) : 32;
     const bool pool = argc > 2 && !std::strcmp(argv[2], "pool");  /* [frames] [pool] [heavy] */
     /* heavy: 128^3 volumes, each cleared and drawn into 4 times a frame, so the Waits are pending on the GPU. */
-    const bool heavy = (argc > 2 && !std::strcmp(argv[2], "heavy")) || (argc > 3 && !std::strcmp(argv[3], "heavy"));
+    bool heavy = false, ordered = false;
+    for (int a = 2; a < argc; a++) {
+        heavy |= !std::strcmp(argv[a], "heavy");
+        ordered |= !std::strcmp(argv[a], "ordered");
+    }
     const UINT V = 4, S = heavy ? 128 : 64, SLICE = 37, R = heavy ? 4 : 1;
     if (N < 2 || N > 2000) { std::printf("FAIL: frames must be 2..2000\n"); return 1; }
     ID3D12Device *dev; CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void **)&dev));
@@ -266,7 +272,7 @@ int main(int argc, char **argv)
             size_t b = obtain(), e = obtain();
             ID3D12Fence *fb = cores[b].f, *fe = cores[e].f;
             UINT64 vb = ++cores[b].value, ve = ++cores[e].value;
-            if (k % 2 == 0) { /* each Wait called before its Signal */
+            if (k % 2 == 0 && !ordered) { /* each Wait called before its Signal */
                 CHECK(qc->Wait(fb, vb));
                 CHECK(qd->Signal(fb, vb));
                 CHECK(qd->Wait(fe, ve));
@@ -283,7 +289,7 @@ int main(int argc, char **argv)
             CHECK(qd->Signal(fg, k + 1));
             cores[b].avail_at = vb;
             cores[e].avail_at = ve;
-        } else if (k % 2 == 0) {
+        } else if (k % 2 == 0 && !ordered) {
             /* Waits called before the matching Signals. */
             CHECK(qd->Wait(fc, k));
             CHECK(qc->Wait(fg, k));

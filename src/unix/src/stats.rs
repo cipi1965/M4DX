@@ -163,7 +163,21 @@ pub const GPU_EVENT_WAIT_FLUSHES: usize = 83;
 // fence_release_deferred those with GPU signals still pending, whose waiters went only once those landed.
 pub const FENCE_RELEASES: usize = 84;
 pub const FENCE_RELEASE_DEFERRED: usize = 85;
-const N_SLOTS: usize = 86;
+// M4DX_GPU_EVENT_HANDOFF (count only, device.rs Fence::gpu_event_locked): a queue other than the GPU event's owner
+// signalled a fence with no GPU signal outstanding, and became the owner of a fresh GPU event (pooled fences).
+pub const GPU_EVENT_HANDOFFS: usize = 86;
+// M4DX_GPU_EVENT_FLUSH=2 (count only, Queue::flush_before_wait): flushes left out because no outstanding queue Wait
+// was unpromised.
+pub const GPU_EVENT_FLUSHES_SKIPPED: usize = 87;
+// M4DX_GPU_EVENT (count only): why a fence Signal also went to the shared event on the GPU (shared_sig_multi: two
+// queues signal the fence; shared_sig_waits: a queue Wait on the shared event is pending), and the shared-event
+// Waits whose value wasn't reached when encoded, split by whether a GPU signal of it had been asked for
+// (shared_wait_asked) or not (shared_wait_unasked: the CPU or a Signal not called yet provides it).
+pub const SHARED_SIG_MULTI: usize = 88;
+pub const SHARED_SIG_WAITS: usize = 89;
+pub const SHARED_WAIT_ASKED: usize = 90;
+pub const SHARED_WAIT_UNASKED: usize = 91;
+const N_SLOTS: usize = 92;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -176,7 +190,8 @@ const NAMES: [&str; N_SLOTS] = [
     "shared_signals", "shared_waits", "gpu_event_signals", "gpu_event_waits", "gpu_event_empty_commits",
     "stereo_present_gpu", "stereo_snap_gpu", "rtc_copies", "rtc_twins", "clears_batched", "clears_carried",
     "spec_dropped_encoders", "spec_dropped_barriers", "present_backpressure", "present_dropped",
-    "gpu_event_wait_flushes", "fence_releases", "fence_release_deferred"];
+    "gpu_event_wait_flushes", "fence_releases", "fence_release_deferred", "gpu_event_handoffs", "gpu_event_flushes_skipped",
+    "shared_sig_multi", "shared_sig_waits", "shared_wait_asked", "shared_wait_unasked"];
 
 struct Slot {
     n: AtomicU64,
