@@ -55,11 +55,18 @@ public:
     {
         std::memset(d, 0, sizeof(*d));
         MultiByteToWideChar(CP_UTF8, 0, name_, -1, d->Description, ARRAYSIZE(d->Description));
-        d->VendorId = 0x106b; /* Apple */
-        d->DeviceId = 0x4d34;
-        /* M4DX_DIAG_VENDOR=amd (diagnostic, HZD popping on the M2 Pro): D3DMetal's ids (1002:66af). */
-        static const bool amd = [] { const char *e = std::getenv("M4DX_DIAG_VENDOR"); return e && !std::strcmp(e, "amd"); }();
-        if (amd) { d->VendorId = 0x1002; d->DeviceId = 0x66af; }
+        /* AMD ids by default (1002:66af, the ids D3DMetal reports): engines gate features on the vendor. Unreal
+         * Engine 4 turns on HDR output only on an AMD or NVIDIA adapter (Returnal: no CheckColorSpaceSupport /
+         * SetColorSpace1 call with Apple's id, HDR10 with these). M4DX_VENDOR=apple: Apple's id (106b:4d34), the
+         * default before 2026-12-13. M4DX_DIAG_VENDOR=amd, the older diagnostic, is the default now. */
+        static const bool apple = [] { const char *e = std::getenv("M4DX_VENDOR"); return e && !std::strcmp(e, "apple"); }();
+        if (apple) {
+            d->VendorId = 0x106b; /* Apple */
+            d->DeviceId = 0x4d34;
+        } else {
+            d->VendorId = 0x1002; /* AMD */
+            d->DeviceId = 0x66af;
+        }
         d->DedicatedVideoMemory = memory_;
         d->SharedSystemMemory = memory_;
         d->AdapterLuid.LowPart = 0x4d344458;
