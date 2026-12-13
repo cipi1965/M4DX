@@ -685,6 +685,7 @@ unsafe extern "C" fn swapchain_resize(args: *mut c_void) -> NTSTATUS {
             let st = sc.queue.lock();
             sc.queue.wait_idle(&st);
         }
+        sc.wait_present_idle();
         match sc.resize(p.width, p.height, p.dxgi_format, p.buffer_count) {
             Ok(bufs) => {
                 for (i, bb) in bufs.iter().enumerate() {

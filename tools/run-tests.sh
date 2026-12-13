@@ -109,6 +109,13 @@ for pa in 0 1; do
   check "presentorder-async$pa" sh -c "M4DX_PRESENT_ASYNC=$pa M4DX_PRESENT_VERIFY=1 ORDER=1 DRAW=1 FRAMES=200 CPU_US=0 SYNC=0 LISTS=6 DISPATCHES=20 \"$RUN\" \"$T/presentbench.exe\" \"Z:$ROOT/tests/presentbench\" 2>&1 | grep -q ' 0 out of sequence' && echo PASS"
   check "presentorder-batch-async$pa" sh -c "M4DX_PRESENT_ASYNC=$pa M4DX_PRESENT_VERIFY=1 M4DX_QUEUE_THREADS=4 M4DX_QUEUE_CHUNK=1 ORDER=1 DRAW=1 BATCH=1 BB_LIST=3 DISCARD_AFTER=1 WAITABLE=1 FRAMES=200 CPU_US=0 SYNC=0 LISTS=6 DISPATCHES=20 \"$RUN\" \"$T/presentbench.exe\" \"Z:$ROOT/tests/presentbench\" 2>&1 | grep -q ' 0 out of sequence' && echo PASS"
 done
+# The same through the other present paths (M4DX_PRESENT_QUEUE: 0 = app queue and thread, inline = present queue
+# from the calling thread; the default present thread may drop SyncInterval-0 frames, never show an older one), and
+# SyncInterval 1 with two buffers on the present thread (every frame shown, in order).
+for pq in 0 inline; do
+  check "presentorder-pq$pq" sh -c "M4DX_PRESENT_QUEUE=$pq M4DX_PRESENT_VERIFY=1 ORDER=1 DRAW=1 FRAMES=200 CPU_US=0 SYNC=0 LISTS=6 DISPATCHES=20 \"$RUN\" \"$T/presentbench.exe\" \"Z:$ROOT/tests/presentbench\" 2>&1 | grep -q ' 0 out of sequence' && echo PASS"
+done
+check "presentorder-sync1-2buf" sh -c "M4DX_PRESENT_VERIFY=1 ORDER=1 DRAW=1 FRAMES=200 CPU_US=0 SYNC=1 BUFFERS=2 LISTS=6 DISPATCHES=20 \"$RUN\" \"$T/presentbench.exe\" \"Z:$ROOT/tests/presentbench\" 2>&1 | grep -q ' 0 out of sequence, 0 frames dropped' && echo PASS"
 check depthtest     "$RUN" "$T/depthtest.exe" "Z:$ROOT/tests/triangle"
 check heapstest     "$RUN" "$T/heapstest.exe"
 check misctest      "$RUN" "$T/misctest.exe" "Z:$ROOT/tests/compute"

@@ -12,7 +12,8 @@
  * Usage: presentbench.exe <dir with presentbench_cs.dxil>
  * Environment (all optional): FRAMES (300), LISTS (15), DISPATCHES (200), LAST_DISPATCHES (DISPATCHES), ITERS (2000), GROUPS (16),
  *   CPU_US (4000), SYNC (1, Present's SyncInterval), WAITABLE (0), LATENCY (waitable only, 1),
- *   ORDER (0), BATCH (0), BB_LIST (LISTS - 1), GLITCH (0), DISCARD_AFTER (0), DRAW (0): see below
+ *   ORDER (0), BATCH (0), BB_LIST (LISTS - 1), GLITCH (0), DISCARD_AFTER (0), DRAW (0): see below,
+ *   BUFFERS (3, 2-4: swapchain buffer count)
  */
 #include <windows.h>
 #include <d3d12.h>
@@ -127,7 +128,7 @@ int main(int argc, char **argv)
     ID3D12Resource *buf;
     CHECK(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, __uuidof(ID3D12Resource), (void **)&buf));
 
-    const UINT NB = 3;
+    const UINT NB = std::min(4u, std::max(2u, env("BUFFERS", 3)));
     DXGI_SWAP_CHAIN_DESC1 sd = {};
     sd.Width = 640; sd.Height = 360; sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sd.SampleDesc.Count = 1;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = NB; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
@@ -148,7 +149,7 @@ int main(int argc, char **argv)
     ID3D12DescriptorHeap *rtvs;
     CHECK(dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&rtvs));
     UINT rtv_step = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    ID3D12Resource *bb[NB];
+    ID3D12Resource *bb[4];
     for (UINT i = 0; i < NB; i++) {
         CHECK(sc->GetBuffer(i, __uuidof(ID3D12Resource), (void **)&bb[i]));
         D3D12_CPU_DESCRIPTOR_HANDLE h = rtvs->GetCPUDescriptorHandleForHeapStart();

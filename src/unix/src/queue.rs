@@ -448,6 +448,20 @@ impl Queue {
         unsafe { probe.notifyListener_atValue_block(&crate::device::fence_listener().0, *n, block2::RcBlock::as_ptr(&block)) };
     }
 
+    /// Every later commit of this queue starts after `event` reaches `value` (the swapchain's present queue:
+    /// swapchain.rs). Call with the queue state locked.
+    /// Unlike an ID3D12CommandQueue::Wait this doesn't set `waited`: with M4DX_GPU_EVENT a fence signalled right after
+    /// (DXGI's frame-latency fence, after every Present) may complete before the wait resolves, as no app work is
+    /// behind it, and every later commit still waits. Setting it would add an empty commit to almost every frame.
+    pub(crate) fn wait_event_locked(&self, _st: &mut QueueState, event: &ProtocolObject<dyn MTLEvent>, value: u64) {
+        self.mtl.waitForEvent_value(event, value);
+    }
+
+    /// The CPU's view of this queue's timeline (value N: the Nth commit has completed).
+    pub(crate) fn timeline(&self, st: &QueueState) -> Arc<crate::gpuevent::Timeline> {
+        st.tl.clone()
+    }
+
     /// ID3D12CommandQueue::Signal with the queue state locked.
     pub fn signal_locked(&self, st: &mut QueueState, f: &crate::device::Fence, value: u64) {
         let ev = f.event();
