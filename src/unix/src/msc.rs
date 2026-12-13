@@ -178,6 +178,23 @@ pub struct Options<'a> {
     pub stereo: Option<[f32; 4]>,
 }
 
+/// `M4DX_NATIVE_LOD_BIAS=1` (default off): D3D12's sampler MipLODBias goes into the Metal sampler state
+/// (`MTLSamplerDescriptor.lodBias`, macOS 26, range [-16, 15.999] like D3D12's) instead of MSC's
+/// `IRCompatibilityFlagSamplerLODBias` emulation, which reads the bias from the sampler's descriptor entry
+/// and adds it in the shader at every sample. Sampler states (device.rs `Sampler::create`) and the shader
+/// flags (`compat_flags`, also with an explicit `M4DX_MSC_FLAGS`) switch together, so the bias is never
+/// applied twice or not at all. tests/lodbias checks both forms against D3D12's rules.
+pub(crate) fn native_lod_bias() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("M4DX_NATIVE_LOD_BIAS").map(|v| v.trim() == "1").unwrap_or(false);
+        if on {
+            eprintln!("m4dx: M4DX_NATIVE_LOD_BIAS=1: sampler LOD bias in the Metal sampler states, not in the shaders");
+        }
+        on
+    })
+}
+
 /// MSC compatibility flags: D3D12 semantics MSC only provides on request (see convert_inner).
 pub(crate) fn compat_flags() -> u32 {
     let flags = std::env::var("M4DX_MSC_FLAGS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(
@@ -186,6 +203,8 @@ pub(crate) fn compat_flags() -> u32 {
             | IRCompatibilityFlagSamplerLODBias as u32
             | IRCompatibilityFlagDisableNanInfOptimization as u32,
     );
+    // The sampler states carry the bias: the shaders must not add it again.
+    let flags = if native_lod_bias() { flags & !(IRCompatibilityFlagSamplerLODBias as u32) } else { flags };
     match get() {
         Ok(m) if m.pre4 => pre4_flags(flags),
         _ => flags,

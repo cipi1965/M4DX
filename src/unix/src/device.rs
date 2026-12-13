@@ -1194,6 +1194,11 @@ impl Sampler {
         d.setBorderColor(if b[3] == 0.0 { MTLSamplerBorderColor::TransparentBlack } else if b[0] >= 0.5 { MTLSamplerBorderColor::OpaqueWhite } else { MTLSamplerBorderColor::OpaqueBlack });
         d.setLodMinClamp(p.min_lod.max(0.0));
         d.setLodMaxClamp(if p.max_lod.is_finite() { p.max_lod } else { f32::MAX });
+        // M4DX_NATIVE_LOD_BIAS: the bias in the sampler state; the shaders are then compiled without MSC's
+        // SamplerLODBias emulation (msc::compat_flags). D3D12 and Metal both take [-16, 15.999].
+        if crate::msc::native_lod_bias() && p.mip_lod_bias != 0.0 && p.mip_lod_bias.is_finite() {
+            d.setLodBias(p.mip_lod_bias.clamp(-16.0, 15.999));
+        }
         match reduction {
             1 => d.setCompareFunction(crate::pipeline::compare(p.comparison_func)),
             // Min/max filtering (depth pyramids, for example). Metal applies it only with linear min, mag and

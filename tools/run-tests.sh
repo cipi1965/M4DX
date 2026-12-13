@@ -150,6 +150,10 @@ check typedtest-unaligned env TYPED_FIRST=7 "$RUN" "$T/typedtest.exe" "Z:$ROOT/t
 check bctest        "$RUN" "$T/bctest.exe" "Z:$ROOT/tests/bc"
 check packtest      "$RUN" "$T/packtest.exe" "Z:$ROOT/tests/pack"
 check gathertest    "$RUN" "$T/gathertest.exe" "Z:$ROOT/tests/gather"
+# Sampler MipLODBias through MSC's shader emulation (default; SampleLevel only, MSC leaves SampleGrad unbiased) and
+# in the Metal sampler state (M4DX_NATIVE_LOD_BIAS=1; SampleGrad checked too).
+check lodbiastest   "$RUN" "$T/lodbiastest.exe" "Z:$ROOT/tests/lodbias"
+check lodbiastest-native env M4DX_NATIVE_LOD_BIAS=1 "$RUN" "$T/lodbiastest.exe" "Z:$ROOT/tests/lodbias" grad
 check ldstest       "$RUN" "$T/ldstest.exe" "Z:$ROOT/tests/lds"
 check rectcleartest "$RUN" "$T/rectcleartest.exe"
 # M4DX_CLEAR_FOLD (opt-in): batched clear passes (b) and clears handed on to the next list (l); also with
