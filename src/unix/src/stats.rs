@@ -150,7 +150,11 @@ pub const CLEARS_CARRIED: usize = 78;
 // what is committed (Held).
 pub const SPEC_DROPPED_ENCODERS: usize = 79;
 pub const SPEC_DROPPED_BARRIERS: usize = 80;
-const N_SLOTS: usize = 81;
+// M4DX_GPU_EVENT (count only): queue Waits before which the queue signalled its timeline and pending forwards on the
+// GPU, because forwards of commits that hadn't reported were pending (Queue::flush_before_wait; the signals are in
+// shared_signals).
+pub const GPU_EVENT_WAIT_FLUSHES: usize = 81;
+const N_SLOTS: usize = 82;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -162,7 +166,7 @@ const NAMES: [&str; N_SLOTS] = [
     "ts_at_compute", "ts_at_render", "ts_at_carry", "ts_at_none", "ts_inline", "ts_next", "ts_tail", "ts_kept",
     "shared_signals", "shared_waits", "gpu_event_signals", "gpu_event_waits", "gpu_event_empty_commits",
     "stereo_present_gpu", "stereo_snap_gpu", "rtc_copies", "rtc_twins", "clears_batched", "clears_carried",
-    "spec_dropped_encoders", "spec_dropped_barriers"];
+    "spec_dropped_encoders", "spec_dropped_barriers", "gpu_event_wait_flushes"];
 
 struct Slot {
     n: AtomicU64,

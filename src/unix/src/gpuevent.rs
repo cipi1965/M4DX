@@ -24,6 +24,17 @@
 //!   the CPU may signal, or one no Signal has asked for yet): the forward then releases the wait.
 //! - A Signal right after a queue Wait (no commit between) commits an empty command buffer first, so the
 //!   forward's commit comes after the wait.
+//! - **Before a queue Wait that may block** (`Queue::flush_before_wait`): Metal 4 holds back the commit feedback
+//!   of a command buffer still running when a `waitForEvent` is encoded after it on the same queue, until that
+//!   wait ends (bench/fwdhold.m, M5 Max). The forwards and the timeline of those commits then wait for the Wait:
+//!   a Signal before the Wait stayed invisible to the CPU, and when the app needed it to provide the waited value
+//!   (an ID3D12Fence wait, then the Signal another queue waits for), Metal dropped the GPU wait after 4 s and the
+//!   work behind it ran early (tests/sync/waitfeedback.cpp; the likely cause of Hellblade's GPU page faults with
+//!   async compute on the M2 Pro, NOTES.md 2026-12-13). So such a Wait is preceded by GPU signals of the queue's
+//!   shared timeline and of the shared events of its forwards still pending, as the shared path does, and
+//!   `Timeline::value` and `wait` read the timeline event once it has been signalled so. Only for forwards not
+//!   signalled on the GPU yet whose commits haven't reported: Waits on values already reached, idle queues and
+//!   queues with no Signal since their last report (HZD's Waits) add nothing. `M4DX_GPU_EVENT_FLUSH=0`: off.
 //!
 //! Off (`M4DX_GPU_EVENT=0`), nothing here runs and the queue and fence code paths are the pre-default ones.
 use std::collections::BTreeSet;
@@ -42,6 +53,12 @@ pub fn on() -> bool {
     *V.get_or_init(|| !std::env::var("M4DX_GPU_EVENT").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// `M4DX_GPU_EVENT_FLUSH`: on unless `=0` (`Queue::flush_before_wait`). Read once.
+pub fn flush_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("M4DX_GPU_EVENT_FLUSH").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// A fence's shared state, set to a value once a queue's timeline reaches a commit (crate::device).
 pub type FenceTarget = Arc<Mutex<crate::device::FenceState>>;
 
@@ -52,6 +69,9 @@ pub struct Timeline {
     done: AtomicU64,
     /// `done` once the forwards up to it have landed (what `wait` waits for).
     landed: AtomicU64,
+    /// The highest value `ev` was signalled to on the GPU (M4DX_GPU_EVENT: before a queue Wait, or by a Signal on the
+    /// shared path), with every forward registered up to it signalled on the GPU too. 0: never, `ev` isn't read.
+    gpu: AtomicU64,
     st: Mutex<TimelineState>,
     cv: Condvar,
 }
@@ -62,16 +82,36 @@ struct TimelineState {
     above: BTreeSet<u64>,
     /// Fence values to forward once `done` reaches the first element, in registration order.
     fwd: std::collections::VecDeque<(u64, FenceTarget, u64)>,
+    /// Forwards registered so far, and how many of them the queue has already signalled on the GPU
+    /// (`take_unsignalled_forwards`): each is signalled on the GPU at most once.
+    registered: u64,
+    gpu_signalled: u64,
 }
 
 impl Timeline {
     pub fn new(ev: &Retained<ProtocolObject<dyn MTLSharedEvent>>) -> Arc<Timeline> {
-        Arc::new(Timeline { ev: Mtl(ev.clone()), done: AtomicU64::new(0), landed: AtomicU64::new(0), st: Mutex::new(TimelineState::default()), cv: Condvar::new() })
+        Arc::new(Timeline { ev: Mtl(ev.clone()), done: AtomicU64::new(0), landed: AtomicU64::new(0), gpu: AtomicU64::new(0), st: Mutex::new(TimelineState::default()), cv: Condvar::new() })
     }
 
     /// The value below which every commit has completed.
     pub fn value(&self) -> u64 {
-        if on() { self.done.load(Ordering::Acquire) } else { self.ev.signaledValue() }
+        if !on() {
+            return self.ev.signaledValue();
+        }
+        let done = self.done.load(Ordering::Acquire);
+        // Feedback may be held back behind a queue Wait (`Queue::flush_before_wait`): the GPU-signalled event then knows more.
+        if self.gpu.load(Ordering::Acquire) > done { done.max(self.ev.signaledValue()) } else { done }
+    }
+
+    /// The queue encoded a GPU signal of the timeline event to `value`, after GPU signals of the forwards registered
+    /// so far (`Queue::flush_before_wait`, the shared path of `Queue::signal_gpu`).
+    pub fn gpu_signalled(&self, value: u64) {
+        self.gpu.fetch_max(value, Ordering::AcqRel);
+    }
+
+    /// Whether the GPU has passed `value` and with it every forward up to it (feedback may not have reported it yet).
+    fn gpu_reached(&self, value: u64) -> bool {
+        self.gpu.load(Ordering::Acquire) >= value && self.ev.signaledValue() >= value
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, TimelineState> {
@@ -114,13 +154,24 @@ impl Timeline {
             return;
         }
         st.fwd.push_back((at, f, value));
+        st.registered += 1;
     }
 
-    /// The forwards still to land, one per fence (its highest value), in registration order.
-    pub fn pending_forwards(&self) -> Vec<(FenceTarget, u64)> {
+    /// Whether a forward still to land hasn't been signalled on the GPU yet (`take_unsignalled_forwards`).
+    pub fn has_unsignalled_forwards(&self) -> bool {
         let st = self.lock();
+        ((st.registered - st.gpu_signalled) as usize).min(st.fwd.len()) > 0
+    }
+
+    /// The forwards still to land that the queue hasn't signalled on the GPU yet, one per fence (its highest value), in
+    /// registration order; they count as signalled from now on. A second GPU signal of one, encoded behind more work (a
+    /// Wait), could land after another queue had taken the fence higher and lower it again.
+    pub fn take_unsignalled_forwards(&self) -> Vec<(FenceTarget, u64)> {
+        let mut st = self.lock();
+        let skip = st.fwd.len().saturating_sub((st.registered - st.gpu_signalled) as usize);
+        st.gpu_signalled = st.registered;
         let mut out: Vec<(FenceTarget, u64)> = Vec::new();
-        for (_, f, v) in &st.fwd {
+        for (_, f, v) in st.fwd.iter().skip(skip) {
             match out.iter_mut().find(|(g, _)| Arc::ptr_eq(g, f)) {
                 Some((_, w)) => *w = (*w).max(*v),
                 None => out.push((f.clone(), *v)),
@@ -136,12 +187,14 @@ impl Timeline {
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
         let mut st = self.lock();
-        while self.landed.load(Ordering::Acquire) < value {
+        while self.landed.load(Ordering::Acquire) < value && !self.gpu_reached(value) {
             let now = std::time::Instant::now();
             if now >= deadline {
                 return false;
             }
-            st = self.cv.wait_timeout(st, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+            // Signalled on the GPU up to `value`: nothing notifies the condvar when the event gets there, so poll it.
+            let slice = if self.gpu.load(Ordering::Acquire) >= value { std::time::Duration::from_millis(1) } else { deadline - now };
+            st = self.cv.wait_timeout(st, slice.min(deadline - now)).unwrap_or_else(|e| e.into_inner()).0;
         }
         true
     }
