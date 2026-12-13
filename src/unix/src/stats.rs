@@ -159,7 +159,11 @@ pub const PRESENT_DROPPED: usize = 82;
 // GPU, because forwards of commits that hadn't reported were pending (Queue::flush_before_wait; the signals are in
 // shared_signals).
 pub const GPU_EVENT_WAIT_FLUSHES: usize = 83;
-const N_SLOTS: usize = 84;
+// Fences the app released (count only, device.rs Fence::release_waiters): fence_releases all of them,
+// fence_release_deferred those with GPU signals still pending, whose waiters went only once those landed.
+pub const FENCE_RELEASES: usize = 84;
+pub const FENCE_RELEASE_DEFERRED: usize = 85;
+const N_SLOTS: usize = 86;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -172,7 +176,7 @@ const NAMES: [&str; N_SLOTS] = [
     "shared_signals", "shared_waits", "gpu_event_signals", "gpu_event_waits", "gpu_event_empty_commits",
     "stereo_present_gpu", "stereo_snap_gpu", "rtc_copies", "rtc_twins", "clears_batched", "clears_carried",
     "spec_dropped_encoders", "spec_dropped_barriers", "present_backpressure", "present_dropped",
-    "gpu_event_wait_flushes"];
+    "gpu_event_wait_flushes", "fence_releases", "fence_release_deferred"];
 
 struct Slot {
     n: AtomicU64,

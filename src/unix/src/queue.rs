@@ -88,7 +88,24 @@ pub struct QueueState {
     chunk_hist: std::collections::HashMap<(usize, usize), ChunkIn>,
     /// M4DX_WAIT_CHECK=1: an event this queue signals right after each Wait, and its last value (`wait_check`).
     wait_probe: Option<(Mtl<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
+    /// Fence events this queue encoded a Wait or Signal on, kept alive until the GPU is past the operation (`hold`).
+    held: Vec<Held>,
 }
+
+/// A fence's shared event that a queue Wait or Signal encoded on this queue refers to. Metal 4 doesn't keep an
+/// `MTLSharedEvent` alive for queue operations still pending on it (it does a non-shared `MTLEvent`: retainCount
+/// probe, M5 Max, macOS 27.2.1), and D3D12 lets the app release a fence right after ID3D12CommandQueue::Wait/Signal:
+/// freed under a pending `waitForEvent`, the event let the wait through at once (native Metal probe, M5 Max).
+struct Held {
+    ev: Mtl<ProtocolObject<dyn MTLSharedEvent>>,
+    /// The first commit after the operation: a Wait has been satisfied once the timeline passed it.
+    retire: u64,
+    /// A Signal's value: it has run once the event has it too (commits may complete out of order).
+    signal: Option<u64>,
+}
+
+/// Commits after which a held Signal is let go even if its event never got the value (a GPU error dropped it).
+const HELD_SLACK: u64 = 64;
 
 const UPLOAD_CHUNK: u64 = 1 << 20;
 
@@ -242,7 +259,7 @@ impl Queue {
             enc: Encoder::create(device)?,
             deferred: Arc::new(Deferred::default()),
             idle: Default::default(),
-            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, tl_signalled: 0, next_value: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new(), wait_probe: None }),
+            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, tl_signalled: 0, next_value: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new(), wait_probe: None, held: Vec::new() }),
         })
     }
 
@@ -347,6 +364,7 @@ impl Queue {
                 // another queue's later signal, and that must not turn this one into a CPU rewind.
                 let mut st = self.lock_now();
                 self.signal_gpu(&mut st, &f, v, promised);
+                f.dequeued(v);
             }
             DeferredOp::Wait(f, ev, v) => {
                 crate::idle::mark(crate::idle::QT_SIGNAL);
@@ -388,6 +406,7 @@ impl Queue {
         }
         crate::stats::count(crate::stats::SHARED_WAITS, 1);
         self.mtl.waitForEvent_value(ProtocolObject::from_ref(event), value);
+        Self::hold(st, event, None);
         if wait_check() {
             self.wait_check(st, f, event, value);
         }
@@ -490,8 +509,10 @@ impl Queue {
             // A GPU Wait on the shared event is pending, or several queues signal the fence: signal the shared
             // event on the GPU as without the flag (a forward would put a CPU round trip between the queues).
             let shared = f.shared_signal_wanted();
-            // Otherwise the forward's commit must come after a Wait encoded since the last one.
-            if !shared && st.waited {
+            // A Wait encoded since the last commit: a queue signalEvent waits only for earlier commits, not for a
+            // waitForEvent no commit follows (research/compute_sideq.md), so commit an empty command buffer first,
+            // for the GPU signals below as for the forward (whose commit must come after the Wait).
+            if st.waited {
                 crate::passlog::line(|| "Ge".to_string());
                 if let Some(cb) = self.begin(st) {
                     self.end_and_commit(st, &cb);
@@ -517,7 +538,24 @@ impl Queue {
         let ev = f.event();
         self.mtl.signalEvent_value(ProtocolObject::from_ref(&*ev), value);
         crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
+        Self::hold(st, &ev, Some(value));
         f.note_gpu_signal(&ev, value);
+    }
+
+    /// Keeps `ev` (a fence's shared event a Wait, or a Signal of `signal`, was just encoded on) alive until the GPU is
+    /// past that operation, whatever the app does with the fence (`Held`). Call with the queue state locked.
+    fn hold(st: &mut QueueState, ev: &ProtocolObject<dyn MTLSharedEvent>, signal: Option<u64>) {
+        Self::prune_held(st);
+        st.held.push(Held { ev: Mtl(ev.retain()), retire: st.next_value + 1, signal });
+    }
+
+    /// Lets go of the held events whose operations the GPU is past.
+    fn prune_held(st: &mut QueueState) {
+        if st.held.is_empty() {
+            return;
+        }
+        let done = st.tl.value();
+        st.held.retain(|h| done < h.retire || h.signal.is_some_and(|v| h.ev.signaledValue() < v && done < h.retire + HELD_SLACK));
     }
 
     /// M4DX_GPU_EVENT: GPU signals of the queue's shared timeline (to the last commit) and, with `forwards`, of the shared
@@ -536,6 +574,7 @@ impl Queue {
             if let Some(ev) = crate::device::Fence::forward_event(&target, v) {
                 self.mtl.signalEvent_value(ProtocolObject::from_ref(&*ev), v);
                 crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
+                Self::hold(st, &ev, Some(v));
                 crate::device::Fence::note_gpu_signal_state(&target, &ev, v);
                 crate::passlog::line(|| format!("Gf {v}"));
             }
@@ -707,6 +746,7 @@ impl Queue {
         }
         st.waited = false;
         st.submitted.store(st.next_value, std::sync::atomic::Ordering::Release);
+        Self::prune_held(st);
         self.device.reap_released();
     }
 
