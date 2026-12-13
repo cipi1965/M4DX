@@ -165,6 +165,10 @@ impl Swapchain {
         let td = MTL4ArgumentTableDescriptor::new();
         td.setMaxTextureBindCount(1);
         let table = device.mtl.newArgumentTableWithDescriptor_error(&td).map_err(|_| "argument table failed")?;
+        // Replays: the UI cut (and the near scan) run too; m4dx-replay calls stereo_cut::end_frame at present.
+        if crate::stereo::eyes() == 2 && crate::stereo::mode() == crate::stereo::Mode::Reproject {
+            crate::stereo_cut::set_queue(Arc::as_ptr(queue) as usize);
+        }
         Ok(Swapchain {
             queue: queue.clone(),
             back_buffers: Mutex::new(back_buffers),
