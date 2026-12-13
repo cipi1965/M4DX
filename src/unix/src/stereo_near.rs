@@ -114,7 +114,8 @@ fn report(st: &mut State, s: Scan, f: u64, reversed: Option<bool>) {
         }
     }
     st.last = best;
-    if !(changed || st.logged < 4 || f % (EVERY * 10) == 0) {
+    // The scan armed at a multiple of EVERY reports one present later.
+    if !(changed || st.logged < 4 || (f - 1) % (EVERY * 10) == 0) {
         return;
     }
     st.logged += 1;
