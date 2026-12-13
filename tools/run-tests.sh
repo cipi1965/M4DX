@@ -71,6 +71,14 @@ check dispatchordertest "$RUN" "$T/dispatchordertest.exe" "Z:$ROOT/tests/sync"
 # are pending (UE4 async compute): with the fences' own GPU event waits and with M4DX_GPU_EVENT=0 (shared events only).
 check asynccomputetest "$RUN" "$T/asynccomputetest.exe" "Z:$ROOT/tests/sync"
 check asynccomputetest-nogpuevent env M4DX_GPU_EVENT=0 "$RUN" "$T/asynccomputetest.exe" "Z:$ROOT/tests/sync"
+# M4DX_GPU_EVENT: a Signal followed on its queue by a Wait the app satisfies only after seeing that Signal (Metal 4 holds
+# back the feedback of commits before a pending queue wait; main faulted it: 4 s per round, stale reads).
+check waitfeedbacktest "$RUN" "$T/waitfeedbacktest.exe" "Z:$ROOT/tests/sync" 8
+check waitfeedbacktest-nogpuevent env M4DX_GPU_EVENT=0 "$RUN" "$T/waitfeedbacktest.exe" "Z:$ROOT/tests/sync" 8
+# DIRECT + COMPUTE queues ordered by Signal/Wait both ways every frame (UE4 async compute; fences kept: the fence-release
+# case is a separate fix), with the fences' GPU event waits and with M4DX_GPU_EVENT=0 (shared events only).
+check asynccomputetest-keep "$RUN" "$T/asynccomputetest.exe" "Z:$ROOT/tests/sync" 48 keep
+check asynccomputetest-keep-nogpuevent env M4DX_GPU_EVENT=0 "$RUN" "$T/asynccomputetest.exe" "Z:$ROOT/tests/sync" 48 keep
 # UE4 4.25's async translucency-lighting-volume clear: COMPUTE clears 3D UAV textures, DIRECT draws into them through a
 # slice-routing GS (SM 5.0 DXBC compiled at run time); persistent fences, and pooled ones signalled by both queues.
 if [ -f "$DXILCONV_LIB" ]; then
@@ -119,6 +127,13 @@ for pa in 0 1; do
   check "presentorder-async$pa" sh -c "M4DX_PRESENT_ASYNC=$pa M4DX_PRESENT_VERIFY=1 ORDER=1 DRAW=1 FRAMES=200 CPU_US=0 SYNC=0 LISTS=6 DISPATCHES=20 \"$RUN\" \"$T/presentbench.exe\" \"Z:$ROOT/tests/presentbench\" 2>&1 | grep -q ' 0 out of sequence' && echo PASS"
   check "presentorder-batch-async$pa" sh -c "M4DX_PRESENT_ASYNC=$pa M4DX_PRESENT_VERIFY=1 M4DX_QUEUE_THREADS=4 M4DX_QUEUE_CHUNK=1 ORDER=1 DRAW=1 BATCH=1 BB_LIST=3 DISCARD_AFTER=1 WAITABLE=1 FRAMES=200 CPU_US=0 SYNC=0 LISTS=6 DISPATCHES=20 \"$RUN\" \"$T/presentbench.exe\" \"Z:$ROOT/tests/presentbench\" 2>&1 | grep -q ' 0 out of sequence' && echo PASS"
 done
+# The same through the other present paths (M4DX_PRESENT_QUEUE: 0 = app queue and thread, inline = present queue
+# from the calling thread; the default present thread may drop SyncInterval-0 frames, never show an older one), and
+# SyncInterval 1 with two buffers on the present thread (every frame shown, in order).
+for pq in 0 inline; do
+  check "presentorder-pq$pq" sh -c "M4DX_PRESENT_QUEUE=$pq M4DX_PRESENT_VERIFY=1 ORDER=1 DRAW=1 FRAMES=200 CPU_US=0 SYNC=0 LISTS=6 DISPATCHES=20 \"$RUN\" \"$T/presentbench.exe\" \"Z:$ROOT/tests/presentbench\" 2>&1 | grep -q ' 0 out of sequence' && echo PASS"
+done
+check "presentorder-sync1-2buf" sh -c "M4DX_PRESENT_VERIFY=1 ORDER=1 DRAW=1 FRAMES=200 CPU_US=0 SYNC=1 BUFFERS=2 LISTS=6 DISPATCHES=20 \"$RUN\" \"$T/presentbench.exe\" \"Z:$ROOT/tests/presentbench\" 2>&1 | grep -q ' 0 out of sequence, 0 frames dropped' && echo PASS"
 check depthtest     "$RUN" "$T/depthtest.exe" "Z:$ROOT/tests/triangle"
 check heapstest     "$RUN" "$T/heapstest.exe"
 check misctest      "$RUN" "$T/misctest.exe" "Z:$ROOT/tests/compute"

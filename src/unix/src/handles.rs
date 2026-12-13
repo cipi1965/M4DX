@@ -108,6 +108,12 @@ pub(crate) unsafe fn release_now(h: u64) {
     if let Object::Queue(q) = &obj {
         q.drain();
     }
+    // A swapchain's queued presents (M4DX_PRESENT_ASYNC) and present thread (M4DX_PRESENT_QUEUE) hold references to it
+    // while they run: let them finish, so it is dropped here (as without them).
+    if let Object::Swapchain(sc) = &obj {
+        sc.queue.drain();
+        sc.wait_present_idle();
+    }
     // GPU resources may still be in use by submitted work: the device frees them later.
     let device = match &obj {
         Object::Buffer(b) => Some(b.device.clone()),

@@ -199,3 +199,31 @@ Only `stats.rs` conflicted (slot numbers); no event path changed (TS_INLINE read
 M4DX_GPU_EVENT=1 M4DX_STATS=1 m4dx-replay hzd4 out --no-images --uav-barriers   # shared_signals 0, gpu_event_signals ~22/frame
 M4DX_GPU_EVENT=1 M4DX_PASSLOG=pl.log m4dx-replay hzd4 out --no-images --uav-barriers   # Wg / Ws <value> <fence>: Wait on the GPU / shared event; Ge: empty commit
 ```
+
+## 2026-12-13: Waits hold back the feedback the forwards come from (branch `fix-gpuevent-order`)
+
+Machine: M5 Max 40-core GPU, macOS 27.2.1 (26B131), CrossOver 26.3. Found while chasing a GPU page fault in Hellblade
+(UE 4.25, AMD adapter ids, async compute) on the M2 Pro that only `M4DX_GPU_EVENT=0` avoided.
+
+- **Metal 4 holds back commit feedback behind a pending queue wait.** A command buffer still running when a
+  `waitForEvent` is encoded after it on the same MTL4 queue reports its feedback only when that wait ends: the GPU
+  finished it long before (`bench/fwdhold.m`: 9 of 20 frames 4 s, `GPUEndTime` 4 s in the past; without the wait,
+  < 25 ms per frame). A command buffer that had already finished, or one behind an earlier wait, reports normally
+  (native probes, not kept).
+- Everything else the flag relies on held on the M5 Max: non-shared `MTLEvent` waits encoded before the signal,
+  gated, interleaved or after two commits order and show memory correctly (`bench/gpuevorder.m`, 0 bad of 400,
+  also under Rosetta); Metal keeps a non-shared event alive for pending queue operations (a shared one it doesn't:
+  the fence-release fix).
+- **Effect.** The forwards (fence values to the CPU) and the queue timeline come from feedback, so a Signal followed
+  on its queue by a pending Wait stays invisible until the Wait ends. If the app needs that Signal to provide the
+  waited value (it waits for the fence, then signals the value another queue waits for), Metal drops the GPU wait
+  after 4 s, and the work behind it runs before what it waited for. `tests/sync/waitfeedback.cpp` on main 5ea3db2:
+  every round 4.0 s and a stale read; `M4DX_GPU_EVENT=0` passes.
+- **Fix.** `Queue::flush_before_wait`: before a Wait that may block (the GPU event's, or a shared event below the value),
+  if forwards of commits that haven't reported are pending and not yet signalled on the GPU, the queue signals its
+  shared timeline and those forwards' shared events on the GPU, as the shared path does. Each forward is signalled on
+  the GPU at most once (a second signal, behind the Wait, could land after another queue raised a reused fence).
+  `Timeline::value` / `wait` read the timeline event once signalled so. HZD (Waits already reached) is unaffected.
+  `M4DX_GPU_EVENT_FLUSH=0` is main's behaviour.
+- A first attempt (Waits on shared events, Signals then shared) deadlocked `tlvasynctest pool` the same way, through
+  the forward-only Signals that raced the Wait call: the same mechanism, on more Waits.
