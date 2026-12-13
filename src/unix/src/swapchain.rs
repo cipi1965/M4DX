@@ -83,6 +83,12 @@ struct PresentQueue {
     shown: Mtl<ProtocolObject<dyn MTLEvent>>,
     /// The app queue's timeline as the CPU sees it (the present thread waits for a frame's commits on it).
     main_tl: Arc<crate::gpuevent::Timeline>,
+    /// `M4DX_PRESENT_WAKE=event`: a shared event the app's queue also signals with the present number after the frame's
+    /// work; the present thread waits on it instead of `main_tl`. The timeline comes from commit feedback, which Metal 4
+    /// holds back while a `waitForEvent` encoded after the commit is pending (research/fix_gpuevent.md), and the app's
+    /// queue waits for `shown` after every Present: under display back-pressure the thread then learned late that a
+    /// frame was done. One `MTLSharedEvent` signal per frame (10-35 µs of GPU idle on Apple8).
+    ready_shared: Option<Mtl<ProtocolObject<dyn MTLSharedEvent>>>,
     /// Presents handed over so far (the `ready`/`shown` values); counted with the app queue's state locked.
     frames: std::sync::atomic::AtomicU64,
     /// The newest present the present thread has committed (or skipped): `PRESENT_BACKPRESSURE`.
@@ -127,6 +133,7 @@ impl PresentQueue {
             ready: Mtl(device.mtl.newEvent()?),
             shown: Mtl(device.mtl.newEvent()?),
             main_tl: main.timeline(&main.lock_now()),
+            ready_shared: if present_wake_event() { Some(Mtl(device.mtl.newSharedEvent()?)) } else { None },
             frames: Default::default(),
             drawn: Default::default(),
             mail: threaded.then(Default::default),
@@ -223,6 +230,23 @@ impl Verify {
                 }
             }
             self.last = Some(val);
+        }
+    }
+}
+
+/// `M4DX_PRESENT_WAKE=event` (default off): the present thread waits for a frame on a shared event the app's queue
+/// signals (`PresentQueue::ready_shared`), not on commit feedback. Read once.
+fn present_wake_event() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M4DX_PRESENT_WAKE").is_ok_and(|v| v.trim() == "event"))
+}
+
+impl PresentQueue {
+    /// Whether the app queue's work for present `n` (timeline value `tl`) has completed, as far as the CPU knows.
+    fn frame_done(&self, n: u64, tl: u64) -> bool {
+        match &self.ready_shared {
+            Some(ev) => ev.signaledValue() >= n,
+            None => tl <= self.main_tl.value(),
         }
     }
 }
@@ -401,6 +425,10 @@ impl Swapchain {
         let n = pq.frames.fetch_add(1, Relaxed) + 1;
         let tl = main.timeline_values(&st).1;
         main.mtl.signalEvent_value(&pq.ready, n);
+        if let Some(ev) = &pq.ready_shared {
+            main.mtl.signalEvent_value(ProtocolObject::from_ref(&**ev), n);
+            crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
+        }
         let lag = (self.back_buffers.lock().unwrap().len() as u64).saturating_sub(1);
         if n > lag {
             main.wait_event_locked(&mut st, &pq.shown, n - lag);
@@ -444,7 +472,11 @@ impl Swapchain {
         // The oldest waiting frame's work must complete first (frames complete in order).
         let Some((first, first_tl)) = mail.st.lock().unwrap().jobs.front().map(|j| (j.n, j.tl)) else { return };
         let mut waited_ms = 0u64;
-        while !pq.main_tl.wait(first_tl, 1000) {
+        let wait = |ms: u64| match &pq.ready_shared {
+            Some(ev) => ev.waitUntilSignaledValue_timeoutMS(first, ms),
+            None => pq.main_tl.wait(first_tl, ms),
+        };
+        while !wait(1000) {
             waited_ms += 1000;
             if waited_ms % 10_000 == 0 {
                 eprintln!("m4dx: present thread: frame {first} not rendered after {} s", waited_ms / 1000);
@@ -721,8 +753,7 @@ fn take_newest(pq: &PresentQueue, mail: &Mailbox, mut cur: Option<Job>) -> Optio
     if cur.is_none() {
         cur = m.jobs.pop_front();
     }
-    let done = pq.main_tl.value();
-    while cur.as_ref().is_some_and(|c| c.sync_interval == 0) && m.jobs.front().is_some_and(|j| j.tl <= done && j.sync_interval == 0) {
+    while cur.as_ref().is_some_and(|c| c.sync_interval == 0) && m.jobs.front().is_some_and(|j| pq.frame_done(j.n, j.tl) && j.sync_interval == 0) {
         cur = m.jobs.pop_front();
         crate::stats::count(crate::stats::PRESENT_DROPPED, 1);
     }
