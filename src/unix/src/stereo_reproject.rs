@@ -12,6 +12,8 @@
 //!   sfstereo's symmetric split). `M4DX_STEREO_NEAR_CM` the near plane used to linearise the scene depth (10);
 //!   `M4DX_STEREO_NEAR_AUTO=1` replaces it with the one read from the game's projection (stereo_near.rs).
 //! - `M4DX_STEREO_EDGE=black`: the band past the image edge is black (default: the edge texel, clamped).
+//! - `M4DX_STEREO_RESAMPLE=cubic`: Catmull-Rom along x for the warped eye's fetch (default bilinear, which softens it
+//!   by an amount that depends on the disparity's fractional part).
 //! - `M4DX_STEREO_DEPTH_REVERSED=0|1`: default auto, from the depth's clear value (HZD: 1.0, not reversed).
 //! - `M4DX_STEREO_FILL=0|2|3` hole fill (3: clone the background next to the edge), `M4DX_STEREO_ENVG` envelope
 //!   slope (16), `M4DX_STEREO_EMA` temporal weight (0.15), `M4DX_STEREO_STEPS` march steps (16),
@@ -80,7 +82,7 @@ struct Params {
     reset: f32,
     eye_k: [f32; 2],
     edge_clamp: f32,
-    pad0: f32,
+    cubic: f32,
 }
 
 struct Cfg {
@@ -101,6 +103,7 @@ struct Cfg {
     depth_rev: Option<bool>,
     cursor: bool,
     edge_clamp: f32,
+    cubic: f32,
 }
 
 fn envf(k: &str, d: f32) -> f32 {
@@ -130,10 +133,11 @@ fn cfg() -> &'static Cfg {
             depth_rev: std::env::var("M4DX_STEREO_DEPTH_REVERSED").ok().map(|v| v.trim() == "1"),
             cursor: std::env::var("M4DX_STEREO_CURSOR").map_or(true, |v| v.trim() != "0"),
             edge_clamp: if std::env::var("M4DX_STEREO_EDGE").is_ok_and(|v| v.trim() == "black") { 0.0 } else { 1.0 },
+            cubic: if std::env::var("M4DX_STEREO_RESAMPLE").is_ok_and(|v| v.trim() == "cubic") { 1.0 } else { 0.0 },
         };
         eprintln!(
-            "m4dx: stereo reproject: near {} cm, eye shares {:?}, fill {}, env_g {}, ema {}, steps {}, depth reversed {:?}",
-            c.near_cm, c.eye_k, c.fill, c.env_g, c.ema, c.steps, c.depth_rev
+            "m4dx: stereo reproject: near {} cm, eye shares {:?}, fill {}, env_g {}, ema {}, steps {}, depth reversed {:?}, cubic {}",
+            c.near_cm, c.eye_k, c.fill, c.env_g, c.ema, c.steps, c.depth_rev, c.cubic
         );
         c
     })
@@ -289,7 +293,7 @@ impl Reproject {
             reset: if self.resets == 0 { 1.0 } else { 0.0 },
             eye_k: c.eye_k,
             edge_clamp: c.edge_clamp,
-            pad0: 0.0,
+            cubic: c.cubic,
         };
         if let (Some(k), true) = (cursor, c.cursor) {
             p.cursor = [k.x, k.y];
