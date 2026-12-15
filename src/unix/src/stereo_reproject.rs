@@ -12,8 +12,8 @@
 //!   sfstereo's symmetric split). `M4DX_STEREO_NEAR_CM` the near plane used to linearise the scene depth (10);
 //!   `M4DX_STEREO_NEAR_AUTO=1` replaces it with the one read from the game's projection (stereo_near.rs).
 //! - `M4DX_STEREO_EDGE=black`: the band past the image edge is black (default: the edge texel, clamped).
-//! - `M4DX_STEREO_RESAMPLE=cubic`: Catmull-Rom along x for the warped eye's fetch (default bilinear, which softens it
-//!   by an amount that depends on the disparity's fractional part).
+//! - `M4DX_STEREO_RESAMPLE=linear`: bilinear fetch for the warped eye (default: Catmull-Rom along x; bilinear softens
+//!   it by an amount that depends on the disparity's fractional part, so detail pulses in motion).
 //! - `M4DX_STEREO_BISECT` refine iterations after the march hit (3; was 6: same image to within 1/255 on 99.9 % of
 //!   the pixels of an HZD capture, -0.07 ms per compose on the M2 Pro).
 //! - `M4DX_STEREO_DEPTH_REVERSED=0|1`: default auto, from the depth's clear value (HZD: 1.0, not reversed).
@@ -138,7 +138,7 @@ fn cfg() -> &'static Cfg {
             depth_rev: std::env::var("M4DX_STEREO_DEPTH_REVERSED").ok().map(|v| v.trim() == "1"),
             cursor: std::env::var("M4DX_STEREO_CURSOR").map_or(true, |v| v.trim() != "0"),
             edge_clamp: if std::env::var("M4DX_STEREO_EDGE").is_ok_and(|v| v.trim() == "black") { 0.0 } else { 1.0 },
-            cubic: if std::env::var("M4DX_STEREO_RESAMPLE").is_ok_and(|v| v.trim() == "cubic") { 1.0 } else { 0.0 },
+            cubic: if std::env::var("M4DX_STEREO_RESAMPLE").is_ok_and(|v| v.trim() == "linear") { 0.0 } else { 1.0 },
             bisect: envf("M4DX_STEREO_BISECT", 3.0).clamp(0.0, 12.0).round(),
         };
         eprintln!(
