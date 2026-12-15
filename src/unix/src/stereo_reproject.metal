@@ -115,6 +115,18 @@ static float4 warpFetch(constant P &p, texture2d<float> t, sampler sl, float2 su
     return max(c, 0.0f);
 }
 
+// Cursor: the system cursor is drawn by macOS in one eye; the same arrow in the other eye (or both).
+static float4 withCursor(constant P &p, float4 c, float2 u, float half_) {
+    if (p.cursorEye >= 0 && (p.cursorEye > 1.5f || p.cursorEye == half_)) {
+        int2 q = int2(floor((u * p.srcSize - p.cursor) / p.cursorScale));
+        if (q.x >= 0 && q.y >= 0 && q.x < 12 && q.y < 19) {
+            uint code = (kArrow[q.y] >> (2 * q.x)) & 3u;
+            if (code == 1) c = float4(0, 0, 0, 1); else if (code == 2) c = float4(1, 1, 1, 1);
+        }
+    }
+    return c;
+}
+
 fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
                             texture2d<float> tFinal [[texture(0)]], texture2d<float> tUi [[texture(1)]],
                             texture2d<float> tScene [[texture(2)]], texture2d<float> tDisp [[texture(3)]]) {
@@ -126,6 +138,9 @@ fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
     float2 u = float2(fract(uv.x * 2), uv.y);
     float k = eyeR > 0.5f ? p.eyeKR : p.eyeKL;     // this eye's share of the disparity (0: shows the game's image)
     float sgn = eyeR > 0.5f ? -1.0f : 1.0f;        // left eye: src = u + kL d ; right eye: src = u - kR d
+    // An eye with no share of the disparity shows the game's image as is (the default left eye): one fetch, no march,
+    // no UI test (it would resolve to the same texel). Debug views keep the full path.
+    if (k <= 0 && p.debug < 0.5f) return withCursor(p, float4(tFinal.sample(sp, u).rgb, 1), u, half_);
     float off = 0;
     if (p.hasDepth > 0.5f && k > 0) {
         float oMin = -p.maxDisp * p.popOut * k, oMax = p.maxDisp * k; int n = int(p.steps);
@@ -201,13 +216,5 @@ fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
     if (p.debug > 4.5f && p.debug < 5.5f) c = half_ > 0.5f ? tFinal.sample(sp, u) : (p.hasScene > 1.5f ? float4(tUi.sample(sp, u).aaa, 1) : tScene.sample(sp, u));
     if (p.debug > 7.5f && p.debug < 8.5f) c = half_ > 0.5f ? float4(tUi.sample(sp, u).rgb, 1) : float4(tScene.sample(sp, u).rgb, 1);
     c.a = 1;
-    // Cursor: the system cursor is drawn by macOS in one eye; the same arrow in the other eye (or both).
-    if (p.cursorEye >= 0 && (p.cursorEye > 1.5f || p.cursorEye == half_)) {
-        int2 q = int2(floor((u * p.srcSize - p.cursor) / p.cursorScale));
-        if (q.x >= 0 && q.y >= 0 && q.x < 12 && q.y < 19) {
-            uint code = (kArrow[q.y] >> (2 * q.x)) & 3u;
-            if (code == 1) c = float4(0, 0, 0, 1); else if (code == 2) c = float4(1, 1, 1, 1);
-        }
-    }
-    return c;
+    return withCursor(p, c, u, half_);
 }
