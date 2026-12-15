@@ -29,7 +29,7 @@ struct P {
     float cursorEye;  // -1 none, 0 left, 1 right, 2 both
     float cursorScale;
     float hasSnap, reset, eyeKL, eyeKR;   // each eye's share of the disparity: left = camera 0 / 1, symmetric 0.5 / 0.5
-    float edgeClamp, cubic;               // edgeClamp 1: a source x outside the image takes the edge texel; 0: black.
+    float edgeClamp, cubic, bisect, pad1; // bisect: refine iterations after the march hit (3). edgeClamp 1: a source x outside the image takes the edge texel; 0: black.
                                           // cubic 1: Catmull-Rom along x for the warped fetch (ideas §4), 0: bilinear
 };
 
@@ -138,7 +138,7 @@ fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
         }
         if (p.envG > 0 && hit && hk > 0) {     // bisection refine
             float lo = prevO, hi = hitO, flo = prevF;
-            for (int b = 0; b < 6; b++) { float m = 0.5f * (lo + hi); float fm = dispAt(p, tDisp, sl, u + float2(sgn * m, 0), eyeR) * k - m; if (fm > 0) { lo = m; flo = fm; } else hi = m; }
+            for (int b = 0; b < int(p.bisect); b++) { float m = 0.5f * (lo + hi); float fm = dispAt(p, tDisp, sl, u + float2(sgn * m, 0), eyeR) * k - m; if (fm > 0) { lo = m; flo = fm; } else hi = m; }
             float fhi = dispAt(p, tDisp, sl, u + float2(sgn * hi, 0), eyeR) * k - hi;
             off = mix(lo, hi, saturate(flo / max(flo - fhi, 1e-6f)));
         }
