@@ -18,7 +18,7 @@
 //!   the pixels of an HZD capture, -0.07 ms per compose on the M2 Pro).
 //! - `M4DX_STEREO_DEPTH_REVERSED=0|1`: default auto, from the depth's clear value (HZD: 1.0, not reversed).
 //! - `M4DX_STEREO_FILL=0|2|3` hole fill (3: clone the background next to the edge), `M4DX_STEREO_ENVG` envelope
-//!   slope (16), `M4DX_STEREO_EMA` temporal weight (0.15), `M4DX_STEREO_STEPS` march steps (16),
+//!   slope (16), `M4DX_STEREO_EMA` temporal weight (0.15), `M4DX_STEREO_STEPS` march steps (12; was 16),
 //!   `M4DX_STEREO_UI_THRESH` UI alpha threshold (2/255), `M4DX_STEREO_SWAP=1` swaps the eyes,
 //!   `M4DX_STEREO_CURSOR=0` no cursor copy, `M4DX_STEREO_DEBUG=1|5|8` (disparity, UI alpha, scene/UI snapshots).
 use std::sync::Arc;
@@ -127,7 +127,7 @@ fn cfg() -> &'static Cfg {
             pop_out: m.pop,
             knee: m.knee,
             eye_k: [m.left_share, 1.0 - m.left_share],
-            steps: envf("M4DX_STEREO_STEPS", 16.0).clamp(1.0, 64.0),
+            steps: envf("M4DX_STEREO_STEPS", 12.0).clamp(1.0, 64.0),
             env_g: envf("M4DX_STEREO_ENVG", 16.0).max(0.0),
             ema: envf("M4DX_STEREO_EMA", 0.15),
             fill: envf("M4DX_STEREO_FILL", 3.0),
