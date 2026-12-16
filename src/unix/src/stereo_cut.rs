@@ -167,6 +167,14 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// The presenting queue (`Queue` pointer); 0 = off.
 static QUEUE: AtomicUsize = AtomicUsize::new(0);
 
+/// `M4DX_STEREO_CUT_QUEUES=all`: the frame is every queue's lists in submission order, not only the presenting
+/// queue's. For games that render on one queue and only copy the result to the back buffer on another
+/// (Satisfactory, 2026-12-16: one copy per frame on the presenting queue). Snapshots go on the submitting queue.
+fn all_queues() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_STEREO_CUT_QUEUES").is_ok_and(|v| v == "all"))
+}
+
 /// Turns the cut on for the queue that presents (Swapchain::create with the SBS output on).
 pub fn set_queue(q: usize) {
     *STATE.lock().unwrap() = Some(State::default());
@@ -270,7 +278,8 @@ fn scan(evs: &mut Vec<Ev>, list: u32, mut bytes: &[u8]) {
 /// Queue::submit on the presenting queue (stereo on): records the lists and returns where to snapshot,
 /// as (index into `lists`, what). None: nothing to do in this call.
 pub fn on_submit(queue: usize, lists: &[wire::m4dx_cmd_list]) -> Option<Vec<(usize, Snap)>> {
-    if QUEUE.load(Ordering::Relaxed) != queue {
+    let q = QUEUE.load(Ordering::Relaxed);
+    if q == 0 || (q != queue && !all_queues()) {
         return None;
     }
     let mut g = STATE.lock().unwrap();
@@ -347,6 +356,8 @@ impl BackBuffer for Tex {
 }
 /// The presenting swapchain's back buffers (identities), refreshed at every present.
 static BACK: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// M4DX_STEREO_CUT_QUEUES=all: the back buffer's stand-ins seen lately (`analyze`), added to BACK at every present.
+static PROXIES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// A private copy texture shaped like `src` (level 0, one slice).
 fn snap_texture(src: &Texture) -> Option<Mtl<ProtocolObject<dyn MTLTexture>>> {
@@ -421,7 +432,7 @@ pub struct FrameCut {
 /// At present (before the present pass is encoded): analyses the frame that ends here, plans the next one and
 /// returns what the compose may use. `back`: the swapchain's back buffers.
 pub fn end_frame(back: &[Tex]) -> Option<FrameCut> {
-    *BACK.lock().unwrap() = back.iter().map(id).collect();
+    *BACK.lock().unwrap() = back.iter().map(id).chain(PROXIES.lock().unwrap().iter().copied()).collect();
     let mut g = STATE.lock().unwrap();
     let st = g.as_mut()?;
     st.presents += 1;
@@ -497,12 +508,35 @@ fn alpha_format(f: u32) -> bool {
 /// The analysis of one frame's events (module doc). `bw`x`bh`: the back buffer (one eye).
 pub fn analyze(evs: &[Ev], bw: u32, bh: u32) -> Roles {
     let mut r = Roles::default();
-    let back = BACK.lock().unwrap().clone();
-    let is_bb = |t: &Tex| back.contains(&id(t));
+    let mut back = BACK.lock().unwrap().clone();
     let pass = |i: usize| match &evs[i].kind {
         Kind::Pass(p) => Some(p),
         _ => None,
     };
+    // M4DX_STEREO_CUT_QUEUES=all: a frame that never renders into the back buffer, only copies into it
+    // (Satisfactory: scene, tonemap and UI in a full-size target of the back buffer's format, then a copy).
+    // The last pass target like that before the copy stands in for the back buffer, here and in the next
+    // frame's snapshot rules (BACK, refreshed at every present).
+    if all_queues() && !(0..evs.len()).any(|i| pass(i).is_some_and(|p| p.rts.iter().any(|t| back.contains(&id(t))))) {
+        let copy = evs.iter().rposition(|e| matches!(&e.kind, Kind::Written(t) if back.contains(&id(t))));
+        if let Some(Kind::Written(b)) = copy.map(|w| &evs[w].kind) {
+            let proxy = (0..copy.unwrap()).rev().find_map(|i| {
+                pass(i)?.rts.iter().find(|t| t.width == b.width && t.height == b.height && t.dxgi_format == b.dxgi_format).cloned()
+            });
+            if let Some(px) = proxy {
+                back.push(id(&px));
+                BACK.lock().unwrap().push(id(&px));
+                // Games may rotate several such targets (one per swapchain buffer): keep the last few.
+                let mut ps = PROXIES.lock().unwrap();
+                if !ps.contains(&id(&px)) {
+                    ps.push(id(&px));
+                    let n = ps.len().saturating_sub(4);
+                    ps.drain(..n);
+                }
+            }
+        }
+    }
+    let is_bb = |t: &Tex| back.contains(&id(t));
     let full = |t: &Texture| {
         let (a, b) = (t.width as f64 / t.height.max(1) as f64, bw as f64 / bh.max(1) as f64);
         (a / b - 1.0).abs() < 0.02 && t.width * 2 >= bw
