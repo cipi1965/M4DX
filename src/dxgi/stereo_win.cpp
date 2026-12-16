@@ -240,6 +240,21 @@ BOOL WINAPI h_GetClientRect(HWND h, LPRECT r)
     if (ok && is_scaled(h)) r->right /= 2;
     return ok;
 }
+// M4DX_STEREO_PLACE=1: a big top-level window the game puts on another monitor (UE4 opens on the primary one)
+// is moved onto the SBS monitor's left eye, so games without a monitor setting can run in stereo too.
+bool place_on()
+{
+    static int v = -1;
+    if (v < 0) { const char *e = std::getenv("M4DX_STEREO_PLACE"); v = e && *e && std::strcmp(e, "0") ? 1 : 0; }
+    return v == 1;
+}
+bool place(int &x, int &y, int w)
+{
+    if (!g_on || !place_on() || on_mon_v(x) || w == CW_USEDEFAULT || w < 640) return false;
+    x = g_mon.left;
+    y = g_mon.top;
+    return true;
+}
 bool target_on_mon(HWND h, int x, UINT fl)
 {
     if (!(fl & SWP_NOMOVE)) return on_mon_v(x);
@@ -248,6 +263,8 @@ bool target_on_mon(HWND h, int x, UINT fl)
 }
 BOOL WINAPI h_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT fl)
 {
+    if (g_on && !GetParent(h) && !(fl & SWP_NOMOVE) && !(fl & SWP_NOSIZE) && place(x, y, cx))
+        slog("placed window on the SBS monitor (M4DX_STEREO_PLACE)");
     if (g_on && !GetParent(h) && target_on_mon(h, x, fl)) {
         sw_add(h);
         if (!(fl & SWP_NOSIZE) && cx > g_vw) cx = g_vw; // sized from the real monitor: one eye at most
@@ -259,6 +276,7 @@ BOOL WINAPI h_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UIN
 HWND WINAPI h_CreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR name, DWORD st, int x, int y, int w, int ht, HWND par,
                               HMENU m, HINSTANCE hi, LPVOID p)
 {
+    if (!par && x != CW_USEDEFAULT && place(x, y, w)) slog("placed new window on the SBS monitor (M4DX_STEREO_PLACE)");
     bool scale = g_on && !par && x != CW_USEDEFAULT && on_mon_v(x);
     HWND h = o_CreateWindowExW(ex, cls, name, st, scale ? v2r(x) : x, y, scale && w != CW_USEDEFAULT ? w * 2 : w, ht,
                                par, m, hi, p);
@@ -268,6 +286,7 @@ HWND WINAPI h_CreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR name, DWORD st, int
 HWND WINAPI h_CreateWindowExA(DWORD ex, LPCSTR cls, LPCSTR name, DWORD st, int x, int y, int w, int ht, HWND par,
                               HMENU m, HINSTANCE hi, LPVOID p)
 {
+    if (!par && x != CW_USEDEFAULT && place(x, y, w)) slog("placed new window on the SBS monitor (M4DX_STEREO_PLACE)");
     bool scale = g_on && !par && x != CW_USEDEFAULT && on_mon_v(x);
     HWND h = o_CreateWindowExA(ex, cls, name, st, scale ? v2r(x) : x, y, scale && w != CW_USEDEFAULT ? w * 2 : w, ht,
                                par, m, hi, p);
