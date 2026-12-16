@@ -200,6 +200,15 @@ impl UploadRing {
         Some(r)
     }
 
+    /// As `alloc`, at an offset that keeps the allocation's end within `limit` bytes of its chunk's start:
+    /// a fresh chunk when the current one is past that (the rest of the current one is left unused).
+    fn alloc_below(&mut self, device: &Arc<Device>, size: u64, limit: u64, done: u64, retire: u64) -> Option<(*mut u8, u64)> {
+        if self.cur.is_some() && self.off + size.next_multiple_of(256).max(256) > limit {
+            self.off = UPLOAD_CHUNK; // makes `alloc` move to another chunk, at offset 0
+        }
+        self.alloc(device, size, done, retire)
+    }
+
     /// The chunk buffer and offset of the most recent allocation (for GPU copies out of it).
     fn last(&self) -> (Retained<ProtocolObject<dyn MTLBuffer>>, u64) {
         (self.chunks[self.cur.unwrap()].0.mtl.0.clone(), self.last_off)
@@ -2541,6 +2550,7 @@ impl Encoder {
                     }
                     let occl = matches!(c.kind, wire::M4DX_QUERY_OCCLUSION_BEGIN | wire::M4DX_QUERY_OCCLUSION_END | wire::M4DX_QUERY_BINARY_END);
                     if occl {
+                        crate::passlog::ev(|| format!("q {} {} {}", match c.kind { wire::M4DX_QUERY_OCCLUSION_BEGIN => "b", wire::M4DX_QUERY_BINARY_END => "B", _ => "e" }, (c.offset / c.size.max(1) as u64), it.enc.is_some() as u8));
                         it.occlusion_seen = true;
                         if !no_query_in_pass() && self.occlusion_in_pass(cb, &mut it, up, done, retire, &c, dst.gpu_va + c.offset) {
                             bytes = &bytes[size..];
@@ -4130,8 +4140,11 @@ impl Encoder {
 
     /// A fresh region of zeroed segment slots.
     fn new_vis_region(&self, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64) -> Result<(), &'static str> {
-        let (cpu, gpu) = up.alloc(&self.device, VIS_SLOTS * 8, done, retire).ok_or("upload ring")?;
-        unsafe { std::ptr::write_bytes(cpu, 0, (VIS_SLOTS * 8) as usize) };
+        // Metal ignores visibility-result offsets past 256 KB ("maximum visibility query offset", Metal
+        // feature set tables): counts there are never written and the queries read 0. Satisfactory, 2026-12-16:
+        // regions deep in 1 MB upload chunks made most queries "occluded", and objects popped in and out.
+        let (cpu, gpu) = up.alloc_below(&self.device, vis_slots() * 8, VIS_MAX_OFFSET, done, retire).ok_or("upload ring")?;
+        unsafe { std::ptr::write_bytes(cpu, 0, (vis_slots() * 8) as usize) };
         let (chunk, off) = up.last();
         it.vis_region = Some((chunk, off, gpu, 0));
         Ok(())
@@ -4166,14 +4179,14 @@ impl Encoder {
         };
         // Ops this call adds: one add per active query, plus a zero or a bool.
         let need = it.occlusion.len() as u32 + 1;
-        if it.qops.as_ref().map_or(0, |q| q.n) + need > QOPS_CAP {
+        if it.qops.as_ref().map_or(0, |q| q.n) + need > qops_cap() {
             return false;
         }
         if it.qops.is_none() {
             let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
             let Ok(k) = k else { return false };
             let Some(pso) = k.pipeline(&self.device, "query_ops") else { return false };
-            let bytes = 16 + 24 * QOPS_CAP as u64;
+            let bytes = 16 + 24 * qops_cap() as u64;
             let Some((cpu, gpu)) = up.alloc(&self.device, bytes, done, retire) else { return false };
             unsafe {
                 std::ptr::copy_nonoverlapping((gpu + 16).to_le_bytes().as_ptr(), cpu, 8);
@@ -5243,10 +5256,19 @@ impl Encoder {
     }
 }
 
-/// Occlusion segment slots per visibility region (8 bytes each).
-const VIS_SLOTS: u64 = 128;
-/// Deferred occlusion operations per render pass (clear.rs `query_ops`; 24 bytes each).
-const QOPS_CAP: u32 = 128;
+/// Metal's maximum visibility-result buffer offset (bytes, Apple GPUs).
+const VIS_MAX_OFFSET: u64 = 256 << 10;
+/// Occlusion segment slots per visibility region (8 bytes each; two per in-pass query, so a pass ends after
+/// about half as many queries). M4DX_VIS_SLOTS overrides (debugging).
+fn vis_slots() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_VIS_SLOTS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1024).clamp(16, VIS_MAX_OFFSET / 8))
+}
+/// Deferred occlusion operations per render pass (clear.rs `query_ops`; 24 bytes each). M4DX_QOPS_CAP overrides.
+fn qops_cap() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_QOPS_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(1024))
+}
 
 /// Occlusion-query work recorded while a render pass stays open, run by `query_ops` when the
 /// pass ends: a 16-byte header (ops address, count) followed by the ops, in upload memory.
@@ -5731,7 +5753,7 @@ impl Interp {
     /// The next zeroed segment slot of the region, if it has one left: (buffer, offset, GPU address).
     fn vis_slot(&mut self) -> Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u64, u64)> {
         let (b, off, gpu, used) = self.vis_region.as_mut()?;
-        if *used >= VIS_SLOTS {
+        if *used >= vis_slots() {
             return None;
         }
         let r = (b.clone(), *off + *used * 8, *gpu + *used * 8);
@@ -5740,7 +5762,7 @@ impl Interp {
     }
 
     fn vis_free(&self) -> u64 {
-        self.vis_region.as_ref().map_or(0, |r| VIS_SLOTS - r.3)
+        self.vis_region.as_ref().map_or(0, |r| vis_slots() - r.3)
     }
 
     /// M4DX_ENC_FOLD: work about to continue the open compute encoder saves an encoder of its own. The first
