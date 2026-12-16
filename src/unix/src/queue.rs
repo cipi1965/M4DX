@@ -714,6 +714,9 @@ impl Queue {
         // M4DX_GPU_EVENT: the feedback handler advances the CPU's view of the timeline (no shared-event signal).
         let tl = crate::gpuevent::on().then(|| (st.tl.clone(), st.next_value + 1));
         let gpu_event = tl.is_some();
+        // For the GPU-error line: which queue, timeline value and frame tag this commit is (matches the
+        // M4DX_PASSLOG `S <queue> <tag>` lines), and how many command buffers it carries.
+        let who = (self as *const Self as usize, st.next_value + 1, COMMIT_TAG.load(std::sync::atomic::Ordering::Relaxed), ptrs.len());
         let handler = block2::RcBlock::new(move |fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
             static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if let Some(b) = &ts_batches {
@@ -736,7 +739,13 @@ impl Queue {
                 // The first 20, then every power of two: a long run of failing commits stays visible.
                 let k = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 if k <= 20 || k.is_power_of_two() {
-                    eprintln!("m4dx: GPU error {}: {} ({k} commits with errors so far)", e.code(), e.localizedDescription());
+                    let (q, value, tag, n) = who;
+                    eprintln!("m4dx: GPU error {}: {} ({k} commits with errors so far) queue {q:x} value {value} tag {tag} cbs {n}", e.code(), e.localizedDescription());
+                    // The full error, with its userInfo (underlying IOGPU error, encoder info when Metal gives it).
+                    if k <= 3 {
+                        eprintln!("m4dx: GPU error {k} detail: {e:?}");
+                    }
+                    crate::passlog::line(|| format!("!E {q:x} {value} {tag} {}", e.code()));
                 }
             }
             if let (Some((tag, n)), Some(hook)) = (timing, COMMIT_TIMING.get()) {
