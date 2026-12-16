@@ -29,7 +29,8 @@ struct P {
     float cursorEye;  // -1 none, 0 left, 1 right, 2 both
     float cursorScale;
     float hasSnap, reset, eyeKL, eyeKR;   // each eye's share of the disparity: left = camera 0 / 1, symmetric 0.5 / 0.5
-    float edgeClamp, pad0;                // 1: a source x outside the image takes the edge texel; 0: black
+    float edgeClamp, cubic, bisect, pad1; // bisect: refine iterations after the march hit (3). edgeClamp 1: a source x outside the image takes the edge texel; 0: black.
+                                          // cubic 1: Catmull-Rom along x for the warped fetch (ideas §4), 0: bilinear
 };
 
 static float zdisp(constant P &p, float z) {
@@ -101,6 +102,31 @@ static float2 dl(texture2d<float> t, int x, int y, int W) { return t.read(uint2(
 
 CURSOR_BITMAP
 
+// Warped fetch (ideas §4): bilinear softens the synthetic eye by an amount that depends on the fractional part of the
+// disparity, so texture detail pulses as things move. Catmull-Rom along x (y stays bilinear) in 3 bilinear fetches:
+// the two middle taps (both weights positive) share one fetch at their weighted position.
+static float4 warpFetch(constant P &p, texture2d<float> t, sampler sl, float2 su) {
+    if (p.cubic < 0.5f) return t.sample(sl, su);
+    float W = p.srcSize.x, x = su.x * W - 0.5f, i = floor(x), f = x - i, f2 = f * f, f3 = f2 * f;
+    float w0 = -0.5f * f3 + f2 - 0.5f * f, w1 = 1.5f * f3 - 2.5f * f2 + 1, w2 = -1.5f * f3 + 2 * f2 + 0.5f * f;
+    float w3 = 0.5f * f3 - 0.5f * f2, w12 = w1 + w2;
+    float4 c = w0 * t.sample(sl, float2((i - 0.5f) / W, su.y)) + w12 * t.sample(sl, float2((i + w2 / w12 + 0.5f) / W, su.y))
+             + w3 * t.sample(sl, float2((i + 2.5f) / W, su.y));
+    return max(c, 0.0f);
+}
+
+// Cursor: the system cursor is drawn by macOS in one eye; the same arrow in the other eye (or both).
+static float4 withCursor(constant P &p, float4 c, float2 u, float half_) {
+    if (p.cursorEye >= 0 && (p.cursorEye > 1.5f || p.cursorEye == half_)) {
+        int2 q = int2(floor((u * p.srcSize - p.cursor) / p.cursorScale));
+        if (q.x >= 0 && q.y >= 0 && q.x < 12 && q.y < 19) {
+            uint code = (kArrow[q.y] >> (2 * q.x)) & 3u;
+            if (code == 1) c = float4(0, 0, 0, 1); else if (code == 2) c = float4(1, 1, 1, 1);
+        }
+    }
+    return c;
+}
+
 fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
                             texture2d<float> tFinal [[texture(0)]], texture2d<float> tUi [[texture(1)]],
                             texture2d<float> tScene [[texture(2)]], texture2d<float> tDisp [[texture(3)]]) {
@@ -112,6 +138,9 @@ fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
     float2 u = float2(fract(uv.x * 2), uv.y);
     float k = eyeR > 0.5f ? p.eyeKR : p.eyeKL;     // this eye's share of the disparity (0: shows the game's image)
     float sgn = eyeR > 0.5f ? -1.0f : 1.0f;        // left eye: src = u + kL d ; right eye: src = u - kR d
+    // An eye with no share of the disparity shows the game's image as is (the default left eye): one fetch, no march,
+    // no UI test (it would resolve to the same texel). Debug views keep the full path.
+    if (k <= 0 && p.debug < 0.5f) return withCursor(p, float4(tFinal.sample(sp, u).rgb, 1), u, half_);
     float off = 0;
     if (p.hasDepth > 0.5f && k > 0) {
         float oMin = -p.maxDisp * p.popOut * k, oMax = p.maxDisp * k; int n = int(p.steps);
@@ -124,7 +153,7 @@ fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
         }
         if (p.envG > 0 && hit && hk > 0) {     // bisection refine
             float lo = prevO, hi = hitO, flo = prevF;
-            for (int b = 0; b < 6; b++) { float m = 0.5f * (lo + hi); float fm = dispAt(p, tDisp, sl, u + float2(sgn * m, 0), eyeR) * k - m; if (fm > 0) { lo = m; flo = fm; } else hi = m; }
+            for (int b = 0; b < int(p.bisect); b++) { float m = 0.5f * (lo + hi); float fm = dispAt(p, tDisp, sl, u + float2(sgn * m, 0), eyeR) * k - m; if (fm > 0) { lo = m; flo = fm; } else hi = m; }
             float fhi = dispAt(p, tDisp, sl, u + float2(sgn * hi, 0), eyeR) * k - hi;
             off = mix(lo, hi, saturate(flo / max(flo - fhi, 1e-6f)));
         }
@@ -167,9 +196,9 @@ fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
         // with the scene. A shifted sample may not carry more UI than this pixel has: there the scene snapshot
         // (taken before the UI) gives what the UI hides; without one, step away along the row (sfstereo).
         float au = tUi.sample(sp, u).a, lim = au + 0.06f;
-        float4 cw = tFinal.sample(sl, su); float as0 = tUi.sample(sl, su).a;
+        float4 cw = warpFetch(p, tFinal, sl, su); float as0 = tUi.sample(sl, su).a;
         if (as0 > lim) {
-            if (p.hasSnap > 0.5f) cw = float4(tScene.sample(sl, su).rgb, 1);
+            if (p.hasSnap > 0.5f) cw = float4(warpFetch(p, tScene, sl, su).rgb, 1);
             else {
                 float2 st = float2(sgn * 2 / p.srcSize.x, 0); float2 q = su; bool ok = false;
                 for (int h = 1; h <= 24 && !ok; h++) { q = su + st * h; if (tUi.sample(sl, q).a <= lim) ok = true; }
@@ -177,7 +206,7 @@ fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
             }
         }
         c = mix(cw, tFinal.sample(sp, u), smoothstep(p.uiThresh * 0.75f, p.uiThresh * 1.25f, au));
-    } else c = p.hasScene > 0.5f ? tScene.sample(sl, su) : tFinal.sample(sl, su);
+    } else c = warpFetch(p, p.hasScene > 0.5f ? tScene : tFinal, sl, su);
     if ((su.x < 0 || su.x > 1) && p.edgeClamp < 0.5f) c = float4(0, 0, 0, 1);
     if (p.hasScene > 0.5f && p.hasScene < 1.5f) {   // back-buffer snapshot: what differs from it is UI, kept flat
         float4 f0 = tFinal.sample(sp, u); float4 s0 = tScene.sample(sp, u);
@@ -187,13 +216,5 @@ fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
     if (p.debug > 4.5f && p.debug < 5.5f) c = half_ > 0.5f ? tFinal.sample(sp, u) : (p.hasScene > 1.5f ? float4(tUi.sample(sp, u).aaa, 1) : tScene.sample(sp, u));
     if (p.debug > 7.5f && p.debug < 8.5f) c = half_ > 0.5f ? float4(tUi.sample(sp, u).rgb, 1) : float4(tScene.sample(sp, u).rgb, 1);
     c.a = 1;
-    // Cursor: the system cursor is drawn by macOS in one eye; the same arrow in the other eye (or both).
-    if (p.cursorEye >= 0 && (p.cursorEye > 1.5f || p.cursorEye == half_)) {
-        int2 q = int2(floor((u * p.srcSize - p.cursor) / p.cursorScale));
-        if (q.x >= 0 && q.y >= 0 && q.x < 12 && q.y < 19) {
-            uint code = (kArrow[q.y] >> (2 * q.x)) & 3u;
-            if (code == 1) c = float4(0, 0, 0, 1); else if (code == 2) c = float4(1, 1, 1, 1);
-        }
-    }
-    return c;
+    return withCursor(p, c, u, half_);
 }

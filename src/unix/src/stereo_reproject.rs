@@ -12,9 +12,13 @@
 //!   sfstereo's symmetric split). `M4DX_STEREO_NEAR_CM` the near plane used to linearise the scene depth (10);
 //!   `M4DX_STEREO_NEAR_AUTO=1` replaces it with the one read from the game's projection (stereo_near.rs).
 //! - `M4DX_STEREO_EDGE=black`: the band past the image edge is black (default: the edge texel, clamped).
+//! - `M4DX_STEREO_RESAMPLE=linear`: bilinear fetch for the warped eye (default: Catmull-Rom along x; bilinear softens
+//!   it by an amount that depends on the disparity's fractional part, so detail pulses in motion).
+//! - `M4DX_STEREO_BISECT` refine iterations after the march hit (3; was 6: same image to within 1/255 on 99.9 % of
+//!   the pixels of an HZD capture, -0.07 ms per compose on the M2 Pro).
 //! - `M4DX_STEREO_DEPTH_REVERSED=0|1`: default auto, from the depth's clear value (HZD: 1.0, not reversed).
 //! - `M4DX_STEREO_FILL=0|2|3` hole fill (3: clone the background next to the edge), `M4DX_STEREO_ENVG` envelope
-//!   slope (16), `M4DX_STEREO_EMA` temporal weight (0.15), `M4DX_STEREO_STEPS` march steps (16),
+//!   slope (16), `M4DX_STEREO_EMA` temporal weight (0.15), `M4DX_STEREO_STEPS` march steps (12; was 16),
 //!   `M4DX_STEREO_UI_THRESH` UI alpha threshold (2/255), `M4DX_STEREO_SWAP=1` swaps the eyes,
 //!   `M4DX_STEREO_CURSOR=0` no cursor copy, `M4DX_STEREO_DEBUG=1|5|8` (disparity, UI alpha, scene/UI snapshots).
 use std::sync::Arc;
@@ -80,7 +84,9 @@ struct Params {
     reset: f32,
     eye_k: [f32; 2],
     edge_clamp: f32,
-    pad0: f32,
+    cubic: f32,
+    bisect: f32,
+    pad1: f32,
 }
 
 struct Cfg {
@@ -101,6 +107,8 @@ struct Cfg {
     depth_rev: Option<bool>,
     cursor: bool,
     edge_clamp: f32,
+    cubic: f32,
+    bisect: f32,
 }
 
 fn envf(k: &str, d: f32) -> f32 {
@@ -119,7 +127,7 @@ fn cfg() -> &'static Cfg {
             pop_out: m.pop,
             knee: m.knee,
             eye_k: [m.left_share, 1.0 - m.left_share],
-            steps: envf("M4DX_STEREO_STEPS", 16.0).clamp(1.0, 64.0),
+            steps: envf("M4DX_STEREO_STEPS", 12.0).clamp(1.0, 64.0),
             env_g: envf("M4DX_STEREO_ENVG", 16.0).max(0.0),
             ema: envf("M4DX_STEREO_EMA", 0.15),
             fill: envf("M4DX_STEREO_FILL", 3.0),
@@ -130,10 +138,12 @@ fn cfg() -> &'static Cfg {
             depth_rev: std::env::var("M4DX_STEREO_DEPTH_REVERSED").ok().map(|v| v.trim() == "1"),
             cursor: std::env::var("M4DX_STEREO_CURSOR").map_or(true, |v| v.trim() != "0"),
             edge_clamp: if std::env::var("M4DX_STEREO_EDGE").is_ok_and(|v| v.trim() == "black") { 0.0 } else { 1.0 },
+            cubic: if std::env::var("M4DX_STEREO_RESAMPLE").is_ok_and(|v| v.trim() == "linear") { 0.0 } else { 1.0 },
+            bisect: envf("M4DX_STEREO_BISECT", 3.0).clamp(0.0, 12.0).round(),
         };
         eprintln!(
-            "m4dx: stereo reproject: near {} cm, eye shares {:?}, fill {}, env_g {}, ema {}, steps {}, depth reversed {:?}",
-            c.near_cm, c.eye_k, c.fill, c.env_g, c.ema, c.steps, c.depth_rev
+            "m4dx: stereo reproject: near {} cm, eye shares {:?}, fill {}, env_g {}, ema {}, steps {}, depth reversed {:?}, cubic {}",
+            c.near_cm, c.eye_k, c.fill, c.env_g, c.ema, c.steps, c.depth_rev, c.cubic
         );
         c
     })
@@ -289,7 +299,9 @@ impl Reproject {
             reset: if self.resets == 0 { 1.0 } else { 0.0 },
             eye_k: c.eye_k,
             edge_clamp: c.edge_clamp,
-            pad0: 0.0,
+            cubic: c.cubic,
+            bisect: c.bisect,
+            pad1: 0.0,
         };
         if let (Some(k), true) = (cursor, c.cursor) {
             p.cursor = [k.x, k.y];
