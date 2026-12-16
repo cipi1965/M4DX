@@ -455,6 +455,28 @@ pub fn end_frame(back: &[Tex]) -> Option<FrameCut> {
         );
     }
     st.last_kind = kind;
+    // M4DX_STEREO_CUT_DUMP=<present>: log that frame's events once (pass order, targets, depth), for new games.
+    static DUMP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let dump = *DUMP.get_or_init(|| std::env::var("M4DX_STEREO_CUT_DUMP").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    if dump != 0 && presents as u64 == dump {
+        let d = |t: &Tex| format!("{}x{}f{}:{:x}", t.width, t.height, t.dxgi_format, id(t) & 0xfffff);
+        for (i, e) in f.evs.iter().enumerate() {
+            let k = match &e.kind {
+                Kind::Pass(p) => format!(
+                    "pass draws {} rts [{}] depth {}{}",
+                    p.draws,
+                    p.rts.iter().map(|t| if back.iter().any(|b| id(b) == id(t)) { format!("BB:{}", d(t)) } else { d(t) }).collect::<Vec<_>>().join(" "),
+                    p.depth.as_ref().map(d).unwrap_or_else(|| "-".into()),
+                    if p.depth_ro { " ro" } else { "" }
+                ),
+                Kind::ClearRtv(t) => format!("clear_rtv {}", d(t)),
+                Kind::ClearDsv(t, v) => format!("clear_dsv {} {:?}", d(t), v),
+                Kind::Written(t) => format!("written {}", d(t)),
+                Kind::Srv(t) => format!("srv {}", d(t)),
+            };
+            eprintln!("m4dx: stereo cut dump (present {presents}) #{i} list {}: {k}", e.list);
+        }
+    }
     Some(FrameCut {
         scene_snap: if scene_ok { st.scene_snap.as_ref().map(|t| Mtl(t.0.clone())) } else { None },
         depth_snap: if depth_ok { st.depth_snap.as_ref().map(|t| Mtl(t.0.clone())) } else { None },
