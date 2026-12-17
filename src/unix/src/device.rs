@@ -597,6 +597,10 @@ impl Drop for Texture {
 pub struct Fence {
     state: std::sync::Arc<Mutex<FenceState>>,
     device: Mtl<ProtocolObject<dyn MTLDevice>>,
+    /// M4DX_TS_MODE=cpu: the (event address, value) of the last FENCE_GET that ran `timestamps::drain` after
+    /// seeing it. The same pair seen again needs no drain (the jobs it covers ran then), so an app polling a
+    /// fence (UE's RHI interrupt thread) doesn't take the timestamp lock on every poll (Satisfactory).
+    pub drained: (std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicU64),
 }
 
 pub struct FenceState {
@@ -728,7 +732,7 @@ impl Fence {
         FENCES_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         event.setSignaledValue(initial);
         let st = FenceState { event: Mtl(event), pending: Vec::new(), watches: Vec::new(), gpu: None, fwd: Vec::new(), gpu_waits: Vec::new(), retired: Vec::new(), queued: Vec::new() };
-        Some(Fence { state: std::sync::Arc::new(Mutex::new(st)), device: Mtl(device.mtl.0.clone()) })
+        Some(Fence { state: std::sync::Arc::new(Mutex::new(st)), device: Mtl(device.mtl.0.clone()), drained: Default::default() })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, FenceState> {

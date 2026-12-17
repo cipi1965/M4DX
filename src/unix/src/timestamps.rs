@@ -605,6 +605,10 @@ struct CpuState {
     jobs: Vec<Job>,
     /// Owed entries without a value yet.
     unresolved: usize,
+    /// (query heap address, offset) of the entries stamped without a value yet, in stamp order, so
+    /// `drain` doesn't walk every owed entry (Satisfactory: thousands, on every fence read). An item can
+    /// be stale (the entry got a later stamp, a value, or was removed): `drain` skips those.
+    pend: Vec<(usize, u64, Arc<Batch>)>,
 }
 unsafe impl Send for CpuState {}
 
@@ -653,10 +657,11 @@ impl CpuState {
         if !e.0.ptr_eq(&Arc::downgrade(dst)) {
             *e = (Arc::downgrade(dst), BTreeMap::new());
         }
-        let prev = e.1.insert(offset, Owed { slot, ts, batch, value: None });
+        let prev = e.1.insert(offset, Owed { slot, ts, batch: batch.clone(), value: None });
         if prev.is_none_or(|p| p.value.is_some()) {
             self.unresolved += 1;
         }
+        self.pend.push((Arc::as_ptr(dst) as usize, offset, batch));
     }
 
     /// The offsets of the owed entries of `src` that [src_offset, src_offset + size) touches, sorted;
@@ -792,15 +797,30 @@ pub fn drain() {
         let mut c = cpu_lock();
         if c.unresolved != 0 {
             let mut n = 0;
-            for (_, m) in c.owed.values_mut() {
-                for o in m.values_mut() {
-                    if o.value.is_none() && o.batch.reached() {
-                        o.value = Some(resolve_slot(o.ts, o.slot));
-                        n += 1;
-                    }
+            let mut pend = std::mem::take(&mut c.pend);
+            pend.retain(|(k, off, b)| {
+                // Batches complete in commit order per queue, but not across queues: check each.
+                let Some((_, m)) = c.owed.get_mut(k) else { return false };
+                let Some(o) = m.get_mut(off) else { return false };
+                if o.value.is_some() || !Arc::ptr_eq(&o.batch, b) {
+                    return false;
                 }
-            }
+                if !b.reached() {
+                    return true;
+                }
+                o.value = Some(resolve_slot(o.ts, o.slot));
+                n += 1;
+                false
+            });
             c.unresolved -= n;
+            // Items of a dropped command buffer's batch never complete: forget them once they pile up.
+            if pend.len() > 2 * c.unresolved + 1024 {
+                let owed = &c.owed;
+                pend.retain(|(k, off, b)| owed.get(k).and_then(|(_, m)| m.get(off)).is_some_and(|o| o.value.is_none() && Arc::ptr_eq(&o.batch, b)));
+            }
+            c.pend = pend;
+        } else {
+            c.pend.clear();
         }
         if !c.jobs.is_empty() {
             let jobs = std::mem::take(&mut c.jobs);

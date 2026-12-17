@@ -467,9 +467,17 @@ fn wait_skip_reached() -> bool {
 unsafe extern "C" fn fence_get(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_fence_get_params| {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
-        p.value = f.event().signaledValue();
-        // M4DX_TS_MODE=cpu: READBACK values of command buffers done before this value, written first.
-        timestamps::drain();
+        let ev = f.event();
+        p.value = ev.signaledValue();
+        // M4DX_TS_MODE=cpu: READBACK values of command buffers done before this value, written first; once
+        // per (event, value) seen: a later read of the same pair finds those jobs already run.
+        let k = &*ev as *const _ as *const u8 as usize;
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        if f.drained.0.load(Acquire) != k || f.drained.1.load(Acquire) != p.value {
+            timestamps::drain();
+            f.drained.1.store(p.value, Release);
+            f.drained.0.store(k, Release);
+        }
         STATUS_SUCCESS
     })
 }
