@@ -14,6 +14,7 @@
 // Ported from sfstereo (src/sfstereo.c, "virtual monitor" and "user32 hooks"), Gioele Segnini's own
 // project, used here with his permission.
 #include <windows.h>
+#include <psapi.h>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -240,6 +241,21 @@ BOOL WINAPI h_GetClientRect(HWND h, LPRECT r)
     if (ok && is_scaled(h)) r->right /= 2;
     return ok;
 }
+// M4DX_STEREO_PLACE=1: a big top-level window the game puts on another monitor (UE4 opens on the primary one)
+// is moved onto the SBS monitor's left eye, so games without a monitor setting can run in stereo too.
+bool place_on()
+{
+    static int v = -1;
+    if (v < 0) { const char *e = std::getenv("M4DX_STEREO_PLACE"); v = e && *e && std::strcmp(e, "0") ? 1 : 0; }
+    return v == 1;
+}
+bool place(int &x, int &y, int w)
+{
+    if (!g_on || !place_on() || on_mon_v(x) || w == CW_USEDEFAULT || w < 640) return false;
+    x = g_mon.left;
+    y = g_mon.top;
+    return true;
+}
 bool target_on_mon(HWND h, int x, UINT fl)
 {
     if (!(fl & SWP_NOMOVE)) return on_mon_v(x);
@@ -248,6 +264,8 @@ bool target_on_mon(HWND h, int x, UINT fl)
 }
 BOOL WINAPI h_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT fl)
 {
+    if (g_on && !GetParent(h) && !(fl & SWP_NOMOVE) && !(fl & SWP_NOSIZE) && place(x, y, cx))
+        slog("placed window on the SBS monitor (M4DX_STEREO_PLACE)");
     if (g_on && !GetParent(h) && target_on_mon(h, x, fl)) {
         sw_add(h);
         if (!(fl & SWP_NOSIZE) && cx > g_vw) cx = g_vw; // sized from the real monitor: one eye at most
@@ -259,6 +277,7 @@ BOOL WINAPI h_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UIN
 HWND WINAPI h_CreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR name, DWORD st, int x, int y, int w, int ht, HWND par,
                               HMENU m, HINSTANCE hi, LPVOID p)
 {
+    if (!par && x != CW_USEDEFAULT && place(x, y, w)) slog("placed new window on the SBS monitor (M4DX_STEREO_PLACE)");
     bool scale = g_on && !par && x != CW_USEDEFAULT && on_mon_v(x);
     HWND h = o_CreateWindowExW(ex, cls, name, st, scale ? v2r(x) : x, y, scale && w != CW_USEDEFAULT ? w * 2 : w, ht,
                                par, m, hi, p);
@@ -268,6 +287,7 @@ HWND WINAPI h_CreateWindowExW(DWORD ex, LPCWSTR cls, LPCWSTR name, DWORD st, int
 HWND WINAPI h_CreateWindowExA(DWORD ex, LPCSTR cls, LPCSTR name, DWORD st, int x, int y, int w, int ht, HWND par,
                               HMENU m, HINSTANCE hi, LPVOID p)
 {
+    if (!par && x != CW_USEDEFAULT && place(x, y, w)) slog("placed new window on the SBS monitor (M4DX_STEREO_PLACE)");
     bool scale = g_on && !par && x != CW_USEDEFAULT && on_mon_v(x);
     HWND h = o_CreateWindowExA(ex, cls, name, st, scale ? v2r(x) : x, y, scale && w != CW_USEDEFAULT ? w * 2 : w, ht,
                                par, m, hi, p);
@@ -359,7 +379,11 @@ extern "C" void m4dx_stereo_init()
     const char *v = std::getenv("M4DX_STEREO");
     if (!v || !*v || !std::strcmp(v, "0")) return;
     g_set = true;
-    EnumDisplayMonitors(nullptr, nullptr, find_mon, 0);
+    // Retry briefly: on 2026-12-16 one Returnal launch of five saw no SBS monitor at this point (the next one did).
+    for (int i = 0; i < 20 && !g_on; i++) {
+        if (i) Sleep(100);
+        EnumDisplayMonitors(nullptr, nullptr, find_mon, 0);
+    }
     if (!g_on) {
         slog("M4DX_STEREO=%s but no full side-by-side monitor (width/height >= %d/10): off", v, min_aspect10());
         return;
@@ -369,13 +393,36 @@ extern "C" void m4dx_stereo_init()
     HMODULE u = GetModuleHandleA("user32.dll");
     HMODULE exe = GetModuleHandleW(nullptr);
     int n = 0;
+    // The exe, and with M4DX_STEREO_MODULES=all every loaded module outside the Windows directory: modular Unreal
+    // builds (Satisfactory) call user32 from their engine DLLs (ApplicationCore), not from the exe.
+    HMODULE mods[1024];
+    int nm = 0;
+    mods[nm++] = exe;
+    const char *mm = std::getenv("M4DX_STEREO_MODULES");
+    if (mm && !std::strcmp(mm, "all")) {
+        HMODULE all[1024];
+        DWORD need = 0;
+        WCHAR windir[MAX_PATH], path[MAX_PATH];
+        UINT wl = GetWindowsDirectoryW(windir, MAX_PATH);
+        HMODULE self = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)&m4dx_stereo_init, &self);
+        if (K32EnumProcessModules(GetCurrentProcess(), all, sizeof all, &need))
+            for (DWORD i = 0; i < need / sizeof(HMODULE) && nm < 1024; i++) {
+                if (all[i] == exe || all[i] == self) continue;
+                if (!GetModuleFileNameW(all[i], path, MAX_PATH) || !_wcsnicmp(path, windir, wl)) continue;
+                mods[nm++] = all[i];
+            }
+    }
 #define H(f)                                                         \
     o_##f = (decltype(o_##f))GetProcAddress(u, #f);                  \
-    if (o_##f) n += patch_iat(exe, "USER32.dll", #f, (void *)h_##f, nullptr);
+    if (o_##f)                                                       \
+        for (int i = 0; i < nm; i++) n += patch_iat(mods[i], "USER32.dll", #f, (void *)h_##f, nullptr);
     H(GetMonitorInfoW) H(GetMonitorInfoA) H(EnumDisplaySettingsA) H(EnumDisplaySettingsW) H(EnumDisplayMonitors)
     H(MonitorFromRect) H(GetWindowRect) H(GetClientRect) H(SetWindowPos) H(CreateWindowExW) H(CreateWindowExA)
     H(GetCursorPos) H(GetWindowPlacement) H(SetWindowPlacement)
 #undef H
+    if (nm > 1) slog("M4DX_STEREO_MODULES=all: %d modules scanned", nm);
     g_hooks = n;
     slog("%d user32 imports of the game patched", n);
 }
