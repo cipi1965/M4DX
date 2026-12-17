@@ -129,8 +129,10 @@ int main(int argc, char **argv)
             o->GetDisplayModeList(DXGI_FORMAT_R8G8B8A8_UNORM, 0, &n, m);
             for (UINT k = 0; k < n; k++)
                 std::printf("    %ux%u @ %u/%u scaling %d\n", m[k].Width, m[k].Height, m[k].RefreshRate.Numerator, m[k].RefreshRate.Denominator, m[k].Scaling);
+            // Each output lists its own desktop size, not the primary monitor's.
+            int ow = od.DesktopCoordinates.right - od.DesktopCoordinates.left, oh = od.DesktopCoordinates.bottom - od.DesktopCoordinates.top;
             bool has = false;
-            for (UINT k = 0; k < n; k++) has |= (int)m[k].Width == sw && (int)m[k].Height == sh;
+            for (UINT k = 0; k < n; k++) has |= (int)m[k].Width == ow && (int)m[k].Height == oh;
             expect(has, "mode list has the desktop size");
             DXGI_MODE_DESC want = {}, got = {};
             want.Width = 640; want.Height = 480; want.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
