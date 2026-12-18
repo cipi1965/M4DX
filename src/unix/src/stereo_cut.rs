@@ -285,6 +285,8 @@ pub fn on_submit(queue: usize, lists: &[wire::m4dx_cmd_list]) -> Option<Vec<(usi
     let mut g = STATE.lock().unwrap();
     let st = g.as_mut()?;
     let (scene_rule, depth_rule) = st.plan;
+    let depths = DEPTHS.lock().unwrap().clone();
+    let is_depth = |d: &Tex| depth_rule.is_some_and(|r| id(d) == r.tex || depths.contains(&id(d)));
     let mut out: Vec<(usize, Snap)> = Vec::new();
     for (i, l) in lists.iter().enumerate() {
         if l.data == 0 || l.size == 0 {
@@ -318,7 +320,7 @@ pub fn on_submit(queue: usize, lists: &[wire::m4dx_cmd_list]) -> Option<Vec<(usi
                 }
             }
             if let (Some(r), Some(d)) = (depth_rule, p.depth.as_ref()) {
-                if f.depth_done.is_none() && id(d) == r.tex {
+                if f.depth_done.is_none() && is_depth(d) {
                     f.depth_passes += 1;
                     if r.cut == DepthCut::AfterPass(f.depth_passes) {
                         snap.depth = Some(d.clone());
@@ -331,13 +333,14 @@ pub fn on_submit(queue: usize, lists: &[wire::m4dx_cmd_list]) -> Option<Vec<(usi
             if let Some(r) = depth_rule.filter(|r| r.cut == DepthCut::WithScene && f.depth_done.is_none()) {
                 // The depth role's texture, as last bound this frame.
                 snap.depth = f.evs.iter().rev().find_map(|e| match &e.kind {
-                    Kind::Pass(p) => p.depth.as_ref().filter(|d| id(d) == r.tex).cloned(),
+                    Kind::Pass(p) => p.depth.as_ref().filter(|d| is_depth(d)).cloned(),
                     _ => None,
                 });
             }
         }
-        if snap.depth.is_some() {
-            f.depth_done = depth_rule;
+        if let (Some(d), Some(r)) = (snap.depth.as_ref(), depth_rule) {
+            // Recorded with the texture actually snapshotted: end_frame compares it with this frame's analysis.
+            f.depth_done = Some(DepthRule { tex: id(d), ..r });
         }
         if snap.scene.is_some() || snap.depth.is_some() {
             out.push((i, snap));
@@ -354,6 +357,10 @@ impl BackBuffer for Tex {
         BACK.lock().unwrap().contains(&id(self))
     }
 }
+/// The depth role's textures of the last frames: engines that ping-pong their scene depth (UE: this frame's and the
+/// previous frame's, for temporal effects) bind the other one each frame, so the plan made from the last frame must
+/// accept any of them.
+static DEPTHS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// The presenting swapchain's back buffers (identities), refreshed at every present.
 static BACK: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// M4DX_STEREO_CUT_QUEUES=all: the back buffer's stand-ins seen lately (`analyze`), added to BACK at every present.
@@ -444,6 +451,14 @@ pub fn end_frame(back: &[Tex]) -> Option<FrameCut> {
     roles.lists = f.lists;
     crate::stereo_near::end_frame(roles.depth_reversed);
     st.plan = (roles.scene_rule, roles.depth_rule);
+    if let Some(r) = roles.depth_rule {
+        let mut ds = DEPTHS.lock().unwrap();
+        if !ds.contains(&r.tex) {
+            ds.push(r.tex);
+            let n = ds.len().saturating_sub(4);
+            ds.drain(..n);
+        }
+    }
     let scene_ok = roles.scene_ok && roles.scene_rule.is_some() && f.scene_done == roles.scene_rule;
     let depth_ok = roles.depth_ok && roles.depth_rule.is_some() && f.depth_done == roles.depth_rule;
     let kind = roles.kind();
