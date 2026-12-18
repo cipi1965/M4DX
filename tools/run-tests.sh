@@ -139,6 +139,9 @@ for pq in 0 inline; do
   check "presentorder-pq$pq" sh -c "M4DX_PRESENT_QUEUE=$pq M4DX_PRESENT_VERIFY=1 ORDER=1 DRAW=1 FRAMES=200 CPU_US=0 SYNC=0 LISTS=6 DISPATCHES=20 \"$RUN\" \"$T/presentbench.exe\" \"Z:$ROOT/tests/presentbench\" 2>&1 | grep -q ' 0 out of sequence' && echo PASS"
 done
 check "presentorder-sync1-2buf" sh -c "M4DX_PRESENT_VERIFY=1 ORDER=1 DRAW=1 FRAMES=200 CPU_US=0 SYNC=1 BUFFERS=2 LISTS=6 DISPATCHES=20 \"$RUN\" \"$T/presentbench.exe\" \"Z:$ROOT/tests/presentbench\" 2>&1 | grep -q ' 0 out of sequence, 0 frames dropped' && echo PASS"
+# Present pacing (pacing.rs): SyncInterval 2 must run at <= refresh / 2 (>= 15 ms per frame at 120 Hz or slower),
+# shown or not.
+check presentpace-sync2 sh -c "SYNC=2 CPU_US=0 LISTS=1 DISPATCHES=10 ITERS=100 FRAMES=120 \"$RUN\" \"$T/presentbench.exe\" \"Z:$ROOT/tests/presentbench\" 2>&1 | tee /dev/stderr | sed -n 's/^RESULT frame=\\([0-9.]*\\).*/\\1/p' | awk '\$1 >= 15 { ok = 1 } END { exit !ok }' && echo PASS"
 check depthtest     "$RUN" "$T/depthtest.exe" "Z:$ROOT/tests/triangle"
 check heapstest     "$RUN" "$T/heapstest.exe"
 check misctest      "$RUN" "$T/misctest.exe" "Z:$ROOT/tests/compute"

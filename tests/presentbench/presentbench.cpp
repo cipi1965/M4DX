@@ -13,7 +13,8 @@
  * Environment (all optional): FRAMES (300), LISTS (15), DISPATCHES (200), LAST_DISPATCHES (DISPATCHES), ITERS (2000), GROUPS (16),
  *   CPU_US (4000), SYNC (1, Present's SyncInterval), WAITABLE (0), LATENCY (waitable only, 1),
  *   ORDER (0), BATCH (0), BB_LIST (LISTS - 1), GLITCH (0), DISCARD_AFTER (0), DRAW (0): see below,
- *   BUFFERS (3, 2-4: swapchain buffer count)
+ *   BUFFERS (3, 2-4: swapchain buffer count),
+ *   HIDE (0): 1 hides the window after creating the swapchain (presents are then never shown; pacing.rs)
  */
 #include <windows.h>
 #include <d3d12.h>
@@ -135,6 +136,7 @@ int main(int argc, char **argv)
     sd.Flags = WAITABLE ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0;
     IDXGISwapChain1 *sc1;
     CHECK(factory->CreateSwapChainForHwnd(queue, hwnd, &sd, nullptr, nullptr, &sc1));
+    if (env("HIDE", 0)) ShowWindow(hwnd, SW_HIDE);
     IDXGISwapChain3 *sc;
     CHECK(sc1->QueryInterface(__uuidof(IDXGISwapChain3), (void **)&sc));
     HANDLE wait = nullptr;
