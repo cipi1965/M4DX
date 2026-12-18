@@ -29,7 +29,7 @@ struct P {
     float cursorEye;  // -1 none, 0 left, 1 right, 2 both
     float cursorScale;
     float hasSnap, reset, eyeKL, eyeKR;   // each eye's share of the disparity: left = camera 0 / 1, symmetric 0.5 / 0.5
-    float edgeClamp, cubic, bisect, pad1; // bisect: refine iterations after the march hit (3). edgeClamp 1: a source x outside the image takes the edge texel; 2: mirrored; 0: black.
+    float edgeClamp, cubic, bisect, pad1; // bisect: refine iterations after the march hit (3). edgeClamp 1: a source x outside the image takes the edge texel; 0: black.
                                           // cubic 1: Catmull-Rom along x for the warped fetch (ideas §4), 0: bilinear
 };
 
@@ -190,9 +190,6 @@ fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
     float4 c;
     // Screen edge (ideas §3): the band the right eye sees past the left image's edge takes the edge texel instead of
     // black (a black bar in one eye reads as a window violation and flickers; offline haze 0.5022 -> 0.4968).
-    // edgeClamp 2 (mirror): reflect the source about the image edge instead, so the band keeps texture detail rather
-    // than a horizontal smear of the last column (the worst artifact in the 12-18 HZD crops, ~30 px at the left edge).
-    if (p.edgeClamp > 1.5f) su.x = su.x < 0 ? -su.x : (su.x > 1 ? 2 - su.x : su.x);
     if (p.edgeClamp > 0.5f) su.x = clamp(su.x, 0.5f / p.srcSize.x, 1 - 0.5f / p.srcSize.x);
     if (p.hasScene > 1.5f) {
         // UI layer (alpha): solid UI (a > uiThresh) stays flat at screen depth in both eyes; translucent UI is warped

@@ -137,12 +137,7 @@ fn cfg() -> &'static Cfg {
             debug: envf("M4DX_STEREO_DEBUG", 0.0),
             depth_rev: std::env::var("M4DX_STEREO_DEPTH_REVERSED").ok().map(|v| v.trim() == "1"),
             cursor: std::env::var("M4DX_STEREO_CURSOR").map_or(true, |v| v.trim() != "0"),
-            // M4DX_STEREO_EDGE: clamp (default: the edge texel), mirror (reflect about the edge), black
-            edge_clamp: match std::env::var("M4DX_STEREO_EDGE").as_deref().map(str::trim) {
-                Ok("black") => 0.0,
-                Ok("mirror") => 2.0,
-                _ => 1.0,
-            },
+            edge_clamp: if std::env::var("M4DX_STEREO_EDGE").is_ok_and(|v| v.trim() == "black") { 0.0 } else { 1.0 },
             cubic: if std::env::var("M4DX_STEREO_RESAMPLE").is_ok_and(|v| v.trim() == "linear") { 0.0 } else { 1.0 },
             bisect: envf("M4DX_STEREO_BISECT", 3.0).clamp(0.0, 12.0).round(),
         };
