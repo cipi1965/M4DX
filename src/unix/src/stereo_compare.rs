@@ -10,6 +10,8 @@
 //! `M4DX_STEREO_COMPARE_COUNT=<k>` (default 1) dumps k presents from the n-th on, every `M4DX_STEREO_COMPARE_EVERY`
 //! (default 1): a sequence for temporal work (background history). Each dumped present also writes this eye's envelope
 //! map as raw RG16Float `<prefix>-<present>-env.f16` (eye size). Each one blocks the present until written.
+//! `M4DX_STEREO_COMPARE_TRIGGER=<file>`: the sequence starts at the first present (n-th or later) at which that file
+//! exists, so a test driver can start it at a phase of its own (a camera move) whatever the load time.
 //!
 //! Unset (or any mode but sbs): `frame()` is one cached check per present, and the UI cut stays off in sbs.
 //! Set: the cut runs in sbs too (it needs every frame, to plan the snapshots of the next), as in reproject.
@@ -43,11 +45,17 @@ fn seq() -> (u64, u64) {
     })
 }
 
+fn trigger() -> Option<&'static PathBuf> {
+    static T: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    T.get_or_init(|| std::env::var("M4DX_STEREO_COMPARE_TRIGGER").ok().filter(|v| !v.trim().is_empty()).map(PathBuf::from)).as_ref()
+}
+
 struct State {
     presents: u64,
+    start: Option<u64>,
     reproject: Option<crate::stereo_reproject::Reproject>,
 }
-static STATE: Mutex<State> = Mutex::new(State { presents: 0, reproject: None });
+static STATE: Mutex<State> = Mutex::new(State { presents: 0, start: None, reproject: None });
 
 /// What the compare frame's command buffer copies out, read back by `finish` once the GPU is past it.
 pub struct Pending {
@@ -75,8 +83,21 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
     let mut st = STATE.lock().unwrap();
     st.presents += 1;
     let (count, every) = seq();
-    let k = st.presents.wrapping_sub(n);
-    if st.presents < n || k % every != 0 || k / every >= count {
+    if st.presents < n {
+        return None;
+    }
+    let base = match trigger() {
+        None => n,
+        Some(t) => {
+            if st.start.is_none() && t.exists() {
+                eprintln!("m4dx: stereo compare: trigger {} at present {}", t.display(), st.presents);
+                st.start = Some(st.presents);
+            }
+            st.start?
+        }
+    };
+    let k = st.presents - base;
+    if k % every != 0 || k / every >= count {
         return None;
     }
     let n = st.presents;
