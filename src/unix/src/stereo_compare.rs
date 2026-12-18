@@ -7,6 +7,10 @@
 //! /tmp/m4dx-stereo-compare). The right half of `reproject` and `sbs` are then the same view made two ways: their
 //! difference is reproject's error (haze, smear, holes), and tools/stereo/haze.py scores it.
 //!
+//! `M4DX_STEREO_COMPARE_COUNT=<k>` (default 1) dumps k presents from the n-th on, every `M4DX_STEREO_COMPARE_EVERY`
+//! (default 1): a sequence for temporal work (background history). Each dumped present also writes this eye's envelope
+//! map as raw RG16Float `<prefix>-<present>-env.f16` (eye size). Each one blocks the present until written.
+//!
 //! Unset (or any mode but sbs): `frame()` is one cached check per present, and the UI cut stays off in sbs.
 //! Set: the cut runs in sbs too (it needs every frame, to plan the snapshots of the next), as in reproject.
 use std::path::PathBuf;
@@ -30,6 +34,15 @@ pub fn frame() -> Option<u64> {
     })
 }
 
+/// (count, every) of the dumped sequence: M4DX_STEREO_COMPARE_COUNT (1), M4DX_STEREO_COMPARE_EVERY (1).
+fn seq() -> (u64, u64) {
+    static S: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let g = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&v| v > 0).unwrap_or(1);
+        (g("M4DX_STEREO_COMPARE_COUNT"), g("M4DX_STEREO_COMPARE_EVERY"))
+    })
+}
+
 struct State {
     presents: u64,
     reproject: Option<crate::stereo_reproject::Reproject>,
@@ -48,6 +61,7 @@ fn bytes_per_pixel(f: MTLPixelFormat) -> Option<u32> {
     match f {
         MTLPixelFormat::RGBA8Unorm | MTLPixelFormat::RGBA8Unorm_sRGB | MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::BGRA8Unorm_sRGB | MTLPixelFormat::RGB10A2Unorm | MTLPixelFormat::BGR10A2Unorm => Some(4),
         MTLPixelFormat::RGBA16Float => Some(8),
+        MTLPixelFormat::RG16Float => Some(4),
         _ => None,
     }
 }
@@ -60,9 +74,12 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
     let cut = crate::stereo_cut::end_frame(bufs);
     let mut st = STATE.lock().unwrap();
     st.presents += 1;
-    if st.presents != n {
+    let (count, every) = seq();
+    let k = st.presents.wrapping_sub(n);
+    if st.presents < n || k % every != 0 || k / every >= count {
         return None;
     }
+    let n = st.presents;
     let twin = crate::stereo_sbs::twin_of(back);
     let Some(twin) = twin else {
         eprintln!("m4dx: stereo compare: present {n} has no right-eye twin yet (try a later present)");
@@ -96,9 +113,13 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
         eprintln!("m4dx: stereo compare: compose failed: {e}");
         return None;
     }
+    let env = st.reproject.as_ref().unwrap().env_map();
     drop(st);
 
-    let srcs: [(&'static str, &ProtocolObject<dyn MTLTexture>, u32); 3] = [("left", &back.mtl, w), ("sbs", &twin.mtl, w), ("reproject", &off, w * 2)];
+    let mut srcs: Vec<(&'static str, &ProtocolObject<dyn MTLTexture>, u32)> = vec![("left", &back.mtl, w), ("sbs", &twin.mtl, w), ("reproject", &off, w * 2)];
+    if let Some(e) = env.as_ref() {
+        srcs.push(("env", e, w));
+    }
     let mut out = Vec::new();
     let ce = cb.computeCommandEncoder()?;
     crate::queue::full_barrier(ProtocolObject::from_ref(&*ce));
@@ -125,7 +146,9 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
         out.push((name, buf, tw, h, f));
     }
     ce.endEncoding();
-    Some(Pending { n, out, _keep: vec![Mtl(off)] })
+    let mut keep = vec![Mtl(off)];
+    keep.extend(env);
+    Some(Pending { n, out, _keep: keep })
 }
 
 fn half(b: u16) -> f32 {
@@ -175,6 +198,14 @@ pub fn finish(p: Pending, last: u64, done: impl Fn() -> u64) {
     for (name, buf, w, h, f) in &p.out {
         let len = (w * h * bytes_per_pixel(*f).unwrap_or(4)) as usize;
         let px = unsafe { std::slice::from_raw_parts(buf.cpu_ptr as *const u8, len) };
+        if *f == MTLPixelFormat::RG16Float {
+            let path = PathBuf::from(format!("{prefix}-{}-{name}.f16", p.n));
+            match std::fs::write(&path, px) {
+                Ok(()) => eprintln!("m4dx: stereo compare: {} ({w}x{h}, {f:?})", path.display()),
+                Err(e) => eprintln!("m4dx: stereo compare: {} failed: {e}", path.display()),
+            }
+            continue;
+        }
         let path = PathBuf::from(format!("{prefix}-{}-{name}.png", p.n));
         match crate::capture::write_png(&path, *w, *h, &rgba8(px, *f)) {
             Ok(()) => eprintln!("m4dx: stereo compare: {} ({w}x{h}, {f:?})", path.display()),

@@ -221,6 +221,11 @@ impl Reproject {
         })
     }
 
+    /// The per-eye envelope map of the last compose (RG16Float, eye size), for M4DX_STEREO_COMPARE dumps.
+    pub fn env_map(&self) -> Option<Tex> {
+        self.env.as_ref().map(cl)
+    }
+
     pub fn format(&self) -> MTLPixelFormat {
         self.fmt
     }
