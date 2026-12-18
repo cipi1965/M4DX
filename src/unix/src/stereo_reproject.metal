@@ -29,7 +29,8 @@ struct P {
     float cursorEye;  // -1 none, 0 left, 1 right, 2 both
     float cursorScale;
     float hasSnap, reset, eyeKL, eyeKR;   // each eye's share of the disparity: left = camera 0 / 1, symmetric 0.5 / 0.5
-    float edgeClamp, cubic, bisect, pad1; // bisect: refine iterations after the march hit (3). edgeClamp 1: a source x outside the image takes the edge texel; 0: black.
+    float edgeClamp, cubic, bisect, aa;   // bisect: refine iterations after the march hit (3). edgeClamp 1: a source x outside the image takes the edge texel; 0: black.
+                                          // aa: silhouette supersampling radius in px (0 off)
                                           // cubic 1: Catmull-Rom along x for the warped fetch (ideas §4), 0: bilinear
 };
 
@@ -115,6 +116,77 @@ static float4 warpFetch(constant P &p, texture2d<float> t, sampler sl, float2 su
     return max(c, 0.0f);
 }
 
+// Source position in the left image for eye position u: the march (+ bisection), the hole fill and the screen edge.
+static float2 warpSrc(constant P &p, texture2d<float> tDisp, sampler sl, float2 u, float eyeR, float k, float sgn) {
+    float off = 0;
+    if (p.hasDepth > 0.5f && k > 0) {
+        float oMin = -p.maxDisp * p.popOut * k, oMax = p.maxDisp * k; int n = int(p.steps);
+        off = oMax; float prevF = 1, prevO = oMin; bool hit = false; float hitO = 0; int hk = 0;
+        for (int i = 0; i <= n; i++) {   // not `k`: that is this eye's share of the disparity
+            float o = mix(oMin, oMax, i / float(n));
+            float f = dispAt(p, tDisp, sl, u + float2(sgn * o, 0), eyeR) * k - o;
+            if (f <= 0) { float t = prevF / max(prevF - f, 1e-6f); off = i == 0 ? o : mix(prevO, o, saturate(t)); hit = true; hitO = o; hk = i; break; }
+            prevF = f; prevO = o;
+        }
+        if (p.envG > 0 && hit && hk > 0) {     // bisection refine
+            float lo = prevO, hi = hitO, flo = prevF;
+            for (int b = 0; b < int(p.bisect); b++) { float m = 0.5f * (lo + hi); float fm = dispAt(p, tDisp, sl, u + float2(sgn * m, 0), eyeR) * k - m; if (fm > 0) { lo = m; flo = fm; } else hi = m; }
+            float fhi = dispAt(p, tDisp, sl, u + float2(sgn * hi, 0), eyeR) * k - hi;
+            off = mix(lo, hi, saturate(flo / max(flo - fhi, 1e-6f)));
+        }
+    }
+    float2 su = u + float2(sgn * off, 0);
+    // tex_fill 2/3: the march landed on a steep part of this eye's map (the disocclusion next to a near object):
+    // 2 mirrors the background about the ramp start, 3 clones the background strip just outside the foreground edge.
+    if (p.texFill > 1.5f && p.envG > 0 && p.hasDepth > 0.5f && k > 0) {
+        int W = int(p.srcSize.x); int y = min(int(u.y * p.srcSize.y), int(p.srcSize.y) - 1); int xi = clamp(int(su.x * p.srcSize.x), 0, W - 1);
+        int dirBg = eyeR > 0.5f ? 1 : -1; float T2 = 2.0f / p.srcSize.x;
+        float2 eA = dl(tDisp, xi + dirBg, y, W), eB = dl(tDisp, xi - dirBg, y, W);
+        if ((eyeR > 0.5f ? eA.g - eB.g : eA.r - eB.r) > T2) {
+            int ax = -1;
+            float2 pB = dl(tDisp, xi, y, W), pA = eA; float e0 = eyeR > 0.5f ? pB.g : pB.r;
+            for (int j = 1; j <= 48 && ax < 0; j++) { int q = clamp(xi + dirBg * j, 0, W - 1);
+                float2 n2 = dl(tDisp, q + dirBg, y, W);
+                if ((eyeR > 0.5f ? n2.g - pB.g : n2.r - pB.r) <= T2) ax = q; pB = pA; pA = n2; }
+            if (ax >= 0) {
+                float2 ea2 = dl(tDisp, ax, y, W); float Dbg = eyeR > 0.5f ? ea2.g : ea2.r;
+                if (Dbg - e0 > 2.0f / p.srcSize.x) {
+                    float au = (ax + 0.5f) / p.srcSize.x; float px = u.x + sgn * k * Dbg;
+                    if (p.texFill < 2.5f) su.x = saturate(2 * au - px);
+                    else {
+                        float2 hi2 = dl(tDisp, xi, y, W), mid2 = eB; int ex = -1; float Efg = e0;
+                        for (int j = 1; j <= 48 && ex < 0; j++) { int q = clamp(xi - dirBg * j, 0, W - 1);
+                            float2 lo2 = dl(tDisp, q - dirBg, y, W);
+                            if ((eyeR > 0.5f ? hi2.g - lo2.g : hi2.r - lo2.r) <= T2) { ex = q; Efg = eyeR > 0.5f ? mid2.g : mid2.r; } hi2 = mid2; mid2 = lo2; }
+                        if (ex >= 0) su.x = saturate(px + dirBg * ((Dbg - Efg) * k + 1.0f / p.srcSize.x));
+                    }
+                }
+            }
+        }
+    }
+    if (p.edgeClamp > 0.5f) su.x = clamp(su.x, 0.5f / p.srcSize.x, 1 - 0.5f / p.srcSize.x);
+    return su;
+}
+
+// Silhouette antialiasing: the march picks the foreground or the background for the whole pixel, so silhouettes come
+// out stair-stepped and the game's own edge antialiasing is lost. Where this eye's disparity map jumps within +-aa px
+// of the source, average the warped colour over a 2x2 sub-pixel grid (4 marches) instead of one sample.
+static float4 warpColor(constant P &p, texture2d<float> t, texture2d<float> tDisp, sampler sl, float2 u, float2 su,
+                        float eyeR, float k, float sgn) {
+    float4 c = warpFetch(p, t, sl, su);
+    if (p.aa <= 0 || p.hasDepth < 0.5f || k <= 0) return c;
+    float2 dx = float2(p.aa / p.srcSize.x, 0);
+    float2 a = tDisp.sample(sl, su - dx, level(0)).rg, b = tDisp.sample(sl, su + dx, level(0)).rg;
+    float jump = abs(p.envG > 0 && eyeR > 0.5f ? a.y - b.y : a.x - b.x) * p.srcSize.x * k;
+    if (jump < 1.0f) return c;
+    float2 h = 0.25f / p.srcSize; float4 acc = 0;
+    for (int i = 0; i < 4; i++) {
+        float2 o = float2((i & 1) ? h.x : -h.x, (i & 2) ? h.y : -h.y);
+        acc += warpFetch(p, t, sl, warpSrc(p, tDisp, sl, u + o, eyeR, k, sgn));
+    }
+    return acc * 0.25f;
+}
+
 // Cursor: the system cursor is drawn by macOS in one eye; the same arrow in the other eye (or both).
 static float4 withCursor(constant P &p, float4 c, float2 u, float half_) {
     if (p.cursorEye >= 0 && (p.cursorEye > 1.5f || p.cursorEye == half_)) {
@@ -141,64 +213,18 @@ fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
     // An eye with no share of the disparity shows the game's image as is (the default left eye): one fetch, no march,
     // no UI test (it would resolve to the same texel). Debug views keep the full path.
     if (k <= 0 && p.debug < 0.5f) return withCursor(p, float4(tFinal.sample(sp, u).rgb, 1), u, half_);
-    float off = 0;
-    if (p.hasDepth > 0.5f && k > 0) {
-        float oMin = -p.maxDisp * p.popOut * k, oMax = p.maxDisp * k; int n = int(p.steps);
-        off = oMax; float prevF = 1, prevO = oMin; bool hit = false; float hitO = 0; int hk = 0;
-        for (int i = 0; i <= n; i++) {   // not `k`: that is this eye's share of the disparity
-            float o = mix(oMin, oMax, i / float(n));
-            float f = dispAt(p, tDisp, sl, u + float2(sgn * o, 0), eyeR) * k - o;
-            if (f <= 0) { float t = prevF / max(prevF - f, 1e-6f); off = i == 0 ? o : mix(prevO, o, saturate(t)); hit = true; hitO = o; hk = i; break; }
-            prevF = f; prevO = o;
-        }
-        if (p.envG > 0 && hit && hk > 0) {     // bisection refine
-            float lo = prevO, hi = hitO, flo = prevF;
-            for (int b = 0; b < int(p.bisect); b++) { float m = 0.5f * (lo + hi); float fm = dispAt(p, tDisp, sl, u + float2(sgn * m, 0), eyeR) * k - m; if (fm > 0) { lo = m; flo = fm; } else hi = m; }
-            float fhi = dispAt(p, tDisp, sl, u + float2(sgn * hi, 0), eyeR) * k - hi;
-            off = mix(lo, hi, saturate(flo / max(flo - fhi, 1e-6f)));
-        }
-    }
-    float2 su = u + float2(sgn * off, 0);
-    // tex_fill 2/3: the march landed on a steep part of this eye's map (the disocclusion next to a near object):
-    // 2 mirrors the background about the ramp start, 3 clones the background strip just outside the foreground edge.
-    if (p.texFill > 1.5f && p.envG > 0 && p.hasDepth > 0.5f && k > 0) {
-        int W = int(p.srcSize.x); int y = min(int(uv.y * p.srcSize.y), int(p.srcSize.y) - 1); int xi = clamp(int(su.x * p.srcSize.x), 0, W - 1);
-        int dirBg = eyeR > 0.5f ? 1 : -1; float T2 = 2.0f / p.srcSize.x;
-        float2 eA = dl(tDisp, xi + dirBg, y, W), eB = dl(tDisp, xi - dirBg, y, W);
-        if ((eyeR > 0.5f ? eA.g - eB.g : eA.r - eB.r) > T2) {
-            int ax = -1;
-            float2 pB = dl(tDisp, xi, y, W), pA = eA; float e0 = eyeR > 0.5f ? pB.g : pB.r;
-            for (int j = 1; j <= 48 && ax < 0; j++) { int q = clamp(xi + dirBg * j, 0, W - 1);
-                float2 n2 = dl(tDisp, q + dirBg, y, W);
-                if ((eyeR > 0.5f ? n2.g - pB.g : n2.r - pB.r) <= T2) ax = q; pB = pA; pA = n2; }
-            if (ax >= 0) {
-                float2 ea2 = dl(tDisp, ax, y, W); float Dbg = eyeR > 0.5f ? ea2.g : ea2.r;
-                if (Dbg - e0 > 2.0f / p.srcSize.x) {
-                    float au = (ax + 0.5f) / p.srcSize.x; float px = u.x + sgn * k * Dbg;
-                    if (p.texFill < 2.5f) su.x = saturate(2 * au - px);
-                    else {
-                        float2 hi2 = dl(tDisp, xi, y, W), mid2 = eB; int ex = -1; float Efg = e0;
-                        for (int j = 1; j <= 48 && ex < 0; j++) { int q = clamp(xi - dirBg * j, 0, W - 1);
-                            float2 lo2 = dl(tDisp, q - dirBg, y, W);
-                            if ((eyeR > 0.5f ? hi2.g - lo2.g : hi2.r - lo2.r) <= T2) { ex = q; Efg = eyeR > 0.5f ? mid2.g : mid2.r; } hi2 = mid2; mid2 = lo2; }
-                        if (ex >= 0) su.x = saturate(px + dirBg * ((Dbg - Efg) * k + 1.0f / p.srcSize.x));
-                    }
-                }
-            }
-        }
-    }
+    float2 su = warpSrc(p, tDisp, sl, u, eyeR, k, sgn);
     float4 c;
     // Screen edge (ideas §3): the band the right eye sees past the left image's edge takes the edge texel instead of
     // black (a black bar in one eye reads as a window violation and flickers; offline haze 0.5022 -> 0.4968).
-    if (p.edgeClamp > 0.5f) su.x = clamp(su.x, 0.5f / p.srcSize.x, 1 - 0.5f / p.srcSize.x);
     if (p.hasScene > 1.5f) {
         // UI layer (alpha): solid UI (a > uiThresh) stays flat at screen depth in both eyes; translucent UI is warped
         // with the scene. A shifted sample may not carry more UI than this pixel has: there the scene snapshot
         // (taken before the UI) gives what the UI hides; without one, step away along the row (sfstereo).
         float au = tUi.sample(sp, u).a, lim = au + 0.06f;
-        float4 cw = warpFetch(p, tFinal, sl, su); float as0 = tUi.sample(sl, su).a;
+        float4 cw = warpColor(p, tFinal, tDisp, sl, u, su, eyeR, k, sgn); float as0 = tUi.sample(sl, su).a;
         if (as0 > lim) {
-            if (p.hasSnap > 0.5f) cw = float4(warpFetch(p, tScene, sl, su).rgb, 1);
+            if (p.hasSnap > 0.5f) cw = float4(warpColor(p, tScene, tDisp, sl, u, su, eyeR, k, sgn).rgb, 1);
             else {
                 float2 st = float2(sgn * 2 / p.srcSize.x, 0); float2 q = su; bool ok = false;
                 for (int h = 1; h <= 24 && !ok; h++) { q = su + st * h; if (tUi.sample(sl, q).a <= lim) ok = true; }
@@ -206,7 +232,7 @@ fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
             }
         }
         c = mix(cw, tFinal.sample(sp, u), smoothstep(p.uiThresh * 0.75f, p.uiThresh * 1.25f, au));
-    } else c = warpFetch(p, p.hasScene > 0.5f ? tScene : tFinal, sl, su);
+    } else c = warpColor(p, p.hasScene > 0.5f ? tScene : tFinal, tDisp, sl, u, su, eyeR, k, sgn);
     if ((su.x < 0 || su.x > 1) && p.edgeClamp < 0.5f) c = float4(0, 0, 0, 1);
     if (p.hasScene > 0.5f && p.hasScene < 1.5f) {   // back-buffer snapshot: what differs from it is UI, kept flat
         float4 f0 = tFinal.sample(sp, u); float4 s0 = tScene.sample(sp, u);

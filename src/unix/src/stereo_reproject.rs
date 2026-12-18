@@ -86,7 +86,7 @@ struct Params {
     edge_clamp: f32,
     cubic: f32,
     bisect: f32,
-    pad1: f32,
+    aa: f32,
 }
 
 struct Cfg {
@@ -109,6 +109,7 @@ struct Cfg {
     edge_clamp: f32,
     cubic: f32,
     bisect: f32,
+    aa: f32,
 }
 
 fn envf(k: &str, d: f32) -> f32 {
@@ -140,6 +141,8 @@ fn cfg() -> &'static Cfg {
             edge_clamp: if std::env::var("M4DX_STEREO_EDGE").is_ok_and(|v| v.trim() == "black") { 0.0 } else { 1.0 },
             cubic: if std::env::var("M4DX_STEREO_RESAMPLE").is_ok_and(|v| v.trim() == "linear") { 0.0 } else { 1.0 },
             bisect: envf("M4DX_STEREO_BISECT", 3.0).clamp(0.0, 12.0).round(),
+            // silhouette supersampling radius in px (2x2 sub-pixel marches where the disparity map jumps); 0 = off
+            aa: envf("M4DX_STEREO_AA", 0.0).clamp(0.0, 8.0),
         };
         eprintln!(
             "m4dx: stereo reproject: near {} cm, eye shares {:?}, fill {}, env_g {}, ema {}, steps {}, depth reversed {:?}, cubic {}",
@@ -301,7 +304,7 @@ impl Reproject {
             edge_clamp: c.edge_clamp,
             cubic: c.cubic,
             bisect: c.bisect,
-            pad1: 0.0,
+            aa: c.aa,
         };
         if let (Some(k), true) = (cursor, c.cursor) {
             p.cursor = [k.x, k.y];
