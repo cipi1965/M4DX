@@ -69,7 +69,7 @@ fn bytes_per_pixel(f: MTLPixelFormat) -> Option<u32> {
     match f {
         MTLPixelFormat::RGBA8Unorm | MTLPixelFormat::RGBA8Unorm_sRGB | MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::BGRA8Unorm_sRGB | MTLPixelFormat::RGB10A2Unorm | MTLPixelFormat::BGR10A2Unorm => Some(4),
         MTLPixelFormat::RGBA16Float => Some(8),
-        MTLPixelFormat::RG16Float | MTLPixelFormat::RG11B10Float => Some(4),
+        MTLPixelFormat::RG16Float | MTLPixelFormat::RG11B10Float | MTLPixelFormat::RG16Unorm => Some(4),
         _ => None,
     }
 }
@@ -247,8 +247,10 @@ pub fn finish(p: Pending, last: u64, done: impl Fn() -> u64) {
     for (name, buf, w, h, f) in &p.out {
         let len = (w * h * bytes_per_pixel(*f).unwrap_or(4)) as usize;
         let px = unsafe { std::slice::from_raw_parts(buf.cpu_ptr as *const u8, len) };
-        if *f == MTLPixelFormat::RG16Float {
-            let path = PathBuf::from(format!("{prefix}-{}-{name}.f16", p.n));
+        // Raw: the env map (RG16Float) and RG16Unorm (UE's velocity) as stored.
+        if *f == MTLPixelFormat::RG16Float || *f == MTLPixelFormat::RG16Unorm {
+            let ext = if *f == MTLPixelFormat::RG16Float { "f16" } else { "u16" };
+            let path = PathBuf::from(format!("{prefix}-{}-{name}.{ext}", p.n));
             match std::fs::write(&path, px) {
                 Ok(()) => eprintln!("m4dx: stereo compare: {} ({w}x{h}, {f:?})", path.display()),
                 Err(e) => eprintln!("m4dx: stereo compare: {} failed: {e}", path.display()),

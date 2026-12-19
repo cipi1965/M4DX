@@ -790,6 +790,9 @@ fn convert_rewritten(code: &[u8], rootsig: Option<&RootSig>, opts: &msc::Options
         });
         match r {
             Ok(Some((p, applied))) => {
+                if opts.stereo.is_some() && applied & crate::dxilconv::rw::STEREO_SHIFT == 0 {
+                    eprintln!("m4dx: stereo sbs: shader {hash:016x}: SV_Position not shifted (rewrite refused it): its right-eye draws land at the left eye's place");
+                }
                 if let Some(dir) = std::env::var_os("M4DX_TYPED_PAD_DUMP") {
                     let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{hash:016x}.rw{applied:x}.dxil")), &p);
                     let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{hash:016x}.orig.dxil")), code);
@@ -797,7 +800,12 @@ fn convert_rewritten(code: &[u8], rootsig: Option<&RootSig>, opts: &msc::Options
                 rewritten = p;
                 &rewritten[..]
             }
-            Ok(None) => code,
+            Ok(None) => {
+                if opts.stereo.is_some() {
+                    eprintln!("m4dx: stereo sbs: shader {hash:016x}: SV_Position not shifted (no rewrite applied): its right-eye draws land at the left eye's place");
+                }
+                code
+            }
             Err(e) => {
                 eprintln!("m4dx: shader {hash:016x}: {e}; using it as it is");
                 code
