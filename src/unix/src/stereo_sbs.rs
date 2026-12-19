@@ -111,8 +111,9 @@ struct State {
     /// twin the right eye reads before writing (or never writes) holds the left eye's data, not uninitialised memory
     /// (Satisfactory: NaN in bloom twins turned the right eye green). `M4DX_STEREO_TWIN_INIT=0` turns it off.
     fresh: Vec<(Arc<Texture>, Arc<Texture>)>,
-    /// A camera pass (twinned depth) went into a right stream this frame (reset at present): from then on, passes into
-    /// shared colour targets run again in the right eye (`rerun_shared`).
+    /// A camera pass (twinned depth) went into a right stream: from then on, passes into shared colour targets run again in
+    /// the right eye (`rerun_shared`). Not reset per frame: engines submit lists from several threads, and a frame's
+    /// post-processing list can reach `extend` before its camera list (Satisfactory: one-frame green bloom flashes).
     camera_seen: bool,
     /// Pipelines the right eye has drawn with (their variant jobs go first).
     drawn: std::collections::HashSet<u64>,
@@ -587,7 +588,7 @@ fn right_stream(st: &mut State, mut bytes: &[u8], heaps: &mut Vec<u64>, n: &mut 
     // Only passes with a camera depth target draw 3D geometry; the others (UI, composites, post) keep
     // the original pipelines, so the UI stays flat.
     let mut pass_shift = false;
-    // A pass into shared (non-twin) colour targets after this frame's first camera pass: run again in the right eye.
+    // A pass into shared (non-twin) colour targets once a camera pass was seen: run again in the right eye.
     let mut pass_rerun = false;
     let mut pass_counted = false;
     let mut so_bound = false;
@@ -876,7 +877,6 @@ fn passlog_push(s: &str) {
 
 /// Present (active()): counts frames for M4DX_STEREO_PASSES.
 pub fn on_present() {
-    state().lock().unwrap().camera_seen = false;
     let f = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
     if passes_frame() == Some(f - 1) {
         let path = std::env::var("M4DX_STEREO_PASSES_PATH").unwrap_or_else(|_| "/tmp/m4dx-stereo-passes.txt".into());
