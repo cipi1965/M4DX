@@ -197,11 +197,19 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
     let s = map.get_mut(&c.feature).unwrap();
     // Each texture as the scaler can take it: the game's own, or a scratch copy with the usage it needs.
     let games: [&ProtocolObject<dyn MTLTexture>; 4] = [&color.mtl, &depth.mtl, &motion.mtl, &output.mtl];
+    let owners: [&Arc<Texture>; 4] = [&color, &depth, &motion, &output];
     let mut used: [Option<Retained<ProtocolObject<dyn MTLTexture>>>; 4] = [None, None, None, None];
     for i in 0..4 {
         let need = s.usage[i];
         if games[i].usage().contains(need) {
             continue;
+        }
+        // M4DX_RT_COMPRESS dropped ShaderWrite (the scaler writes the output, may read inputs as storage): record it as a
+        // UAV use, so the next session creates the texture with ShaderWrite and this per-frame copy goes away.
+        if need.contains(MTLTextureUsage::ShaderWrite) {
+            if let Some(r) = owners[i].rtc.as_deref() {
+                r.note_uav();
+            }
         }
         if s.scratch[i].as_ref().is_none_or(|t| t.width() != games[i].width() || t.height() != games[i].height()) {
             s.scratch[i] = scratch_like(device, games[i], need);
