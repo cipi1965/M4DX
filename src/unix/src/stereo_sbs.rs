@@ -114,6 +114,8 @@ struct State {
     /// A camera pass (twinned depth) went into a right stream this frame (reset at present): from then on, passes into
     /// shared colour targets run again in the right eye (`rerun_shared`).
     camera_seen: bool,
+    /// Pipelines the right eye has drawn with (their variant jobs go first).
+    drawn: std::collections::HashSet<u64>,
     /// Texture and view resource IDs -> the twin's.
     ids: HashMap<u64, u64>,
     ids_dirty: bool,
@@ -317,9 +319,22 @@ impl State {
     fn variant(&mut self, h: u64) -> u64 {
         match self.variants.get(&h) {
             Some(Variant::Ready(v)) => return *v,
+            Some(Variant::Pending) => {
+                // Queued eagerly and drawn now: to the front of the queue (once).
+                if self.drawn.insert(h) {
+                    let mut q = compile_queue().lock().unwrap();
+                    if let Some(i) = q.iter().position(|(j, _)| *j == h) {
+                        if let Some(job) = q.remove(i) {
+                            q.push_front(job);
+                        }
+                    }
+                }
+                return h;
+            }
             Some(_) => return h,
             None => {}
         }
+        self.drawn.insert(h);
         let Some(src) = self.srcs.get(&h).cloned() else {
             // Not a graphics pipeline we know (or a compute one): as it is.
             self.variants.insert(h, Variant::Failed);
@@ -443,7 +458,24 @@ pub fn note_pipeline(handle: u64, device: &Arc<Device>, p: &wire::m4dx_pipeline_
         so,
         rootsig,
     };
-    state().lock().unwrap().srcs.insert(handle, Arc::new(src));
+    let src = Arc::new(src);
+    let mut st = state().lock().unwrap();
+    st.srcs.insert(handle, src.clone());
+    // Eager variants (M4DX_STEREO_EAGER=0: only on first draw): depth-tested pipelines are compiled in the background as
+    // the game creates them (engines precache PSOs at load), so a depth prepass and its base pass get their variants
+    // together. Lazily, one could draw shifted while the other wasn't yet: Satisfactory's base-pass grass then failed
+    // its depth-equal test in the right eye (holes in the G-buffer).
+    if eager() && !sync_variants() && p.dsv_format != 0 && p.depth_enable != 0 {
+        st.variants.insert(handle, Variant::Pending);
+        drop(st);
+        compile_queue().lock().unwrap().push_back((handle, src));
+        compile_cv().notify_one();
+    }
+}
+
+fn eager() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_STEREO_EAGER").map_or(true, |v| v != "0"))
 }
 
 /// A texture view was created (`view_create`, not the whole-texture case).
@@ -494,6 +526,7 @@ pub fn on_release(h: u64, obj: &Object) {
             }
             Object::Pipeline(_) => {
                 st.srcs.remove(&h);
+                st.drawn.remove(&h);
                 if let Some(Variant::Ready(v)) = st.variants.remove(&h) {
                     free.push(v);
                 }
