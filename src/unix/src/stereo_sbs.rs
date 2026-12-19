@@ -214,7 +214,7 @@ fn eligible(t: &Texture, aspects: &[(u32, u32)], make: Make) -> bool {
     aspects.iter().any(|a| same_aspect(t.width, t.height, *a))
 }
 
-fn make_twin(t: &Texture) -> Option<Arc<Texture>> {
+pub(crate) fn make_twin(t: &Texture) -> Option<Arc<Texture>> {
     let m = &t.mtl;
     let d = MTLTextureDescriptor::new();
     unsafe {

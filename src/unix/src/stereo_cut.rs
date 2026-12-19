@@ -47,6 +47,10 @@ pub struct Pass {
     pub depth: Option<Tex>,
     pub depth_ro: bool,
     pub draws: u32,
+    /// The render targets' handles (as bound), for a snapshot copy recorded into the list.
+    pub rt_h: Vec<u64>,
+    /// Byte offset in its list where the pass ends (the record that ended it, or the list's end).
+    pub end: u32,
 }
 
 #[derive(Clone)]
@@ -92,6 +96,8 @@ struct SceneRule {
     tex: usize,
     bb: bool,
     k: u32,
+    /// Right after the k-th pass into it, inside its list (a copy recorded into the stream), not after the list.
+    mid: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -138,6 +144,9 @@ impl Roles {
 pub struct Snap {
     pub scene: Option<Tex>,
     pub depth: Option<Tex>,
+    /// Mid-list scene snapshot (SceneRule::mid): (byte offset in the list, source handle, snapshot texture handle).
+    /// Queue::submit records a copy there into the list's stream; `scene` is then left to it.
+    pub mid: Option<(usize, u64, u64)>,
 }
 
 #[derive(Default)]
@@ -156,6 +165,9 @@ struct State {
     plan: (Option<SceneRule>, Option<DepthRule>),
     scene_snap: Option<Mtl<ProtocolObject<dyn MTLTexture>>>,
     depth_snap: Option<Mtl<ProtocolObject<dyn MTLTexture>>>,
+    /// The mid-list scene snapshot's target as a layer texture and its handle (a copy record names it); its Metal
+    /// texture is `scene_snap` then. Replaced ones stay registered (a size change is rare).
+    scene_mid: Option<(Tex, u64)>,
     /// Replaced snapshot textures, kept until no command buffer can still use them (presents counted).
     retired: Vec<(u64, Mtl<ProtocolObject<dyn MTLTexture>>)>,
     presents: u64,
@@ -196,11 +208,13 @@ fn tex(h: u64) -> Option<Tex> {
 
 /// Appends one list's events.
 fn scan(evs: &mut Vec<Ev>, list: u32, mut bytes: &[u8]) {
+    let total = bytes.len();
+    let mut off: usize;
     let mut cur: Option<Pass> = None;
-    let flush = |evs: &mut Vec<Ev>, cur: &mut Option<Pass>| {
+    let flush = |evs: &mut Vec<Ev>, cur: &mut Option<Pass>, off: usize| {
         if let Some(p) = cur.take() {
             if p.draws > 0 {
-                evs.push(Ev { list, kind: Kind::Pass(p.clone()) });
+                evs.push(Ev { list, kind: Kind::Pass(Pass { end: off as u32, ..p.clone() }) });
             }
             // Same targets stay bound: keep counting into a new pass entry.
             *cur = Some(Pass { draws: 0, ..p });
@@ -212,14 +226,17 @@ fn scan(evs: &mut Vec<Ev>, list: u32, mut bytes: &[u8]) {
             break;
         }
         let rec = &bytes[..size];
+        off = total - bytes.len();
         bytes = &bytes[size..];
         match h.op as u32 {
             wire::M4DX_OP_SET_RENDER_TARGETS => {
                 let Some(c) = read::<wire::m4dx_cmd_set_render_targets>(rec) else { continue };
-                flush(evs, &mut cur);
-                let rts = (0..c.count.min(8) as usize).filter_map(|i| tex(c.rt[i].texture)).collect();
+                flush(evs, &mut cur, off);
+                let n = c.count.min(8) as usize;
+                let rts = (0..n).filter_map(|i| tex(c.rt[i].texture)).collect();
+                let rt_h = (0..n).filter(|&i| tex(c.rt[i].texture).is_some()).map(|i| c.rt[i].texture).collect();
                 let depth = if c.has_depth & 1 != 0 { tex(c.depth.texture) } else { None };
-                cur = Some(Pass { rts, depth, depth_ro: c.has_depth & 2 != 0, draws: 0 });
+                cur = Some(Pass { rts, depth, depth_ro: c.has_depth & 2 != 0, draws: 0, rt_h, end: 0 });
             }
             wire::M4DX_OP_DRAW | wire::M4DX_OP_DRAW_INDEXED | wire::M4DX_OP_EXECUTE_INDIRECT => {
                 if let Some(p) = cur.as_mut() {
@@ -228,28 +245,28 @@ fn scan(evs: &mut Vec<Ev>, list: u32, mut bytes: &[u8]) {
             }
             wire::M4DX_OP_COPY_TEXTURE => {
                 let Some(c) = read::<wire::m4dx_cmd_copy_texture>(rec) else { continue };
-                flush(evs, &mut cur);
+                flush(evs, &mut cur, off);
                 if let Some(t) = tex(c.dst) {
                     evs.push(Ev { list, kind: Kind::Written(t) });
                 }
             }
             wire::M4DX_OP_RESOLVE => {
                 let Some(c) = read::<wire::m4dx_cmd_resolve>(rec) else { continue };
-                flush(evs, &mut cur);
+                flush(evs, &mut cur, off);
                 if let Some(t) = tex(c.dst) {
                     evs.push(Ev { list, kind: Kind::Written(t) });
                 }
             }
             wire::M4DX_OP_CLEAR_RTV => {
                 let Some(c) = read::<wire::m4dx_cmd_clear_rtv>(rec) else { continue };
-                flush(evs, &mut cur);
+                flush(evs, &mut cur, off);
                 if let Some(t) = tex(c.texture) {
                     evs.push(Ev { list, kind: Kind::ClearRtv(t) });
                 }
             }
             wire::M4DX_OP_CLEAR_DSV => {
                 let Some(c) = read::<wire::m4dx_cmd_clear_dsv>(rec) else { continue };
-                flush(evs, &mut cur);
+                flush(evs, &mut cur, off);
                 if let Some(t) = tex(c.texture) {
                     let v = (c.flags & 1 != 0 && c.has_rect == 0).then_some(c.depth);
                     evs.push(Ev { list, kind: Kind::ClearDsv(t, v) });
@@ -259,7 +276,7 @@ fn scan(evs: &mut Vec<Ev>, list: u32, mut bytes: &[u8]) {
                 let Some(c) = read::<wire::m4dx_cmd_barrier>(rec) else { continue };
                 const SRV: u32 = 0x40 | 0x80;
                 if c.texture != 0 && c.state_after & SRV != 0 && c.state_before & SRV == 0 {
-                    flush(evs, &mut cur);
+                    flush(evs, &mut cur, off);
                     if let Some(t) = tex(c.texture) {
                         evs.push(Ev { list, kind: Kind::Srv(t) });
                     }
@@ -270,7 +287,7 @@ fn scan(evs: &mut Vec<Ev>, list: u32, mut bytes: &[u8]) {
     }
     if let Some(p) = cur.take() {
         if p.draws > 0 {
-            evs.push(Ev { list, kind: Kind::Pass(p) });
+            evs.push(Ev { list, kind: Kind::Pass(Pass { end: total as u32, ..p }) });
         }
     }
 }
@@ -305,16 +322,24 @@ pub fn on_submit(queue: usize, lists: &[wire::m4dx_cmd_list]) -> Option<Vec<(usi
         if crate::stereo_near::enabled() {
             crate::stereo_near::scan_list(bytes, depth_rule.map_or(0, |r| r.tex));
         }
-        let mut snap = Snap { scene: None, depth: None };
+        let mut snap = Snap { scene: None, depth: None, mid: None };
         for e in &f.evs[start..] {
             let Kind::Pass(p) = &e.kind else { continue };
             if let Some(r) = scene_rule {
                 if f.scene_done.is_none() {
-                    let hit = p.rts.iter().find(|t| if r.bb { t.is_back_buffer() } else { id(t) == r.tex });
-                    if let Some(t) = hit {
+                    let hit = p.rts.iter().position(|t| if r.bb { t.is_back_buffer() } else { id(t) == r.tex });
+                    if let Some(j) = hit {
                         f.scene_writes += 1;
                         if f.scene_writes == r.k {
-                            snap.scene = Some(t.clone());
+                            let t = &p.rts[j];
+                            if r.mid {
+                                if let (Some(&h), Some(dst)) = (p.rt_h.get(j), mid_target(&mut st.scene_mid, &mut st.scene_snap, &mut st.retired, st.presents, t)) {
+                                    snap.mid = Some((p.end as usize, h, dst));
+                                    snap.scene = Some(t.clone());
+                                }
+                            } else {
+                                snap.scene = Some(t.clone());
+                            }
                         }
                     }
                 }
@@ -382,6 +407,33 @@ fn snap_texture(src: &Texture) -> Option<Mtl<ProtocolObject<dyn MTLTexture>>> {
     Some(Mtl(t))
 }
 
+/// `M4DX_STEREO_MID_SNAP=0`: no mid-list scene snapshots (module doc: Hellblade's tonemap and UI in one list).
+fn mid_snapshots() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_STEREO_MID_SNAP").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The mid-list scene snapshot's target for `src` (made or remade to fit): its handle. `snap` becomes its Metal texture.
+fn mid_target(
+    mid: &mut Option<(Tex, u64)>,
+    snap: &mut Option<Mtl<ProtocolObject<dyn MTLTexture>>>,
+    retired: &mut Vec<(u64, Mtl<ProtocolObject<dyn MTLTexture>>)>,
+    presents: u64,
+    src: &Texture,
+) -> Option<u64> {
+    let ok = mid.as_ref().is_some_and(|(t, _)| t.width == src.width && t.height == src.height && t.mtl.pixelFormat() == src.mtl.pixelFormat());
+    if !ok {
+        let t = crate::stereo_sbs::make_twin(src)?;
+        let h = crate::handles::into_handle(crate::handles::Object::Texture(t.clone()));
+        if let Some(old) = snap.take() {
+            retired.push((presents, old));
+        }
+        *snap = Some(Mtl(t.mtl.0.clone()));
+        *mid = Some((t, h));
+    }
+    mid.as_ref().map(|(_, h)| *h)
+}
+
 fn fits(t: &Option<Mtl<ProtocolObject<dyn MTLTexture>>>, src: &Texture) -> bool {
     t.as_ref().is_some_and(|t| t.width() == src.width as usize && t.height() == src.height as usize && t.pixelFormat() == src.mtl.pixelFormat())
 }
@@ -395,7 +447,8 @@ pub fn snapshot(q: &crate::queue::Queue, s: &Snap) {
         let mut g = STATE.lock().unwrap();
         let Some(st) = g.as_mut() else { return };
         let presents = st.presents;
-        for (src, slot) in [(&s.scene, 0), (&s.depth, 1)] {
+        let scene = if s.mid.is_some() { &None } else { &s.scene };
+        for (src, slot) in [(scene, 0), (&s.depth, 1)] {
             // Plain 2D textures only (an MSAA or array source would need a resolve or a slice choice).
             let Some(src) = src.as_ref().filter(|t| t.mtl.textureType() == MTLTextureType::Type2D) else { continue };
             let cur = if slot == 0 { &mut st.scene_snap } else { &mut st.depth_snap };
@@ -481,6 +534,34 @@ pub fn end_frame(back: &[Tex]) -> Option<FrameCut> {
         );
     }
     st.last_kind = kind;
+    // M4DX_STEREO_CUT_FRAMES=<n>[@<from>]: one line per present for n presents from present <from> (default 2000; lists, back-buffer passes and
+    // their lists, kind, snapshot rules met), to see how a game's frames fall between presents.
+    // `<n>@<from>` starts at present <from>.
+    static FRAMES: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    let (nf, from) = *FRAMES.get_or_init(|| {
+        let v = std::env::var("M4DX_STEREO_CUT_FRAMES").unwrap_or_default();
+        let (n, f) = v.split_once('@').unwrap_or((&v, "2000"));
+        (n.trim().parse().unwrap_or(0), f.trim().parse().unwrap_or(2000))
+    });
+    if nf != 0 && (from..from + nf).contains(&(presents as u64)) {
+        let bbp: Vec<String> = f
+            .evs
+            .iter()
+            .filter_map(|e| match &e.kind {
+                Kind::Pass(p) if p.rts.iter().any(|t| back.iter().any(|b| id(b) == id(t))) => Some(format!("l{}d{}", e.list, p.draws)),
+                _ => None,
+            })
+            .collect();
+        eprintln!(
+            "m4dx: stereo cut frame {presents}: {} lists, {} events, bb passes [{}], kind {kind}, scene_done {:?} depth_done {:?} plan scene {:?}",
+            f.lists,
+            f.evs.len(),
+            bbp.join(" "),
+            f.scene_done.map(|r| r.k),
+            f.depth_done.map(|r| r.cut),
+            roles.scene_rule.map(|r| r.k)
+        );
+    }
     // M4DX_STEREO_CUT_DUMP=<present>: log that frame's events once (pass order, targets, depth), for new games.
     static DUMP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let dump = *DUMP.get_or_init(|| std::env::var("M4DX_STEREO_CUT_DUMP").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
@@ -628,18 +709,29 @@ pub fn analyze(evs: &[Ev], bw: u32, bh: u32) -> Roles {
         let k = (0..=*s).filter(|&i| pass(i).is_some_and(|p| p.rts.iter().any(|x| id(x) == id(t)))).count() as u32;
         // A snapshot is taken at the end of the list: nothing may write the scene later in that list.
         r.scene_ok = !(s + 1..evs.len()).any(|i| evs[i].list == evs[*s].list && evs[i].writes(id(t)));
-        r.scene_rule = Some(SceneRule { tex: id(t), bb: false, k });
+        r.scene_rule = Some(SceneRule { tex: id(t), bb: false, k, mid: false });
         r.scene = Some(t.clone());
     } else if let Some(b) = bb_pass {
         // No UI layer: the back buffer after the first list that writes it, if a later list writes it too
         // (sfstereo's ui_snap_bind; the compose takes the difference to the final image as the UI).
         let first_list = evs[b].list;
         let later = (b + 1..evs.len()).any(|i| evs[i].list != first_list && pass(i).is_some_and(|p| p.rts.iter().any(is_bb)));
+        // Or, without a later list, if a later pass of the same list writes it: the back buffer right after its first
+        // pass (Hellblade: tonemap, then the UI, in one list), by a copy recorded into the list there.
+        let mid = !later && mid_snapshots() && (b + 1..evs.len()).any(|i| evs[i].list == first_list && pass(i).is_some_and(|p| p.rts.iter().any(is_bb)));
+        if mid {
+            r.scene_bb = true;
+            r.scene_ok = true;
+            r.scene_rule = Some(SceneRule { tex: 0, bb: true, k: 1, mid: true });
+            if let Some(Kind::Pass(p)) = evs.get(b).map(|e| &e.kind) {
+                r.scene = p.rts.iter().find(|t| is_bb(t)).cloned();
+            }
+        }
         if later {
             let k = (b..evs.len()).filter(|&i| evs[i].list == first_list && pass(i).is_some_and(|p| p.rts.iter().any(is_bb))).count() as u32;
             r.scene_bb = true;
             r.scene_ok = true;
-            r.scene_rule = Some(SceneRule { tex: 0, bb: true, k });
+            r.scene_rule = Some(SceneRule { tex: 0, bb: true, k, mid: false });
             if let Some(Kind::Pass(p)) = evs.get(b).map(|e| &e.kind) {
                 r.scene = p.rts.iter().find(|t| is_bb(t)).cloned();
             }

@@ -1109,7 +1109,28 @@ fn spec_miss_why(carried: bool, actual: &ChunkIn, guess: &ChunkIn) -> &'static s
         for (i, snap) in cuts {
             // The own list's place among all of them (sbs interleaves right-eye lists).
             let i = lists.iter().position(|l| l.data == own[i].data && l.size == own[i].size).unwrap_or(i).max(start);
-            self.submit_lists(&lists[start..=i], one_cb)?;
+            if let Some((at, src, dst)) = snap.mid {
+                // Mid-list scene snapshot: the list again with a whole-texture copy recorded where the pass ends (the
+                // encoder orders it like any copy in the list); encoded here (enc 0), not by the async encoder.
+                let l = lists[i];
+                let bytes = unsafe { std::slice::from_raw_parts(l.data as *const u8, l.size as usize) };
+                let at = at.min(bytes.len());
+                let mut c: wire::m4dx_cmd_copy_texture = unsafe { std::mem::zeroed() };
+                c.h = wire::m4dx_cmd_header { op: wire::M4DX_OP_COPY_TEXTURE as u16, flags: 0, size: std::mem::size_of::<wire::m4dx_cmd_copy_texture>() as u32 };
+                c.src = src;
+                c.dst = dst;
+                let rec = unsafe { std::slice::from_raw_parts(&c as *const _ as *const u8, std::mem::size_of_val(&c)) };
+                let mut v = Vec::with_capacity(bytes.len() + rec.len());
+                v.extend_from_slice(&bytes[..at]);
+                v.extend_from_slice(rec);
+                v.extend_from_slice(&bytes[at..]);
+                let mut part: Vec<wire::m4dx_cmd_list> = lists[start..i].to_vec();
+                part.push(wire::m4dx_cmd_list { data: v.as_ptr() as u64, size: v.len() as u64, enc: 0 });
+                self.submit_lists(&part, one_cb)?;
+                drop(v);
+            } else {
+                self.submit_lists(&lists[start..=i], one_cb)?;
+            }
             crate::stereo_cut::snapshot(self, &snap);
             start = i + 1;
         }
