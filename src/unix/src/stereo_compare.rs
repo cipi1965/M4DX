@@ -69,7 +69,7 @@ fn bytes_per_pixel(f: MTLPixelFormat) -> Option<u32> {
     match f {
         MTLPixelFormat::RGBA8Unorm | MTLPixelFormat::RGBA8Unorm_sRGB | MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::BGRA8Unorm_sRGB | MTLPixelFormat::RGB10A2Unorm | MTLPixelFormat::BGR10A2Unorm => Some(4),
         MTLPixelFormat::RGBA16Float => Some(8),
-        MTLPixelFormat::RG16Float | MTLPixelFormat::RG11B10Float | MTLPixelFormat::RG16Unorm => Some(4),
+        MTLPixelFormat::RG16Float | MTLPixelFormat::RG11B10Float | MTLPixelFormat::RG16Unorm | MTLPixelFormat::Depth32Float | MTLPixelFormat::Depth32Float_Stencil8 => Some(4),
         _ => None,
     }
 }
@@ -110,6 +110,8 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
         eprintln!("m4dx: stereo compare: present {n} has no UI cut (no depth/scene snapshot): the compose warps the whole frame");
     }
     // The cut's scene snapshot, dumped too (what the compose treats as "the frame without UI").
+    // The depth snapshot as raw f32 (depth plane): offline work on the disparity (tools/stereo).
+    let depth = cut.as_ref().and_then(|c| c.depth_snap.as_ref().map(|t| crate::device::Mtl(t.0.clone())));
     let scene = cut.as_ref().and_then(|c| {
         eprintln!("m4dx: stereo compare: present {n} cut kind {} scene_snap {} depth_snap {}", c.roles.kind(), c.scene_snap.is_some(), c.depth_snap.is_some());
         c.scene_snap.as_ref().map(|t| crate::device::Mtl(t.0.clone()))
@@ -158,6 +160,9 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
     if let Some(sc) = scene.as_ref() {
         srcs.push(("scene".into(), &sc.0, sc.0.width() as u32));
     }
+    if let Some(dp) = depth.as_ref() {
+        srcs.push(("depth".into(), &dp.0, dp.0.width() as u32));
+    }
     let mut out = Vec::new();
     let ce = cb.computeCommandEncoder()?;
     crate::queue::full_barrier(ProtocolObject::from_ref(&*ce));
@@ -169,8 +174,10 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
             continue;
         };
         let Some(buf) = Buffer::create(device, (tw * h * bpp) as u64, crate::wire::M4DX_HEAP_READBACK) else { continue };
+        // Depth with stencil: the depth plane only (raw f32).
+        let opt = if f == MTLPixelFormat::Depth32Float_Stencil8 { MTLBlitOption::DepthFromDepthStencil } else { MTLBlitOption::None };
         unsafe {
-            ce.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+            ce.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
                 t,
                 0,
                 0,
@@ -180,6 +187,7 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
                 0,
                 (tw * bpp) as usize,
                 (tw * h * bpp) as usize,
+                opt,
             );
         }
         out.push((name, buf, tw, h, f));
@@ -248,8 +256,12 @@ pub fn finish(p: Pending, last: u64, done: impl Fn() -> u64) {
         let len = (w * h * bytes_per_pixel(*f).unwrap_or(4)) as usize;
         let px = unsafe { std::slice::from_raw_parts(buf.cpu_ptr as *const u8, len) };
         // Raw: the env map (RG16Float) and RG16Unorm (UE's velocity) as stored.
-        if *f == MTLPixelFormat::RG16Float || *f == MTLPixelFormat::RG16Unorm {
-            let ext = if *f == MTLPixelFormat::RG16Float { "f16" } else { "u16" };
+        if matches!(*f, MTLPixelFormat::RG16Float | MTLPixelFormat::RG16Unorm | MTLPixelFormat::Depth32Float | MTLPixelFormat::Depth32Float_Stencil8) {
+            let ext = match *f {
+                MTLPixelFormat::RG16Float => "f16",
+                MTLPixelFormat::RG16Unorm => "u16",
+                _ => "f32",
+            };
             let path = PathBuf::from(format!("{prefix}-{}-{name}.{ext}", p.n));
             match std::fs::write(&path, px) {
                 Ok(()) => eprintln!("m4dx: stereo compare: {} ({w}x{h}, {f:?})", path.display()),
