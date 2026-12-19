@@ -428,10 +428,10 @@ index 0000000..fd0f3f8
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
 new file mode 100644
-index 0000000..0f1d0b3
+index 0000000..281f34e
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
-@@ -0,0 +1,1932 @@
+@@ -0,0 +1,2094 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -555,6 +555,8 @@ index 0000000..0f1d0b3
 +//                            which an earlier DxilModule::ReEmitDxilResources would undo.
 +
 +#include "m4dx_rewrite.h"
++
++#include <cmath>
 +
 +#include "dxc/DXIL/DxilCBuffer.h"
 +#include "dxc/DXIL/DxilConstants.h"
@@ -1089,6 +1091,9 @@ index 0000000..0f1d0b3
 +  struct OutStores {
 +    CallInst *c[4] = {nullptr, nullptr, nullptr, nullptr};
 +    bool ok = true;
++    // Every store per component (an output written in several branches has more than one; then ok is false).
++    std::vector<CallInst *> all[4];
++    bool dynamic = false; // a store with a dynamic or nonzero row, or a dynamic column, or in another function
 +  };
 +  std::map<unsigned, OutStores> outputStores(Function *F) {
 +    std::map<unsigned, OutStores> m;
@@ -1100,8 +1105,13 @@ index 0000000..0f1d0b3
 +      OutStores &o = m[(unsigned)id->getZExtValue()];
 +      ConstantInt *col = dyn_cast<ConstantInt>(so.get_colIndex());
 +      ConstantInt *row = dyn_cast<ConstantInt>(so.get_rowIndex());
-+      if (!col || !row || row->getZExtValue() != 0 || col->getZExtValue() > 3 ||
-+          CI->getParent()->getParent() != F || o.c[col->getZExtValue()]) {
++      if (!col || !row || row->getZExtValue() != 0 || col->getZExtValue() > 3 || CI->getParent()->getParent() != F) {
++        o.ok = false;
++        o.dynamic = true;
++        continue;
++      }
++      o.all[col->getZExtValue()].push_back(CI);
++      if (o.c[col->getZExtValue()]) {
 +        o.ok = false;
 +        continue;
 +      }
@@ -1153,10 +1163,23 @@ index 0000000..0f1d0b3
 +
 +  // The constant-buffer rows (buffer, 16-byte row) that `v` is computed from through float arithmetic
 +  // (the coefficients of a mul() chain). Other loads (buffers, textures, inputs) end the walk.
-+  void cbRows(Value *v, std::set<CbRow> &rows, std::set<Value *> &seen) {
-+    // Float values only: integer index arithmetic (and int-to-float conversions) is not a matrix row.
-+    if (!v->getType()->isFloatingPointTy() || seen.size() > 8192 || !seen.insert(v).second)
++  void cbRows(Value *v, std::set<CbRow> &rows, std::set<Value *> &seen, bool bits = false) {
++    // Float values only: integer index arithmetic (and int-to-float conversions) is not a matrix row. `bits`: an
++    // integer reached through bitcastI32toF32 (DXBC registers are untyped: a cbuffer value moved through an integer
++    // phi or select); only phis, selects and cbuffer loads are followed there.
++    if (seen.size() > 8192)
 +      return;
++    if (!v->getType()->isFloatingPointTy()) {
++      if (!bits || !v->getType()->isIntegerTy(32) ||
++          !(isa<PHINode>(v) || isa<SelectInst>(v) || isa<ExtractValueInst>(v) || isOp(v, DXIL::OpCode::CBufferLoad)))
++        return;
++    }
++    if (!seen.insert(v).second)
++      return;
++    if (isOp(v, DXIL::OpCode::BitcastI32toF32)) {
++      cbRows(cast<CallInst>(v)->getArgOperand(1), rows, seen, true);
++      return;
++    }
 +    if (ExtractValueInst *EV = dyn_cast<ExtractValueInst>(v)) {
 +      Value *agg = EV->getAggregateOperand();
 +      if (isOp(agg, DXIL::OpCode::CBufferLoadLegacy)) {
@@ -1181,12 +1204,12 @@ index 0000000..0f1d0b3
 +    }
 +    if (PHINode *P = dyn_cast<PHINode>(v)) {
 +      for (Value *in : P->incoming_values())
-+        cbRows(in, rows, seen);
++        cbRows(in, rows, seen, bits);
 +      return;
 +    }
 +    if (SelectInst *S = dyn_cast<SelectInst>(v)) {
-+      cbRows(S->getTrueValue(), rows, seen);
-+      cbRows(S->getFalseValue(), rows, seen);
++      cbRows(S->getTrueValue(), rows, seen, bits);
++      cbRows(S->getFalseValue(), rows, seen, bits);
 +      return;
 +    }
 +    if (isOp(v, DXIL::OpCode::FMad) || isOp(v, DXIL::OpCode::Fma) || isOp(v, DXIL::OpCode::Dot2) ||
@@ -1235,12 +1258,20 @@ index 0000000..0f1d0b3
 +    return nullptr;
 +  }
 +
-+  // x + w * d(w), built before `at`.
-+  Value *stereoX(CallInst *at, Value *x, Value *w, const float *p) {
-+    float K = p[0], zpd = p[1], pop = p[2], knee = p[3];
++  // x + w * d(w), built before `at`. zpd < 0: depth-relative, unit-free: the zero-parallax distance is -zpd times
++  // the near plane, zpd / w = -zpd * nr / w with `nr` the near plane read off SV_Position (needed only then): its
++  // clip z with reversed Z (z = near for every vertex), w - z with standard depth (flagged by pop < 0). The same nr
++  // serves the other clip positions (STEREO_PREV): their own z is not always a clip z.
++  Value *stereoX(CallInst *at, Value *x, Value *w, Value *nr, const float *p) {
++    float K = p[0], zpd = p[1], pop = std::fabs(p[2]), knee = p[3];
 +    IRBuilder<> B(at);
 +    auto c = [&](float v) { return ConstantFP::get(f32(), v); };
-+    Value *t = B.CreateFSub(c(1.0f), B.CreateFDiv(c(zpd), w));
++    Value *t;
++    if (zpd < 0.0f) {
++      t = B.CreateFSub(c(1.0f), B.CreateFDiv(B.CreateFMul(c(-zpd), nr), w));
++    } else {
++      t = B.CreateFSub(c(1.0f), B.CreateFDiv(c(zpd), w));
++    }
 +    Value *d;
 +    Value *lin = B.CreateSelect(B.CreateFCmpOLT(t, c(1.0f)), t, c(1.0f));
 +    if (knee > 0.0f) {
@@ -1278,7 +1309,7 @@ index 0000000..0f1d0b3
 +        posId = (int)E->GetID();
 +    if (posId < 0)
 +      return false;
-+    std::vector<CallInst *> xs, ws;
++    std::vector<CallInst *> xs, ws, zs;
 +    for (CallInst *CI : callsOf(M, DXIL::OpCode::StoreOutput)) {
 +      DxilInst_StoreOutput so(CI);
 +      ConstantInt *id = dyn_cast<ConstantInt>(so.get_outputSigId());
@@ -1293,7 +1324,10 @@ index 0000000..0f1d0b3
 +        xs.push_back(CI);
 +      else if (col->getZExtValue() == 3)
 +        ws.push_back(CI);
++      else if (col->getZExtValue() == 2)
++        zs.push_back(CI);
 +    }
++    const bool rel = p[1] < 0.0f;
 +    if (xs.size() != 1 || ws.size() != 1 || xs[0]->getParent()->getParent() != ws[0]->getParent()->getParent()) {
 +      unsupported++;
 +      return false;
@@ -1314,6 +1348,16 @@ index 0000000..0f1d0b3
 +      unsupported++;
 +      return false;
 +    }
++    // Depth-relative: SV_Position's clip z.
++    Value *z = nullptr;
++    if (rel) {
++      if (zs.size() != 1 || zs[0]->getParent()->getParent() != F ||
++          !DxilInst_StoreOutput(zs[0]).get_value()->getType()->isFloatTy()) {
++        unsupported++;
++        return false;
++      }
++      z = DxilInst_StoreOutput(zs[0]).get_value();
++    }
 +
 +    // The other clip positions (before anything changes, so the walks see the original values).
 +    struct Clip {
@@ -1327,36 +1371,119 @@ index 0000000..0f1d0b3
 +        for (auto &r : cbRowSet(v))
 +          pk.insert(r.key);
 +      auto stores = outputStores(F);
-+      std::string skipped;
++      std::string skipped, why;
++      // M4DX_STEREO_PREV_WHY (env, debug): why each user output was not taken as a clip position.
++      static const bool whyOn = getenv("M4DX_STEREO_PREV_WHY") != nullptr;
++      auto no = [&](const DxilSignatureElement *E, const char *r) {
++        if (whyOn)
++          why += std::string(why.empty() ? "" : ", ") + E->GetName() + std::to_string(E->GetSemanticStartIndex()) + " " + r;
++      };
 +      for (auto &E : DM.GetOutputSignature().GetElements()) {
-+        if ((int)E->GetID() == posId || E->GetOutputStream() != 0 || E->GetKind() != Semantic::Kind::Arbitrary ||
-+            E->GetRows() != 1 || E->GetCols() != 4 || !E->GetCompType().IsFloatTy())
++        if ((int)E->GetID() == posId || E->GetOutputStream() != 0 || E->GetKind() != Semantic::Kind::Arbitrary)
 +          continue;
++        if (E->GetRows() != 1 || E->GetCols() != 4 || !E->GetCompType().IsFloatTy()) {
++          no(E.get(), E->GetCols() == 3 ? "float3" : "not float4");
++          continue;
++        }
 +        auto it = stores.find(E->GetID());
-+        if (it == stores.end())
++        if (it == stores.end()) {
++          no(E.get(), "no stores");
 +          continue;
++        }
 +        OutStores &o = it->second;
-+        if (!o.ok || !o.c[0] || !o.c[1] || !o.c[2] || !o.c[3])
++        // (x, w) store pairs: one each, or (an output written in several branches) as many x as w stores, each x with
++        // the one w store of its own block.
++        std::vector<std::pair<CallInst *, CallInst *>> pairs;
++        if (o.ok && o.c[0] && o.c[1] && o.c[2] && o.c[3]) {
++          pairs.push_back({o.c[0], o.c[3]});
++        } else if (!o.dynamic && !o.all[0].empty() && o.all[0].size() == o.all[3].size()) {
++          for (CallInst *sx : o.all[0]) {
++            CallInst *sw = nullptr;
++            int n = 0;
++            for (CallInst *c : o.all[3])
++              if (c->getParent() == sx->getParent())
++                sw = c, n++;
++            if (n != 1) {
++              pairs.clear();
++              break;
++            }
++            pairs.push_back({sx, sw});
++          }
++        }
++        // A branch storing constants (x and w) is no position (UE's "no previous position": (0, 0, 0, 1)): left alone.
++        if (pairs.size() > 1)
++          pairs.erase(std::remove_if(pairs.begin(), pairs.end(),
++                                     [](auto &pr) {
++                                       return isa<Constant>(DxilInst_StoreOutput(pr.first).get_value()) &&
++                                              isa<Constant>(DxilInst_StoreOutput(pr.second).get_value());
++                                     }),
++                      pairs.end());
++        if (pairs.empty()) {
++          no(E.get(), o.dynamic ? "dynamic or nonzero row/column" : "stores not one per component, nor paired per block");
 +          continue;
-+        Value *cx = DxilInst_StoreOutput(o.c[0]).get_value();
-+        Value *cw = DxilInst_StoreOutput(o.c[3]).get_value();
-+        if (!cx->getType()->isFloatTy() || !cw->getType()->isFloatTy() || isa<Constant>(cw))
++        }
++        bool constW = false, camera = true, one = true;
++        std::set<CbRow> rx, rw;
++        for (auto &pr : pairs) {
++          Value *cx = DxilInst_StoreOutput(pr.first).get_value();
++          Value *cw = DxilInst_StoreOutput(pr.second).get_value();
++          if (!cx->getType()->isFloatTy() || !cw->getType()->isFloatTy() || isa<Constant>(cw)) {
++            constW = true;
++            break;
++          }
++          // One matrix product, from constant buffers SV_Position reads too (a light's matrix in a buffer
++          // of its own is not the camera's).
++          rx = cbRowSet(cx), rw = cbRowSet(cw);
++          for (auto *rs : {&rx, &rw})
++            for (auto &r : *rs)
++              camera &= pk.count(r.key) != 0;
++          one &= oneMatrix(rx, rw);
++          if (!camera || !one)
++            break;
++        }
++        if (constW) {
++          if (whyOn) {
++            std::string d = "constant w (" + std::to_string(pairs.size()) + " pairs:";
++            for (auto &pr : pairs) {
++              Value *cx = DxilInst_StoreOutput(pr.first).get_value(), *cw = DxilInst_StoreOutput(pr.second).get_value();
++              auto cv = [](Value *v) {
++                if (ConstantFP *f = dyn_cast<ConstantFP>(v))
++                  return std::to_string(f->getValueAPF().convertToFloat());
++                return std::string(isa<Constant>(v) ? "c" : "v");
++              };
++              d += " x " + cv(cx) + " w " + cv(cw) + ";";
++            }
++            no(E.get(), (d + ")").c_str());
++          }
 +          continue;
-+        // One matrix product, from constant buffers SV_Position reads too (a light's matrix in a buffer
-+        // of its own is not the camera's).
-+        std::set<CbRow> rx = cbRowSet(cx), rw = cbRowSet(cw);
-+        bool camera = true;
-+        for (auto *rs : {&rx, &rw})
-+          for (auto &r : *rs)
-+            camera &= pk.count(r.key) != 0;
-+        if (!camera || !oneMatrix(rx, rw))
++        }
++        if (!camera || !one) {
++          if (whyOn) {
++            std::set<uint64_t> ks;
++            for (auto *rs : {&rx, &rw})
++              for (auto &r : *rs)
++                ks.insert(r.key);
++            no(E.get(), (std::string(!camera ? "reads a cbuffer SV_Position doesn't" : "not one matrix") + (pairs.size() > 1 ? " (branches)" : "") + " (rows x " +
++                         std::to_string(rx.size()) + " w " + std::to_string(rw.size()) + ", cbs " + std::to_string(ks.size()) +
++                         (rx.size() == 1 && rw.size() == 1
++                              ? " x off " + std::to_string(rx.begin()->off) + (rx.begin()->base ? " dyn" : "") + " w off " +
++                                    std::to_string(rw.begin()->off) + (rw.begin()->base ? " dyn" : "") +
++                                    (rx.begin()->key == rw.begin()->key ? " same cb" : " other cb")
++                              : std::string()) +
++                         ")").c_str());
++          }
 +          continue;
-+        if (!laterStore(o.c[0], o.c[3], DT)) {
++        }
++        bool placed = true;
++        for (auto &pr : pairs)
++          placed &= laterStore(pr.first, pr.second, DT) != nullptr;
++        if (!placed) {
 +          skipped += (skipped.empty() ? "" : ", ") + std::string(E->GetName()) + std::to_string(E->GetSemanticStartIndex());
 +          unsupported++;
 +          continue;
 +        }
-+        clips.push_back({E.get(), o.c[0], o.c[3]});
++        for (auto &pr : pairs)
++          clips.push_back({E.get(), pr.first, pr.second});
 +      }
 +      note = "stereo prev: ";
 +      if (clips.empty())
@@ -1370,16 +1497,51 @@ index 0000000..0f1d0b3
 +                     : "");
 +      if (!skipped.empty())
 +        note += "; left alone (x and w stored in unrelated blocks): " + skipped;
++      if (!why.empty())
++        note += "; not clip positions: " + why;
 +    }
 +
-+    storeAt(X, at, stereoX(at, x, w, p));
-+    stereoPrevShifted = !clips.empty();
++    // Depth-relative: the near plane from SV_Position (see stereoX), built where both its z and w are stored.
++    Value *nr = nullptr;
++    CallInst *nat = at;
++    if (rel) {
++      nat = laterStore(at, zs[0], DT);
++      if (!nat) {
++        unsupported++;
++        return false;
++      }
++      IRBuilder<> B(nat);
++      nr = p[2] < 0.0f ? B.CreateFSub(w, z) : z;
++    }
++    // The other clip positions first (their stores' places are found on the unchanged function); with nr, each is
++    // stored where nr is available too.
++    stereoPrevShifted = false;
++    auto avail = [&](Value *v, Instruction *where) {
++      Instruction *I = dyn_cast<Instruction>(v);
++      return !I || (I != where && DT.dominates(I, where));
++    };
 +    for (Clip &c : clips) {
 +      CallInst *cat = laterStore(c.X, c.W, DT);
++      if (!cat)
++        continue;
++      Value *cnr = nr;
++      if (rel) {
++        if (avail(z, cat) && (p[2] >= 0.0f || avail(w, cat))) {
++          // SV_Position's z (and w) already computed here (e.g. a store in a branch after them): nr built locally.
++          IRBuilder<> B(cat);
++          cnr = p[2] < 0.0f ? B.CreateFSub(w, z) : z;
++        } else {
++          cat = laterStore(cat, nat, DT);
++          if (!cat)
++            continue;
++        }
++      }
 +      Value *cx = DxilInst_StoreOutput(c.X).get_value();
 +      Value *cw = DxilInst_StoreOutput(c.W).get_value();
-+      storeAt(c.X, cat, stereoX(cat, cx, cw, p));
++      storeAt(c.X, cat, stereoX(cat, cx, cw, cnr, p));
++      stereoPrevShifted = true;
 +    }
++    storeAt(X, nat, stereoX(nat, x, w, nr, p));
 +    return true;
 +  }
 +
@@ -2219,7 +2381,7 @@ index 0000000..0f1d0b3
 +         M4DX_REWRITE_CULL_TO_CLIP | M4DX_REWRITE_F16_RTZ | M4DX_REWRITE_MIN_LOD |
 +         M4DX_REWRITE_CUSTOM_BORDER | M4DX_REWRITE_TYPED_BOUNDS | M4DX_REWRITE_TYPED_UNTYPED |
 +         M4DX_REWRITE_HOIST_DERIVS | M4DX_REWRITE_STAGE_IO_SV | M4DX_REWRITE_STEREO_SHIFT |
-+         M4DX_REWRITE_STEREO_PREV | M4DX_REWRITE_RAW_LITE;
++         M4DX_REWRITE_STEREO_PREV | M4DX_REWRITE_RAW_LITE | M4DX_REWRITE_STEREO_REL;
 +}
 +
 +/// Runs the rewrites selected by `flags` (M4DX_REWRITE_*) on a DXIL container.
@@ -2366,10 +2528,10 @@ index 0000000..0f1d0b3
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
 new file mode 100644
-index 0000000..7e51102
+index 0000000..7fa098d
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,60 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3 (see m4dx_rewrite.cpp).
 +#pragma once
@@ -2405,6 +2567,8 @@ index 0000000..7e51102
 +                                        // (previous frame's, for velocity); *diag names them on success
 +  M4DX_REWRITE_RAW_LITE = 1u << 27,     // with RAW_BOUNDS: structured loads left to MSC, straddling structured
 +                                        // stores dropped whole (exact for matching strides)
++  M4DX_REWRITE_STEREO_REL = 1u << 28,   // caps only: STEREO_SHIFT takes zpd < 0 as depth-relative (zpd times the
++                                        // near plane, from the vertex's clip z; pop < 0 flags standard depth)
 +};
 +// Register-space offset of the hidden resources of M4DX_REWRITE_CUSTOM_BORDER.
 +#define M4DX_BORDER_SPACE 0x20000000u

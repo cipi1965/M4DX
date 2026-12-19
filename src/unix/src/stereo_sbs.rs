@@ -17,9 +17,12 @@
 //!   compiled on background threads; until one is ready, its draws use the original pipeline (no
 //!   parallax for them).
 //! - passes that write no twin (shadow maps, other non-camera targets) are left out: their result is
-//!   the same for both eyes and the left run made it. Queries are left out too. Compute dispatches
-//!   all run again (they may write twins through descriptors), and lists that name no twin at all
-//!   are left out.
+//!   the same for both eyes and the left run made it. Queries are left out too. Once a camera pass was
+//!   seen, every colour target gets a twin whatever its size (`twin_post`: the right eye runs after the
+//!   left one's whole submission, so shared intermediates would hold later or aliased data). Compute
+//!   dispatches after the frame's first camera pass run again (they may write twins through
+//!   descriptors); those before it (simulation, skinning, culling) don't (`pre_dispatch`). Lists that
+//!   name no twin at all are left out.
 //! - the back buffer has a twin too: the present pass shows it in the right half.
 //!
 //! Nothing here runs with the flag off: every entry point is behind `active()` (one relaxed load) or
@@ -54,8 +57,21 @@ pub fn params() -> [f32; 4] {
     static P: OnceLock<[f32; 4]> = OnceLock::new();
     *P.get_or_init(|| {
         let m = crate::stereo::model();
-        let p = [2.0 * m.max_disp, m.zpd, m.pop, m.knee];
-        eprintln!("m4dx: stereo sbs: right eye clip x += w * {:.4} * clamp(1 - {} / w, -{}, 1) (knee {})", p[0], p[1], p[2], p[3]);
+        // zpd is in metres (the model's unit); the rewrite compares it with the vertex's clip w, in the game's view units:
+        // M4DX_STEREO_UNIT_CM (centimetres per view unit, 100 by default) converts. UE's units are centimetres
+        // (M4DX_STEREO_UNIT_CM=1): with metres assumed there, every vertex got the far-plane shift (a flat image).
+        // Depth-relative when the model is and dxilconv can (unit-free): zpd < 0 = -(multiple of the near plane), from
+        // the vertex's clip z; pop < 0 flags standard (not reversed) depth, M4DX_STEREO_DEPTH_REVERSED=0.
+        let standard = std::env::var("M4DX_STEREO_DEPTH_REVERSED").is_ok_and(|v| v.trim() == "0");
+        let p = match m.zpd_near {
+            Some(z) if crate::dxilconv::has_stereo_rel() => [2.0 * m.max_disp, -z, if standard { -m.pop } else { m.pop }, m.knee],
+            _ => [2.0 * m.max_disp, m.zpd * (100.0 / crate::stereo_near::unit_cm()) as f32, m.pop, m.knee],
+        };
+        if p[1] < 0.0 {
+            eprintln!("m4dx: stereo sbs: right eye clip x += w * {:.4} * clamp(1 - {} * near / w, -{}, 1) (knee {}; near / w from clip z)", p[0], -p[1], p[2].abs(), p[3]);
+        } else {
+            eprintln!("m4dx: stereo sbs: right eye clip x += w * {:.4} * clamp(1 - {} / w, -{}, 1) (knee {})", p[0], p[1], p[2], p[3]);
+        }
         p
     })
 }
@@ -63,6 +79,8 @@ pub fn params() -> [f32; 4] {
 struct Twin {
     handle: u64,
     tex: Arc<Texture>,
+    /// The game's texture (M4DX_STEREO_COMPARE_TWINS dumps both).
+    orig: std::sync::Weak<Texture>,
 }
 
 struct ViewSrc {
@@ -105,6 +123,19 @@ unsafe impl Sync for PsoSrc {}
 struct State {
     /// Texture (Arc pointer) -> its twin, or None when it has none (decided once).
     twins: HashMap<usize, Option<Twin>>,
+    /// Twins made since the last `extend`: filled with their texture's content before the right eye uses them, so a
+    /// twin the right eye reads before writing (or never writes) holds the left eye's data, not uninitialised memory
+    /// (Satisfactory: NaN in bloom twins turned the right eye green). `M4DX_STEREO_TWIN_INIT=0` turns it off.
+    fresh: Vec<(Arc<Texture>, Arc<Texture>)>,
+    /// A camera pass (twinned depth) went into a right stream: from then on, passes into shared colour targets run again in
+    /// the right eye (`rerun_shared`). Not reset per frame: engines submit lists from several threads, and a frame's
+    /// post-processing list can reach `extend` before its camera list (Satisfactory: one-frame green bloom flashes).
+    camera_seen: bool,
+    /// A camera pass went into a right stream since the last present: compute dispatches before it (simulation,
+    /// skinning, culling) run once (`pre_dispatch`).
+    frame_camera: bool,
+    /// Pipelines the right eye has drawn with (their variant jobs go first).
+    drawn: std::collections::HashSet<u64>,
     /// Texture and view resource IDs -> the twin's.
     ids: HashMap<u64, u64>,
     ids_dirty: bool,
@@ -152,12 +183,21 @@ enum Make {
     Target,
     /// Any texture of a camera aspect (destination of a copy or resolve from a twin).
     Any,
+    /// A colour target or cleared RTV once a camera pass was seen (`twin_post`): any size or aspect.
+    Post,
 }
 
 /// Camera-sized: a 2D texture of a camera aspect (within a pixel of rounding), at least 32x32 (smaller
 /// pyramid levels and 1x1 exposure textures stay shared), private, and with `Make::Target` a render
 /// target or UAV.
 fn eligible(t: &Texture, aspects: &[(u32, u32)], make: Make) -> bool {
+    if make == Make::Post {
+        return t.array == 1
+            && t.depth == 1
+            && matches!(t.ty, MTLTextureType::Type2D | MTLTextureType::Type2DMultisample)
+            && t.mtl.usage().contains(MTLTextureUsage::RenderTarget)
+            && t.mtl.storageMode() != MTLStorageMode::Shared;
+    }
     if t.width < 32 || t.height < 32 || t.array != 1 || t.depth != 1 {
         return false;
     }
@@ -174,7 +214,7 @@ fn eligible(t: &Texture, aspects: &[(u32, u32)], make: Make) -> bool {
     aspects.iter().any(|a| same_aspect(t.width, t.height, *a))
 }
 
-fn make_twin(t: &Texture) -> Option<Arc<Texture>> {
+pub(crate) fn make_twin(t: &Texture) -> Option<Arc<Texture>> {
     let m = &t.mtl;
     let d = MTLTextureDescriptor::new();
     unsafe {
@@ -207,6 +247,47 @@ fn make_twin(t: &Texture) -> Option<Arc<Texture>> {
     }))
 }
 
+/// `M4DX_STEREO_RERUN_SHARED=0` turns off the right-eye rerun of passes into shared colour targets after the camera.
+/// Why it is on: the right eye runs after the whole ExecuteCommandLists, so a shared intermediate (UE's bloom blur
+/// targets, whose aspect isn't the camera's) holds whatever was last written there, often another texture aliased on the
+/// same memory (Satisfactory: inf in R and B -> green right eye, popping sky).
+/// `M4DX_STEREO_TWIN_POST=0`: colour targets after the camera keep the camera-size rule. Why it is on: the right eye runs
+/// after the left one's whole submission, so a shared intermediate (bloom blur targets, cloud and sky buffers, UI layers:
+/// sizes that aren't the camera's) holds the left eye's later writes or another texture aliased on the same memory by
+/// the time the right eye reads it (Satisfactory: green right eye, one-frame ghosts and flashes in its sky). Twins are
+/// separate allocations: the right eye's post-processing chain then has its own copy of every target.
+fn twin_post() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_STEREO_TWIN_POST").map_or(true, |v| v != "0"))
+}
+
+/// `M4DX_STEREO_PRE_DISPATCH=1`: the right eye also runs the dispatches that come before the frame's first camera pass.
+/// Off by default: those are camera-independent (GPU particle simulation, skinning, culling), and running them twice
+/// advances a simulation twice per frame (Satisfactory: one-frame particle flashes in the right eye).
+fn pre_dispatch() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_STEREO_PRE_DISPATCH").is_ok_and(|v| v == "1"))
+}
+
+/// Each right-eye list runs right after its own list (`M4DX_STEREO_INTERLEAVE=0`: after the whole submission, as before).
+/// Appended at the end, the right eye read shared buffers and textures in their end-of-submission state: Satisfactory's
+/// instanced foliage came out black (instance lists that later culling rewrote), and aliased transient memory gave
+/// one-frame flashes (popscan 10 s still clip: 6-17 major events -> 0).
+fn interleave() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_STEREO_INTERLEAVE").map_or(true, |v| v != "0"))
+}
+
+fn rerun_shared() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_STEREO_RERUN_SHARED").map_or(true, |v| v != "0"))
+}
+
+fn twin_init() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_STEREO_TWIN_INIT").map_or(true, |v| v != "0"))
+}
+
 static TWIN_BYTES: AtomicU64 = AtomicU64::new(0);
 
 impl State {
@@ -216,7 +297,7 @@ impl State {
         let key = Arc::as_ptr(t) as usize;
         match self.twins.get(&key) {
             Some(Some(w)) => return Some(w.handle),
-            Some(None) if make != Make::Any => return None,
+            Some(None) if !matches!(make, Make::Any | Make::Post) => return None,
             _ => {}
         }
         if make == Make::No {
@@ -242,7 +323,10 @@ impl State {
         }
         self.ids_dirty = true;
         let handle = handles::into_handle(Object::Texture(tw.clone()));
-        self.twins.insert(key, Some(Twin { handle, tex: tw }));
+        if t.mtl.sampleCount() == 1 && twin_init() {
+            self.fresh.push((t.clone(), tw.clone()));
+        }
+        self.twins.insert(key, Some(Twin { handle, tex: tw, orig: Arc::downgrade(&t) }));
         Some(handle)
     }
 
@@ -291,9 +375,22 @@ impl State {
     fn variant(&mut self, h: u64) -> u64 {
         match self.variants.get(&h) {
             Some(Variant::Ready(v)) => return *v,
+            Some(Variant::Pending) => {
+                // Queued eagerly and drawn now: to the front of the queue (once).
+                if self.drawn.insert(h) {
+                    let mut q = compile_queue().lock().unwrap();
+                    if let Some(i) = q.iter().position(|(j, _)| *j == h) {
+                        if let Some(job) = q.remove(i) {
+                            q.push_front(job);
+                        }
+                    }
+                }
+                return h;
+            }
             Some(_) => return h,
             None => {}
         }
+        self.drawn.insert(h);
         let Some(src) = self.srcs.get(&h).cloned() else {
             // Not a graphics pipeline we know (or a compute one): as it is.
             self.variants.insert(h, Variant::Failed);
@@ -345,6 +442,7 @@ fn compile_cv() -> &'static std::sync::Condvar {
 }
 
 static VARIANTS_READY: AtomicU32 = AtomicU32::new(0);
+static VARIANTS_FAILED: AtomicU32 = AtomicU32::new(0);
 
 fn compile_thread() {
     loop {
@@ -376,8 +474,10 @@ fn compile_thread() {
                 }
             }
             Err(e) => {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| eprintln!("m4dx: stereo sbs: right-eye pipeline failed ({e}); such draws show no parallax"));
+                let n = VARIANTS_FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    eprintln!("m4dx: stereo sbs: {n} right-eye pipelines failed, latest: {e} (such draws show no parallax)");
+                }
                 st.variants.insert(h, Variant::Failed);
             }
         }
@@ -417,7 +517,24 @@ pub fn note_pipeline(handle: u64, device: &Arc<Device>, p: &wire::m4dx_pipeline_
         so,
         rootsig,
     };
-    state().lock().unwrap().srcs.insert(handle, Arc::new(src));
+    let src = Arc::new(src);
+    let mut st = state().lock().unwrap();
+    st.srcs.insert(handle, src.clone());
+    // Eager variants (M4DX_STEREO_EAGER=0: only on first draw): depth-tested pipelines are compiled in the background as
+    // the game creates them (engines precache PSOs at load), so a depth prepass and its base pass get their variants
+    // together. Lazily, one could draw shifted while the other wasn't yet: Satisfactory's base-pass grass then failed
+    // its depth-equal test in the right eye (holes in the G-buffer).
+    if eager() && !sync_variants() && p.dsv_format != 0 && p.depth_enable != 0 {
+        st.variants.insert(handle, Variant::Pending);
+        drop(st);
+        compile_queue().lock().unwrap().push_back((handle, src));
+        compile_cv().notify_one();
+    }
+}
+
+fn eager() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_STEREO_EAGER").map_or(true, |v| v != "0"))
 }
 
 /// A texture view was created (`view_create`, not the whole-texture case).
@@ -441,6 +558,7 @@ pub fn on_release(h: u64, obj: &Object) {
         match obj {
             Object::Texture(t) => {
                 let key = Arc::as_ptr(t) as usize;
+                // Also a "no twin" decision: a new texture at the same address is judged afresh.
                 if let Some(Some(tw)) = st.twins.remove(&key) {
                     st.ids.remove(&t.mtl.gpuResourceID().to_raw());
                     TWIN_BYTES.fetch_sub(MTLAllocation::allocatedSize(&*tw.tex.mtl.0) as u64, Ordering::Relaxed);
@@ -467,6 +585,7 @@ pub fn on_release(h: u64, obj: &Object) {
             }
             Object::Pipeline(_) => {
                 st.srcs.remove(&h);
+                st.drawn.remove(&h);
                 if let Some(Variant::Ready(v)) = st.variants.remove(&h) {
                     free.push(v);
                 }
@@ -480,6 +599,12 @@ pub fn on_release(h: u64, obj: &Object) {
 }
 
 /// The right eye's twin of a back buffer (present).
+/// Every live (game texture, twin) pair (debug dumps).
+pub fn twin_pairs() -> Vec<(Arc<Texture>, Arc<Texture>)> {
+    let st = state().lock().unwrap();
+    st.twins.values().flatten().filter_map(|w| Some((w.orig.upgrade()?, w.tex.clone()))).collect()
+}
+
 pub fn twin_of(t: &Texture) -> Option<Arc<Texture>> {
     let st = state().lock().unwrap();
     st.twins.get(&(t as *const Texture as usize)).and_then(|w| w.as_ref().map(|w| w.tex.clone()))
@@ -508,6 +633,8 @@ struct Counts {
     passes_once: u32,
     draws_shifted: u32,
     draws_unshifted: u32,
+    /// Of `draws_unshifted`: pipelines whose variant failed (not just pending).
+    draws_failed: u32,
     dispatches: u32,
 }
 
@@ -521,6 +648,8 @@ fn right_stream(st: &mut State, mut bytes: &[u8], heaps: &mut Vec<u64>, n: &mut 
     // Only passes with a camera depth target draw 3D geometry; the others (UI, composites, post) keep
     // the original pipelines, so the UI stays flat.
     let mut pass_shift = false;
+    // A pass into shared (non-twin) colour targets once a camera pass was seen: run again in the right eye.
+    let mut pass_rerun = false;
     let mut pass_counted = false;
     let mut so_bound = false;
     // M4DX_STEREO_PASSES: this frame's pass list (targets of the current pass, list of this stream).
@@ -541,8 +670,9 @@ fn right_stream(st: &mut State, mut bytes: &[u8], heaps: &mut Vec<u64>, n: &mut 
                     pass_desc = describe_targets(&c);
                 }
                 let mut any = false;
+                let rt_make = if st.camera_seen && twin_post() { Make::Post } else { Make::Target };
                 for i in 0..c.count.min(8) as usize {
-                    if let Some(t) = st.twin_handle(c.rt[i].texture, Make::Target) {
+                    if let Some(t) = st.twin_handle(c.rt[i].texture, rt_make) {
                         c.rt[i].texture = t;
                         any = true;
                     }
@@ -556,6 +686,9 @@ fn right_stream(st: &mut State, mut bytes: &[u8], heaps: &mut Vec<u64>, n: &mut 
                     }
                 }
                 pass_twin = any;
+                st.camera_seen |= pass_shift;
+                st.frame_camera |= pass_shift;
+                pass_rerun = !any && st.camera_seen && rerun_shared() && (0..c.count.min(8) as usize).any(|i| c.rt[i].texture != 0);
                 pass_counted = false;
                 touched |= any;
                 write(&mut rec, &c);
@@ -570,7 +703,7 @@ fn right_stream(st: &mut State, mut bytes: &[u8], heaps: &mut Vec<u64>, n: &mut 
             wire::M4DX_OP_DRAW | wire::M4DX_OP_DRAW_INDEXED => {
                 if !pass_counted {
                     pass_counted = true;
-                    if pass_twin {
+                    if pass_twin || pass_rerun {
                         n.passes_twice += 1;
                     } else {
                         n.passes_once += 1;
@@ -583,12 +716,13 @@ fn right_stream(st: &mut State, mut bytes: &[u8], heaps: &mut Vec<u64>, n: &mut 
                         let what = match (pass_twin, pass_shift) {
                             (true, true) => "both eyes, right eye shifted",
                             (true, false) => "both eyes, flat",
+                            _ if pass_rerun => "both eyes, shared target written again",
                             _ => "once (shared target)",
                         };
                         l.push_str(&format!("  pass {pass_desc}: {what}\n"));
                     }
                 }
-                if !pass_twin || so_bound {
+                if !(pass_twin || pass_rerun) || so_bound {
                     false
                 } else {
                     let want = if pass_shift { st.variant(cur) } else { cur };
@@ -596,6 +730,9 @@ fn right_stream(st: &mut State, mut bytes: &[u8], heaps: &mut Vec<u64>, n: &mut 
                         n.draws_shifted += 1;
                     } else {
                         n.draws_unshifted += 1;
+                        if pass_shift && matches!(st.variants.get(&cur), Some(Variant::Failed)) {
+                            n.draws_failed += 1;
+                        }
                     }
                     if want != emitted && cur != 0 {
                         out.extend_from_slice(&set_pipeline_record(want));
@@ -607,9 +744,13 @@ fn right_stream(st: &mut State, mut bytes: &[u8], heaps: &mut Vec<u64>, n: &mut 
             wire::M4DX_OP_EXECUTE_INDIRECT => {
                 let c: wire::m4dx_cmd_execute_indirect = read(&rec)?;
                 if c.kind == wire::M4DX_INDIRECT_DISPATCH {
-                    n.dispatches += 1;
-                    true
-                } else if !pass_twin || so_bound {
+                    if st.frame_camera || pre_dispatch() {
+                        n.dispatches += 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else if !(pass_twin || pass_rerun) || so_bound {
                     false
                 } else {
                     let want = if pass_shift { st.variant(cur) } else { cur };
@@ -621,10 +762,14 @@ fn right_stream(st: &mut State, mut bytes: &[u8], heaps: &mut Vec<u64>, n: &mut 
                 }
             }
             wire::M4DX_OP_DISPATCH => {
-                n.dispatches += 1;
-                disp_run += 1;
                 pass_counted = false;
-                true
+                if st.frame_camera || pre_dispatch() {
+                    n.dispatches += 1;
+                    disp_run += 1;
+                    true
+                } else {
+                    false
+                }
             }
             wire::M4DX_OP_SET_DESCRIPTOR_HEAPS => {
                 let mut c: wire::m4dx_cmd_descriptor_heaps = read(&rec)?;
@@ -645,7 +790,8 @@ fn right_stream(st: &mut State, mut bytes: &[u8], heaps: &mut Vec<u64>, n: &mut 
             }
             wire::M4DX_OP_CLEAR_RTV => {
                 let mut c: wire::m4dx_cmd_clear_rtv = read(&rec)?;
-                match st.twin_handle(c.texture, Make::Target) {
+                let make = if st.camera_seen && twin_post() { Make::Post } else { Make::Target };
+                match st.twin_handle(c.texture, make) {
                     Some(t) => {
                         c.texture = t;
                         write(&mut rec, &c);
@@ -805,6 +951,7 @@ fn passlog_push(s: &str) {
 
 /// Present (active()): counts frames for M4DX_STEREO_PASSES.
 pub fn on_present() {
+    state().lock().unwrap().frame_camera = false;
     let f = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
     if passes_frame() == Some(f - 1) {
         let path = std::env::var("M4DX_STEREO_PASSES_PATH").unwrap_or_else(|_| "/tmp/m4dx-stereo-passes.txt".into());
@@ -893,10 +1040,16 @@ fn learn_aspects(st: &mut State, mut bytes: &[u8]) {
     }
     let mut depth = 0u64;
     let mut draws = 0u32;
-    let done = |st: &mut State, depth: u64, draws: u32| {
-        if depth != 0 && draws >= 64 {
+    let mut colour = false;
+    // A camera's render size is no larger than the eye (render scale <= 100 %) and its main passes write colour.
+    // Shadow passes are depth-only, and atlases aren't always square (Satisfactory: 4096x2048, which was taken for a
+    // camera: its shadow maps got twins and the right eye's shift).
+    let (ew, eh) = (EYE_W.load(Ordering::Relaxed), EYE_H.load(Ordering::Relaxed));
+    let done = |st: &mut State, depth: u64, draws: u32, colour: bool| {
+        if depth != 0 && draws >= 64 && colour {
             if let Some(Object::Texture(t)) = unsafe { handles::get(depth) } {
-                if t.width != t.height && t.width >= 256 && t.height >= 256 {
+                let fits = ew == 0 || (t.width <= ew + 1 && t.height <= eh + 1);
+                if t.width != t.height && t.width >= 256 && t.height >= 256 && fits {
                     st.add_aspect((t.width, t.height));
                 }
             }
@@ -911,16 +1064,17 @@ fn learn_aspects(st: &mut State, mut bytes: &[u8]) {
         bytes = &bytes[size..];
         match h.op as u32 {
             wire::M4DX_OP_SET_RENDER_TARGETS => {
-                done(st, depth, draws);
+                done(st, depth, draws, colour);
                 let Some(c) = read::<wire::m4dx_cmd_set_render_targets>(rec) else { return };
                 depth = if c.has_depth & 1 != 0 { c.depth.texture } else { 0 };
+                colour = c.rt.iter().take(c.count.min(8) as usize).any(|v| v.texture != 0);
                 draws = 0;
             }
             wire::M4DX_OP_DRAW | wire::M4DX_OP_DRAW_INDEXED | wire::M4DX_OP_EXECUTE_INDIRECT => draws += 1,
             _ => {}
         }
     }
-    done(st, depth, draws);
+    done(st, depth, draws, colour);
 }
 
 impl State {
@@ -959,11 +1113,14 @@ pub fn extend(q: &crate::queue::Queue, lists: &[wire::m4dx_cmd_list]) -> Option<
     }
     let mut heaps = Vec::new();
     let mut right = Vec::new();
+    // For M4DX_STEREO_INTERLEAVE: the index of the list each right stream belongs to.
+    let mut after = Vec::new();
     let mut n = Counts::default();
-    for l in lists.iter().filter(|l| l.data != 0 && l.size != 0) {
+    for (i, l) in lists.iter().enumerate().filter(|(_, l)| l.data != 0 && l.size != 0) {
         let bytes = unsafe { std::slice::from_raw_parts(l.data as *const u8, l.size as usize) };
         if let Some(r) = right_stream(&mut st, bytes, &mut heaps, &mut n) {
             right.push(r);
+            after.push(i);
         }
     }
     note_counts(n, right.len());
@@ -977,7 +1134,20 @@ pub fn extend(q: &crate::queue::Queue, lists: &[wire::m4dx_cmd_list]) -> Option<
         .iter()
         .filter_map(|va| st.heaps.iter().find(|h| h.start == *va).map(|h| (h.start, h.twin.gpu_va, (h.end - h.start) / 24)))
         .collect();
+    let fresh = std::mem::take(&mut st.fresh);
     drop(st);
+    if !fresh.is_empty() {
+        let mut qs = q.lock_now();
+        let cb = q.begin(&mut qs)?;
+        let enc = cb.computeCommandEncoder()?;
+        enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Blit, MTL4VisibilityOptions::Device);
+        for (src, dst) in &fresh {
+            unsafe { enc.copyFromTexture_toTexture(&src.mtl, &dst.mtl) };
+        }
+        enc.barrierAfterStages_beforeQueueStages_visibilityOptions(MTLStages::Blit, MTLStages::All, MTL4VisibilityOptions::Device);
+        enc.endEncoding();
+        q.end_and_commit(&mut qs, &cb);
+    }
     if !jobs.is_empty() {
         let mut qs = q.lock_now();
         let cb = q.begin(&mut qs)?;
@@ -1006,8 +1176,25 @@ pub fn extend(q: &crate::queue::Queue, lists: &[wire::m4dx_cmd_list]) -> Option<
         enc.endEncoding();
         q.end_and_commit(&mut qs, &cb);
     }
-    let mut all: Vec<wire::m4dx_cmd_list> = lists.to_vec();
-    all.extend(right.iter().map(|r| wire::m4dx_cmd_list { data: r.as_ptr() as u64, size: r.len() as u64, enc: 0 }));
+    let rl = |r: &Vec<u8>| wire::m4dx_cmd_list { data: r.as_ptr() as u64, size: r.len() as u64, enc: 0 };
+    let all: Vec<wire::m4dx_cmd_list> = if interleave() {
+        // Each right stream right after its own list: shared buffers and textures the list reads (instance lists that
+        // later culling rewrites, transient memory aliased later in the submission) are as the left eye saw them.
+        let mut v = Vec::with_capacity(lists.len() + right.len());
+        let mut k = 0;
+        for (i, l) in lists.iter().enumerate() {
+            v.push(*l);
+            while k < right.len() && after[k] == i {
+                v.push(rl(&right[k]));
+                k += 1;
+            }
+        }
+        v
+    } else {
+        let mut v = lists.to_vec();
+        v.extend(right.iter().map(rl));
+        v
+    };
     Some(Extended { lists: all, _right: right })
 }
 
@@ -1017,23 +1204,26 @@ fn note_counts(n: Counts, lists: usize) {
     if std::env::var_os("M4DX_STEREO_LOG").is_none() {
         return;
     }
-    static ACC: Mutex<(u64, Counts, u64)> = Mutex::new((0, Counts { passes_twice: 0, passes_once: 0, draws_shifted: 0, draws_unshifted: 0, dispatches: 0 }, 0));
+    static ACC: Mutex<(u64, Counts, u64)> = Mutex::new((0, Counts { passes_twice: 0, passes_once: 0, draws_shifted: 0, draws_unshifted: 0, draws_failed: 0, dispatches: 0 }, 0));
     let mut a = ACC.lock().unwrap();
     a.0 += 1;
     a.1.passes_twice += n.passes_twice;
     a.1.passes_once += n.passes_once;
     a.1.draws_shifted += n.draws_shifted;
     a.1.draws_unshifted += n.draws_unshifted;
+    a.1.draws_failed += n.draws_failed;
     a.1.dispatches += n.dispatches;
     a.2 += lists as u64;
     if a.0 % 600 == 0 {
         let c = a.1;
         eprintln!(
-            "m4dx: stereo sbs: last 600 calls: render passes twice {} once {}, right-eye draws shifted {} not yet {}, dispatches again {}, right-eye lists {}, twins {} MB",
+            "m4dx: stereo sbs: last 600 calls: render passes twice {} once {}, right-eye draws shifted {} not yet {} (failed {}, {} pipelines), dispatches again {}, right-eye lists {}, twins {} MB",
             c.passes_twice,
             c.passes_once,
             c.draws_shifted,
             c.draws_unshifted,
+            c.draws_failed,
+            VARIANTS_FAILED.load(Ordering::Relaxed),
             c.dispatches,
             a.2,
             TWIN_BYTES.load(Ordering::Relaxed) >> 20

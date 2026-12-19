@@ -49,10 +49,18 @@ int min_aspect10()
     return v ? std::atoi(v) : 28;
 }
 
+// Set when M4DX_STEREO_MONITOR_X matched no monitor: any qualifying one is taken (the virtual SBS screen may come back
+// at another x after a reconnect).
+bool g_any_x;
+char g_seen[256]; // monitors seen by the last search (log on failure)
+
 BOOL CALLBACK find_mon(HMONITOR h, HDC, LPRECT r, LPARAM)
 {
     int w = r->right - r->left, ht = r->bottom - r->top;
-    const char *mx = std::getenv("M4DX_STEREO_MONITOR_X"); // pick by left edge when several qualify
+    size_t n = std::strlen(g_seen);
+    if (n + 40 < sizeof g_seen)
+        std::snprintf(g_seen + n, sizeof g_seen - n, " %dx%d@%ld,%ld", w, ht, r->left, r->top);
+    const char *mx = g_any_x ? nullptr : std::getenv("M4DX_STEREO_MONITOR_X"); // pick by left edge when several qualify
     if (g_on || ht <= 0 || w * 10 < ht * min_aspect10() || (mx && r->left != std::atoi(mx)))
         return TRUE;
     MONITORINFOEXW mi = {};
@@ -380,12 +388,20 @@ extern "C" void m4dx_stereo_init()
     if (!v || !*v || !std::strcmp(v, "0")) return;
     g_set = true;
     // Retry briefly: on 2026-12-16 one Returnal launch of five saw no SBS monitor at this point (the next one did).
-    for (int i = 0; i < 20 && !g_on; i++) {
+    // 2026-12-19: 2 s were not always enough (a Hellblade run right after the driver reconnected the virtual screen):
+    // up to 8 s, and from 4 s on without the M4DX_STEREO_MONITOR_X filter.
+    for (int i = 0; i < 80 && !g_on; i++) {
         if (i) Sleep(100);
+        if (i == 40 && std::getenv("M4DX_STEREO_MONITOR_X")) {
+            g_any_x = true;
+            slog("no SBS monitor at M4DX_STEREO_MONITOR_X=%s after 4 s (seen:%s): taking any side-by-side monitor",
+                 std::getenv("M4DX_STEREO_MONITOR_X"), g_seen);
+        }
+        g_seen[0] = 0;
         EnumDisplayMonitors(nullptr, nullptr, find_mon, 0);
     }
     if (!g_on) {
-        slog("M4DX_STEREO=%s but no full side-by-side monitor (width/height >= %d/10): off", v, min_aspect10());
+        slog("M4DX_STEREO=%s but no full side-by-side monitor (width/height >= %d/10; seen:%s): off", v, min_aspect10(), g_seen);
         return;
     }
     slog("monitor %ls at %ld,%ld %ldx%ld: the game sees one eye, %dx%ld", g_mondev, g_mon.left, g_mon.top,
