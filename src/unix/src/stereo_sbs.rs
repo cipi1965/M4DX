@@ -256,6 +256,15 @@ fn pre_dispatch() -> bool {
     *V.get_or_init(|| std::env::var("M4DX_STEREO_PRE_DISPATCH").is_ok_and(|v| v == "1"))
 }
 
+/// Each right-eye list runs right after its own list (`M4DX_STEREO_INTERLEAVE=0`: after the whole submission, as before).
+/// Appended at the end, the right eye read shared buffers and textures in their end-of-submission state: Satisfactory's
+/// instanced foliage came out black (instance lists that later culling rewrote), and aliased transient memory gave
+/// one-frame flashes (popscan 10 s still clip: 6-17 major events -> 0).
+fn interleave() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_STEREO_INTERLEAVE").map_or(true, |v| v != "0"))
+}
+
 fn rerun_shared() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_STEREO_RERUN_SHARED").map_or(true, |v| v != "0"))
@@ -1091,11 +1100,14 @@ pub fn extend(q: &crate::queue::Queue, lists: &[wire::m4dx_cmd_list]) -> Option<
     }
     let mut heaps = Vec::new();
     let mut right = Vec::new();
+    // For M4DX_STEREO_INTERLEAVE: the index of the list each right stream belongs to.
+    let mut after = Vec::new();
     let mut n = Counts::default();
-    for l in lists.iter().filter(|l| l.data != 0 && l.size != 0) {
+    for (i, l) in lists.iter().enumerate().filter(|(_, l)| l.data != 0 && l.size != 0) {
         let bytes = unsafe { std::slice::from_raw_parts(l.data as *const u8, l.size as usize) };
         if let Some(r) = right_stream(&mut st, bytes, &mut heaps, &mut n) {
             right.push(r);
+            after.push(i);
         }
     }
     note_counts(n, right.len());
@@ -1151,8 +1163,25 @@ pub fn extend(q: &crate::queue::Queue, lists: &[wire::m4dx_cmd_list]) -> Option<
         enc.endEncoding();
         q.end_and_commit(&mut qs, &cb);
     }
-    let mut all: Vec<wire::m4dx_cmd_list> = lists.to_vec();
-    all.extend(right.iter().map(|r| wire::m4dx_cmd_list { data: r.as_ptr() as u64, size: r.len() as u64, enc: 0 }));
+    let rl = |r: &Vec<u8>| wire::m4dx_cmd_list { data: r.as_ptr() as u64, size: r.len() as u64, enc: 0 };
+    let all: Vec<wire::m4dx_cmd_list> = if interleave() {
+        // Each right stream right after its own list: shared buffers and textures the list reads (instance lists that
+        // later culling rewrites, transient memory aliased later in the submission) are as the left eye saw them.
+        let mut v = Vec::with_capacity(lists.len() + right.len());
+        let mut k = 0;
+        for (i, l) in lists.iter().enumerate() {
+            v.push(*l);
+            while k < right.len() && after[k] == i {
+                v.push(rl(&right[k]));
+                k += 1;
+            }
+        }
+        v
+    } else {
+        let mut v = lists.to_vec();
+        v.extend(right.iter().map(rl));
+        v
+    };
     Some(Extended { lists: all, _right: right })
 }
 
