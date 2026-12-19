@@ -21,7 +21,9 @@
 //!   the pixels of an HZD capture, -0.07 ms per compose on the M2 Pro).
 //! - `M4DX_STEREO_DEPTH_REVERSED=0|1`: default auto, from the depth's clear value (HZD: 1.0, not reversed).
 //! - `M4DX_STEREO_FILL=0|2|3` hole fill (3: clone the background next to the edge), `M4DX_STEREO_ENVG` envelope
-//!   slope (16), `M4DX_STEREO_EMA` temporal weight (0.15), `M4DX_STEREO_STEPS` march steps (12; was 16),
+//!   slope (16), `M4DX_STEREO_EMA` weight of the current frame in the temporal disparity (1: none; was 0.15, which kept thin moving
+//!   objects at the background's disparity for several frames: Satisfactory walk error vs the real eye -8..-12 %, edges -13 %,
+//!   no more flicker on a still camera), `M4DX_STEREO_STEPS` march steps (12; was 16),
 //!   `M4DX_STEREO_UI_THRESH` UI alpha threshold (2/255), `M4DX_STEREO_SWAP=1` swaps the eyes,
 //!   `M4DX_STEREO_CURSOR=0` no cursor copy, `M4DX_STEREO_DEBUG=1|5|8` (disparity, UI alpha, scene/UI snapshots).
 use std::sync::Arc;
@@ -140,7 +142,7 @@ fn cfg() -> &'static Cfg {
             eye_k: [m.left_share, 1.0 - m.left_share],
             steps: envf("M4DX_STEREO_STEPS", 12.0).clamp(1.0, 64.0),
             env_g: envf("M4DX_STEREO_ENVG", 16.0).max(0.0),
-            ema: envf("M4DX_STEREO_EMA", 0.15),
+            ema: envf("M4DX_STEREO_EMA", 1.0),
             fill: envf("M4DX_STEREO_FILL", 3.0),
             cur_med: envf("M4DX_STEREO_CURMED", 0.0),
             ui_thresh: envf("M4DX_STEREO_UI_THRESH", 2.0 / 255.0),
