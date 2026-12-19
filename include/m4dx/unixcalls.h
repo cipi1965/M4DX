@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 33u
+#define M4DX_WIRE_VERSION 34u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -584,6 +584,7 @@ enum m4dx_cmd_op {
     M4DX_OP_SET_DEPTH_BIAS,     /* struct m4dx_cmd_depth_bias */
     M4DX_OP_SET_STENCIL_REFS,   /* struct m4dx_cmd_stencil_refs */
     M4DX_OP_DISCARD,            /* struct m4dx_cmd_discard (wire v30) */
+    M4DX_OP_UPSCALE,            /* struct m4dx_cmd_upscale (wire v34) */
 };
 /* Subresources whose contents became undefined: DiscardResource (whole subresources; regions with
  * rects aren't recorded), or the resources named by an aliasing barrier (recorded right after its
@@ -817,6 +818,23 @@ struct m4dx_cmd_so_targets {
     struct m4dx_cmd_header h;
     uint32_t start, count;
     struct m4dx_so_view views[4];
+};
+/* Temporal upscale (wire v34): DLSS Super Resolution calls from M4DX's nvngx.dll (src/nvngx), run with Metal's temporal
+ * scaler. Texture handles (0 = none). Jitter in input pixels as the app passed it; motion vectors are scaled by
+ * mv_scale into input pixels. in_w/in_h: the feature's largest input size, content_w/h: this frame's (0 = in_w/in_h). */
+#define M4DX_UPSCALE_HDR           1u
+#define M4DX_UPSCALE_MV_LOW_RES    2u   /* motion vectors at input resolution (else output resolution) */
+#define M4DX_UPSCALE_MV_JITTERED   4u
+#define M4DX_UPSCALE_DEPTH_REVERSED 8u
+#define M4DX_UPSCALE_AUTO_EXPOSURE 16u
+#define M4DX_UPSCALE_RESET         32u
+struct m4dx_cmd_upscale {
+    struct m4dx_cmd_header h;
+    uint64_t feature;           /* the feature instance (one temporal history each) */
+    uint64_t color, depth, motion, output, exposure;
+    float jitter_x, jitter_y, mv_scale_x, mv_scale_y, pre_exposure, sharpness;
+    uint32_t in_w, in_h, out_w, out_h, content_w, content_h;
+    uint32_t flags, pad;
 };
 struct m4dx_cmd_dispatch {
     struct m4dx_cmd_header h;

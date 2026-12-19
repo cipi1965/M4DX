@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//! M4DX_OP_UPSCALE: DLSS Super Resolution calls (recorded by M4DX's nvngx.dll, src/nvngx) run on Metal's temporal scaler
+//! (MetalFX, MTL4FXTemporalScaler) in the command buffer being encoded.
+//!
+//! One scaler per NGX feature instance (its temporal history), rebuilt when the formats or sizes change. Textures whose
+//! usage the scaler can't take (M4DX leaves ShaderWrite out of textures it compresses, M4DX_RT_COMPRESS) go through a
+//! scratch texture with the right usage: inputs copied in before, the output copied out after.
+//!
+//! Conventions that differ between DLSS and MetalFX are knobs until settled on real frames:
+//! `M4DX_FX_JITTER=<sx>,<sy>` and `M4DX_FX_MV=<sx>,<sy>` multiply the jitter and the motion-vector scale (default 1,1).
+//! `M4DX_FX=0` skips the upscale (the output keeps what it had: a diagnostic).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use objc2::msg_send;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject, Bool, ProtocolObject};
+use objc2_metal::*;
+
+use crate::device::{Device, Texture};
+use crate::handles;
+use crate::wire;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Key {
+    color: MTLPixelFormat,
+    depth: MTLPixelFormat,
+    motion: MTLPixelFormat,
+    output: MTLPixelFormat,
+    in_w: u32,
+    in_h: u32,
+    out_w: u32,
+    out_h: u32,
+    flags: u32,
+}
+
+struct Scaler {
+    key: Key,
+    obj: Retained<AnyObject>,
+    usage: [MTLTextureUsage; 4], // color, depth, motion, output
+    scratch: [Option<Retained<ProtocolObject<dyn MTLTexture>>>; 4],
+}
+unsafe impl Send for Scaler {}
+
+static SCALERS: Mutex<Option<HashMap<u64, Scaler>>> = Mutex::new(None);
+
+fn pair(var: &str) -> (f32, f32) {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| {
+            let mut it = v.split(',').map(|x| x.trim().parse::<f32>().ok());
+            Some((it.next()??, it.next()??))
+        })
+        .unwrap_or((1.0, 1.0))
+}
+
+fn knobs() -> &'static ((f32, f32), (f32, f32), bool) {
+    static K: OnceLock<((f32, f32), (f32, f32), bool)> = OnceLock::new();
+    K.get_or_init(|| (pair("M4DX_FX_JITTER"), pair("M4DX_FX_MV"), std::env::var("M4DX_FX").map_or(true, |v| v.trim() != "0")))
+}
+
+pub fn warn(e: &str) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+        eprintln!("m4dx: upscale: {e}");
+    }
+}
+
+fn compiler(device: &Device) -> Option<&'static Retained<AnyObject>> {
+    struct C(Option<Retained<AnyObject>>);
+    unsafe impl Send for C {}
+    unsafe impl Sync for C {}
+    static COMP: OnceLock<C> = OnceLock::new();
+    COMP.get_or_init(|| {
+        let Some(cls) = AnyClass::get(c"MTL4CompilerDescriptor") else { return C(None) };
+        let desc: Retained<AnyObject> = unsafe { msg_send![cls, new] };
+        let mut err: *mut AnyObject = std::ptr::null_mut();
+        let c: Option<Retained<AnyObject>> = unsafe { msg_send![&*device.mtl, newCompilerWithDescriptor: &*desc, error: &mut err] };
+        if c.is_none() {
+            eprintln!("m4dx: upscale: no MTL4Compiler");
+        }
+        C(c)
+    })
+    .0
+    .as_ref()
+}
+
+fn make_scaler(device: &Device, k: &Key) -> Result<Scaler, &'static str> {
+    let cls = AnyClass::get(c"MTLFXTemporalScalerDescriptor").ok_or("MetalFX not available")?;
+    let ok: Bool = unsafe { msg_send![cls, supportsMetal4FX: &*device.mtl] };
+    if !ok.as_bool() {
+        return Err("MetalFX for Metal 4 not supported on this device");
+    }
+    let d: Retained<AnyObject> = unsafe { msg_send![cls, new] };
+    let flag = |f: u32| Bool::new(k.flags & f != 0);
+    unsafe {
+        let _: () = msg_send![&*d, setColorTextureFormat: k.color];
+        let _: () = msg_send![&*d, setDepthTextureFormat: k.depth];
+        let _: () = msg_send![&*d, setMotionTextureFormat: k.motion];
+        let _: () = msg_send![&*d, setOutputTextureFormat: k.output];
+        let _: () = msg_send![&*d, setInputWidth: k.in_w as usize];
+        let _: () = msg_send![&*d, setInputHeight: k.in_h as usize];
+        let _: () = msg_send![&*d, setOutputWidth: k.out_w as usize];
+        let _: () = msg_send![&*d, setOutputHeight: k.out_h as usize];
+        let _: () = msg_send![&*d, setAutoExposureEnabled: flag(wire::M4DX_UPSCALE_AUTO_EXPOSURE)];
+        let _: () = msg_send![&*d, setRequiresSynchronousInitialization: Bool::YES];
+        // Dynamic resolution: this frame's input size may be below the feature's (DLSS render subrect).
+        let _: () = msg_send![&*d, setInputContentPropertiesEnabled: Bool::YES];
+        let min_scale: f32 = msg_send![cls, supportedInputContentMinScaleForDevice: &*device.mtl];
+        let max_scale: f32 = msg_send![cls, supportedInputContentMaxScaleForDevice: &*device.mtl];
+        let want = k.out_w as f32 / k.in_w.max(1) as f32;
+        let _: () = msg_send![&*d, setInputContentMinScale: want.max(min_scale).min(max_scale)];
+        let _: () = msg_send![&*d, setInputContentMaxScale: (want * 3.0).max(min_scale).min(max_scale)];
+        let _: () = msg_send![&*d, setOutputResolutionMotionVectorsEnabled: Bool::new(k.flags & wire::M4DX_UPSCALE_MV_LOW_RES == 0)];
+        let _: () = msg_send![&*d, setJitteredMotionVectorsEnabled: flag(wire::M4DX_UPSCALE_MV_JITTERED)];
+    }
+    let comp = compiler(device).ok_or("no MTL4Compiler")?;
+    let obj: Option<Retained<AnyObject>> = unsafe { msg_send![&*d, newTemporalScalerWithDevice: &*device.mtl, compiler: &**comp] };
+    let obj = obj.ok_or("MetalFX refused the scaler (formats or sizes)")?;
+    let usage = unsafe {
+        [
+            msg_send![&*obj, colorTextureUsage],
+            msg_send![&*obj, depthTextureUsage],
+            msg_send![&*obj, motionTextureUsage],
+            msg_send![&*obj, outputTextureUsage],
+        ]
+    };
+    eprintln!(
+        "m4dx: upscale: MetalFX temporal scaler {}x{} -> {}x{} (color {:?}, depth {:?}, motion {:?}, output {:?}, flags 0x{:x})",
+        k.in_w, k.in_h, k.out_w, k.out_h, k.color, k.depth, k.motion, k.output, k.flags
+    );
+    Ok(Scaler { key: *k, obj, usage, scratch: [None, None, None, None] })
+}
+
+fn scratch_like(device: &Device, t: &ProtocolObject<dyn MTLTexture>, usage: MTLTextureUsage) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+    let td = MTLTextureDescriptor::new();
+    td.setPixelFormat(t.pixelFormat());
+    unsafe {
+        td.setWidth(t.width());
+        td.setHeight(t.height());
+    }
+    td.setStorageMode(MTLStorageMode::Private);
+    td.setUsage(usage | MTLTextureUsage::ShaderRead);
+    let s = device.mtl.newTextureWithDescriptor(&td)?;
+    device.add_resident(ProtocolObject::from_ref(&*s));
+    Some(s)
+}
+
+fn copy(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &ProtocolObject<dyn MTLTexture>, dst: &ProtocolObject<dyn MTLTexture>) -> Result<(), &'static str> {
+    let enc = cb.computeCommandEncoder().ok_or("no copy encoder")?;
+    enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Blit, MTL4VisibilityOptions::Device);
+    unsafe { enc.copyFromTexture_toTexture(src, dst) };
+    enc.barrierAfterStages_beforeQueueStages_visibilityOptions(MTLStages::Blit, MTLStages::All, MTL4VisibilityOptions::Device);
+    enc.endEncoding();
+    Ok(())
+}
+
+fn tex(h: u64) -> Option<Arc<Texture>> {
+    if h == 0 {
+        None
+    } else {
+        unsafe { handles::texture(h) }
+    }
+}
+
+/// Encodes the upscale into `cb` (no M4DX encoder may be open). Ordering against the rest is the caller's (queue.rs).
+pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, c: &wire::m4dx_cmd_upscale) -> Result<(), &'static str> {
+    let ((jx, jy), (mx, my), on) = *knobs();
+    if !on {
+        return Ok(());
+    }
+    let color = tex(c.color).ok_or("no colour texture")?;
+    let depth = tex(c.depth).ok_or("no depth texture")?;
+    let motion = tex(c.motion).ok_or("no motion texture")?;
+    let output = tex(c.output).ok_or("no output texture")?;
+    let exposure = tex(c.exposure);
+    let (in_w, in_h) = if c.in_w != 0 && c.in_h != 0 { (c.in_w, c.in_h) } else { (color.width, color.height) };
+    let (out_w, out_h) = if c.out_w != 0 && c.out_h != 0 { (c.out_w, c.out_h) } else { (output.width, output.height) };
+    let key = Key {
+        color: color.mtl.pixelFormat(),
+        depth: depth.mtl.pixelFormat(),
+        motion: motion.mtl.pixelFormat(),
+        output: output.mtl.pixelFormat(),
+        in_w,
+        in_h,
+        out_w,
+        out_h,
+        flags: c.flags & !wire::M4DX_UPSCALE_RESET,
+    };
+    let mut g = SCALERS.lock().unwrap();
+    let map = g.get_or_insert_with(HashMap::new);
+    let fresh = !map.get(&c.feature).is_some_and(|s| s.key == key);
+    if fresh {
+        map.insert(c.feature, make_scaler(device, &key)?);
+    }
+    let s = map.get_mut(&c.feature).unwrap();
+    // Each texture as the scaler can take it: the game's own, or a scratch copy with the usage it needs.
+    let games: [&ProtocolObject<dyn MTLTexture>; 4] = [&color.mtl, &depth.mtl, &motion.mtl, &output.mtl];
+    let mut used: [Option<Retained<ProtocolObject<dyn MTLTexture>>>; 4] = [None, None, None, None];
+    for i in 0..4 {
+        let need = s.usage[i];
+        if games[i].usage().contains(need) {
+            continue;
+        }
+        if s.scratch[i].as_ref().is_none_or(|t| t.width() != games[i].width() || t.height() != games[i].height()) {
+            s.scratch[i] = scratch_like(device, games[i], need);
+            if s.scratch[i].is_some() {
+                eprintln!("m4dx: upscale: texture {i} lacks usage {:?} (has {:?}): through a scratch copy", need, games[i].usage());
+            }
+        }
+        used[i] = s.scratch[i].clone();
+    }
+    for i in 0..3 {
+        if let Some(t) = &used[i] {
+            copy(cb, games[i], t)?;
+        }
+    }
+    let pick = |i: usize| -> &ProtocolObject<dyn MTLTexture> { used[i].as_deref().unwrap_or(games[i]) };
+    let content_w = if c.content_w != 0 { c.content_w.min(in_w) } else { in_w };
+    let content_h = if c.content_h != 0 { c.content_h.min(in_h) } else { in_h };
+    let o = &*s.obj;
+    unsafe {
+        let _: () = msg_send![o, setColorTexture: pick(0)];
+        let _: () = msg_send![o, setDepthTexture: pick(1)];
+        let _: () = msg_send![o, setMotionTexture: pick(2)];
+        let _: () = msg_send![o, setOutputTexture: pick(3)];
+        let ex: Option<&ProtocolObject<dyn MTLTexture>> = exposure.as_deref().map(|t| &*t.mtl);
+        let _: () = msg_send![o, setExposureTexture: ex];
+        let _: () = msg_send![o, setPreExposure: c.pre_exposure];
+        let _: () = msg_send![o, setJitterOffsetX: c.jitter_x * jx];
+        let _: () = msg_send![o, setJitterOffsetY: c.jitter_y * jy];
+        let _: () = msg_send![o, setMotionVectorScaleX: c.mv_scale_x * mx];
+        let _: () = msg_send![o, setMotionVectorScaleY: c.mv_scale_y * my];
+        let _: () = msg_send![o, setReset: Bool::new(fresh || c.flags & wire::M4DX_UPSCALE_RESET != 0)];
+        let _: () = msg_send![o, setDepthReversed: Bool::new(c.flags & wire::M4DX_UPSCALE_DEPTH_REVERSED != 0)];
+        let _: () = msg_send![o, setInputContentWidth: content_w as usize];
+        let _: () = msg_send![o, setInputContentHeight: content_h as usize];
+        let _: () = msg_send![o, encodeToCommandBuffer: cb];
+    }
+    if let Some(t) = &used[3] {
+        copy(cb, t, games[3])?;
+    }
+    crate::stats::count(crate::stats::UPSCALES, 1);
+    Ok(())
+}

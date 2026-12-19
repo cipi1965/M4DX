@@ -3380,6 +3380,27 @@ impl Encoder {
                         it.undef.record(&c, &open);
                     }
                 }
+                wire::M4DX_OP_UPSCALE => {
+                    // DLSS from M4DX's nvngx.dll: Metal's temporal scaler encodes encoders of its own into `cb`. Barrier
+                    // encoders around it, as the ExecuteCommandLists barrier: all earlier work before it, it before all later work.
+                    let c = read::<wire::m4dx_cmd_upscale>(rec)?;
+                    it.end_encoder();
+                    if !it.predicate_skip {
+                        let enc = new_cenc(cb, "fx_pre").ok_or("no compute encoder")?;
+                        it.sync.transfer(ProtocolObject::from_ref(&*enc));
+                        enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Dispatch, MTL4VisibilityOptions::Device);
+                        enc.barrierAfterStages_beforeQueueStages_visibilityOptions(MTLStages::Dispatch, MTLStages::All, MTL4VisibilityOptions::Device);
+                        enc.endEncoding();
+                        crate::passlog::ev(|| format!("FX {} {}x{} -> {}x{}", c.feature, c.in_w, c.in_h, c.out_w, c.out_h));
+                        if let Err(e) = crate::upscale::encode(&self.device, cb, &c) {
+                            crate::upscale::warn(e);
+                        }
+                        let enc = new_cenc(cb, "fx_post").ok_or("no compute encoder")?;
+                        enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Dispatch, MTL4VisibilityOptions::Device);
+                        enc.barrierAfterStages_beforeQueueStages_visibilityOptions(MTLStages::Dispatch, MTLStages::All, MTL4VisibilityOptions::Device);
+                        enc.endEncoding();
+                    }
+                }
                 wire::M4DX_OP_NOP => {}
                 _ => return Err("unknown command"),
             }
@@ -5880,6 +5901,7 @@ fn predicated(op: u32) -> bool {
             | wire::M4DX_OP_COPY_TEXTURE_TO_BUFFER
             | wire::M4DX_OP_COPY_TEXTURE
             | wire::M4DX_OP_RESOLVE
+            | wire::M4DX_OP_UPSCALE
     )
 }
 

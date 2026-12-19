@@ -1578,9 +1578,23 @@ private:
     uint64_t handle_ = 0;
 };
 
-class CommandList final : public ComObject<Stub_ID3D12GraphicsCommandList9> {
+class CommandList final : public ComObject<Stub_ID3D12GraphicsCommandList9>, public IM4DXCommandListExt {
 public:
     CommandList(Device *dev, D3D12_COMMAND_LIST_TYPE t) : device_(dev), type_(t) {}
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return ComObject::AddRef(); }
+    ULONG STDMETHODCALLTYPE Release() override { return ComObject::Release(); }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **out) override { return ComObject::QueryInterface(riid, out); }
+    /* IM4DXCommandListExt: M4DX's nvngx.dll records its upscale op (wire v34) here. */
+    HRESULT STDMETHODCALLTYPE AppendRecord(uint16_t op, const void *rec, uint32_t size) override
+    {
+        if (!recording_ || op != M4DX_OP_UPSCALE || !rec || size != sizeof(m4dx_cmd_upscale))
+            return E_INVALIDARG;
+        m4dx_cmd_upscale c;
+        memcpy(&c, rec, sizeof(c));
+        append(op, &c, sizeof(c));
+        return S_OK;
+    }
 
     D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE GetType() override { return type_; }
     HRESULT STDMETHODCALLTYPE Close() override
@@ -2266,6 +2280,8 @@ protected:
             riid == __uuidof(ID3D12GraphicsCommandList5) || riid == __uuidof(ID3D12GraphicsCommandList6) || riid == __uuidof(ID3D12GraphicsCommandList7) ||
             riid == __uuidof(ID3D12GraphicsCommandList8) || riid == __uuidof(ID3D12GraphicsCommandList9))
             return static_cast<ID3D12GraphicsCommandList9 *>(this);
+        if (riid == __uuidof(IM4DXCommandListExt))
+            return static_cast<IM4DXCommandListExt *>(this);
         return nullptr;
     }
 
