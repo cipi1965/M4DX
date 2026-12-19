@@ -52,22 +52,25 @@ kernel void sfs_pst(constant P &p [[buffer(0)]], depth2d<float, access::read> de
     if (gid.x >= uint(p.srcSize.x) || gid.y >= uint(p.srcSize.y)) return;
     float dW = dep.get_width(), dH = dep.get_height();
     int2 pd = int2((float2(gid) + 0.5f) * float2(dW, dH) / p.srcSize), mxd = int2(dW, dH) - 1;
-    float c = 0, lo = 1e9, hi = -1e9; float v9[9]; int n9 = 0;
+    // zdisp is monotonic in the depth value (decreasing in linear distance): the 3x3 extremes of the raw depth give
+    // the disparity extremes, so only the centre and the two extremes are converted.
+    float zc = 0, zlo = 1e30f, zhi = -1e30f; float z9[9]; int n9 = 0;
     for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
         float d = dep.read(uint2(clamp(pd + int2(x, y), int2(0), mxd)));
-        float v = zdisp(p, p.depthRev > 0.5f ? d : 1.0f - d);
-        lo = min(lo, v); hi = max(hi, v); v9[n9++] = v; if (x == 0 && y == 0) c = v;
+        float z = p.depthRev > 0.5f ? d : 1.0f - d;
+        zlo = min(zlo, z); zhi = max(zhi, z); z9[n9++] = z; if (x == 0 && y == 0) zc = z;
     }
+    float a0 = zdisp(p, zlo), a1 = zdisp(p, zhi), lo = min(a0, a1), hi = max(a0, a1);
     float2 r;
-    if (p.tAlpha <= 0) r = float2(c, lo);
-    else if (p.reset > 0.5f) r = float2(lo, lo);
+    if (p.tAlpha <= 0) r = float2(zdisp(p, zc), lo);
+    else if (p.reset > 0.5f || (p.tAlpha >= 1 && p.curMed < 0.5f)) r = float2(lo, lo);   // no EMA: no history read
     else {
         float2 h = prev.read(gid).xy;
         float cur = lo;
         if (p.curMed > 0.5f) {
             for (int i = 0; i < 9; i++) { int lt = 0, le = 0;
-                for (int j = 0; j < 9; j++) { lt += v9[j] < v9[i] ? 1 : 0; le += v9[j] <= v9[i] ? 1 : 0; }
-                if (lt <= 4 && le >= 5) cur = v9[i]; }
+                for (int j = 0; j < 9; j++) { lt += z9[j] < z9[i] ? 1 : 0; le += z9[j] <= z9[i] ? 1 : 0; }
+                if (lt <= 4 && le >= 5) cur = zdisp(p, z9[i]); }
         }
         r = float2(mix(clamp(h.x, lo, hi), cur, p.tAlpha), lo);
     }
@@ -139,21 +142,27 @@ static float4 warpFetch(constant P &p, texture2d<float> t, sampler sl, float2 su
 
 // Source position in the left image for eye position u: the march (+ bisection), the hole fill and the screen edge.
 static float2 warpSrc(constant P &p, texture2d<float> tDisp, sampler sl, float2 u, float eyeR, float k, float sgn) {
+    // The march in half precision (2x ALU rate on Apple GPUs): offsets are <= ~0.03 in uv units, so half keeps them to
+    // ~0.02 px at 1920 wide (offline, Hellblade frame: 0.001 % of pixels differ by more than 8 levels; compose -0.07 ms).
     float off = 0;
     if (p.hasDepth > 0.5f && k > 0) {
-        float oMin = -p.maxDisp * p.popOut * k, oMax = p.maxDisp * k; int n = int(p.steps);
-        off = oMax; float prevF = 1, prevO = oMin; bool hit = false; float hitO = 0; int hk = 0;
-        for (int i = 0; i <= n; i++) {   // not `k`: that is this eye's share of the disparity
-            float o = mix(oMin, oMax, i / float(n));
-            float f = dispAt(p, tDisp, sl, u + float2(sgn * o, 0), eyeR) * k - o;
-            if (f <= 0) { float t = prevF / max(prevF - f, 1e-6f); off = i == 0 ? o : mix(prevO, o, saturate(t)); hit = true; hitO = o; hk = i; break; }
+        bool useG = p.envG > 0 && eyeR > 0.5f;
+        half hk_ = half(k), oMin = half(-p.maxDisp * p.popOut * k), oMax = half(p.maxDisp * k); int n = int(p.steps);
+        half offh = oMax, prevF = 1, prevO = oMin; bool hit = false; half hitO = 0; int hk = 0;
+        for (int i = 0; i <= n; i++) {
+            half o = mix(oMin, oMax, half(i) / half(n));
+            half2 e = half2(tDisp.sample(sl, u + float2(sgn * float(o), 0), level(0)).rg);
+            half f = (useG ? e.y : e.x) * hk_ - o;
+            if (f <= 0) { half t = prevF / max(prevF - f, half(1e-4)); offh = i == 0 ? o : mix(prevO, o, saturate(t)); hit = true; hitO = o; hk = i; break; }
             prevF = f; prevO = o;
         }
-        if (p.envG > 0 && hit && hk > 0) {     // bisection refine
-            float lo = prevO, hi = hitO, flo = prevF;
-            for (int b = 0; b < int(p.bisect); b++) { float m = 0.5f * (lo + hi); float fm = dispAt(p, tDisp, sl, u + float2(sgn * m, 0), eyeR) * k - m; if (fm > 0) { lo = m; flo = fm; } else hi = m; }
-            float fhi = dispAt(p, tDisp, sl, u + float2(sgn * hi, 0), eyeR) * k - hi;
-            off = mix(lo, hi, saturate(flo / max(flo - fhi, 1e-6f)));
+        off = float(offh);
+        if (p.envG > 0 && hit && hk > 0) {
+            half lo = prevO, hi = hitO, flo = prevF;
+            for (int b = 0; b < int(p.bisect); b++) { half m = half(0.5) * (lo + hi); half2 e = half2(tDisp.sample(sl, u + float2(sgn * float(m), 0), level(0)).rg); half fm = (useG ? e.y : e.x) * hk_ - m; if (fm > 0) { lo = m; flo = fm; } else hi = m; }
+            half2 e = half2(tDisp.sample(sl, u + float2(sgn * float(hi), 0), level(0)).rg);
+            half fhi = (useG ? e.y : e.x) * hk_ - hi;
+            off = float(mix(lo, hi, saturate(flo / max(flo - fhi, half(1e-4)))));
         }
     }
     float2 su = u + float2(sgn * off, 0);
