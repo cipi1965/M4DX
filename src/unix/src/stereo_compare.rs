@@ -60,7 +60,7 @@ static STATE: Mutex<State> = Mutex::new(State { presents: 0, start: None, reproj
 /// What the compare frame's command buffer copies out, read back by `finish` once the GPU is past it.
 pub struct Pending {
     n: u64,
-    out: Vec<(&'static str, Buffer, u32, u32, MTLPixelFormat)>,
+    out: Vec<(String, Buffer, u32, u32, MTLPixelFormat)>,
     _keep: Vec<Mtl<ProtocolObject<dyn MTLTexture>>>,
 }
 unsafe impl Send for Pending {}
@@ -69,7 +69,7 @@ fn bytes_per_pixel(f: MTLPixelFormat) -> Option<u32> {
     match f {
         MTLPixelFormat::RGBA8Unorm | MTLPixelFormat::RGBA8Unorm_sRGB | MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::BGRA8Unorm_sRGB | MTLPixelFormat::RGB10A2Unorm | MTLPixelFormat::BGR10A2Unorm => Some(4),
         MTLPixelFormat::RGBA16Float => Some(8),
-        MTLPixelFormat::RG16Float => Some(4),
+        MTLPixelFormat::RG16Float | MTLPixelFormat::RG11B10Float => Some(4),
         _ => None,
     }
 }
@@ -109,6 +109,11 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
     if cut.is_none() {
         eprintln!("m4dx: stereo compare: present {n} has no UI cut (no depth/scene snapshot): the compose warps the whole frame");
     }
+    // The cut's scene snapshot, dumped too (what the compose treats as "the frame without UI").
+    let scene = cut.as_ref().and_then(|c| {
+        eprintln!("m4dx: stereo compare: present {n} cut kind {} scene_snap {} depth_snap {}", c.roles.kind(), c.scene_snap.is_some(), c.depth_snap.is_some());
+        c.scene_snap.as_ref().map(|t| crate::device::Mtl(t.0.clone()))
+    });
     if st.reproject.as_ref().is_none_or(|r| r.format() != dfmt) {
         match crate::stereo_reproject::Reproject::new(device, dfmt) {
             Ok(r) => st.reproject = Some(r),
@@ -137,15 +142,28 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
     let env = st.reproject.as_ref().unwrap().env_map();
     drop(st);
 
-    let mut srcs: Vec<(&'static str, &ProtocolObject<dyn MTLTexture>, u32)> = vec![("left", &back.mtl, w), ("sbs", &twin.mtl, w), ("reproject", &off, w * 2)];
+    let mut srcs: Vec<(String, &ProtocolObject<dyn MTLTexture>, u32)> = vec![("left".into(), &back.mtl, w), ("sbs".into(), &twin.mtl, w), ("reproject".into(), &off, w * 2)];
+    // M4DX_STEREO_COMPARE_TWINS=1: every eye-sized game texture and its right-eye twin, as they are at present.
+    let pairs = if std::env::var_os("M4DX_STEREO_COMPARE_TWINS").is_some() { crate::stereo_sbs::twin_pairs() } else { Vec::new() };
+    for (i, (o, t)) in pairs.iter().enumerate() {
+        if o.mtl.textureType() != MTLTextureType::Type2D || o.mtl.sampleCount() != 1 {
+            continue;
+        }
+        srcs.push((format!("t{i:02}-f{}-{}x{}-L", o.dxgi_format, o.width, o.height), &o.mtl, o.width));
+        srcs.push((format!("t{i:02}-f{}-{}x{}-R", o.dxgi_format, o.width, o.height), &t.mtl, o.width));
+    }
     if let Some(e) = env.as_ref() {
-        srcs.push(("env", e, w));
+        srcs.push(("env".into(), e, w));
+    }
+    if let Some(sc) = scene.as_ref() {
+        srcs.push(("scene".into(), &sc.0, sc.0.width() as u32));
     }
     let mut out = Vec::new();
     let ce = cb.computeCommandEncoder()?;
     crate::queue::full_barrier(ProtocolObject::from_ref(&*ce));
     for (name, t, tw) in srcs {
         let f = t.pixelFormat();
+        let h = t.height() as u32;
         let Some(bpp) = bytes_per_pixel(f) else {
             eprintln!("m4dx: stereo compare: {name} has pixel format {f:?}, not written");
             continue;
@@ -197,6 +215,16 @@ fn rgba8(px: &[u8], f: MTLPixelFormat) -> Vec<u8> {
         MTLPixelFormat::RGBA16Float => px.chunks_exact(8).for_each(|p| {
             let c = |i: usize| (half(u16::from_le_bytes([p[i], p[i + 1]])).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             o.extend([c(0), c(2), c(4), 255]);
+        }),
+        MTLPixelFormat::RG11B10Float => px.chunks_exact(4).for_each(|p| {
+            let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+            // 11/11/10-bit floats: 5-bit exponent (bias 15), 6/6/5-bit mantissa, no sign.
+            let uf = |x: u32, mb: u32| -> u8 {
+                let (e, m) = ((x >> mb) as i32, (x & ((1 << mb) - 1)) as f32 / (1 << mb) as f32);
+                let f = if e == 0 { m * 2f32.powi(-14) } else { (1.0 + m) * 2f32.powi(e - 15) };
+                (f.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+            };
+            o.extend([uf(v & 0x7ff, 6), uf((v >> 11) & 0x7ff, 6), uf(v >> 22, 5), 255]);
         }),
         _ => px.chunks_exact(4).for_each(|p| o.extend([p[0], p[1], p[2], 255])),
     }
