@@ -17,9 +17,12 @@
 //!   compiled on background threads; until one is ready, its draws use the original pipeline (no
 //!   parallax for them).
 //! - passes that write no twin (shadow maps, other non-camera targets) are left out: their result is
-//!   the same for both eyes and the left run made it. Queries are left out too. Compute dispatches
-//!   all run again (they may write twins through descriptors), and lists that name no twin at all
-//!   are left out.
+//!   the same for both eyes and the left run made it. Queries are left out too. Once a camera pass was
+//!   seen, every colour target gets a twin whatever its size (`twin_post`: the right eye runs after the
+//!   left one's whole submission, so shared intermediates would hold later or aliased data). Compute
+//!   dispatches after the frame's first camera pass run again (they may write twins through
+//!   descriptors); those before it (simulation, skinning, culling) don't (`pre_dispatch`). Lists that
+//!   name no twin at all are left out.
 //! - the back buffer has a twin too: the present pass shows it in the right half.
 //!
 //! Nothing here runs with the flag off: every entry point is behind `active()` (one relaxed load) or
@@ -115,6 +118,9 @@ struct State {
     /// the right eye (`rerun_shared`). Not reset per frame: engines submit lists from several threads, and a frame's
     /// post-processing list can reach `extend` before its camera list (Satisfactory: one-frame green bloom flashes).
     camera_seen: bool,
+    /// A camera pass went into a right stream since the last present: compute dispatches before it (simulation,
+    /// skinning, culling) run once (`pre_dispatch`).
+    frame_camera: bool,
     /// Pipelines the right eye has drawn with (their variant jobs go first).
     drawn: std::collections::HashSet<u64>,
     /// Texture and view resource IDs -> the twin's.
@@ -164,12 +170,21 @@ enum Make {
     Target,
     /// Any texture of a camera aspect (destination of a copy or resolve from a twin).
     Any,
+    /// A colour target or cleared RTV once a camera pass was seen (`twin_post`): any size or aspect.
+    Post,
 }
 
 /// Camera-sized: a 2D texture of a camera aspect (within a pixel of rounding), at least 32x32 (smaller
 /// pyramid levels and 1x1 exposure textures stay shared), private, and with `Make::Target` a render
 /// target or UAV.
 fn eligible(t: &Texture, aspects: &[(u32, u32)], make: Make) -> bool {
+    if make == Make::Post {
+        return t.array == 1
+            && t.depth == 1
+            && matches!(t.ty, MTLTextureType::Type2D | MTLTextureType::Type2DMultisample)
+            && t.mtl.usage().contains(MTLTextureUsage::RenderTarget)
+            && t.mtl.storageMode() != MTLStorageMode::Shared;
+    }
     if t.width < 32 || t.height < 32 || t.array != 1 || t.depth != 1 {
         return false;
     }
@@ -223,6 +238,24 @@ fn make_twin(t: &Texture) -> Option<Arc<Texture>> {
 /// Why it is on: the right eye runs after the whole ExecuteCommandLists, so a shared intermediate (UE's bloom blur
 /// targets, whose aspect isn't the camera's) holds whatever was last written there, often another texture aliased on the
 /// same memory (Satisfactory: inf in R and B -> green right eye, popping sky).
+/// `M4DX_STEREO_TWIN_POST=0`: colour targets after the camera keep the camera-size rule. Why it is on: the right eye runs
+/// after the left one's whole submission, so a shared intermediate (bloom blur targets, cloud and sky buffers, UI layers:
+/// sizes that aren't the camera's) holds the left eye's later writes or another texture aliased on the same memory by
+/// the time the right eye reads it (Satisfactory: green right eye, one-frame ghosts and flashes in its sky). Twins are
+/// separate allocations: the right eye's post-processing chain then has its own copy of every target.
+fn twin_post() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_STEREO_TWIN_POST").map_or(true, |v| v != "0"))
+}
+
+/// `M4DX_STEREO_PRE_DISPATCH=1`: the right eye also runs the dispatches that come before the frame's first camera pass.
+/// Off by default: those are camera-independent (GPU particle simulation, skinning, culling), and running them twice
+/// advances a simulation twice per frame (Satisfactory: one-frame particle flashes in the right eye).
+fn pre_dispatch() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_STEREO_PRE_DISPATCH").is_ok_and(|v| v == "1"))
+}
+
 fn rerun_shared() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_STEREO_RERUN_SHARED").map_or(true, |v| v != "0"))
@@ -242,7 +275,7 @@ impl State {
         let key = Arc::as_ptr(t) as usize;
         match self.twins.get(&key) {
             Some(Some(w)) => return Some(w.handle),
-            Some(None) if make != Make::Any => return None,
+            Some(None) if !matches!(make, Make::Any | Make::Post) => return None,
             _ => {}
         }
         if make == Make::No {
@@ -387,6 +420,7 @@ fn compile_cv() -> &'static std::sync::Condvar {
 }
 
 static VARIANTS_READY: AtomicU32 = AtomicU32::new(0);
+static VARIANTS_FAILED: AtomicU32 = AtomicU32::new(0);
 
 fn compile_thread() {
     loop {
@@ -418,8 +452,10 @@ fn compile_thread() {
                 }
             }
             Err(e) => {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| eprintln!("m4dx: stereo sbs: right-eye pipeline failed ({e}); such draws show no parallax"));
+                let n = VARIANTS_FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    eprintln!("m4dx: stereo sbs: {n} right-eye pipelines failed, latest: {e} (such draws show no parallax)");
+                }
                 st.variants.insert(h, Variant::Failed);
             }
         }
@@ -575,6 +611,8 @@ struct Counts {
     passes_once: u32,
     draws_shifted: u32,
     draws_unshifted: u32,
+    /// Of `draws_unshifted`: pipelines whose variant failed (not just pending).
+    draws_failed: u32,
     dispatches: u32,
 }
 
@@ -610,8 +648,9 @@ fn right_stream(st: &mut State, mut bytes: &[u8], heaps: &mut Vec<u64>, n: &mut 
                     pass_desc = describe_targets(&c);
                 }
                 let mut any = false;
+                let rt_make = if st.camera_seen && twin_post() { Make::Post } else { Make::Target };
                 for i in 0..c.count.min(8) as usize {
-                    if let Some(t) = st.twin_handle(c.rt[i].texture, Make::Target) {
+                    if let Some(t) = st.twin_handle(c.rt[i].texture, rt_make) {
                         c.rt[i].texture = t;
                         any = true;
                     }
@@ -626,6 +665,7 @@ fn right_stream(st: &mut State, mut bytes: &[u8], heaps: &mut Vec<u64>, n: &mut 
                 }
                 pass_twin = any;
                 st.camera_seen |= pass_shift;
+                st.frame_camera |= pass_shift;
                 pass_rerun = !any && st.camera_seen && rerun_shared() && (0..c.count.min(8) as usize).any(|i| c.rt[i].texture != 0);
                 pass_counted = false;
                 touched |= any;
@@ -668,6 +708,9 @@ fn right_stream(st: &mut State, mut bytes: &[u8], heaps: &mut Vec<u64>, n: &mut 
                         n.draws_shifted += 1;
                     } else {
                         n.draws_unshifted += 1;
+                        if pass_shift && matches!(st.variants.get(&cur), Some(Variant::Failed)) {
+                            n.draws_failed += 1;
+                        }
                     }
                     if want != emitted && cur != 0 {
                         out.extend_from_slice(&set_pipeline_record(want));
@@ -679,8 +722,12 @@ fn right_stream(st: &mut State, mut bytes: &[u8], heaps: &mut Vec<u64>, n: &mut 
             wire::M4DX_OP_EXECUTE_INDIRECT => {
                 let c: wire::m4dx_cmd_execute_indirect = read(&rec)?;
                 if c.kind == wire::M4DX_INDIRECT_DISPATCH {
-                    n.dispatches += 1;
-                    true
+                    if st.frame_camera || pre_dispatch() {
+                        n.dispatches += 1;
+                        true
+                    } else {
+                        false
+                    }
                 } else if !(pass_twin || pass_rerun) || so_bound {
                     false
                 } else {
@@ -693,10 +740,14 @@ fn right_stream(st: &mut State, mut bytes: &[u8], heaps: &mut Vec<u64>, n: &mut 
                 }
             }
             wire::M4DX_OP_DISPATCH => {
-                n.dispatches += 1;
-                disp_run += 1;
                 pass_counted = false;
-                true
+                if st.frame_camera || pre_dispatch() {
+                    n.dispatches += 1;
+                    disp_run += 1;
+                    true
+                } else {
+                    false
+                }
             }
             wire::M4DX_OP_SET_DESCRIPTOR_HEAPS => {
                 let mut c: wire::m4dx_cmd_descriptor_heaps = read(&rec)?;
@@ -717,7 +768,8 @@ fn right_stream(st: &mut State, mut bytes: &[u8], heaps: &mut Vec<u64>, n: &mut 
             }
             wire::M4DX_OP_CLEAR_RTV => {
                 let mut c: wire::m4dx_cmd_clear_rtv = read(&rec)?;
-                match st.twin_handle(c.texture, Make::Target) {
+                let make = if st.camera_seen && twin_post() { Make::Post } else { Make::Target };
+                match st.twin_handle(c.texture, make) {
                     Some(t) => {
                         c.texture = t;
                         write(&mut rec, &c);
@@ -877,6 +929,7 @@ fn passlog_push(s: &str) {
 
 /// Present (active()): counts frames for M4DX_STEREO_PASSES.
 pub fn on_present() {
+    state().lock().unwrap().frame_camera = false;
     let f = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
     if passes_frame() == Some(f - 1) {
         let path = std::env::var("M4DX_STEREO_PASSES_PATH").unwrap_or_else(|_| "/tmp/m4dx-stereo-passes.txt".into());
@@ -1109,23 +1162,26 @@ fn note_counts(n: Counts, lists: usize) {
     if std::env::var_os("M4DX_STEREO_LOG").is_none() {
         return;
     }
-    static ACC: Mutex<(u64, Counts, u64)> = Mutex::new((0, Counts { passes_twice: 0, passes_once: 0, draws_shifted: 0, draws_unshifted: 0, dispatches: 0 }, 0));
+    static ACC: Mutex<(u64, Counts, u64)> = Mutex::new((0, Counts { passes_twice: 0, passes_once: 0, draws_shifted: 0, draws_unshifted: 0, draws_failed: 0, dispatches: 0 }, 0));
     let mut a = ACC.lock().unwrap();
     a.0 += 1;
     a.1.passes_twice += n.passes_twice;
     a.1.passes_once += n.passes_once;
     a.1.draws_shifted += n.draws_shifted;
     a.1.draws_unshifted += n.draws_unshifted;
+    a.1.draws_failed += n.draws_failed;
     a.1.dispatches += n.dispatches;
     a.2 += lists as u64;
     if a.0 % 600 == 0 {
         let c = a.1;
         eprintln!(
-            "m4dx: stereo sbs: last 600 calls: render passes twice {} once {}, right-eye draws shifted {} not yet {}, dispatches again {}, right-eye lists {}, twins {} MB",
+            "m4dx: stereo sbs: last 600 calls: render passes twice {} once {}, right-eye draws shifted {} not yet {} (failed {}, {} pipelines), dispatches again {}, right-eye lists {}, twins {} MB",
             c.passes_twice,
             c.passes_once,
             c.draws_shifted,
             c.draws_unshifted,
+            c.draws_failed,
+            VARIANTS_FAILED.load(Ordering::Relaxed),
             c.dispatches,
             a.2,
             TWIN_BYTES.load(Ordering::Relaxed) >> 20
