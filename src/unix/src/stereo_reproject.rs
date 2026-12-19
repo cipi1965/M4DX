@@ -12,6 +12,9 @@
 //!   sfstereo's symmetric split). `M4DX_STEREO_NEAR_CM` the near plane used to linearise the scene depth (10);
 //!   `M4DX_STEREO_NEAR_AUTO=1` replaces it with the one read from the game's projection (stereo_near.rs).
 //! - `M4DX_STEREO_EDGE=black`: the band past the image edge is black (default: the edge texel, clamped).
+//!   `M4DX_STEREO_EDGE=window`: a floating stereo window instead, a straight black band as wide as this frame's widest
+//!   missing strip at the right eye's left edge (grows at once, shrinks by `M4DX_STEREO_EDGE_SHRINK` px per frame,
+//!   default 0.25), with a `M4DX_STEREO_EDGE_RAMP` px soft edge (default 3).
 //! - `M4DX_STEREO_RESAMPLE=linear`: bilinear fetch for the warped eye (default: Catmull-Rom along x; bilinear softens
 //!   it by an amount that depends on the disparity's fractional part, so detail pulses in motion).
 //! - `M4DX_STEREO_BISECT` refine iterations after the march hit (3; was 6: same image to within 1/255 on 99.9 % of
@@ -87,6 +90,10 @@ struct Params {
     cubic: f32,
     bisect: f32,
     aa: f32,
+    edge_window: f32,
+    edge_ramp: f32,
+    edge_shrink: f32,
+    pad3: f32,
 }
 
 struct Cfg {
@@ -110,6 +117,9 @@ struct Cfg {
     cubic: f32,
     bisect: f32,
     aa: f32,
+    edge_window: f32,
+    edge_ramp: f32,
+    edge_shrink: f32,
 }
 
 fn envf(k: &str, d: f32) -> f32 {
@@ -143,6 +153,10 @@ fn cfg() -> &'static Cfg {
             bisect: envf("M4DX_STEREO_BISECT", 3.0).clamp(0.0, 12.0).round(),
             // silhouette supersampling radius in px (2x2 sub-pixel marches where the disparity map jumps); 0 = off
             aa: envf("M4DX_STEREO_AA", 0.0).clamp(0.0, 8.0),
+            // M4DX_STEREO_EDGE=window: floating stereo window (straight black band over the right eye's missing strip)
+            edge_window: if std::env::var("M4DX_STEREO_EDGE").is_ok_and(|v| v.trim() == "window") { 1.0 } else { 0.0 },
+            edge_ramp: envf("M4DX_STEREO_EDGE_RAMP", 3.0).clamp(0.0, 32.0),
+            edge_shrink: envf("M4DX_STEREO_EDGE_SHRINK", 0.25).clamp(0.0, 64.0),
         };
         eprintln!(
             "m4dx: stereo reproject: near {} cm, eye shares {:?}, fill {}, env_g {}, ema {}, steps {}, depth reversed {:?}, cubic {}",
@@ -162,6 +176,10 @@ pub struct Reproject {
     device: Arc<Device>,
     pst: Mtl<ProtocolObject<dyn MTLComputePipelineState>>,
     pse: Mtl<ProtocolObject<dyn MTLComputePipelineState>>,
+    band_k: Mtl<ProtocolObject<dyn MTLComputePipelineState>>,
+    band_step: Mtl<ProtocolObject<dyn MTLComputePipelineState>>,
+    /// Floating stereo window state (sfs_band): this frame's missing strip (atomic) and the smoothed band, px.
+    band: crate::device::Buffer,
     compose: Mtl<ProtocolObject<dyn MTLRenderPipelineState>>,
     fmt: MTLPixelFormat,
     ctable: Mtl<ProtocolObject<dyn MTL4ArgumentTable>>,
@@ -190,6 +208,11 @@ impl Reproject {
         let (fpst, fpse, fvs, ffs) = (f("sfs_pst")?, f("sfs_pse")?, f("sfs_vs")?, f("sfs_compose")?);
         let pst = device.mtl.newComputePipelineStateWithFunction_error(&fpst).map_err(|e| format!("{e:?}"))?;
         let pse = device.mtl.newComputePipelineStateWithFunction_error(&fpse).map_err(|e| format!("{e:?}"))?;
+        let (fband, fstep) = (f("sfs_band")?, f("sfs_band_step")?);
+        let band_k = device.mtl.newComputePipelineStateWithFunction_error(&fband).map_err(|e| format!("{e:?}"))?;
+        let band_step = device.mtl.newComputePipelineStateWithFunction_error(&fstep).map_err(|e| format!("{e:?}"))?;
+        let band = crate::device::Buffer::create(device, 16, crate::wire::M4DX_HEAP_UPLOAD).ok_or("stereo band")?;
+        unsafe { std::ptr::write_bytes(band.cpu_ptr as *mut u8, 0, 16) };
         let pd = MTLRenderPipelineDescriptor::new();
         pd.setVertexFunction(Some(&fvs));
         pd.setFragmentFunction(Some(&ffs));
@@ -198,7 +221,7 @@ impl Reproject {
         let table = || {
             let td = MTL4ArgumentTableDescriptor::new();
             td.setMaxTextureBindCount(4);
-            td.setMaxBufferBindCount(1);
+            td.setMaxBufferBindCount(2);
             device.mtl.newArgumentTableWithDescriptor_error(&td).map_err(|e| format!("{e:?}"))
         };
         let consts = crate::device::Buffer::create(device, (SLOTS * SLOT_BYTES) as u64, crate::wire::M4DX_HEAP_UPLOAD).ok_or("stereo constants")?;
@@ -206,6 +229,9 @@ impl Reproject {
             device: device.clone(),
             pst: Mtl(pst),
             pse: Mtl(pse),
+            band_k: Mtl(band_k),
+            band_step: Mtl(band_step),
+            band,
             compose: Mtl(compose),
             fmt,
             ctable: Mtl(table()?),
@@ -310,6 +336,10 @@ impl Reproject {
             cubic: c.cubic,
             bisect: c.bisect,
             aa: c.aa,
+            edge_window: c.edge_window,
+            edge_ramp: c.edge_ramp,
+            edge_shrink: c.edge_shrink,
+            pad3: 0.0,
         };
         if let (Some(k), true) = (cursor, c.cursor) {
             p.cursor = [k.x, k.y];
@@ -347,6 +377,22 @@ impl Reproject {
                 enc.setArgumentTable(Some(&self.ctable));
                 enc.dispatchThreads_threadsPerThreadgroup(grid, tg);
             }
+            if c.edge_window > 0.0 {
+                // The strip only spans the leftmost columns the largest disparity can reach.
+                let cols = ((c.max_disp * c.eye_k[1] * w as f32).ceil() as usize + 2).min(w as usize);
+                enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Dispatch, MTLStages::Dispatch, MTL4VisibilityOptions::Device);
+                unsafe {
+                    self.ctable.setTexture_atIndex(rid(&hc), 0);
+                    self.ctable.setAddress_atIndex(self.band.gpu_va, 1);
+                }
+                enc.setComputePipelineState(&self.band_k);
+                enc.setArgumentTable(Some(&self.ctable));
+                enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: cols, height: h as usize, depth: 1 }, MTLSize { width: 16, height: 16, depth: 1 });
+                enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Dispatch, MTLStages::Dispatch, MTL4VisibilityOptions::Device);
+                enc.setComputePipelineState(&self.band_step);
+                enc.setArgumentTable(Some(&self.ctable));
+                enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
+            }
             enc.endEncoding();
             self.resets += 1;
         }
@@ -367,6 +413,7 @@ impl Reproject {
             self.rtable.setTexture_atIndex(rid(ui.as_ref().map_or(fin, |u| &*u.mtl)), 1);
             self.rtable.setTexture_atIndex(rid(scene.as_deref().unwrap_or(fin)), 2);
             self.rtable.setTexture_atIndex(rid(disp), 3);
+            self.rtable.setAddress_atIndex(self.band.gpu_va, 1);
         }
         enc.setArgumentTable_atStages(&self.rtable, MTLRenderStages::Fragment);
         unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };

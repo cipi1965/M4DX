@@ -30,6 +30,8 @@ struct P {
     float cursorScale;
     float hasSnap, reset, eyeKL, eyeKR;   // each eye's share of the disparity: left = camera 0 / 1, symmetric 0.5 / 0.5
     float edgeClamp, cubic, bisect, aa;   // bisect: refine iterations after the march hit (3). edgeClamp 1: a source x outside the image takes the edge texel; 0: black.
+    float edgeWindow, edgeRamp, edgeShrink, pad3;   // edgeWindow 1: straight black band (floating stereo window) over the
+                                                    // missing strip at the warped eye's outer edge; ramp and shrink in px
                                           // aa: silhouette supersampling radius in px (0 off)
                                           // cubic 1: Catmull-Rom along x for the warped fetch (ideas §4), 0: bilinear
 };
@@ -85,6 +87,25 @@ kernel void sfs_pse(constant P &p [[buffer(0)]], texture2d<float, access::read> 
         eR = min(eR, disp.read(uint2(max(x0 - k, 0), gid.y)).x + c);
     }
     out.write(float4(eL, eR, 0, 0), gid);
+}
+
+// Floating stereo window: this frame's widest missing strip at the right eye's left edge, in px. A right-eye pixel
+// u has no source when u - kR d(u) < 0; for the leftmost columns, the strip at a row is max_x (kR d(x) W - x).
+// band[0]: this frame's maximum (atomic, float bits of a non-negative value), band[1]: the smoothed band.
+kernel void sfs_band(constant P &p [[buffer(0)]], texture2d<float, access::read> disp [[texture(0)]],
+                     device atomic_uint *band [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.y >= uint(p.srcSize.y)) return;
+    float d = disp.read(gid).x;
+    float v = p.eyeKR * d * p.srcSize.x - float(gid.x);
+    if (v > 0) atomic_fetch_max_explicit(&band[0], as_type<uint>(v), memory_order_relaxed);
+}
+// Grows to a new maximum at once (no smear shows), shrinks by edgeShrink px per frame (no flicker).
+kernel void sfs_band_step(constant P &p [[buffer(0)]], device uint *band [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    if (gid != 0) return;
+    float c = as_type<float>(band[0]), s = as_type<float>(band[1]);
+    s = p.reset > 0.5f ? c : (c >= s ? c : max(c, s - p.edgeShrink));
+    band[1] = as_type<uint>(s);
+    band[0] = 0;
 }
 
 struct V { float4 pos [[position]]; float2 uv; };
@@ -199,7 +220,7 @@ static float4 withCursor(constant P &p, float4 c, float2 u, float half_) {
     return c;
 }
 
-fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
+fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]], device const uint *band [[buffer(1)]],
                             texture2d<float> tFinal [[texture(0)]], texture2d<float> tUi [[texture(1)]],
                             texture2d<float> tScene [[texture(2)]], texture2d<float> tDisp [[texture(3)]]) {
     constexpr sampler sp(filter::nearest, address::clamp_to_edge);
@@ -234,6 +255,11 @@ fragment float4 sfs_compose(V in [[stage_in]], constant P &p [[buffer(0)]],
         c = mix(cw, tFinal.sample(sp, u), smoothstep(p.uiThresh * 0.75f, p.uiThresh * 1.25f, au));
     } else c = warpColor(p, p.hasScene > 0.5f ? tScene : tFinal, tDisp, sl, u, su, eyeR, k, sgn);
     if ((su.x < 0 || su.x > 1) && p.edgeClamp < 0.5f) c = float4(0, 0, 0, 1);
+    // Floating stereo window: a straight black band over the strip the right eye has no data for.
+    if (p.edgeWindow > 0.5f && p.hasDepth > 0.5f && sgn < 0) {
+        float bw = as_type<float>(band[1]);
+        if (bw > 0) c.rgb *= smoothstep(bw, bw + p.edgeRamp, u.x * p.srcSize.x);
+    }
     if (p.hasScene > 0.5f && p.hasScene < 1.5f) {   // back-buffer snapshot: what differs from it is UI, kept flat
         float4 f0 = tFinal.sample(sp, u); float4 s0 = tScene.sample(sp, u);
         float3 dd = abs(f0.rgb - s0.rgb); if (max(dd.r, max(dd.g, dd.b)) > p.uiThresh) c = f0;
