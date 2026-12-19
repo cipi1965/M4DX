@@ -428,10 +428,10 @@ index 0000000..fd0f3f8
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
 new file mode 100644
-index 0000000..281f34e
+index 0000000..f25421f
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
-@@ -0,0 +1,2094 @@
+@@ -0,0 +1,2102 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -1259,9 +1259,17 @@ index 0000000..281f34e
 +  }
 +
 +  // x + w * d(w), built before `at`. zpd < 0: depth-relative, unit-free: the zero-parallax distance is -zpd times
-+  // the near plane, zpd / w = -zpd * nr / w with `nr` the near plane read off SV_Position (needed only then): its
-+  // clip z with reversed Z (z = near for every vertex), w - z with standard depth (flagged by pop < 0). The same nr
-+  // serves the other clip positions (STEREO_PREV): their own z is not always a clip z.
++  // the near plane, zpd / w = -zpd * nr / w with `nr` the near plane read off SV_Position (needed only then):
++  // min(z, w - z) of its clip z and w. With reversed Z, z = near for every vertex; with standard depth, w - z ~ near
++  // (exact for an infinite far plane): the smaller one is the near plane for anything farther than twice the near
++  // plane, whichever convention the game uses (HZD: standard; UE: reversed). The same nr serves the other clip
++  // positions (STEREO_PREV): their own z is not always a clip z.
++  // min(z, w - z): the near plane from a clip position, for reversed and standard depth (see stereoX).
++  static Value *nearTerm(IRBuilder<> &B, Value *z, Value *w) {
++    Value *s = B.CreateFSub(w, z);
++    return B.CreateSelect(B.CreateFCmpOLT(z, s), z, s);
++  }
++
 +  Value *stereoX(CallInst *at, Value *x, Value *w, Value *nr, const float *p) {
 +    float K = p[0], zpd = p[1], pop = std::fabs(p[2]), knee = p[3];
 +    IRBuilder<> B(at);
@@ -1511,7 +1519,7 @@ index 0000000..281f34e
 +        return false;
 +      }
 +      IRBuilder<> B(nat);
-+      nr = p[2] < 0.0f ? B.CreateFSub(w, z) : z;
++      nr = nearTerm(B, z, w);
 +    }
 +    // The other clip positions first (their stores' places are found on the unchanged function); with nr, each is
 +    // stored where nr is available too.
@@ -1526,10 +1534,10 @@ index 0000000..281f34e
 +        continue;
 +      Value *cnr = nr;
 +      if (rel) {
-+        if (avail(z, cat) && (p[2] >= 0.0f || avail(w, cat))) {
++        if (avail(z, cat) && avail(w, cat)) {
 +          // SV_Position's z (and w) already computed here (e.g. a store in a branch after them): nr built locally.
 +          IRBuilder<> B(cat);
-+          cnr = p[2] < 0.0f ? B.CreateFSub(w, z) : z;
++          cnr = nearTerm(B, z, w);
 +        } else {
 +          cat = laterStore(cat, nat, DT);
 +          if (!cat)

@@ -60,11 +60,10 @@ pub fn params() -> [f32; 4] {
         // zpd is in metres (the model's unit); the rewrite compares it with the vertex's clip w, in the game's view units:
         // M4DX_STEREO_UNIT_CM (centimetres per view unit, 100 by default) converts. UE's units are centimetres
         // (M4DX_STEREO_UNIT_CM=1): with metres assumed there, every vertex got the far-plane shift (a flat image).
-        // Depth-relative when the model is and dxilconv can (unit-free): zpd < 0 = -(multiple of the near plane), from
-        // the vertex's clip z; pop < 0 flags standard (not reversed) depth, M4DX_STEREO_DEPTH_REVERSED=0.
-        let standard = std::env::var("M4DX_STEREO_DEPTH_REVERSED").is_ok_and(|v| v.trim() == "0");
+        // Depth-relative when the model is and dxilconv can (unit-free): zpd < 0 = -(multiple of the near plane). The
+        // rewrite takes the near plane from the vertex's clip z and w as min(z, w - z): reversed and standard depth alike.
         let p = match m.zpd_near {
-            Some(z) if crate::dxilconv::has_stereo_rel() => [2.0 * m.max_disp, -z, if standard { -m.pop } else { m.pop }, m.knee],
+            Some(z) if crate::dxilconv::has_stereo_rel() => [2.0 * m.max_disp, -z, m.pop, m.knee],
             _ => [2.0 * m.max_disp, m.zpd * (100.0 / crate::stereo_near::unit_cm()) as f32, m.pop, m.knee],
         };
         if p[1] < 0.0 {
