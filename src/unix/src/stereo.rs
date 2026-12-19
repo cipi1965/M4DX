@@ -61,6 +61,10 @@ pub fn eyes() -> u32 {
 pub struct Model {
     pub max_disp: f32,
     pub zpd: f32,
+    /// The zero-parallax distance as a multiple of the game's near plane (`M4DX_STEREO_ZPD_NEAR`, default 20), used
+    /// unless `M4DX_STEREO_ZPD` or `M4DX_STEREO_UNIT_CM` is set: unit-free, so it is the same in metre (Decima) and
+    /// centimetre (UE) games. reproject: zpd = this x near; sbs: from the vertex's clip z (dxilconv STEREO_REL).
+    pub zpd_near: Option<f32>,
     pub pop: f32,
     pub knee: f32,
     pub left_share: f32,
@@ -77,14 +81,19 @@ pub fn model() -> &'static Model {
             eprintln!("m4dx: stereo: M4DX_STEREO_ZPD={zpd} read as centimetres (the old reproject unit): {} view units", zpd / 100.0);
             zpd /= 100.0;
         }
+        let absolute = std::env::var_os("M4DX_STEREO_ZPD").is_some() || std::env::var_os("M4DX_STEREO_UNIT_CM").is_some();
         let m = Model {
             max_disp,
             zpd,
+            zpd_near: (!absolute).then(|| f("M4DX_STEREO_ZPD_NEAR").unwrap_or(20.0).max(0.0)),
             pop: f("M4DX_STEREO_POP").or_else(|| f("M4DX_STEREO_POPOUT")).unwrap_or(0.35),
             knee: f("M4DX_STEREO_KNEE").unwrap_or(1.0).max(0.0),
             left_share: f("M4DX_STEREO_LEFT_SHARE").unwrap_or(0.0).clamp(0.0, 1.0),
         };
-        eprintln!("m4dx: stereo model: max_disp {:.4} of the eye width, zpd {} view units, pop {}, knee {}, left share {}", m.max_disp, m.zpd, m.pop, m.knee, m.left_share);
+        match m.zpd_near {
+            Some(z) => eprintln!("m4dx: stereo model: max_disp {:.4} of the eye width, zpd {z} x the near plane, pop {}, knee {}, left share {}", m.max_disp, m.pop, m.knee, m.left_share),
+            None => eprintln!("m4dx: stereo model: max_disp {:.4} of the eye width, zpd {} view units, pop {}, knee {}, left share {}", m.max_disp, m.zpd, m.pop, m.knee, m.left_share),
+        }
         m
     })
 }

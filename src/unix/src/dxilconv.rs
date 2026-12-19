@@ -303,6 +303,9 @@ pub mod rw {
     /// writes nothing instead of its in-range components (never past the view). Raw accesses keep the
     /// per-component checks.
     pub const RAW_LITE: u32 = 1 << 27;
+    /// Capability only (m4dx_dxil_rewrite_caps): STEREO_SHIFT takes zpd < 0 as depth-relative, -zpd times the near
+    /// plane, from the vertex's own clip z (reversed Z: z = near; pop < 0 flags standard depth). Unit-free.
+    pub const STEREO_REL: u32 = 1 << 28;
     pub const ALL: u32 = TYPED_PAD
         | VIEW_ID
         | CALC_LOD
@@ -389,6 +392,11 @@ pub fn rewrite_flags() -> u32 {
 }
 
 /// True when the loaded dxilconv has the stereo shift rewrite (rw::STEREO_SHIFT).
+/// The loaded dxilconv takes a depth-relative zero-parallax distance (rw::STEREO_REL).
+pub fn has_stereo_rel() -> bool {
+    get().is_ok_and(|c| c.caps & rw::STEREO_REL != 0)
+}
+
 pub fn has_stereo() -> bool {
     get().is_ok_and(|c| c.rewrite.is_some() && c.set_stereo.is_some() && c.caps & rw::STEREO_SHIFT != 0)
 }

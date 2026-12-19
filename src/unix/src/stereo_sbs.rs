@@ -60,8 +60,18 @@ pub fn params() -> [f32; 4] {
         // zpd is in metres (the model's unit); the rewrite compares it with the vertex's clip w, in the game's view units:
         // M4DX_STEREO_UNIT_CM (centimetres per view unit, 100 by default) converts. UE's units are centimetres
         // (M4DX_STEREO_UNIT_CM=1): with metres assumed there, every vertex got the far-plane shift (a flat image).
-        let p = [2.0 * m.max_disp, m.zpd * (100.0 / crate::stereo_near::unit_cm()) as f32, m.pop, m.knee];
-        eprintln!("m4dx: stereo sbs: right eye clip x += w * {:.4} * clamp(1 - {} / w, -{}, 1) (knee {})", p[0], p[1], p[2], p[3]);
+        // Depth-relative when the model is and dxilconv can (unit-free): zpd < 0 = -(multiple of the near plane), from
+        // the vertex's clip z; pop < 0 flags standard (not reversed) depth, M4DX_STEREO_DEPTH_REVERSED=0.
+        let standard = std::env::var("M4DX_STEREO_DEPTH_REVERSED").is_ok_and(|v| v.trim() == "0");
+        let p = match m.zpd_near {
+            Some(z) if crate::dxilconv::has_stereo_rel() => [2.0 * m.max_disp, -z, if standard { -m.pop } else { m.pop }, m.knee],
+            _ => [2.0 * m.max_disp, m.zpd * (100.0 / crate::stereo_near::unit_cm()) as f32, m.pop, m.knee],
+        };
+        if p[1] < 0.0 {
+            eprintln!("m4dx: stereo sbs: right eye clip x += w * {:.4} * clamp(1 - {} * near / w, -{}, 1) (knee {}; near / w from clip z)", p[0], -p[1], p[2].abs(), p[3]);
+        } else {
+            eprintln!("m4dx: stereo sbs: right eye clip x += w * {:.4} * clamp(1 - {} / w, -{}, 1) (knee {})", p[0], p[1], p[2], p[3]);
+        }
         p
     })
 }

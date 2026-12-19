@@ -428,10 +428,10 @@ index 0000000..fd0f3f8
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
 new file mode 100644
-index 0000000..0f1d0b3
+index 0000000..d806191
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
-@@ -0,0 +1,1932 @@
+@@ -0,0 +1,1966 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -555,6 +555,8 @@ index 0000000..0f1d0b3
 +//                            which an earlier DxilModule::ReEmitDxilResources would undo.
 +
 +#include "m4dx_rewrite.h"
++
++#include <cmath>
 +
 +#include "dxc/DXIL/DxilCBuffer.h"
 +#include "dxc/DXIL/DxilConstants.h"
@@ -1235,12 +1237,22 @@ index 0000000..0f1d0b3
 +    return nullptr;
 +  }
 +
-+  // x + w * d(w), built before `at`.
-+  Value *stereoX(CallInst *at, Value *x, Value *w, const float *p) {
-+    float K = p[0], zpd = p[1], pop = p[2], knee = p[3];
++  // x + w * d(w), built before `at`. zpd < 0: depth-relative, unit-free: the zero-parallax distance is -zpd times
++  // the near plane, and zpd / w comes from the vertex's own clip z: reversed Z (z = near) -zpd * z / w, standard
++  // depth (flagged by pop < 0) -zpd * (1 - z / w). `z` is the stored clip z (needed only then).
++  Value *stereoX(CallInst *at, Value *x, Value *w, Value *z, const float *p) {
++    float K = p[0], zpd = p[1], pop = std::fabs(p[2]), knee = p[3];
 +    IRBuilder<> B(at);
 +    auto c = [&](float v) { return ConstantFP::get(f32(), v); };
-+    Value *t = B.CreateFSub(c(1.0f), B.CreateFDiv(c(zpd), w));
++    Value *t;
++    if (zpd < 0.0f) {
++      Value *r = B.CreateFDiv(z, w);
++      if (p[2] < 0.0f)
++        r = B.CreateFSub(c(1.0f), r);
++      t = B.CreateFSub(c(1.0f), B.CreateFMul(c(-zpd), r));
++    } else {
++      t = B.CreateFSub(c(1.0f), B.CreateFDiv(c(zpd), w));
++    }
 +    Value *d;
 +    Value *lin = B.CreateSelect(B.CreateFCmpOLT(t, c(1.0f)), t, c(1.0f));
 +    if (knee > 0.0f) {
@@ -1278,7 +1290,7 @@ index 0000000..0f1d0b3
 +        posId = (int)E->GetID();
 +    if (posId < 0)
 +      return false;
-+    std::vector<CallInst *> xs, ws;
++    std::vector<CallInst *> xs, ws, zs;
 +    for (CallInst *CI : callsOf(M, DXIL::OpCode::StoreOutput)) {
 +      DxilInst_StoreOutput so(CI);
 +      ConstantInt *id = dyn_cast<ConstantInt>(so.get_outputSigId());
@@ -1293,7 +1305,10 @@ index 0000000..0f1d0b3
 +        xs.push_back(CI);
 +      else if (col->getZExtValue() == 3)
 +        ws.push_back(CI);
++      else if (col->getZExtValue() == 2)
++        zs.push_back(CI);
 +    }
++    const bool rel = p[1] < 0.0f;
 +    if (xs.size() != 1 || ws.size() != 1 || xs[0]->getParent()->getParent() != ws[0]->getParent()->getParent()) {
 +      unsupported++;
 +      return false;
@@ -1314,11 +1329,25 @@ index 0000000..0f1d0b3
 +      unsupported++;
 +      return false;
 +    }
++    // Depth-relative: the clip z, available where the new x is stored.
++    auto availableAt = [&](Value *v, Instruction *where) {
++      Instruction *I = dyn_cast<Instruction>(v);
++      return !I || (I != where && DT.dominates(I, where));
++    };
++    Value *z = nullptr;
++    if (rel) {
++      if (zs.size() != 1 || !DxilInst_StoreOutput(zs[0]).get_value()->getType()->isFloatTy() ||
++          !availableAt(DxilInst_StoreOutput(zs[0]).get_value(), at)) {
++        unsupported++;
++        return false;
++      }
++      z = DxilInst_StoreOutput(zs[0]).get_value();
++    }
 +
 +    // The other clip positions (before anything changes, so the walks see the original values).
 +    struct Clip {
 +      const DxilSignatureElement *E;
-+      CallInst *X, *W;
++      CallInst *X, *W, *Z;
 +    };
 +    std::vector<Clip> clips;
 +    if (prev) {
@@ -1356,7 +1385,7 @@ index 0000000..0f1d0b3
 +          unsupported++;
 +          continue;
 +        }
-+        clips.push_back({E.get(), o.c[0], o.c[3]});
++        clips.push_back({E.get(), o.c[0], o.c[3], o.c[2]});
 +      }
 +      note = "stereo prev: ";
 +      if (clips.empty())
@@ -1372,14 +1401,19 @@ index 0000000..0f1d0b3
 +        note += "; left alone (x and w stored in unrelated blocks): " + skipped;
 +    }
 +
-+    storeAt(X, at, stereoX(at, x, w, p));
-+    stereoPrevShifted = !clips.empty();
++    // The other clip positions first (their stores' availability is checked on the unchanged function).
++    stereoPrevShifted = false;
 +    for (Clip &c : clips) {
 +      CallInst *cat = laterStore(c.X, c.W, DT);
 +      Value *cx = DxilInst_StoreOutput(c.X).get_value();
 +      Value *cw = DxilInst_StoreOutput(c.W).get_value();
-+      storeAt(c.X, cat, stereoX(cat, cx, cw, p));
++      Value *cz = DxilInst_StoreOutput(c.Z).get_value();
++      if (rel && (!cz->getType()->isFloatTy() || !availableAt(cz, cat)))
++        continue;
++      storeAt(c.X, cat, stereoX(cat, cx, cw, cz, p));
++      stereoPrevShifted = true;
 +    }
++    storeAt(X, at, stereoX(at, x, w, z, p));
 +    return true;
 +  }
 +
@@ -2219,7 +2253,7 @@ index 0000000..0f1d0b3
 +         M4DX_REWRITE_CULL_TO_CLIP | M4DX_REWRITE_F16_RTZ | M4DX_REWRITE_MIN_LOD |
 +         M4DX_REWRITE_CUSTOM_BORDER | M4DX_REWRITE_TYPED_BOUNDS | M4DX_REWRITE_TYPED_UNTYPED |
 +         M4DX_REWRITE_HOIST_DERIVS | M4DX_REWRITE_STAGE_IO_SV | M4DX_REWRITE_STEREO_SHIFT |
-+         M4DX_REWRITE_STEREO_PREV | M4DX_REWRITE_RAW_LITE;
++         M4DX_REWRITE_STEREO_PREV | M4DX_REWRITE_RAW_LITE | M4DX_REWRITE_STEREO_REL;
 +}
 +
 +/// Runs the rewrites selected by `flags` (M4DX_REWRITE_*) on a DXIL container.
@@ -2366,10 +2400,10 @@ index 0000000..0f1d0b3
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
 new file mode 100644
-index 0000000..7e51102
+index 0000000..7fa098d
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,60 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3 (see m4dx_rewrite.cpp).
 +#pragma once
@@ -2405,6 +2439,8 @@ index 0000000..7e51102
 +                                        // (previous frame's, for velocity); *diag names them on success
 +  M4DX_REWRITE_RAW_LITE = 1u << 27,     // with RAW_BOUNDS: structured loads left to MSC, straddling structured
 +                                        // stores dropped whole (exact for matching strides)
++  M4DX_REWRITE_STEREO_REL = 1u << 28,   // caps only: STEREO_SHIFT takes zpd < 0 as depth-relative (zpd times the
++                                        // near plane, from the vertex's clip z; pop < 0 flags standard depth)
 +};
 +// Register-space offset of the hidden resources of M4DX_REWRITE_CUSTOM_BORDER.
 +#define M4DX_BORDER_SPACE 0x20000000u

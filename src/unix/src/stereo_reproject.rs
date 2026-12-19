@@ -311,7 +311,8 @@ impl Reproject {
             out_size: [drawable.width() as f32, drawable.height() as f32],
             src_size: [w as f32, h as f32],
             max_disp: c.max_disp,
-            zpd: c.zpd,
+            // Depth-relative model: only zpd / near matters to the linearisation (lin = near / z), so zpd follows the near.
+            zpd: crate::stereo::model().zpd_near.map_or(c.zpd, |z| z * crate::stereo_near::near_cm().unwrap_or(c.near_cm)),
             near_cm: crate::stereo_near::near_cm().unwrap_or(c.near_cm),
             pop_out: c.pop_out,
             has_depth: if depth.is_some() { 1.0 } else { 0.0 },
