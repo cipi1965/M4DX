@@ -45,7 +45,7 @@ pub fn auto() -> bool {
 }
 
 /// Centimetres per view-space unit (`M4DX_STEREO_UNIT_CM`, 100: the game's unit is the metre).
-fn unit_cm() -> f64 {
+pub fn unit_cm() -> f64 {
     static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_STEREO_UNIT_CM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(100.0))
 }
