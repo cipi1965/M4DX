@@ -72,6 +72,22 @@ static bool log_on()
         }                                        \
     } while (0)
 
+/* Parameter names for logs: newer NGX SDKs encode some names as "#" + a byte ("#\x01" = SuperSampling.Available). */
+static std::string esc(const char *n)
+{
+    std::string o;
+    for (const unsigned char *c = (const unsigned char *)(n ? n : "(null)"); *c; c++) {
+        if (*c >= 32 && *c < 127) {
+            o += (char)*c;
+        } else {
+            char b[8];
+            snprintf(b, sizeof(b), "\\x%02x", *c);
+            o += b;
+        }
+    }
+    return o;
+}
+
 /* ---------------------------------------------------------------- parameters */
 
 enum class Ty { U64, F32, F64, U32, I32, D3D11, D3D12, PTR };
@@ -171,7 +187,7 @@ struct Params {
         x.u64 = 0;                                                                 \
         x.FIELD = v;                                                               \
         p->put(name, x);                                                           \
-        NLOG("set %s = " FMT " (" #TY ")\n", name ? name : "(null)", v);           \
+        NLOG("set %s = " FMT " (" #TY ")\n", esc(name).c_str(), v);                \
     }
 SETTER(set_ptr, void *, Ty::PTR, ptr, "%p")
 SETTER(set_d3d12, void *, Ty::D3D12, ptr, "%p")
@@ -185,7 +201,7 @@ SETTER(set_u64, unsigned long long, Ty::U64, u64, "%llu")
 static NVSDK_NGX_Result get_res(const Params *p, const char *name, void **out)
 {
     void *r = p->res(name);
-    NLOG("get %s -> %p\n", name ? name : "(null)", r);
+    NLOG("get %s -> %p\n", esc(name).c_str(), r);
     if (!r || !out)
         return NGX_FAIL_UNSUPPORTED_PARAMETER;
     *out = r;
@@ -195,11 +211,17 @@ template <typename T> static NVSDK_NGX_Result get_num(const Params *p, const cha
 {
     double d;
     if (!p->num(name, &d) || !out) {
-        NLOG("get %s -> (unset)\n", name ? name : "(null)");
+        /* Encoded availability names of other features ("#\x02" ...): not available. */
+        if (out && name && name[0] == '#' && name[1] && !name[2]) {
+            *out = (T)0;
+            NLOG("get %s -> 0 (other feature)\n", esc(name).c_str());
+            return NGX_SUCCESS;
+        }
+        NLOG("get %s -> (unset)\n", esc(name).c_str());
         return NGX_FAIL_UNSUPPORTED_PARAMETER;
     }
     *out = (T)d;
-    NLOG("get %s -> %f\n", name, d);
+    NLOG("get %s -> %f\n", esc(name).c_str(), d);
     return NGX_SUCCESS;
 }
 static NVSDK_NGX_Result get_i32(const Params *p, const char *n, int *o) { return get_num(p, n, o); }
@@ -283,6 +305,7 @@ static NVSDK_NGX_Result get_stats(Params *p)
 static void fill_caps(Params *p)
 {
     set_i32(p, "SuperSampling.Available", 1);
+    set_i32(p, "#\x01", 1); /* SuperSampling.Available, encoded (newer SDKs) */
     set_i32(p, "SuperSampling.NeedsUpdatedDriver", 0);
     set_u32(p, "SuperSampling.MinDriverVersionMajor", 0);
     set_u32(p, "SuperSampling.MinDriverVersionMinor", 0);
