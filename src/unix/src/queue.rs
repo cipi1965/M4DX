@@ -1077,6 +1077,7 @@ fn spec_miss_why(carried: bool, actual: &ChunkIn, guess: &ChunkIn) -> &'static s
     fn submit_now(&self, lists: &[wire::m4dx_cmd_list], one_cb: bool) -> Result<(), &'static str> {
         // M4DX_STEREO=sbs: the right eye's lists follow the call's own (stereo_sbs.rs).
         let sbs;
+        let own = lists;
         let lists = if crate::stereo_sbs::active() {
             sbs = crate::stereo_sbs::extend(self, lists);
             sbs.as_ref().map_or(lists, |e| &e.lists[..])
@@ -1084,7 +1085,7 @@ fn spec_miss_why(carried: bool, actual: &ChunkIn, guess: &ChunkIn) -> &'static s
             lists
         };
         if crate::stereo::hooked() {
-            return self.submit_stereo(lists, one_cb);
+            return self.submit_stereo(lists, own, one_cb);
         }
         self.submit_lists(lists, one_cb)
     }
@@ -1092,18 +1093,22 @@ fn spec_miss_why(carried: bool, actual: &ChunkIn, guess: &ChunkIn) -> &'static s
     /// `submit_now` with M4DX_STEREO_TRACE tracing a frame or the stereo UI cut on (stereo_cut.rs): the call is
     /// split at the list boundaries where the cut wants a snapshot, with the snapshot's copy in between.
     #[cold]
-    fn submit_stereo(&self, lists: &[wire::m4dx_cmd_list], one_cb: bool) -> Result<(), &'static str> {
+    /// `own`: the call's own lists (without the sbs right eye's): the cut analyses those, so its roles and snapshots
+    /// are the game's eye, never a right-eye twin.
+    fn submit_stereo(&self, lists: &[wire::m4dx_cmd_list], own: &[wire::m4dx_cmd_list], one_cb: bool) -> Result<(), &'static str> {
         let streams: Vec<&[u8]> = lists
             .iter()
             .filter(|l| l.data != 0 && l.size != 0)
             .map(|l| unsafe { std::slice::from_raw_parts(l.data as *const u8, l.size as usize) })
             .collect();
         crate::stereo::on_submit(&streams);
-        let Some(cuts) = crate::stereo_cut::on_submit(self as *const Queue as usize, lists) else {
+        let Some(cuts) = crate::stereo_cut::on_submit(self as *const Queue as usize, own) else {
             return self.submit_lists(lists, one_cb);
         };
         let mut start = 0;
         for (i, snap) in cuts {
+            // The own list's place among all of them (sbs interleaves right-eye lists).
+            let i = lists.iter().position(|l| l.data == own[i].data && l.size == own[i].size).unwrap_or(i).max(start);
             self.submit_lists(&lists[start..=i], one_cb)?;
             crate::stereo_cut::snapshot(self, &snap);
             start = i + 1;

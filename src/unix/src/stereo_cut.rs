@@ -330,7 +330,7 @@ pub fn on_submit(queue: usize, lists: &[wire::m4dx_cmd_list]) -> Option<Vec<(usi
         }
         if snap.scene.is_some() {
             f.scene_done = scene_rule;
-            if let Some(r) = depth_rule.filter(|r| r.cut == DepthCut::WithScene && f.depth_done.is_none()) {
+            if depth_rule.is_some_and(|r| r.cut == DepthCut::WithScene && f.depth_done.is_none()) {
                 // The depth role's texture, as last bound this frame.
                 snap.depth = f.evs.iter().rev().find_map(|e| match &e.kind {
                     Kind::Pass(p) => p.depth.as_ref().filter(|d| is_depth(d)).cloned(),
