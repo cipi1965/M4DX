@@ -171,6 +171,10 @@ struct State {
     /// Replaced snapshot textures, kept until no command buffer can still use them (presents counted).
     retired: Vec<(u64, Mtl<ProtocolObject<dyn MTLTexture>>)>,
     presents: u64,
+    /// M4DX_STEREO_LOG: [scene, depth] x [ok, not taken, taken elsewhere] since the last report.
+    snap_stats: [[u32; 3]; 2],
+    /// Present of the last frame whose [scene, depth] snapshot was confirmed (hold, below).
+    ok_at: [u64; 2],
     logged: u32,
     last_kind: &'static str,
 }
@@ -407,6 +411,12 @@ fn snap_texture(src: &Texture) -> Option<Mtl<ProtocolObject<dyn MTLTexture>>> {
     Some(Mtl(t))
 }
 
+/// `M4DX_STEREO_HOLD=0`: a frame without its snapshot gets none (flat), instead of the last one (up to 2 presents old).
+fn hold_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_STEREO_HOLD").map_or(true, |v| v.trim() != "0"))
+}
+
 /// `M4DX_STEREO_MID_SNAP=0`: no mid-list scene snapshots (module doc: Hellblade's tonemap and UI in one list).
 fn mid_snapshots() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -514,6 +524,38 @@ pub fn end_frame(back: &[Tex]) -> Option<FrameCut> {
     }
     let scene_ok = roles.scene_ok && roles.scene_rule.is_some() && f.scene_done == roles.scene_rule;
     let depth_ok = roles.depth_ok && roles.depth_rule.is_some() && f.depth_done == roles.depth_rule;
+    // Hold: a frame whose snapshot was not taken at all (its rule unmet: Satisfactory now and then while walking) keeps
+    // the last confirmed one, which its texture still holds, for up to 2 presents: otherwise reproject shows a flat
+    // frame (a pop). A snapshot taken at a place this frame's analysis rejects may hold anything: not used.
+    let hold = |ok: bool, taken: bool, at: u64| !ok && !taken && at != 0 && presents - at <= 2 && hold_on();
+    // Not the back-buffer snapshot: the compose takes its difference to the final image as the UI, and an older frame
+    // differs everywhere in motion.
+    let scene_use = scene_ok || (!roles.scene_bb && hold(scene_ok, f.scene_done.is_some(), st.ok_at[0]));
+    let depth_use = depth_ok || hold(depth_ok, f.depth_done.is_some(), st.ok_at[1]);
+    if scene_ok {
+        st.ok_at[0] = presents;
+    }
+    if depth_ok {
+        st.ok_at[1] = presents;
+    }
+    // M4DX_STEREO_LOG: per 600 presents, how the snapshots fared (frames with a rule: ok / not taken / taken elsewhere).
+    if std::env::var_os("M4DX_STEREO_LOG").is_some() {
+        let c = &mut st.snap_stats;
+        let tally = |c: &mut [u32; 3], has: bool, ok: bool, taken: bool| {
+            if has {
+                c[if ok { 0 } else if !taken { 1 } else { 2 }] += 1;
+            }
+        };
+        tally(&mut c[0], roles.scene_rule.is_some(), scene_ok, f.scene_done.is_some());
+        tally(&mut c[1], roles.depth_rule.is_some(), depth_ok, f.depth_done.is_some());
+        if presents % 600 == 0 {
+            eprintln!(
+                "m4dx: stereo cut: last 600 presents: scene snapshot ok {} / not taken {} / taken elsewhere {}; depth ok {} / not taken {} / taken elsewhere {}",
+                c[0][0], c[0][1], c[0][2], c[1][0], c[1][1], c[1][2]
+            );
+            *c = [[0; 3]; 2];
+        }
+    }
     let kind = roles.kind();
     if (st.logged < 8 && (kind != st.last_kind || st.logged == 0)) || presents % 3600 == 0 {
         st.logged += 1;
@@ -585,8 +627,8 @@ pub fn end_frame(back: &[Tex]) -> Option<FrameCut> {
         }
     }
     Some(FrameCut {
-        scene_snap: if scene_ok { st.scene_snap.as_ref().map(|t| Mtl(t.0.clone())) } else { None },
-        depth_snap: if depth_ok { st.depth_snap.as_ref().map(|t| Mtl(t.0.clone())) } else { None },
+        scene_snap: if scene_use { st.scene_snap.as_ref().map(|t| Mtl(t.0.clone())) } else { None },
+        depth_snap: if depth_use { st.depth_snap.as_ref().map(|t| Mtl(t.0.clone())) } else { None },
         roles,
     })
 }
