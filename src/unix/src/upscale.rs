@@ -33,6 +33,9 @@ struct Key {
     out_w: u32,
     out_h: u32,
     flags: u32,
+    /// The game renders into a subrect smaller than in_w x in_h (DLSS Render.Subrect / dynamic resolution): MetalFX's
+    /// input-content mode, which costs more, only then (`M4DX_FX_DYNAMIC=1` forces it on, `=0` off).
+    dynamic: bool,
 }
 
 struct Scaler {
@@ -105,13 +108,16 @@ fn make_scaler(device: &Device, k: &Key) -> Result<Scaler, &'static str> {
         let _: () = msg_send![&*d, setOutputHeight: k.out_h as usize];
         let _: () = msg_send![&*d, setAutoExposureEnabled: flag(wire::M4DX_UPSCALE_AUTO_EXPOSURE)];
         let _: () = msg_send![&*d, setRequiresSynchronousInitialization: Bool::YES];
-        // Dynamic resolution: this frame's input size may be below the feature's (DLSS render subrect).
-        let _: () = msg_send![&*d, setInputContentPropertiesEnabled: Bool::YES];
-        let min_scale: f32 = msg_send![cls, supportedInputContentMinScaleForDevice: &*device.mtl];
-        let max_scale: f32 = msg_send![cls, supportedInputContentMaxScaleForDevice: &*device.mtl];
-        let want = k.out_w as f32 / k.in_w.max(1) as f32;
-        let _: () = msg_send![&*d, setInputContentMinScale: want.max(min_scale).min(max_scale)];
-        let _: () = msg_send![&*d, setInputContentMaxScale: (want * 3.0).max(min_scale).min(max_scale)];
+        // Dynamic resolution: this frame's input size may be below the feature's (DLSS render subrect). Only when the
+        // game uses it: the input-content mode isn't free.
+        if k.dynamic {
+            let _: () = msg_send![&*d, setInputContentPropertiesEnabled: Bool::YES];
+            let min_scale: f32 = msg_send![cls, supportedInputContentMinScaleForDevice: &*device.mtl];
+            let max_scale: f32 = msg_send![cls, supportedInputContentMaxScaleForDevice: &*device.mtl];
+            let want = k.out_w as f32 / k.in_w.max(1) as f32;
+            let _: () = msg_send![&*d, setInputContentMinScale: want.max(min_scale).min(max_scale)];
+            let _: () = msg_send![&*d, setInputContentMaxScale: (want * 3.0).max(min_scale).min(max_scale)];
+        }
         let _: () = msg_send![&*d, setOutputResolutionMotionVectorsEnabled: Bool::new(k.flags & wire::M4DX_UPSCALE_MV_LOW_RES == 0)];
         let _: () = msg_send![&*d, setJitteredMotionVectorsEnabled: flag(wire::M4DX_UPSCALE_MV_JITTERED)];
     }
@@ -127,8 +133,9 @@ fn make_scaler(device: &Device, k: &Key) -> Result<Scaler, &'static str> {
         ]
     };
     eprintln!(
-        "m4dx: upscale: MetalFX temporal scaler {}x{} -> {}x{} (color {:?}, depth {:?}, motion {:?}, output {:?}, flags 0x{:x})",
-        k.in_w, k.in_h, k.out_w, k.out_h, k.color, k.depth, k.motion, k.output, k.flags
+        "m4dx: upscale: MetalFX temporal scaler {}x{} -> {}x{} (color {:?}, depth {:?}, motion {:?}, output {:?}, flags 0x{:x}{})",
+        k.in_w, k.in_h, k.out_w, k.out_h, k.color, k.depth, k.motion, k.output, k.flags,
+        if k.dynamic { ", dynamic input" } else { "" }
     );
     Ok(Scaler { key: *k, obj, usage, scratch: [None, None, None, None] })
 }
@@ -147,13 +154,23 @@ fn scratch_like(device: &Device, t: &ProtocolObject<dyn MTLTexture>, usage: MTLT
     Some(s)
 }
 
-fn copy(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &ProtocolObject<dyn MTLTexture>, dst: &ProtocolObject<dyn MTLTexture>) -> Result<(), &'static str> {
-    let enc = cb.computeCommandEncoder().ok_or("no copy encoder")?;
-    enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Blit, MTL4VisibilityOptions::Device);
-    unsafe { enc.copyFromTexture_toTexture(src, dst) };
-    enc.barrierAfterStages_beforeQueueStages_visibilityOptions(MTLStages::Blit, MTLStages::All, MTL4VisibilityOptions::Device);
+type Cenc = ProtocolObject<dyn MTL4ComputeCommandEncoder>;
+
+/// The stages M4DX's own sync encoders around the scaler order: their copies (Blit) and, on the encoder's other side,
+/// everything the queue runs.
+fn sync_stages() -> MTLStages {
+    MTLStages::Dispatch | MTLStages::Blit
+}
+
+/// Opens a sync encoder: everything earlier in the queue before its copies.
+pub fn open_sync(enc: &Cenc) {
+    enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, sync_stages(), MTL4VisibilityOptions::Device);
+}
+
+/// Closes a sync encoder: its copies before everything later in the queue.
+fn close_sync(enc: &Cenc) {
+    enc.barrierAfterStages_beforeQueueStages_visibilityOptions(sync_stages(), MTLStages::All, MTL4VisibilityOptions::Device);
     enc.endEncoding();
-    Ok(())
 }
 
 fn tex(h: u64) -> Option<Arc<Texture>> {
@@ -164,8 +181,20 @@ fn tex(h: u64) -> Option<Arc<Texture>> {
     }
 }
 
-/// Encodes the upscale into `cb` (no M4DX encoder may be open). Ordering against the rest is the caller's (queue.rs).
-pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, c: &wire::m4dx_cmd_upscale) -> Result<(), &'static str> {
+/// Encodes the upscale into `cb`. `pre` is an open compute encoder (the caller's sync transfer and `open_sync` done);
+/// this records the input copies into it and closes it in every case, so the scaler's own encoders, which carry no
+/// barriers, run after all earlier work. After the scaler one more sync encoder (with the output copy, if any) orders
+/// it before all later work: one full barrier on each side, however many copies.
+pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, c: &wire::m4dx_cmd_upscale, pre: &Cenc) -> Result<(), &'static str> {
+    let mut pre_open = true;
+    let r = encode_inner(device, cb, c, pre, &mut pre_open);
+    if pre_open {
+        close_sync(pre);
+    }
+    r
+}
+
+fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, c: &wire::m4dx_cmd_upscale, pre: &Cenc, pre_open: &mut bool) -> Result<(), &'static str> {
     let ((jx, jy), (mx, my), on) = *knobs();
     if !on {
         return Ok(());
@@ -177,16 +206,35 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
     let exposure = tex(c.exposure);
     let (in_w, in_h) = if c.in_w != 0 && c.in_h != 0 { (c.in_w, c.in_h) } else { (color.width, color.height) };
     let (out_w, out_h) = if c.out_w != 0 && c.out_h != 0 { (c.out_w, c.out_h) } else { (output.width, output.height) };
+    let content_w = if c.content_w != 0 { c.content_w.min(in_w) } else { in_w };
+    let content_h = if c.content_h != 0 { c.content_h.min(in_h) } else { in_h };
+    let dynamic = match std::env::var("M4DX_FX_DYNAMIC").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => content_w != in_w || content_h != in_h,
+    };
+    // The output is a UAV write (NGX/FSR require the output in UNORDERED_ACCESS). An M4DX_RT_COMPRESS candidate: the
+    // profile learns the UAV use, and a compressed one is written through its ShaderWrite twin, which is what the
+    // transition out of UNORDERED_ACCESS copies back (queue.rs rtc_barrier). Writing the texture itself would be
+    // overwritten by that copy.
+    if let Some(r) = output.rtc.as_deref() {
+        r.note_uav();
+    }
+    let out_tex: &ProtocolObject<dyn MTLTexture> = match output.rtc.as_deref().and_then(|r| r.twin(device)) {
+        Some(t) => t,
+        None => &output.mtl,
+    };
     let key = Key {
         color: color.mtl.pixelFormat(),
         depth: depth.mtl.pixelFormat(),
         motion: motion.mtl.pixelFormat(),
-        output: output.mtl.pixelFormat(),
+        output: out_tex.pixelFormat(),
         in_w,
         in_h,
         out_w,
         out_h,
         flags: c.flags & !wire::M4DX_UPSCALE_RESET,
+        dynamic,
     };
     let mut g = SCALERS.lock().unwrap();
     let map = g.get_or_insert_with(HashMap::new);
@@ -196,7 +244,7 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
     }
     let s = map.get_mut(&c.feature).unwrap();
     // Each texture as the scaler can take it: the game's own, or a scratch copy with the usage it needs.
-    let games: [&ProtocolObject<dyn MTLTexture>; 4] = [&color.mtl, &depth.mtl, &motion.mtl, &output.mtl];
+    let games: [&ProtocolObject<dyn MTLTexture>; 4] = [&color.mtl, &depth.mtl, &motion.mtl, out_tex];
     let owners: [&Arc<Texture>; 4] = [&color, &depth, &motion, &output];
     let mut used: [Option<Retained<ProtocolObject<dyn MTLTexture>>>; 4] = [None, None, None, None];
     for i in 0..4 {
@@ -221,12 +269,12 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
     }
     for i in 0..3 {
         if let Some(t) = &used[i] {
-            copy(cb, games[i], t)?;
+            unsafe { pre.copyFromTexture_toTexture(games[i], t) };
         }
     }
+    close_sync(pre);
+    *pre_open = false;
     let pick = |i: usize| -> &ProtocolObject<dyn MTLTexture> { used[i].as_deref().unwrap_or(games[i]) };
-    let content_w = if c.content_w != 0 { c.content_w.min(in_w) } else { in_w };
-    let content_h = if c.content_h != 0 { c.content_h.min(in_h) } else { in_h };
     let o = &*s.obj;
     unsafe {
         let _: () = msg_send![o, setColorTexture: pick(0)];
@@ -242,13 +290,20 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
         let _: () = msg_send![o, setMotionVectorScaleY: c.mv_scale_y * my];
         let _: () = msg_send![o, setReset: Bool::new(fresh || c.flags & wire::M4DX_UPSCALE_RESET != 0)];
         let _: () = msg_send![o, setDepthReversed: Bool::new(c.flags & wire::M4DX_UPSCALE_DEPTH_REVERSED != 0)];
-        let _: () = msg_send![o, setInputContentWidth: content_w as usize];
-        let _: () = msg_send![o, setInputContentHeight: content_h as usize];
+        if dynamic {
+            let _: () = msg_send![o, setInputContentWidth: content_w as usize];
+            let _: () = msg_send![o, setInputContentHeight: content_h as usize];
+        }
         let _: () = msg_send![o, encodeToCommandBuffer: cb];
     }
+    // After the scaler: its writes before all later work (and the output copy, if the output went through scratch).
+    crate::stats::enc_open(cb as *const _ as *const u8 as usize, "fx_post");
+    let post = cb.computeCommandEncoder().ok_or("no encoder after the scaler")?;
+    open_sync(&post);
     if let Some(t) = &used[3] {
-        copy(cb, t, games[3])?;
+        unsafe { post.copyFromTexture_toTexture(t, games[3]) };
     }
+    close_sync(&post);
     crate::stats::count(crate::stats::UPSCALES, 1);
     Ok(())
 }
