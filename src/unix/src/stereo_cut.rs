@@ -9,7 +9,7 @@
 //! - **UI layer** (`U`): a colour target with alpha that is cleared after a depth-tested pass and then drawn into
 //!   (2+ draws, no render-size depth attached) before the first back-buffer pass; of several, the one drawn last;
 //! - **scene** (`S`): the image the UI is composited over: of the textures made shader-readable for the pass that
-//!   consumes `U`, the largest colour target written between the depth pass and the UI's first draw (fallback:
+//!   consumes `U`, the largest colour target written between the depth pass and that consumer (fallback:
 //!   the last such target written before the UI);
 //! - fallback without a UI layer (UI drawn straight into the back buffer in a later list): the back buffer after
 //!   the first list that writes it, as sfstereo's `ui_snap_bind` snapshot (the compose then finds the UI by the
@@ -731,8 +731,11 @@ pub fn analyze(evs: &[Ev], bw: u32, bh: u32) -> Roles {
     // Scene.
     let mut scene_last: Option<(usize, Tex)> = None;
     if let (Some((_, first, last, u)), Some(l)) = (&best, l) {
-        let written_between = |t: &Tex| (l + 1..*first).rev().find(|&i| pass(i).is_some_and(|p| p.rts.iter().any(|x| id(x) == id(t))));
         let consumer = (last + 1..evs.len()).find(|&i| pass(i).is_some_and(|p| !p.rts.iter().any(|x| id(x) == id(u))));
+        // Written up to the pass that composites the UI, not only before the UI's first draw: with DLSS the UI is drawn
+        // before the upscale, and the scene is the upscaled (and sharpened) image the UI is composited over (HZD).
+        let scene_end = consumer.unwrap_or(*first).max(*first);
+        let written_between = |t: &Tex| (l + 1..scene_end).rev().find(|&i| pass(i).is_some_and(|p| p.rts.iter().any(|x| id(x) == id(t))));
         let mut cands: Vec<(u64, usize, Tex)> = Vec::new();
         for i in last + 1..consumer.unwrap_or(last + 1) {
             if let Kind::Srv(t) = &evs[i].kind {
