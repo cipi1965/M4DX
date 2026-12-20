@@ -216,14 +216,13 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
     // The output is a UAV write (NGX/FSR require the output in UNORDERED_ACCESS). An M4DX_RT_COMPRESS candidate: the
     // profile learns the UAV use, and a compressed one is written through its ShaderWrite twin, which is what the
     // transition out of UNORDERED_ACCESS copies back (queue.rs rtc_barrier). Writing the texture itself would be
-    // overwritten by that copy.
+    // overwritten by that copy. The twin is also copied into the texture right after the scaler, so the result is in
+    // both whether or not the game leaves UNORDERED_ACCESS through a barrier (a texture created in that state may not).
     if let Some(r) = output.rtc.as_deref() {
         r.note_uav();
     }
-    let out_tex: &ProtocolObject<dyn MTLTexture> = match output.rtc.as_deref().and_then(|r| r.twin(device)) {
-        Some(t) => t,
-        None => &output.mtl,
-    };
+    let twin = output.rtc.as_deref().and_then(|r| r.twin(device));
+    let out_tex: &ProtocolObject<dyn MTLTexture> = twin.unwrap_or(&output.mtl);
     let key = Key {
         color: color.mtl.pixelFormat(),
         depth: depth.mtl.pixelFormat(),
@@ -302,6 +301,13 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
     open_sync(&post);
     if let Some(t) = &used[3] {
         unsafe { post.copyFromTexture_toTexture(t, games[3]) };
+    }
+    if twin.is_some() {
+        // games[3] is the twin here; a copy above wrote it first (copies in one encoder may overlap: a barrier).
+        if used[3].is_some() {
+            post.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Blit, MTLStages::Blit, MTL4VisibilityOptions::Device);
+        }
+        unsafe { post.copyFromTexture_toTexture(games[3], &output.mtl) };
     }
     close_sync(&post);
     crate::stats::count(crate::stats::UPSCALES, 1);
