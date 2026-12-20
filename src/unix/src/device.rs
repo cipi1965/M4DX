@@ -816,13 +816,16 @@ impl Fence {
     /// the Wait was called): Some when `event` is still current and hasn't reached the value, and the owner of the
     /// GPU event (the only queue that signalled the fence since the last CPU Signal) was asked to signal at least
     /// the value. None: wait on `event` (reached, or the CPU, another queue or a forward gets it there).
-    pub fn gpu_wait_event(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) -> Option<Mtl<ProtocolObject<dyn MTLEvent>>> {
+    /// Not when `queue` (the waiting queue) owns the GPU event: its promises may be Signals queued after this Wait
+    /// (M4DX_WAIT_GATE encodes a Wait after Signals called later on the app's thread have promised), which the queue
+    /// can only reach past the Wait (vkd3d test_fence_ping_pong_deadlock_stress deadlocked on its own GPU event).
+    pub fn gpu_wait_event(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64, queue: usize) -> Option<Mtl<ProtocolObject<dyn MTLEvent>>> {
         let st = self.lock();
         if !std::ptr::eq(&*st.event.0, event) || st.event.signaledValue() >= value {
             return None;
         }
         let g = st.gpu.as_ref()?;
-        (!g.multi && g.promised.iter().any(|&v| v >= value)).then(|| Mtl(g.ev.0.clone()))
+        (!g.multi && g.owner != queue && g.promised.iter().any(|&v| v >= value)).then(|| Mtl(g.ev.0.clone()))
     }
 
     /// M4DX_GPU_EVENT: a queue Wait for `value` was encoded on the shared event `event`.

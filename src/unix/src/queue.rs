@@ -400,7 +400,7 @@ impl Queue {
         if crate::gpuevent::on() {
             st.waited = true;
             // A GPU signal of the value was issued on the fence's GPU event: wait there (free on Apple8).
-            if let Some(ev) = f.gpu_wait_event(event, value) {
+            if let Some(ev) = f.gpu_wait_event(event, value, self as *const Self as usize) {
                 crate::stats::count(crate::stats::GPU_EVENT_WAITS, 1);
                 crate::passlog::line(|| format!("Wg {value}"));
                 self.flush_before_wait(st);
