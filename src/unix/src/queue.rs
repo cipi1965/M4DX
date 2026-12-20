@@ -377,9 +377,12 @@ impl Queue {
             }
             DeferredOp::Wait(f, ev, v) => {
                 crate::idle::mark(crate::idle::QT_SIGNAL);
-                gate_wait(&f, &ev, v);
+                let gpu = gate_wait(&f, &ev, v, self as *const Self as usize);
                 let mut st = self.lock_now();
-                self.wait_gpu(&mut st, &f, &ev, v);
+                match gpu {
+                    Some(g) => self.wait_gpu_event(&mut st, &g, v),
+                    None => self.wait_gpu(&mut st, &f, &ev, v),
+                }
             }
             DeferredOp::Present(sc, back, sync_interval) => {
                 crate::idle::mark(crate::idle::QT_PRESENT);
@@ -398,15 +401,12 @@ impl Queue {
     /// event) reaches `value`. Call with the queue state locked.
     pub fn wait_gpu(&self, st: &mut QueueState, f: &crate::device::Fence, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
         if crate::gpuevent::on() {
-            st.waited = true;
             // A GPU signal of the value was issued on the fence's GPU event: wait there (free on Apple8).
             if let Some(ev) = f.gpu_wait_event(event, value, self as *const Self as usize) {
-                crate::stats::count(crate::stats::GPU_EVENT_WAITS, 1);
-                crate::passlog::line(|| format!("Wg {value}"));
-                self.flush_before_wait(st);
-                self.mtl.waitForEvent_value(&ev, value);
+                self.wait_gpu_event(st, &ev, value);
                 return;
             }
+            st.waited = true;
             crate::passlog::line(|| format!("Ws {value} {}", event.signaledValue()));
             f.note_shared_wait(event, value);
             if event.signaledValue() < value {
@@ -419,6 +419,16 @@ impl Queue {
         if wait_check() {
             self.wait_check(st, f, event, value);
         }
+    }
+
+    /// M4DX_GPU_EVENT: the GPU side of a queue Wait on a fence's GPU event (another queue's, which it was asked to
+    /// signal `value` on). Call with the queue state locked.
+    pub fn wait_gpu_event(&self, st: &mut QueueState, ev: &ProtocolObject<dyn MTLEvent>, value: u64) {
+        st.waited = true;
+        crate::stats::count(crate::stats::GPU_EVENT_WAITS, 1);
+        crate::passlog::line(|| format!("Wg {value}"));
+        self.flush_before_wait(st);
+        self.mtl.waitForEvent_value(ev, value);
     }
 
     /// M4DX_WAIT_CHECK=1: signals this queue's probe event right after a Wait and, when the GPU gets there,
@@ -7421,17 +7431,19 @@ pub(crate) fn wait_check() -> bool {
 /// without the gate would use) reaches `value`, or a GPU signal of at least `value` is encoded against it while it is
 /// still the fence's event. After a CPU rewind the old event goes to u64::MAX once its pending GPU signals land
 /// (`Fence::cpu_signal`), which ends the wait as it ends a GPU wait on it.
-fn gate_wait(f: &crate::device::Fence, ev: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+/// Returns the GPU event the Wait must go to when another queue's GPU-event promise opened the gate (`Fence::gate_open`).
+fn gate_wait(f: &crate::device::Fence, ev: &ProtocolObject<dyn MTLSharedEvent>, value: u64, queue: usize) -> Option<Mtl<ProtocolObject<dyn MTLEvent>>> {
     let t = std::time::Instant::now();
     let mut watched = false;
     let mut warned = false;
     loop {
         let seq = crate::device::gate_seq();
-        if ev.signaledValue() >= value || f.gate_open(ev, value) {
+        let open = if ev.signaledValue() >= value { Some(None) } else { f.gate_open(ev, value, queue) };
+        if let Some(gpu) = open {
             if watched {
                 crate::stats::add_time(crate::stats::WAIT_GATED, t.elapsed().as_nanos() as u64);
             }
-            return;
+            return gpu;
         }
         if !watched {
             crate::device::gate_watch(ev, value);

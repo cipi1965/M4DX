@@ -765,13 +765,22 @@ impl Fence {
     /// value is encoded against `event`, or `event` was replaced. Promises on the GPU event (Signals called, not
     /// encoded yet) don't count: a queue's own are Signals it reaches only past the Wait, and with them the fence
     /// ping-pong stress test stalled (the shared event a released Wait went to could miss its signal across a rewind).
-    pub fn gate_open(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) -> bool {
+    ///
+    /// One exception, decided under the same lock as the event the Wait then goes to: another queue owns the fence's
+    /// GPU event alone and was asked to signal at least `value` on it (`gpu_wait_event`). Returned as `Some(Some(ev))`:
+    /// the Wait goes to the GPU on `ev`, which only that queue's Signal sets, so it can't miss a shared-event signal or a
+    /// rewind. Without it, every cross-queue Wait whose Signal wasn't encoded yet was held on the CPU (Satisfactory's
+    /// async compute: ~14 ms a frame held, -15 %). `Some(None)`: open, the Wait picks its event itself; None: closed.
+    pub fn gate_open(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64, queue: usize) -> Option<Option<Mtl<ProtocolObject<dyn MTLEvent>>>> {
         let st = self.lock();
         // A rewind replaced `event` since the Wait: as a GPU wait encoded on it before the rewind, the Wait goes on the
         // old event, which goes to u64::MAX once its pending GPU signals land (cpu_signal). Held on the CPU, it would miss
         // a value set and rewound again before it looked (vkd3d test_fence_ping_pong_deadlock_stress rewinds to 0 in a loop).
-        !std::ptr::eq(&*st.event.0, event)
-            || st.pending.iter().any(|&v| v >= value)
+        if !std::ptr::eq(&*st.event.0, event) || st.pending.iter().any(|&v| v >= value) {
+            return Some(None);
+        }
+        let g = st.gpu.as_ref()?;
+        (crate::gpuevent::on() && !g.multi && g.owner != queue && g.promised.iter().any(|&v| v >= value)).then(|| Some(Mtl(g.ev.0.clone())))
     }
 
     /// M4DX_WAIT_GATE: whether `event` is still the fence's event and a queue has already encoded a GPU signal
