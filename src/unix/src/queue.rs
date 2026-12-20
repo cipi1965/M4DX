@@ -7442,10 +7442,12 @@ fn gate_wait(f: &crate::device::Fence, ev: &ProtocolObject<dyn MTLSharedEvent>, 
         if let Some(gpu) = open {
             if watched {
                 crate::stats::add_time(crate::stats::WAIT_GATED, t.elapsed().as_nanos() as u64);
+                crate::device::gate_hold(queue, false);
             }
             return gpu;
         }
         if !watched {
+            crate::device::gate_hold(queue, true);
             crate::device::gate_watch(ev, value);
             watched = true;
         }
