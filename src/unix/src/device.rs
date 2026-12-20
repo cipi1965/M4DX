@@ -761,6 +761,19 @@ impl Fence {
         gate_wake();
     }
 
+    /// M4DX_WAIT_GATE: whether a Wait held on the CPU for `value` on `event` can go to the GPU: a GPU signal of the
+    /// value is encoded against `event`, or `event` was replaced. Promises on the GPU event (Signals called, not
+    /// encoded yet) don't count: a queue's own are Signals it reaches only past the Wait, and with them the fence
+    /// ping-pong stress test stalled (the shared event a released Wait went to could miss its signal across a rewind).
+    pub fn gate_open(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) -> bool {
+        let st = self.lock();
+        // A rewind replaced `event` since the Wait: as a GPU wait encoded on it before the rewind, the Wait goes on the
+        // old event, which goes to u64::MAX once its pending GPU signals land (cpu_signal). Held on the CPU, it would miss
+        // a value set and rewound again before it looked (vkd3d test_fence_ping_pong_deadlock_stress rewinds to 0 in a loop).
+        !std::ptr::eq(&*st.event.0, event)
+            || st.pending.iter().any(|&v| v >= value)
+    }
+
     /// M4DX_WAIT_GATE: whether `event` is still the fence's event and a queue has already encoded a GPU signal
     /// of at least `value` against it: a GPU wait for `value` then ends when that queue's earlier work does.
     pub fn gpu_promised(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) -> bool {

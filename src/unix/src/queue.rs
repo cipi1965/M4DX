@@ -7427,7 +7427,7 @@ fn gate_wait(f: &crate::device::Fence, ev: &ProtocolObject<dyn MTLSharedEvent>, 
     let mut warned = false;
     loop {
         let seq = crate::device::gate_seq();
-        if ev.signaledValue() >= value || f.gpu_promised(ev, value) {
+        if ev.signaledValue() >= value || f.gate_open(ev, value) {
             if watched {
                 crate::stats::add_time(crate::stats::WAIT_GATED, t.elapsed().as_nanos() as u64);
             }
