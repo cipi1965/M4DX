@@ -63,6 +63,23 @@ fn knobs() -> &'static ((f32, f32), (f32, f32), bool) {
     K.get_or_init(|| (pair("M4DX_FX_JITTER"), pair("M4DX_FX_MV"), std::env::var("M4DX_FX").map_or(true, |v| v.trim() != "0")))
 }
 
+/// `M4DX_FX_AUTO_EXPOSURE`: `0` turns MetalFX's auto exposure off even when the game asked DLSS for it (the scaler then
+/// uses the game's exposure texture if it sends one, else 1.0, with DLSS.Pre.Exposure), `1` turns it on; unset: as the
+/// game asked. Satisfactory (flags 0x49) and Hellblade (0x4b) ask for it; diagnostic for vegetation changing exposure
+/// while the camera turns. Read once.
+fn auto_exposure(flags: u32) -> u32 {
+    static V: OnceLock<Option<bool>> = OnceLock::new();
+    match *V.get_or_init(|| match std::env::var("M4DX_FX_AUTO_EXPOSURE").ok().as_deref().map(str::trim) {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    }) {
+        Some(true) => flags | wire::M4DX_UPSCALE_AUTO_EXPOSURE,
+        Some(false) => flags & !wire::M4DX_UPSCALE_AUTO_EXPOSURE,
+        None => flags,
+    }
+}
+
 pub fn warn(e: &str) {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
@@ -232,7 +249,7 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
         in_h,
         out_w,
         out_h,
-        flags: c.flags & !wire::M4DX_UPSCALE_RESET,
+        flags: auto_exposure(c.flags & !wire::M4DX_UPSCALE_RESET),
         dynamic,
     };
     let mut g = SCALERS.lock().unwrap();
