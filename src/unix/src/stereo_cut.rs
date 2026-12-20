@@ -734,10 +734,12 @@ pub fn analyze(evs: &[Ev], bw: u32, bh: u32) -> Roles {
         let consumer = (last + 1..evs.len()).find(|&i| pass(i).is_some_and(|p| !p.rts.iter().any(|x| id(x) == id(u))));
         // Written up to the pass that composites the UI, not only before the UI's first draw: with DLSS the UI is drawn
         // before the upscale, and the scene is the upscaled (and sharpened) image the UI is composited over (HZD).
-        let scene_end = consumer.unwrap_or(*first).max(*first);
+        // The window ends at the back-buffer pass (the composite), not at the first pass after the UI: HZD sharpens the
+        // DLSS output in a pass of its own between the UI and the composite.
+        let scene_end = bb_pass.filter(|&b| b > *last).or(consumer).unwrap_or(*first).max(*first);
         let written_between = |t: &Tex| (l + 1..scene_end).rev().find(|&i| pass(i).is_some_and(|p| p.rts.iter().any(|x| id(x) == id(t))));
         let mut cands: Vec<(u64, usize, Tex)> = Vec::new();
-        for i in last + 1..consumer.unwrap_or(last + 1) {
+        for i in last + 1..scene_end.max(consumer.unwrap_or(last + 1)) {
             if let Kind::Srv(t) = &evs[i].kind {
                 if id(t) != id(u) && !is_bb(t) && rgb_format(t.dxgi_format) {
                     if let Some(w) = written_between(t) {
