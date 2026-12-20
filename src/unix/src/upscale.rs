@@ -63,20 +63,19 @@ fn knobs() -> &'static ((f32, f32), (f32, f32), bool) {
     K.get_or_init(|| (pair("M4DX_FX_JITTER"), pair("M4DX_FX_MV"), std::env::var("M4DX_FX").map_or(true, |v| v.trim() != "0")))
 }
 
-/// `M4DX_FX_AUTO_EXPOSURE`: `0` turns MetalFX's auto exposure off even when the game asked DLSS for it (the scaler then
-/// uses the game's exposure texture if it sends one, else 1.0, with DLSS.Pre.Exposure), `1` turns it on; unset: as the
-/// game asked. Satisfactory (flags 0x49) and Hellblade (0x4b) ask for it; diagnostic for vegetation changing exposure
-/// while the camera turns. Read once.
+/// MetalFX's auto exposure stays off by default, even when the game asks DLSS for auto exposure: MetalFX then uses the
+/// game's exposure texture if it sends one, else 1.0, with DLSS.Pre.Exposure. MetalFX's own estimate moves from frame
+/// to frame as the view swings between sky and ground, and its history weighting follows it, so thin content (grass,
+/// leaves) brightens and darkens while the camera turns. Satisfactory (flags 0x49), recorded camera sweep, mean
+/// frame-to-frame luma change in the grass band: 0.83 with MetalFX auto exposure, 0.24 without, the same as D3DMetal's
+/// bridge (0.24) and no upscaling (0.24); M2 Pro, 2026-12-20. `M4DX_FX_AUTO_EXPOSURE=1`: on whenever the game asks.
+/// Read once.
 fn auto_exposure(flags: u32) -> u32 {
-    static V: OnceLock<Option<bool>> = OnceLock::new();
-    match *V.get_or_init(|| match std::env::var("M4DX_FX_AUTO_EXPOSURE").ok().as_deref().map(str::trim) {
-        Some("0") => Some(false),
-        Some("1") => Some(true),
-        _ => None,
-    }) {
-        Some(true) => flags | wire::M4DX_UPSCALE_AUTO_EXPOSURE,
-        Some(false) => flags & !wire::M4DX_UPSCALE_AUTO_EXPOSURE,
-        None => flags,
+    static V: OnceLock<bool> = OnceLock::new();
+    if *V.get_or_init(|| std::env::var("M4DX_FX_AUTO_EXPOSURE").is_ok_and(|v| v.trim() == "1")) {
+        flags
+    } else {
+        flags & !wire::M4DX_UPSCALE_AUTO_EXPOSURE
     }
 }
 
