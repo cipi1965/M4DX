@@ -7,5 +7,5 @@ dxgi_dll = shared_library('dxgi', 'dxgi_main.cpp', 'stereo_win.cpp',
   dependencies : [m4dxbridge_dep],
   vs_module_defs : 'dxgi.def',
   install : true,
-  install_dir : windows_dir,
+  install_dir : pe_install_dir,
 )

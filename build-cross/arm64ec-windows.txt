@@ -1,0 +1,17 @@
+# Meson cross file: ARM64EC Windows PE via llvm-mingw (source tools/env.sh first), for an arm64 Wine that runs
+# x86_64 games through an emulator DLL (FEX libarm64ecfex.dll): the D3D12 side then runs natively. See research/arm64.md.
+[binaries]
+c = 'arm64ec-w64-mingw32-clang'
+cpp = 'arm64ec-w64-mingw32-clang++'
+ar = 'llvm-ar'
+strip = 'llvm-strip'
+windres = 'arm64ec-w64-mingw32-windres'
+
+[properties]
+needs_exe_wrapper = true
+
+[host_machine]
+system = 'windows'
+cpu_family = 'aarch64'
+cpu = 'arm64ec'
+endian = 'little'

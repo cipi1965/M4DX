@@ -13,10 +13,15 @@ cpu_family = host_machine.cpu_family()
 if cpu_family == 'x86_64'
   windows_dir = 'x86_64-windows'
 elif cpu_family == 'aarch64'
-  windows_dir = 'aarch64-windows'   # ARM64EC builds also use the x86_64-windows dir in Wine; revisit at the ARM64 move
+  # ARM64EC (build-cross/arm64ec-windows.txt): an arm64ec,aarch64 Wine build puts ARM64X import libs (aarch64 and EC
+  # symbols) in the aarch64-windows dirs.
+  windows_dir = 'aarch64-windows'
 else
   error('unsupported cpu family: ' + cpu_family)
 endif
+
+# Where tools/build.sh stages the DLLs (out/<dir>): ARM64EC gets its own, next to x86_64-windows.
+pe_install_dir = host_machine.cpu() == 'arm64ec' ? 'arm64ec-windows' : windows_dir
 
 compiler_args = ['-DNOMINMAX', '-D_WIN32_WINNT=0xa00', '-DWINE_NO_TRACE_MSGS']
 if get_option('debug')
@@ -37,7 +42,8 @@ wine_build = get_option('wine_build_path')
 if wine_build == ''
   error('-Dwine_build_path=<Wine build tree> is required')
 endif
-lib_winecrt0 = cc.find_library('winecrt0', dirs : [wine_build / 'dlls/winecrt0' / windows_dir])
+# winecrt0 moved from dlls/ to libs/ in later Wine trees (11.23).
+lib_winecrt0 = cc.find_library('winecrt0', dirs : [wine_build / 'dlls/winecrt0' / windows_dir, wine_build / 'libs/winecrt0' / windows_dir])
 lib_ntdll = cc.find_library('ntdll', dirs : [wine_build / 'dlls/ntdll' / windows_dir], static : true)
 winebuild = find_program(wine_build / 'tools/winebuild/winebuild')
 
