@@ -261,6 +261,14 @@ fn scan(evs: &mut Vec<Ev>, list: u32, mut bytes: &[u8]) {
                     evs.push(Ev { list, kind: Kind::Written(t) });
                 }
             }
+            wire::M4DX_OP_UPSCALE => {
+                // DLSS via M4DX's nvngx (MetalFX): the output is written outside any pass, like a copy.
+                let Some(c) = read::<wire::m4dx_cmd_upscale>(rec) else { continue };
+                flush(evs, &mut cur, off);
+                if let Some(t) = tex(c.output) {
+                    evs.push(Ev { list, kind: Kind::Written(t) });
+                }
+            }
             wire::M4DX_OP_CLEAR_RTV => {
                 let Some(c) = read::<wire::m4dx_cmd_clear_rtv>(rec) else { continue };
                 flush(evs, &mut cur, off);
@@ -606,8 +614,11 @@ pub fn end_frame(back: &[Tex]) -> Option<FrameCut> {
     }
     // M4DX_STEREO_CUT_DUMP=<present>: log that frame's events once (pass order, targets, depth), for new games.
     static DUMP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let dump = *DUMP.get_or_init(|| std::env::var("M4DX_STEREO_CUT_DUMP").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
-    if dump != 0 && presents as u64 == dump {
+    // "log": every frame the cut log prints on its 3600-present cadence that has a full frame's lists (in-game).
+    let dump = *DUMP.get_or_init(|| {
+        std::env::var("M4DX_STEREO_CUT_DUMP").ok().and_then(|v| if v.trim() == "log" { Some(u64::MAX) } else { v.parse().ok() }).unwrap_or(0)
+    });
+    if dump != 0 && (presents as u64 == dump || (dump == u64::MAX && presents % 3600 == 0 && f.evs.len() >= 40)) {
         let d = |t: &Tex| format!("{}x{}f{}:{:x}", t.width, t.height, t.dxgi_format, id(t) & 0xfffff);
         for (i, e) in f.evs.iter().enumerate() {
             let k = match &e.kind {
