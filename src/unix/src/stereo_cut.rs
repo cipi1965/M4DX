@@ -61,6 +61,8 @@ pub enum Kind {
     ClearDsv(Tex, Option<f32>),
     /// Copy or resolve destination.
     Written(Tex),
+    /// Output of a DLSS upscale (M4DX's nvngx, M4DX_OP_UPSCALE): written like a copy.
+    Upscaled(Tex),
     /// Transitioned into a shader-readable state.
     Srv(Tex),
 }
@@ -76,7 +78,7 @@ impl Ev {
     fn writes(&self, t: usize) -> bool {
         match &self.kind {
             Kind::Pass(p) => p.draws > 0 && (p.rts.iter().any(|r| id(r) == t) || (p.depth.as_ref().is_some_and(|d| id(d) == t) && !p.depth_ro)),
-            Kind::ClearRtv(x) | Kind::ClearDsv(x, _) | Kind::Written(x) => id(x) == t,
+            Kind::ClearRtv(x) | Kind::ClearDsv(x, _) | Kind::Written(x) | Kind::Upscaled(x) => id(x) == t,
             Kind::Srv(_) => false,
         }
     }
@@ -266,7 +268,7 @@ fn scan(evs: &mut Vec<Ev>, list: u32, mut bytes: &[u8]) {
                 let Some(c) = read::<wire::m4dx_cmd_upscale>(rec) else { continue };
                 flush(evs, &mut cur, off);
                 if let Some(t) = tex(c.output) {
-                    evs.push(Ev { list, kind: Kind::Written(t) });
+                    evs.push(Ev { list, kind: Kind::Upscaled(t) });
                 }
             }
             wire::M4DX_OP_CLEAR_RTV => {
@@ -632,6 +634,7 @@ pub fn end_frame(back: &[Tex]) -> Option<FrameCut> {
                 Kind::ClearRtv(t) => format!("clear_rtv {}", d(t)),
                 Kind::ClearDsv(t, v) => format!("clear_dsv {} {:?}", d(t), v),
                 Kind::Written(t) => format!("written {}", d(t)),
+                Kind::Upscaled(t) => format!("upscaled {}", d(t)),
                 Kind::Srv(t) => format!("srv {}", d(t)),
             };
             eprintln!("m4dx: stereo cut dump (present {presents}) #{i} list {}: {k}", e.list);
@@ -700,6 +703,7 @@ pub fn analyze(evs: &[Ev], bw: u32, bh: u32) -> Roles {
     let last_depth_before = |e: usize| (0..e).rev().find(|&i| depth_pass(i));
     let first_depth = (0..end).find(|&i| depth_pass(i));
     let mut best: Option<(u32, usize, usize, Tex)> = None; // (draws, first, last, U)
+    let upscaled: Vec<(u32, u32)> = evs.iter().filter_map(|e| if let Kind::Upscaled(t) = &e.kind { Some((t.width, t.height)) } else { None }).collect();
     for c in first_depth.map_or(end, |d| d + 1)..end {
         let Kind::ClearRtv(t) = &evs[c].kind else { continue };
         if is_bb(t) || !alpha_format(t.dxgi_format) || !full(t) {
@@ -718,7 +722,10 @@ pub fn analyze(evs: &[Ev], bw: u32, bh: u32) -> Roles {
         }
         // The UI is drawn last: of several such targets (HZD: text at eye size, then the whole UI at render
         // size, which takes the text in), the one drawn latest.
-        if ok && draws >= 2 && best.as_ref().is_none_or(|b| last >= b.2) {
+        // One draw is enough for a layer of the DLSS output's size in a frame with an upscale (HZD with DLSS draws its
+        // whole UI in one draw at output size); otherwise 2+, which keeps single full-screen post passes out.
+        let min_draws = if upscaled.iter().any(|(w, h)| *w == t.width && *h == t.height) { 1 } else { 2 };
+        if ok && draws >= min_draws && best.as_ref().is_none_or(|b| last >= b.2) {
             best = Some((draws, first, last, t.clone()));
         }
     }
