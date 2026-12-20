@@ -237,6 +237,28 @@ fn allow_tearing() -> bool {
     *ON.get_or_init(|| std::env::var("M4DX_ALLOW_TEARING").is_ok_and(|v| v == "1"))
 }
 
+/// `M4DX_PRESENT_FPS=<n>` (off by default): each frame stays on screen at least 1/n s (`presentAfterMinimumDuration`),
+/// so an app that renders a bit faster than n fps but below the refresh rate is shown at a steady n instead of on
+/// whichever vblank each frame happens to reach. Satisfactory (V-sync off, ~67 fps on a 120 Hz panel) is shown at
+/// 8.3/12.5/16.7/20.8/25/29 ms intervals and judders; D3DMetal shows it at a steady 16.7. Read once.
+fn present_min_s() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let fps = std::env::var("M4DX_PRESENT_FPS").ok().and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        if fps > 0.0 { 1.0 / fps } else { 0.0 }
+    })
+}
+
+fn present_drawable(d: &ProtocolObject<dyn MTLDrawable>) {
+    let min = present_min_s();
+    if min > 0.0 {
+        // A hair under the period, so a frame due on the matching vblank isn't pushed to the next one.
+        d.presentAfterMinimumDuration(min * 0.98);
+    } else {
+        d.present();
+    }
+}
+
 impl Swapchain {
     pub fn create(queue: &Arc<Queue>, hwnd: u64, w: u32, h: u32, dxgi_format: u32, count: u32) -> Result<Swapchain, &'static str> {
         let device = &queue.device;
@@ -525,7 +547,7 @@ impl Swapchain {
         if let Some(t) = ps.trace.as_mut() {
             t.on_present(layer, as_drawable, wait_ms, paced_ms);
         }
-        drawable.present();
+        present_drawable(as_drawable);
         release(&mut st);
         let (done, last) = q.timeline_values(&st);
         drop(st);
@@ -620,7 +642,7 @@ impl Swapchain {
         if let Some(t) = ps.trace.as_mut() {
             t.on_present(layer, as_drawable, wait_ms, paced_ms);
         }
-        drawable.present();
+        present_drawable(as_drawable);
         if let Some((ev, n)) = shown {
             q.mtl.signalEvent_value(ev, n);
         }
