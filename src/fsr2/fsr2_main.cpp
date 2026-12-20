@@ -66,6 +66,15 @@ static bool log_on()
         }                                                   \
     } while (0)
 
+#define FLOG_FEW(...)                                       \
+    do {                                                    \
+        static int n_;                                      \
+        if (n_ < 3) {                                       \
+            n_++;                                           \
+            FLOG(__VA_ARGS__);                              \
+        }                                                   \
+    } while (0)
+
 /* ---------------------------------------------------------------- contexts */
 
 /* Written into the game's FfxFsr2Context (an opaque uint32_t array of FFX_FSR2_CONTEXT_SIZE, far larger than this). */
@@ -349,11 +358,13 @@ FFX_EXPORT FfxErrorCode ffxFsr2ContextGenerateReactiveMask(void *context, const 
 
 FFX_EXPORT float ffxFsr2GetUpscaleRatioFromQualityMode(int quality)
 {
+    FLOG_FEW("GetUpscaleRatioFromQualityMode(%d)\n", quality);
     return ratio_of(quality);
 }
 
 FFX_EXPORT FfxErrorCode ffxFsr2GetRenderResolutionFromQualityMode(uint32_t *rw, uint32_t *rh, uint32_t dw, uint32_t dh, int quality)
 {
+    FLOG_FEW("GetRenderResolutionFromQualityMode(%ux%u, %d)\n", dw, dh, quality);
     if (!rw || !rh)
         return FFX_ERROR_INVALID_POINTER;
     float r = ratio_of(quality);
@@ -366,6 +377,7 @@ FFX_EXPORT FfxErrorCode ffxFsr2GetRenderResolutionFromQualityMode(uint32_t *rw, 
 
 FFX_EXPORT int32_t ffxFsr2GetJitterPhaseCount(int32_t render_w, int32_t display_w)
 {
+    FLOG_FEW("GetJitterPhaseCount(%d, %d)\n", render_w, display_w);
     if (render_w <= 0)
         return 8;
     float s = (float)display_w / (float)render_w;
@@ -406,10 +418,12 @@ FFX_EXPORT FfxErrorCode ffxFsr2GetInterfaceDX12(void *iface, ID3D12Device *, voi
 }
 FFX_EXPORT size_t ffxFsr2GetScratchMemorySizeDX12(void)
 {
+    FLOG_FEW("GetScratchMemorySizeDX12\n");
     return 256;
 }
 FFX_EXPORT void *ffxGetDeviceDX12(ID3D12Device *dev)
 {
+    FLOG_FEW("ffxGetDeviceDX12(%p)\n", (void *)dev);
     return dev;
 }
 FFX_EXPORT void *ffxGetCommandListDX12(ID3D12CommandList *list)
