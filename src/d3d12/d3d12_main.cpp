@@ -35,7 +35,8 @@ static thread_local int t_back_stencil_masks = -1;
 
 using namespace m4dx;
 
-namespace {
+// Named, not anonymous: M4DX_HOOKABLE (com.h) needs external linkage on ARM64EC.
+namespace m4dx_d3d12_impl {
 
 /* M4DX_DIAG_UMA=0 (diagnostic, HZD popping on the M2 Pro): report a discrete GPU (UMA, CacheCoherentUMA and
  * IsolatedMMU FALSE), as D3DMetal does. Unset: unchanged. */
@@ -2517,7 +2518,7 @@ public:
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **out) override { return ComObject::QueryInterface(riid, out); }
     uint64_t STDMETHODCALLTYPE UnixHandle() override { return queue_; }
 
-    void STDMETHODCALLTYPE ExecuteCommandLists(UINT count, ID3D12CommandList *const *lists) override
+    M4DX_HOOKABLE void STDMETHODCALLTYPE ExecuteCommandLists(UINT count, ID3D12CommandList *const *lists) override
     {
         /* D3D12: executing a list that is still recording removes the device (reason DXGI_ERROR_INVALID_CALL). */
         for (UINT i = 0; i < count; i++)
@@ -2690,7 +2691,7 @@ public:
     HRESULT removed_reason_ = S_OK; /* set once by an invalid call that removes the device */
     LUID *STDMETHODCALLTYPE GetAdapterLuid(LUID *ret) override { ret->LowPart = 0x4d344458; ret->HighPart = 0; return ret; }
 
-    HRESULT STDMETHODCALLTYPE CreateCommandQueue(const D3D12_COMMAND_QUEUE_DESC *desc, REFIID riid, void **out) override
+    M4DX_HOOKABLE HRESULT STDMETHODCALLTYPE CreateCommandQueue(const D3D12_COMMAND_QUEUE_DESC *desc, REFIID riid, void **out) override
     {
         if (out)
             *out = nullptr;
@@ -4213,7 +4214,7 @@ public:
             SetEvent(event);
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE CreateCommandQueue1(const D3D12_COMMAND_QUEUE_DESC *desc, REFIID, REFIID riid, void **out) override
+    M4DX_HOOKABLE HRESULT STDMETHODCALLTYPE CreateCommandQueue1(const D3D12_COMMAND_QUEUE_DESC *desc, REFIID, REFIID riid, void **out) override
     {
         return CreateCommandQueue(desc, riid, out);
     }
@@ -4840,7 +4841,8 @@ M4DX_GETDEVICE(Heap)
 M4DX_GETDEVICE(QueryHeap)
 M4DX_GETDEVICE(CommandSignature)
 
-} // namespace
+} // namespace m4dx_d3d12_impl
+using namespace m4dx_d3d12_impl;
 
 /* ---------------------------------------------------------------- exports */
 
