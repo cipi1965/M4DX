@@ -204,3 +204,25 @@ cost. A narrower pool (only around the object-creating calls) was prepared and d
   `present_now` (nextDrawable, waitForDrawable, the present pass and its encoder, signalDrawable, `present`) one at
   a time, live, until the episode stops, and then reproduce that object's lifetime in bench/presenthop.m.
 - M2 Pro / Mac mini: does the fix (or `M4DX_PRESENT_ASYNC=1`) remove the episodes there, and the missing wall?
+
+## Finding 3: a deep backlog of commits on two queues waiting for each other stalls in Metal itself (2026-12-22)
+
+vkd3d's `test_fence_ping_pong_deadlock_stress_{plain,shared}` fails now and then on main, and 48 of 48 times with 6
+copies running (stuck at about 455-523 of 4096). `bench/commitlimit.m` has the same shape in native Metal 4, without
+Wine or M4DX. Machine: **M5 Max 40-core GPU (Mac17,6), macOS 27.2.1**; one run of each case.
+
+| case | result |
+|---|---|
+| 1 process, empty commits, all 2048 iterations in flight | done in 0.39 s |
+| 6 processes, empty commits, all in flight | **6 of 6 stuck**, five at 549-567 and one at 2805 of 4096; barely moving 5 s later; no commit errors |
+| 6 processes, no empty commits, all in flight | done in 2.3 s |
+| 6 processes, empty commits, at most 128 iterations in flight | done in 0.84 s |
+
+- The last case makes the same commits and waits as the stuck one, so the backlog depth is what matters. Everything was
+  submitted and no signal was missing. Which Metal or kernel resource runs out isn't known, nor the exact threshold.
+- "No empty commits" isn't a fair control: a queue `signalEvent` doesn't wait for a `waitForEvent` that no commit
+  follows, so queue B never waits there. The same goes for `M4DX_GPU_EVENT=0` (0 of 48 stuck in vkd3d): it passes
+  because it skips the dependency, not because it is more correct.
+- So this vkd3d failure isn't evidence of an M4DX fence bug. It takes thousands of commits in flight.
+- `bench/sigorder.m` (same machine): a GPU `signalEvent` with a lower value doesn't lower a shared event, and two
+  signals on one queue landed in order in 2000 of 2000 rounds, for `MTLEvent` and `MTLSharedEvent`.
