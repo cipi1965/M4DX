@@ -1244,3 +1244,19 @@ extern "C" HRESULT WINAPI DXGIGetDebugInterface1(UINT, REFIID, void **out)
     if (out) *out = nullptr;
     return E_NOINTERFACE;
 }
+// The D3D10/D3D11-on-DXGI entry points Wine's d3d10core/d3d11 import from dxgi.dll. M4DX is D3D12-only: they fail
+// cleanly instead of being missing. Upstream Wine 11.23 (ARM64 macOS) aborts the process on an unimplemented import
+// when a game probes D3D10 after D3D11 (Returnal under FEX, 2026-12-21); CrossOver's builtins never reached it.
+extern "C" HRESULT WINAPI DXGID3D10CreateDevice(HMODULE, IDXGIFactory *, IDXGIAdapter *, UINT, const void *, void **device)
+{
+    if (device) *device = nullptr;
+    return DXGI_ERROR_UNSUPPORTED;
+}
+extern "C" HRESULT WINAPI DXGID3D10CreateLayeredDevice(void *, UINT, const void *, REFIID, void **device)
+{
+    if (device) *device = nullptr;
+    return DXGI_ERROR_UNSUPPORTED;
+}
+extern "C" SIZE_T WINAPI DXGID3D10GetLayeredDeviceSize(const void *, UINT) { return 0; }
+extern "C" HRESULT WINAPI DXGID3D10RegisterLayers(const void *, UINT) { return E_NOTIMPL; }
+extern "C" HRESULT WINAPI DXGIDeclareAdapterRemovalSupport(void) { return S_OK; }
