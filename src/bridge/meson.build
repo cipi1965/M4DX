@@ -5,7 +5,7 @@ m4dxbridge_dll = shared_library('m4dxbridge', 'main.c',
   dependencies : [lib_winecrt0, lib_ntdll],
   vs_module_defs : 'm4dxbridge.def',
   install : true,
-  install_dir : windows_dir,
+  install_dir : pe_install_dir,
 )
 
 # Mark it as a Wine builtin DLL: only builtins may load a unix library.

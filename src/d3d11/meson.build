@@ -6,5 +6,5 @@ d3d11_dll = shared_library('d3d11', 'd3d11_main.cpp',
   dependencies : [m4dxbridge_dep],
   vs_module_defs : 'd3d11.def',
   install : true,
-  install_dir : windows_dir,
+  install_dir : pe_install_dir,
 )

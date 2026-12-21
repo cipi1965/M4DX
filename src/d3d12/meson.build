@@ -7,5 +7,5 @@ d3d12_dll = shared_library('d3d12', 'd3d12_main.cpp', 'rootsig.cpp',
   dependencies : [m4dxbridge_dep],
   vs_module_defs : 'd3d12.def',
   install : true,
-  install_dir : windows_dir,
+  install_dir : pe_install_dir,
 )
