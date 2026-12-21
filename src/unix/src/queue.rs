@@ -7356,18 +7356,21 @@ fn forward_order() -> bool {
 
 /// M4DX_LIST_SYNC=1: every command list waits for all earlier work (no per-call barrier).
 /// `M4DX_ECL_IDLE=0`: the ExecuteCommandLists barrier even when the queue is idle (the old path).
-/// `M4DX_WAIT_GATE` (default on since 2026-12-19, `=0` off; needs M4DX_ENCODE_ASYNC=queue, the default): ID3D12CommandQueue::Wait goes to
+/// `M4DX_WAIT_GATE=1` (default off; needs M4DX_ENCODE_ASYNC=queue, the default): ID3D12CommandQueue::Wait goes to
 /// the queue's thread like Signal and ExecuteCommandLists, which holds it (and everything queued after it) on the CPU
 /// until the fence has the value or a queue has encoded a GPU signal of it, and only then encodes the GPU wait. A
 /// Metal 4 queue wait that hasn't resolved after ~4 s is dropped without an error (research/gpu_wait_contention.md),
 /// so GPU waits for values only the CPU (or a later Signal) will provide can't be left on the GPU. The app's thread
 /// no longer drains the queue at a Wait. Read once.
-/// Default on: a GPU wait for a value the CPU signals later stalls the queue long after the signal (Hellblade with AMD
+/// Why it exists: a GPU wait for a value the CPU signals later stalls the queue long after the signal (Hellblade with AMD
 /// ids, whose async compute path waits on a CPU-signalled fence before each direct submit: a 0.5-1 ms idle gap in
-/// 71 % of frames, 89.0 -> 91.6 still fps with the gate; M2 Pro, macOS 27.2.1).
+/// 71 % of frames). Why it is off (M2 Pro, macOS 27.2.1, 2026-12-20, same session): it buys Hellblade +1-3 % average
+/// fps, but holding cross-queue Waits on the CPU cost Satisfactory's async compute 15 % (~14 ms a frame held), and
+/// releasing them to the owner's GPU event (`Fence::gate_open`) cost Hellblade's tail instead (still p99 15.1 -> 19.6
+/// ms, 1 % low 60 -> 49). Off, both run as before.
 pub(crate) fn wait_gate() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_WAIT_GATE").map_or(true, |v| v.trim() != "0"))
+    *V.get_or_init(|| std::env::var("M4DX_WAIT_GATE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// M4DX_WAIT_CHECK: queue Waits encoded on the GPU whose probe hasn't fired yet, by id.
