@@ -104,6 +104,42 @@ struct Held {
     signal: Option<u64>,
 }
 
+/// An NSError and the errors under it, on one line: domain, code, description and the other userInfo values
+/// (NSError's Debug prints nested errors as bare pointers).
+fn nserror_text(e: &objc2_foundation::NSError, depth: usize) -> String {
+    let mut s = format!("{} {} \"{}\"", e.domain(), e.code(), e.localizedDescription());
+    let info = e.userInfo();
+    for k in info.allKeys().iter() {
+        let name = k.to_string();
+        if name.starts_with("NSUnderlying") || name.starts_with("NSMultipleUnderlying") || name == "NSLocalizedDescription" {
+            continue;
+        }
+        if let Some(v) = info.objectForKey(&k) {
+            s += &format!(", {name}={}", format!("{v:?}").replace('\n', " "));
+        }
+    }
+    if depth < 4 {
+        for u in e.underlyingErrors().iter() {
+            s += &format!(" <- [{}]", nserror_text(&u, depth + 1));
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod nserror_tests {
+    use objc2_foundation::{NSDictionary, NSError, NSString, NSUnderlyingErrorKey};
+
+    #[test]
+    fn prints_the_errors_underneath() {
+        let inner = NSError::new(5, &NSString::from_str("InnerDomain"));
+        let info = NSDictionary::from_slices(&[unsafe { NSUnderlyingErrorKey }], &[&*inner as &objc2::runtime::AnyObject]);
+        let outer = unsafe { NSError::errorWithDomain_code_userInfo(&NSString::from_str("OuterDomain"), 1, Some(&info)) };
+        let t = super::nserror_text(&outer, 0);
+        assert!(t.starts_with("OuterDomain 1 ") && t.contains(" <- [InnerDomain 5 "), "{t}");
+    }
+}
+
 /// Commits after which a held Signal is let go even if its event never got the value (a GPU error dropped it).
 const HELD_SLACK: u64 = 64;
 
@@ -751,9 +787,9 @@ impl Queue {
                 if k <= 20 || k.is_power_of_two() {
                     let (q, value, tag, n) = who;
                     eprintln!("m4dx: GPU error {}: {} ({k} commits with errors so far) queue {q:x} value {value} tag {tag} cbs {n}", e.code(), e.localizedDescription());
-                    // The full error, with its userInfo (underlying IOGPU error, encoder info when Metal gives it).
+                    // The full error: MTL4 reports most GPU faults as code 1 ("timeout"), the errors under it say more.
                     if k <= 3 {
-                        eprintln!("m4dx: GPU error {k} detail: {e:?}");
+                        eprintln!("m4dx: GPU error {k} detail: {}", nserror_text(&e, 0));
                     }
                     crate::passlog::line(|| format!("!E {q:x} {value} {tag} {}", e.code()));
                 }
