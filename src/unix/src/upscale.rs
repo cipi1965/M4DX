@@ -257,6 +257,14 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
     if fresh {
         map.insert(c.feature, make_scaler(device, &key)?);
     }
+    if fresh {
+        let d = |t: &Arc<Texture>| format!("{}x{}{}", t.width, t.height, if t.rtc.is_some() { " (rtc)" } else { "" });
+        eprintln!(
+            "m4dx: upscale: feature {}: content {}x{} (game: {}x{}) of {in_w}x{in_h}; textures: color {}, depth {}, motion {}, output {}{}, exposure {}; mv scale {},{}",
+            c.feature, content_w, content_h, c.content_w, c.content_h, d(&color), d(&depth), d(&motion), d(&output),
+            if twin.is_some() { " through its twin" } else { "" }, exposure.as_ref().map_or("none".into(), &d), c.mv_scale_x, c.mv_scale_y
+        );
+    }
     let s = map.get_mut(&c.feature).unwrap();
     // Each texture as the scaler can take it: the game's own, or a scratch copy with the usage it needs.
     let games: [&ProtocolObject<dyn MTLTexture>; 4] = [&color.mtl, &depth.mtl, &motion.mtl, out_tex];
