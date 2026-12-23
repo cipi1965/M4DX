@@ -3,13 +3,14 @@
 cbuffer K : register(b0) { uint value; };
 RWByteAddressBuffer buf : register(u0);
 
-// One thread: spin, then write a full-screen triangle (float2 position, float4 colour per vertex)
+// One thread: spin (400k dependent steps: ~6 ms on an M5 Max, ~12 ms on an M2 Pro; ten times that, macOS killed
+// the command buffers on the M2 Pro as "Impacting Interactivity"), then write a full-screen triangle (float2 position, float4 colour per vertex)
 // whose colour encodes `value`.
 [numthreads(1, 1, 1)]
 void CSWrite()
 {
     uint x = value;
-    [loop] for (uint i = 0; i < 4000000; i++)
+    [loop] for (uint i = 0; i < 400000; i++)
         x = x * 1664525u + 1013904223u;
     float c = (float)(value + (x == 0x9e3779b9u ? 1u : 0u)) / 255.0;
     float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };

@@ -8,7 +8,7 @@
  * after 4 s, and the work behind the Wait ran before what it waited for (main 5ea3db2 on the M5 Max: every round 4 s and
  * stale; with M4DX_GPU_EVENT=0 every round passes). Likely Hellblade's async-compute GPU page faults on the M2 Pro.
  * Round r:
- *   DIRECT:  list (slow: A[0] = r after ~10 ms); Signal(F1, r); Wait(F2, r); list OUT[r] = B[0]; Signal(F3, r)
+ *   DIRECT:  list (slow: A[0] = r after ~20-35 ms); Signal(F1, r); Wait(F2, r); list OUT[r] = B[0]; Signal(F3, r)
  *   CPU:     wait for F1 >= r (up to 6 s)
  *   COMPUTE: list B[0] = r; Signal(F2, r)
  * Expected: F1 reaches r within 1 s of the call (it needs only the slow list), OUT[r] = r (the DIRECT list after the
@@ -157,7 +157,7 @@ int main(int argc, char **argv)
         DWORD dt = GetTickCount() - t0;
         if (dt > worst) worst = dt;
         if (f1->GetCompletedValue() < r || dt > 1000) {
-            if (late < 8) std::printf("  round %u: the DIRECT queue's Signal(F1, %u) took %lu ms to complete (its slow list ~10 ms)\n", r, r, (unsigned long)dt);
+            if (late < 8) std::printf("  round %u: the DIRECT queue's Signal(F1, %u) took %lu ms to complete (its slow list ~20-35 ms)\n", r, r, (unsigned long)dt);
             late++;
         }
         exec(qc, write);

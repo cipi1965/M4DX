@@ -51,9 +51,15 @@ static void frame(Gpu &g, UINT f, ID3D12Fence *fence)
     g.list[s]->SetComputeRoot32BitConstant(0, f, 0);
     g.list[s]->SetComputeRootUnorderedAccessView(1, g.buf->GetGPUVirtualAddress());
     /* Frames longer than 100 ms (the M4 runs HZD at ~10 fps): the waitable's retire thread used to
-     * double-arm its completion event across timeouts and release a slot early (Mac mini, #121). */
-    for (UINT d = 0; d < 16; d++)
+     * double-arm its completion event across timeouts and release a slot early (Mac mini, #121).
+     * Many short dispatches, one after the other (UAV barriers): one long dispatch gets killed by macOS. */
+    D3D12_RESOURCE_BARRIER ub = {};
+    ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    ub.UAV.pResource = g.buf;
+    for (UINT d = 0; d < 32; d++) {
         g.list[s]->Dispatch(1, 1, 1);
+        g.list[s]->ResourceBarrier(1, &ub);
+    }
     g.list[s]->Close();
     ID3D12CommandList *l[] = { g.list[s] };
     g.queue->ExecuteCommandLists(1, l);
