@@ -76,6 +76,20 @@ fn log_on() -> bool {
     *V.get_or_init(|| std::env::var("M4DX_RT_COMPRESS_LOG").is_ok_and(|v| !v.is_empty() && v != "0"))
 }
 
+/// `M4DX_RT_COMPRESS_ONLY=<dxgi>:<w>x<h>[,...]` (diagnostic): exactly the candidates of these shapes are compressed,
+/// whatever the profile says. Independent of creation order, so a frame capture made with it replays with the same layouts.
+fn only() -> Option<&'static [(u32, u32, u32)]> {
+    static V: OnceLock<Option<Vec<(u32, u32, u32)>>> = OnceLock::new();
+    V.get_or_init(|| {
+        let v = std::env::var("M4DX_RT_COMPRESS_ONLY").ok()?;
+        Some(v.split(',').filter_map(|e| {
+            let (f, wh) = e.trim().split_once(':')?;
+            let (w, h) = wh.split_once('x')?;
+            Some((f.parse().ok()?, w.parse().ok()?, h.parse().ok()?))
+        }).collect())
+    }).as_deref()
+}
+
 static ACTIVE: OnceLock<bool> = OnceLock::new();
 
 /// The flag applies on this device (decided once, at the first call).
@@ -302,7 +316,10 @@ pub fn decide(dev: &ProtocolObject<dyn MTLDevice>, s: &TexShape) -> Option<Rtc> 
         *n - 1
     };
     let bits = p.ent.get(&(key, ord)).copied().unwrap_or(0);
-    let compressed = mode() == 3 || (bits & SEEN != 0 && bits & (UAV | FB) == 0);
+    let compressed = match only() {
+        Some(l) => l.iter().any(|&(f, w, h)| (f, w, h) == (s.dxgi_format, s.width, s.height)),
+        None => mode() == 3 || (bits & SEEN != 0 && bits & (UAV | FB) == 0),
+    };
     if bits & SEEN == 0 {
         p.ent.insert((key, ord), bits | SEEN);
         DIRTY.store(true, Ordering::Relaxed);

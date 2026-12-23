@@ -788,7 +788,8 @@ impl Stager {
 
     pub fn encoder(&mut self) -> &ProtocolObject<dyn MTL4ComputeCommandEncoder> {
         if self.enc.is_none() {
-            self.device.commit_residency();
+            // Also runs the clears of new textures, which must not land on contents copied in here.
+            crate::texinit::finish(&self.device);
             let cb = self.device.mtl.newCommandBuffer().expect("command buffer");
             cb.beginCommandBufferWithAllocator(&self.alloc);
             let enc = cb.computeCommandEncoder().expect("compute encoder");

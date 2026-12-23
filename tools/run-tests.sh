@@ -162,6 +162,9 @@ check clearfoldtest-fold env M4DX_CLEAR_FOLD=1 "$RUN" "$T/clearfoldtest.exe"
 check clearfoldtest-fold-qt1 env M4DX_CLEAR_FOLD=1 M4DX_QUEUE_THREADS=1 M4DX_QUEUE_CHUNK=1 "$RUN" "$T/clearfoldtest.exe"
 check rtctest       "$RUN" "$T/rtctest.exe"
 check rtctest-forced env M4DX_RT_COMPRESS=3 M4DX_RT_COMPRESS_PROFILE="${TMPDIR:-/tmp}/m4dx-rtctest.profile" "$RUN" "$T/rtctest.exe"
+# New targets read as zero (src/unix/src/texinit.rs); forced: RT+UAV ones created compressed.
+check zeroinittest  "$RUN" "$T/zeroinittest.exe"
+check zeroinittest-forced env M4DX_RT_COMPRESS=3 M4DX_RT_COMPRESS_PROFILE="${TMPDIR:-/tmp}/m4dx-zeroinittest.profile" "$RUN" "$T/zeroinittest.exe"
 # RT_COMPRESS's feedback check with stripped SM 5.0 DXBC: a draw sampling its own render target is a feedback
 # target with M4DX_DXBC_BINDINGS (declarations) and without it (unresolved = any); with it, one sampling another
 # texture is not. A fresh profile per run.
