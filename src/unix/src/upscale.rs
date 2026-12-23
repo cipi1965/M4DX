@@ -63,6 +63,22 @@ fn knobs() -> &'static ((f32, f32), (f32, f32), bool) {
     K.get_or_init(|| (pair("M4DX_FX_JITTER"), pair("M4DX_FX_MV"), std::env::var("M4DX_FX").map_or(true, |v| v.trim() != "0")))
 }
 
+/// MetalFX's auto exposure stays off by default, even when the game asks DLSS for auto exposure: MetalFX then uses the
+/// game's exposure texture if it sends one, else 1.0, with DLSS.Pre.Exposure. MetalFX's own estimate moves from frame
+/// to frame as the view swings between sky and ground, and its history weighting follows it, so thin content (grass,
+/// leaves) brightens and darkens while the camera turns. Satisfactory (flags 0x49), recorded camera sweep, mean
+/// frame-to-frame luma change in the grass band: 0.83 with MetalFX auto exposure, 0.24 without, the same as D3DMetal's
+/// bridge (0.24) and no upscaling (0.24); M2 Pro, 2026-12-20. `M4DX_FX_AUTO_EXPOSURE=1`: on whenever the game asks.
+/// Read once.
+fn auto_exposure(flags: u32) -> u32 {
+    static V: OnceLock<bool> = OnceLock::new();
+    if *V.get_or_init(|| std::env::var("M4DX_FX_AUTO_EXPOSURE").is_ok_and(|v| v.trim() == "1")) {
+        flags
+    } else {
+        flags & !wire::M4DX_UPSCALE_AUTO_EXPOSURE
+    }
+}
+
 pub fn warn(e: &str) {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
@@ -232,7 +248,7 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
         in_h,
         out_w,
         out_h,
-        flags: c.flags & !wire::M4DX_UPSCALE_RESET,
+        flags: auto_exposure(c.flags & !wire::M4DX_UPSCALE_RESET),
         dynamic,
     };
     let mut g = SCALERS.lock().unwrap();
