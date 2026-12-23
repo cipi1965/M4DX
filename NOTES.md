@@ -183,7 +183,15 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
   one-draw UI layer of the upscale's size. HZD without DLSS now snapshots the final pre-UI image (f24, k=2) instead of
   an f16 target (k=5): COMPARE haze 0.272 vs 0.273, equal. Artisan's cut is unchanged; Satisfactory and Hellblade use
   the back-buffer path, which this doesn't touch.
-- Open: the DLSS output texture lacks ShaderWrite (game-created) -> one copy per frame (~0.1-0.2 ms).
+- DLSS output copy: MetalFX's `outputTextureUsage` is Read|Write|**RenderTarget** (M5 Max, macOS 27.2.1; inputs only Read), so
+  an output created with ALLOW_UNORDERED_ACCESS but not ALLOW_RENDER_TARGET goes through a scratch texture and a copy every
+  frame, on every launch. `M4DX_FX_OUTPUT_RT=1` (default off) creates plain 2D UAV-only colour textures with RenderTarget
+  too. With both flags the output is copied only in a launch where M4DX_RT_COMPRESS compressed it (seen before, never as a
+  UAV); without ALLOW_UNORDERED_ACCESS always. Stat `upscale_copies`; the log line `texture 3 lacks usage` gives the usage it has.
+  `bench/fxoutbench.m`, 1361x884 -> 1814x1178, M5 Max 40-core GPU, macOS 27.2.1, 4 runs of 150 frames at a floating GPU clock,
+  median paired saving per frame, scaler + copy + one full-screen read: RGBA16F 21-50 us, RGB10A2 18-44 us, RG11B10F -3 to
+  28 us, of ~0.75-1.7 ms; same pixels; RenderTarget usage changes neither heap size nor compute-write time. Which
+  usage the games' outputs have, and the M2 Pro numbers, are not checked yet.
 ## 2026-12-23: new targets read as NaN until written (M2 Pro, macOS 27.2.1)
 - Metal gives new textures zeroed memory, but a losslessly compressed one (no ShaderWrite on Apple8) doesn't decode zeros as zeros:
   RGBA16F reads NaN,0,NaN,NaN, RGBA8 1,0,1,1, D32F NaN. D3D12 promises zeros for committed resources and Windows zeroes new heaps.
