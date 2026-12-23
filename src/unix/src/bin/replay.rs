@@ -382,6 +382,14 @@ impl Replay {
                     let n = self.cur.get(&u64_at(rec, o)).copied().unwrap_or(0);
                     set_u64(rec, o, n);
                 }
+                M4DX_OP_UPSCALE => {
+                    // exposure (and only it) may be 0: h() keeps 0.
+                    hf!(offset_of!(m4dx_cmd_upscale, color));
+                    hf!(offset_of!(m4dx_cmd_upscale, depth));
+                    hf!(offset_of!(m4dx_cmd_upscale, motion));
+                    hf!(offset_of!(m4dx_cmd_upscale, output));
+                    hf!(offset_of!(m4dx_cmd_upscale, exposure));
+                }
                 M4DX_OP_CLEAR_RTV => hf!(offset_of!(m4dx_cmd_clear_rtv, texture)),
                 M4DX_OP_CLEAR_DSV => hf!(offset_of!(m4dx_cmd_clear_dsv, texture)),
                 M4DX_OP_SET_PIPELINE => hf!(offset_of!(m4dx_cmd_set_handle, handle)),

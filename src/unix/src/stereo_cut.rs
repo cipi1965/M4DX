@@ -9,7 +9,7 @@
 //! - **UI layer** (`U`): a colour target with alpha that is cleared after a depth-tested pass and then drawn into
 //!   (2+ draws, no render-size depth attached) before the first back-buffer pass; of several, the one drawn last;
 //! - **scene** (`S`): the image the UI is composited over: of the textures made shader-readable for the pass that
-//!   consumes `U`, the largest colour target written between the depth pass and the UI's first draw (fallback:
+//!   consumes `U`, the largest colour target written between the depth pass and that consumer (fallback:
 //!   the last such target written before the UI);
 //! - fallback without a UI layer (UI drawn straight into the back buffer in a later list): the back buffer after
 //!   the first list that writes it, as sfstereo's `ui_snap_bind` snapshot (the compose then finds the UI by the
@@ -61,6 +61,8 @@ pub enum Kind {
     ClearDsv(Tex, Option<f32>),
     /// Copy or resolve destination.
     Written(Tex),
+    /// Output of a DLSS upscale (M4DX's nvngx, M4DX_OP_UPSCALE): written like a copy.
+    Upscaled(Tex),
     /// Transitioned into a shader-readable state.
     Srv(Tex),
 }
@@ -76,7 +78,7 @@ impl Ev {
     fn writes(&self, t: usize) -> bool {
         match &self.kind {
             Kind::Pass(p) => p.draws > 0 && (p.rts.iter().any(|r| id(r) == t) || (p.depth.as_ref().is_some_and(|d| id(d) == t) && !p.depth_ro)),
-            Kind::ClearRtv(x) | Kind::ClearDsv(x, _) | Kind::Written(x) => id(x) == t,
+            Kind::ClearRtv(x) | Kind::ClearDsv(x, _) | Kind::Written(x) | Kind::Upscaled(x) => id(x) == t,
             Kind::Srv(_) => false,
         }
     }
@@ -259,6 +261,14 @@ fn scan(evs: &mut Vec<Ev>, list: u32, mut bytes: &[u8]) {
                 flush(evs, &mut cur, off);
                 if let Some(t) = tex(c.dst) {
                     evs.push(Ev { list, kind: Kind::Written(t) });
+                }
+            }
+            wire::M4DX_OP_UPSCALE => {
+                // DLSS via M4DX's nvngx (MetalFX): the output is written outside any pass, like a copy.
+                let Some(c) = read::<wire::m4dx_cmd_upscale>(rec) else { continue };
+                flush(evs, &mut cur, off);
+                if let Some(t) = tex(c.output) {
+                    evs.push(Ev { list, kind: Kind::Upscaled(t) });
                 }
             }
             wire::M4DX_OP_CLEAR_RTV => {
@@ -606,8 +616,11 @@ pub fn end_frame(back: &[Tex]) -> Option<FrameCut> {
     }
     // M4DX_STEREO_CUT_DUMP=<present>: log that frame's events once (pass order, targets, depth), for new games.
     static DUMP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let dump = *DUMP.get_or_init(|| std::env::var("M4DX_STEREO_CUT_DUMP").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
-    if dump != 0 && presents as u64 == dump {
+    // "log": every frame the cut log prints on its 3600-present cadence that has a full frame's lists (in-game).
+    let dump = *DUMP.get_or_init(|| {
+        std::env::var("M4DX_STEREO_CUT_DUMP").ok().and_then(|v| if v.trim() == "log" { Some(u64::MAX) } else { v.parse().ok() }).unwrap_or(0)
+    });
+    if dump != 0 && (presents as u64 == dump || (dump == u64::MAX && presents % 3600 == 0 && f.evs.len() >= 40)) {
         let d = |t: &Tex| format!("{}x{}f{}:{:x}", t.width, t.height, t.dxgi_format, id(t) & 0xfffff);
         for (i, e) in f.evs.iter().enumerate() {
             let k = match &e.kind {
@@ -621,6 +634,7 @@ pub fn end_frame(back: &[Tex]) -> Option<FrameCut> {
                 Kind::ClearRtv(t) => format!("clear_rtv {}", d(t)),
                 Kind::ClearDsv(t, v) => format!("clear_dsv {} {:?}", d(t), v),
                 Kind::Written(t) => format!("written {}", d(t)),
+                Kind::Upscaled(t) => format!("upscaled {}", d(t)),
                 Kind::Srv(t) => format!("srv {}", d(t)),
             };
             eprintln!("m4dx: stereo cut dump (present {presents}) #{i} list {}: {k}", e.list);
@@ -689,6 +703,7 @@ pub fn analyze(evs: &[Ev], bw: u32, bh: u32) -> Roles {
     let last_depth_before = |e: usize| (0..e).rev().find(|&i| depth_pass(i));
     let first_depth = (0..end).find(|&i| depth_pass(i));
     let mut best: Option<(u32, usize, usize, Tex)> = None; // (draws, first, last, U)
+    let upscaled: Vec<(u32, u32)> = evs.iter().filter_map(|e| if let Kind::Upscaled(t) = &e.kind { Some((t.width, t.height)) } else { None }).collect();
     for c in first_depth.map_or(end, |d| d + 1)..end {
         let Kind::ClearRtv(t) = &evs[c].kind else { continue };
         if is_bb(t) || !alpha_format(t.dxgi_format) || !full(t) {
@@ -707,7 +722,10 @@ pub fn analyze(evs: &[Ev], bw: u32, bh: u32) -> Roles {
         }
         // The UI is drawn last: of several such targets (HZD: text at eye size, then the whole UI at render
         // size, which takes the text in), the one drawn latest.
-        if ok && draws >= 2 && best.as_ref().is_none_or(|b| last >= b.2) {
+        // One draw is enough for a layer of the DLSS output's size in a frame with an upscale (HZD with DLSS draws its
+        // whole UI in one draw at output size); otherwise 2+, which keeps single full-screen post passes out.
+        let min_draws = if upscaled.iter().any(|(w, h)| *w == t.width && *h == t.height) { 1 } else { 2 };
+        if ok && draws >= min_draws && best.as_ref().is_none_or(|b| last >= b.2) {
             best = Some((draws, first, last, t.clone()));
         }
     }
@@ -720,10 +738,15 @@ pub fn analyze(evs: &[Ev], bw: u32, bh: u32) -> Roles {
     // Scene.
     let mut scene_last: Option<(usize, Tex)> = None;
     if let (Some((_, first, last, u)), Some(l)) = (&best, l) {
-        let written_between = |t: &Tex| (l + 1..*first).rev().find(|&i| pass(i).is_some_and(|p| p.rts.iter().any(|x| id(x) == id(t))));
         let consumer = (last + 1..evs.len()).find(|&i| pass(i).is_some_and(|p| !p.rts.iter().any(|x| id(x) == id(u))));
+        // Written up to the pass that composites the UI, not only before the UI's first draw: with DLSS the UI is drawn
+        // before the upscale, and the scene is the upscaled (and sharpened) image the UI is composited over (HZD).
+        // The window ends at the back-buffer pass (the composite), not at the first pass after the UI: HZD sharpens the
+        // DLSS output in a pass of its own between the UI and the composite.
+        let scene_end = bb_pass.filter(|&b| b > *last).or(consumer).unwrap_or(*first).max(*first);
+        let written_between = |t: &Tex| (l + 1..scene_end).rev().find(|&i| pass(i).is_some_and(|p| p.rts.iter().any(|x| id(x) == id(t))));
         let mut cands: Vec<(u64, usize, Tex)> = Vec::new();
-        for i in last + 1..consumer.unwrap_or(last + 1) {
+        for i in last + 1..scene_end.max(consumer.unwrap_or(last + 1)) {
             if let Kind::Srv(t) = &evs[i].kind {
                 if id(t) != id(u) && !is_bb(t) && rgb_format(t.dxgi_format) {
                     if let Some(w) = written_between(t) {

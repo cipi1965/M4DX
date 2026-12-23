@@ -33,6 +33,8 @@ fn main() {
     // 4. The build id (tools/build-id.sh), checked against the PE side's in the probe. tools/build.sh
     //    exports M4DX_BUILD_ID so both halves of one build agree; a bare `cargo build` runs the script.
     println!("cargo:rerun-if-env-changed=M4DX_BUILD_ID");
+    // upscale.rs: Metal's temporal scaler (DLSS from M4DX's nvngx.dll), called through the Objective-C runtime.
+    println!("cargo:rustc-link-lib=framework=MetalFX");
     let build_id = env::var("M4DX_BUILD_ID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| {
         std::process::Command::new(manifest.join("../../tools/build-id.sh"))
             .output()

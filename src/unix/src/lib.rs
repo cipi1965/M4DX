@@ -43,6 +43,7 @@ pub mod shader_cache;
 pub mod sig;
 pub mod so;
 pub mod stereo;
+pub mod upscale;
 pub mod stereo_compare;
 pub mod stereo_cut;
 pub mod stereo_near;

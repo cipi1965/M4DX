@@ -163,7 +163,9 @@ pub const GPU_EVENT_WAIT_FLUSHES: usize = 83;
 // fence_release_deferred those with GPU signals still pending, whose waiters went only once those landed.
 pub const FENCE_RELEASES: usize = 84;
 pub const FENCE_RELEASE_DEFERRED: usize = 85;
-const N_SLOTS: usize = 86;
+// DLSS upscales run on Metal's temporal scaler (count only, upscale.rs).
+pub const UPSCALES: usize = 86;
+const N_SLOTS: usize = 87;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -176,7 +178,7 @@ const NAMES: [&str; N_SLOTS] = [
     "shared_signals", "shared_waits", "gpu_event_signals", "gpu_event_waits", "gpu_event_empty_commits",
     "stereo_present_gpu", "stereo_snap_gpu", "rtc_copies", "rtc_twins", "clears_batched", "clears_carried",
     "spec_dropped_encoders", "spec_dropped_barriers", "present_backpressure", "present_dropped",
-    "gpu_event_wait_flushes", "fence_releases", "fence_release_deferred"];
+    "gpu_event_wait_flushes", "fence_releases", "fence_release_deferred", "upscales"];
 
 struct Slot {
     n: AtomicU64,
@@ -584,6 +586,7 @@ pub fn pass_end_name(op: u32) -> String {
         M4DX_OP_EXECUTE_INDIRECT => "execute_indirect",
         M4DX_OP_CLEAR_UAV => "clear_uav",
         M4DX_OP_RESOLVE => "resolve",
+        M4DX_OP_UPSCALE => "upscale",
         M4DX_OP_WRITE_IMMEDIATE => "write_immediate",
         M4DX_OP_SET_PREDICATION => "predication",
         M4DX_OP_SO_SET_TARGETS => "so_targets",

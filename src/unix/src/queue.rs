@@ -3434,6 +3434,23 @@ impl Encoder {
                         it.undef.record(&c, &open);
                     }
                 }
+                wire::M4DX_OP_UPSCALE => {
+                    // DLSS from M4DX's nvngx.dll: Metal's temporal scaler encodes encoders of its own into `cb`, with no
+                    // barriers. Like the ExecuteCommandLists barrier, all earlier work before it and it before all later
+                    // work: `pre` (any input copies, one full barrier) here, and upscale::encode closes it and adds one
+                    // sync encoder after the scaler (with the output copy, if any).
+                    let c = read::<wire::m4dx_cmd_upscale>(rec)?;
+                    it.end_encoder();
+                    if !it.predicate_skip {
+                        let pre = new_cenc(cb, "fx_pre").ok_or("no compute encoder")?;
+                        it.sync.transfer(ProtocolObject::from_ref(&*pre));
+                        crate::upscale::open_sync(&pre);
+                        crate::passlog::ev(|| format!("FX {} {}x{} -> {}x{}", c.feature, c.in_w, c.in_h, c.out_w, c.out_h));
+                        if let Err(e) = crate::upscale::encode(&self.device, cb, &c, &pre) {
+                            crate::upscale::warn(e);
+                        }
+                    }
+                }
                 wire::M4DX_OP_NOP => {}
                 _ => return Err("unknown command"),
             }
@@ -5941,6 +5958,7 @@ fn predicated(op: u32) -> bool {
             | wire::M4DX_OP_COPY_TEXTURE_TO_BUFFER
             | wire::M4DX_OP_COPY_TEXTURE
             | wire::M4DX_OP_RESOLVE
+            | wire::M4DX_OP_UPSCALE
     )
 }
 
