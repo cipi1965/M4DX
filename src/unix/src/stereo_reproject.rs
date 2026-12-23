@@ -23,7 +23,7 @@
 //! - `M4DX_STEREO_FILL=0|2|3` hole fill (3: clone the background next to the edge), `M4DX_STEREO_ENVG` envelope
 //!   slope (16), `M4DX_STEREO_EMA` weight of the current frame in the temporal disparity (1: none; was 0.15, which kept thin moving
 //!   objects at the background's disparity for several frames: Satisfactory walk error vs the real eye -8..-12 %, edges -13 %,
-//!   no more flicker on a still camera), `M4DX_STEREO_STEPS` march steps (12; was 16),
+//!   no more flicker on a still camera), `M4DX_STEREO_STEPS` march steps for the full shift (12; was 16; an eye with half the shift takes half),
 //!   `M4DX_STEREO_UI_THRESH` UI alpha threshold (2/255), `M4DX_STEREO_SWAP=1` swaps the eyes,
 //!   `M4DX_STEREO_CURSOR=0` no cursor copy, `M4DX_STEREO_DEBUG=1|5|8` (disparity, UI alpha, scene/UI snapshots).
 use std::sync::Arc;
