@@ -124,6 +124,11 @@ impl Device {
     /// don't retain resources, so the object waits here until every queue's timeline passes the
     /// value it had submitted at release time.
     pub fn release_after_gpu(&self, obj: crate::handles::Object) {
+        match &obj {
+            crate::handles::Object::Heap(h) if h.va != 0 => crate::passlog::line(|| format!("Hr {:x}", h.va - h.pad)),
+            crate::handles::Object::Buffer(b) => crate::passlog::line(|| format!("Br {:x} {:x}", b.gpu_va, b.mtl.length())),
+            _ => {}
+        }
         let waits: Vec<_> = self
             .timelines
             .lock()
@@ -571,6 +576,7 @@ impl Heap {
         let base = unsafe { h.newBufferWithLength_options_offset(256, opts, 0) }.map_or(0, |b| b.gpuAddress());
         let pad = base.next_multiple_of(VA_ALIGN) - base;
         device.add_resident(ProtocolObject::from_ref(&*h));
+        crate::passlog::line(|| format!("Ha {:x} {:x} {kind}", base, d.size()));
         Some(Heap { device: device.clone(), mtl: Some(Mtl(h)), host: 0, kind, pad, size: size.max(1), va: base + pad, ranges: Default::default() })
     }
 
@@ -605,6 +611,7 @@ impl Drop for Heap {
     fn drop(&mut self) {
         if let Some(m) = &self.mtl {
             self.device.remove_resident(ProtocolObject::from_ref(&*m.0));
+            crate::passlog::line(|| format!("Hf {:x} {:x}", self.va - self.pad, m.size()));
         }
     }
 }
@@ -1119,6 +1126,7 @@ impl Buffer {
     pub fn create(device: &std::sync::Arc<Device>, size: u64, kind: u32) -> Option<Buffer> {
         let buf = device.mtl.newBufferWithLength_options(size.max(1) as usize, storage_options(kind) | MTLResourceOptions::HazardTrackingModeUntracked)?;
         device.add_resident(ProtocolObject::from_ref(&*buf));
+        crate::passlog::line(|| format!("Ba {:x} {:x} {kind}", buf.gpuAddress(), buf.length()));
         Some(Buffer::wrap(device, buf, kind, None))
     }
 
@@ -1143,6 +1151,7 @@ impl Buffer {
             let ptr = std::ptr::NonNull::new((heap.host + offset) as *mut std::ffi::c_void)?;
             let buf = unsafe { heap.device.mtl.newBufferWithBytesNoCopy_length_options_deallocator(ptr, len as usize, MTLResourceOptions::StorageModeShared | MTLResourceOptions::HazardTrackingModeUntracked, None) }?;
             heap.device.add_resident(ProtocolObject::from_ref(&*buf));
+            crate::passlog::line(|| format!("Ba {:x} {:x} host", buf.gpuAddress(), buf.length()));
             let mut b = Buffer::wrap(&heap.device, buf, wire::M4DX_HEAP_READBACK, Some(heap.clone()));
             b.host = true;
             return Some(b);
@@ -1166,6 +1175,7 @@ impl Drop for Buffer {
         }
         if self.heap.is_none() || self.host {
             self.device.remove_resident(ProtocolObject::from_ref(&*self.mtl.0));
+            crate::passlog::line(|| format!("Bf {:x} {:x}", self.gpu_va, self.mtl.length()));
         }
     }
 }

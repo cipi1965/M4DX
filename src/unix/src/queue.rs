@@ -810,6 +810,7 @@ impl Queue {
         }
         crate::stats::count(crate::stats::COMMITS, 1);
         st.next_value += 1;
+        crate::passlog::line(|| format!("Cm {:x} {} {}", self as *const Self as usize, st.next_value, ptrs.len()));
         if !gpu_event {
             self.mtl.signalEvent_value(ProtocolObject::from_ref(&*st.timeline.0), st.next_value);
             crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
