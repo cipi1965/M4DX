@@ -49,6 +49,8 @@ pub struct Device {
     timelines: Mutex<Vec<(std::sync::Arc<crate::gpuevent::Timeline>, std::sync::Arc<std::sync::atomic::AtomicU64>)>>,
     /// Released resources the GPU may still use, each with the (timeline, value) pairs to wait for.
     graveyard: Mutex<Vec<(Parked, Vec<(std::sync::Arc<crate::gpuevent::Timeline>, u64)>)>>,
+    /// Clears of new targets (texinit.rs).
+    pub texinit: crate::texinit::TexInit,
 }
 
 /// A released handle's object waiting for the GPU. Handles are already used from any thread.
@@ -152,6 +154,7 @@ impl Device {
     /// would otherwise keep itself alive (Device -> graveyard -> Parked -> Arc<Device>). If the GPU
     /// doesn't finish within the deadline, the resources are leaked rather than freed under it.
     pub fn drain_released(&self) {
+        crate::texinit::finish(self);
         let parked = std::mem::take(&mut *self.graveyard.lock().unwrap());
         if parked.is_empty() {
             return;
@@ -203,7 +206,7 @@ impl Device {
         let desc = MTLResidencySetDescriptor::new();
         unsafe { desc.setInitialCapacity(1024) };
         let residency = mtl.newResidencySetWithDescriptor_error(&desc).ok()?;
-        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), residency_lock: Mutex::new(()), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new(), null_fragment: std::sync::OnceLock::new(), resolves: std::sync::OnceLock::new(), so_kernels: std::sync::OnceLock::new(), timestamps: std::sync::OnceLock::new(), placeholders: Mutex::new(std::collections::HashMap::new()), tessellator_tables: std::sync::OnceLock::new(), timelines: Mutex::new(Vec::new()), graveyard: Mutex::new(Vec::new()) })
+        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), residency_lock: Mutex::new(()), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new(), null_fragment: std::sync::OnceLock::new(), resolves: std::sync::OnceLock::new(), so_kernels: std::sync::OnceLock::new(), timestamps: std::sync::OnceLock::new(), placeholders: Mutex::new(std::collections::HashMap::new()), tessellator_tables: std::sync::OnceLock::new(), timelines: Mutex::new(Vec::new()), graveyard: Mutex::new(Vec::new()), texinit: Default::default() })
     }
 
     // add/remove/commit hold residency_lock: with only the dirty flag, a submit on one thread
@@ -349,6 +352,9 @@ pub struct Texture {
     pub rt_views: std::sync::Mutex<Vec<(MTLPixelFormat, Mtl<ProtocolObject<dyn MTLTexture>>)>>,
     /// M4DX_RT_COMPRESS candidates (crate::rtc): the profile decision and the ShaderWrite twin.
     pub rtc: Option<Box<crate::rtc::Rtc>>,
+    /// At creation no live resource shared this texture's memory: committed, or a target placed where the heap was free.
+    /// A clear before its first use then can't overwrite anything (texinit.rs).
+    pub alone: bool,
 }
 
 /// A texture's shape, from D3D12_RESOURCE_DESC.
@@ -496,6 +502,13 @@ impl Texture {
             }
         };
         let mips = tex.mipmapLevelCount() as u32;
+        let alone = heap.is_none_or(|(h, off)| {
+            let len = device.mtl.heapTextureSizeAndAlignWithDescriptor(&desc).size as u64;
+            let target = s.flags & (wire::M4DX_TEXTURE_RENDER_TARGET | wire::M4DX_TEXTURE_DEPTH_STENCIL) != 0;
+            let free = target && h.is_free(off, len);
+            h.occupy(&*tex as *const _ as *const u8 as usize, off, len);
+            free
+        });
         Some(Texture {
             device: device.clone(),
             mtl: Mtl(tex),
@@ -509,6 +522,7 @@ impl Texture {
             heap: heap.map(|(h, _)| h.clone()),
             rt_views: Default::default(),
             rtc: rtc.map(Box::new),
+            alone,
         })
     }
 }
@@ -530,6 +544,8 @@ pub struct Heap {
     pub size: u64,
     /// GPU address of heap offset 0 (base + pad); 0 for host heaps. Frame capture/replay maps VAs with it.
     pub va: u64,
+    /// The memory of every live placed resource: Metal object address -> (start, end) offsets.
+    ranges: Mutex<std::collections::HashMap<usize, (u64, u64)>>,
 }
 
 pub fn storage_options(kind: u32) -> MTLResourceOptions {
@@ -555,7 +571,7 @@ impl Heap {
         let base = unsafe { h.newBufferWithLength_options_offset(256, opts, 0) }.map_or(0, |b| b.gpuAddress());
         let pad = base.next_multiple_of(VA_ALIGN) - base;
         device.add_resident(ProtocolObject::from_ref(&*h));
-        Some(Heap { device: device.clone(), mtl: Some(Mtl(h)), host: 0, kind, pad, size: size.max(1), va: base + pad })
+        Some(Heap { device: device.clone(), mtl: Some(Mtl(h)), host: 0, kind, pad, size: size.max(1), va: base + pad, ranges: Default::default() })
     }
 
     /// A heap over existing application memory (Wine shares the address space): nothing is
@@ -564,7 +580,21 @@ impl Heap {
         if ptr == 0 || ptr % HOST_PAGE != 0 || size == 0 {
             return None;
         }
-        Some(Heap { device: device.clone(), mtl: None, host: ptr, kind, pad: 0, size, va: 0 })
+        Some(Heap { device: device.clone(), mtl: None, host: ptr, kind, pad: 0, size, va: 0, ranges: Default::default() })
+    }
+
+    /// Records a placed resource's memory.
+    fn occupy(&self, key: usize, off: u64, len: u64) {
+        self.ranges.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (off, off + len.max(1)));
+    }
+
+    /// No live resource overlaps this memory.
+    fn is_free(&self, off: u64, len: u64) -> bool {
+        !self.ranges.lock().unwrap_or_else(|e| e.into_inner()).values().any(|&(a, b)| a < off + len.max(1) && off < b)
+    }
+
+    fn vacate(&self, key: usize) {
+        self.ranges.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
     }
 }
 
@@ -581,6 +611,9 @@ impl Drop for Heap {
 
 impl Drop for Texture {
     fn drop(&mut self) {
+        if let Some(h) = &self.heap {
+            h.vacate(&*self.mtl.0 as *const _ as *const u8 as usize);
+        }
         // The PE side releases a resource only after the GPU is done with it (D3D12 rule).
         if self.heap.is_none() {
             self.device.remove_resident(ProtocolObject::from_ref(&*self.mtl.0));
@@ -1115,6 +1148,7 @@ impl Buffer {
             return Some(b);
         };
         let buf = unsafe { mtl.newBufferWithLength_options_offset(size.max(1) as usize, opts, (offset + heap.pad) as usize) }?;
+        heap.occupy(&*buf as *const _ as *const u8 as usize, offset, size.max(1));
         Some(Buffer::wrap(&heap.device, buf, heap.kind, Some(heap.clone())))
     }
 
@@ -1127,6 +1161,9 @@ impl Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        if let Some(h) = self.heap.as_ref().filter(|_| !self.host) {
+            h.vacate(&*self.mtl.0 as *const _ as *const u8 as usize);
+        }
         if self.heap.is_none() || self.host {
             self.device.remove_resident(ProtocolObject::from_ref(&*self.mtl.0));
         }
