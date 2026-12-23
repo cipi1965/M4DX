@@ -26,7 +26,8 @@
 //! `Cm <queue> <value> <command buffers>` (a commit; `!E <queue> <value> ...` names a failed one), and GPU memory, to match
 //! a gpuEvent report's fault address (hex): `Ha <address> <size> <kind>` / `Hr <address>` / `Hf <address> <size>` (a heap,
 //! or a committed buffer's own: created, released by the app, freed), `Ba` / `Br` / `Bf` (the same for buffers; `Br` alone
-//! is a placed one). Committed textures have no address in Metal and aren't listed.
+//! is a placed one), `Ta` / `Tr` / `Tf` (committed textures, by resource ID: Metal gives them no address). faultlog.rs keeps
+//! the same lines in memory without the pass log.
 use std::cell::RefCell;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};

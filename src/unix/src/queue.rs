@@ -799,6 +799,7 @@ impl Queue {
                     }
                     crate::passlog::line(|| format!("!E {q:x} {value} {tag} {}", e.code()));
                 }
+                crate::faultlog::error(who.0 as u64, who.1, e.code() as u64);
             }
             if let (Some((tag, n)), Some(hook)) = (timing, COMMIT_TIMING.get()) {
                 hook(tag, fb.GPUStartTime(), fb.GPUEndTime(), n);
@@ -810,7 +811,7 @@ impl Queue {
         }
         crate::stats::count(crate::stats::COMMITS, 1);
         st.next_value += 1;
-        crate::passlog::line(|| format!("Cm {:x} {} {}", self as *const Self as usize, st.next_value, ptrs.len()));
+        crate::faultlog::rec(crate::faultlog::Ev::Commit, self as *const Self as u64, st.next_value, ptrs.len() as u64);
         if !gpu_event {
             self.mtl.signalEvent_value(ProtocolObject::from_ref(&*st.timeline.0), st.next_value);
             crate::stats::count(crate::stats::SHARED_SIGNALS, 1);

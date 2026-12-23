@@ -51,6 +51,7 @@ pub mod stereo_sbs;
 pub mod stats;
 pub mod swapchain;
 pub mod texinit;
+pub mod faultlog;
 pub mod timestamps;
 pub mod uavres;
 
