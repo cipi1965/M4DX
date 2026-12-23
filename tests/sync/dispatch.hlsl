@@ -8,11 +8,11 @@ ByteAddressBuffer srv : register(t0);
 RWByteAddressBuffer tdst : register(u2);
 RWByteAddressBuffer tsrc : register(u3);
 
-// ~1-2 ms of dependent ALU work; always returns 0, which the compiler can't know.
+// ~3 ms (M5 Max) to ~6 ms (M2 Pro) of dependent ALU work (keep it short, see CSWrite in sync.hlsl); always returns 0, which the compiler can't know.
 uint spin(uint v)
 {
     uint x = v;
-    [loop] for (uint i = 0; i < 2000000; i++)
+    [loop] for (uint i = 0; i < 200000; i++)
         x = x * 1664525u + 1013904223u;
     return x == 0x9e3779b9u ? 1u : 0u;
 }

@@ -209,7 +209,7 @@ int main(int argc, char **argv)
     for (int it = 0; it < 20 && !bad_h; it++) {
         CHECK(readback->Map(0, nullptr, (void **)&z)); for (int i = 27; i < 32; i++) z[i] = 0; readback->Unmap(0, nullptr);
         for (int i = 0; i < NH; i++) { CHECK(ha[i]->Reset()); CHECK(hl[i]->Reset(ha[i], nullptr)); }
-        dispatches(hl[0], 8); // each spins 4M iterations: hundreds would trip the GPU watchdog
+        dispatches(hl[0], 8); // each spins 400k iterations (~6-12 ms): hundreds would trip the GPU watchdog
         hl[0]->EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, 6);
         hl[1]->ResolveQueryData(qh, D3D12_QUERY_TYPE_TIMESTAMP, 6, 1, readback, 216);
         hl[1]->ResolveQueryData(qh, D3D12_QUERY_TYPE_TIMESTAMP, 6, 1, readback, 224);
