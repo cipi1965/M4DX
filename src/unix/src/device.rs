@@ -434,6 +434,10 @@ impl TexShape {
                 usage |= MTLTextureUsage::ShaderAtomic;
             }
         }
+        // M4DX_FX_OUTPUT_RT: a DLSS output without ALLOW_RENDER_TARGET, as MetalFX can take it.
+        if crate::upscale::output_rt() && crate::upscale::output_shape(self, fmt) {
+            usage |= MTLTextureUsage::RenderTarget;
+        }
         // Views with another format of the same size class (D3D12 typeless families) need this. It
         // turns off lossless compression, so M4DX_TEX_USAGE_NARROW=<level> leaves it out where no view
         // can reinterpret (formats::needs_format_view).
