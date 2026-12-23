@@ -67,7 +67,7 @@ pub struct QueueState {
     timeline: Mtl<ProtocolObject<dyn MTLSharedEvent>>,
     /// The timeline as the CPU sees it (`timeline` itself, or with M4DX_GPU_EVENT the commit feedback handlers).
     tl: Arc<crate::gpuevent::Timeline>,
-    /// M4DX_GPU_EVENT: a queue Wait was encoded after the last commit.
+    /// A queue Wait was encoded after the last commit.
     waited: bool,
     /// M4DX_GPU_EVENT: the last value `timeline` was signalled with (only for Signals that signal a fence's shared event).
     tl_signalled: u64,
@@ -438,13 +438,13 @@ impl Queue {
     /// The GPU side of ID3D12CommandQueue::Wait: later commits on this queue start after `event` (`f`'s current
     /// event) reaches `value`. Call with the queue state locked.
     pub fn wait_gpu(&self, st: &mut QueueState, f: &crate::device::Fence, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+        st.waited = true;
         if crate::gpuevent::on() {
             // A GPU signal of the value was issued on the fence's GPU event: wait there (free on Apple8).
             if let Some(ev) = f.gpu_wait_event(event, value, self as *const Self as usize) {
                 self.wait_gpu_event(st, &ev, value);
                 return;
             }
-            st.waited = true;
             crate::passlog::line(|| format!("Ws {value} {}", event.signaledValue()));
             f.note_shared_wait(event, value);
             if event.signaledValue() < value {
@@ -592,11 +592,10 @@ impl Queue {
             self.signal_pending_on_gpu(st, forward_order());
             crate::passlog::line(|| format!("Gs {value}"));
         }
-        let ev = f.event();
+        let ev = f.begin_gpu_signal(value, &st.tl, st.next_value, st.waited);
         self.mtl.signalEvent_value(ProtocolObject::from_ref(&*ev), value);
         crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
         Self::hold(st, &ev, Some(value));
-        f.note_gpu_signal(&ev, value);
     }
 
     /// Keeps `ev` (a fence's shared event a Wait, or a Signal of `signal`, was just encoded on) alive until the GPU is
@@ -627,12 +626,12 @@ impl Queue {
         if !forwards {
             return;
         }
-        for (target, v) in st.tl.take_unsignalled_forwards() {
-            if let Some(ev) = crate::device::Fence::forward_event(&target, v) {
+        for (target, v) in st.tl.take_unsignalled_forwards(st.next_value) {
+            let (ev, below) = crate::device::Fence::begin_gpu_signal_state(&target, v, &st.tl, st.next_value, false);
+            if below {
                 self.mtl.signalEvent_value(ProtocolObject::from_ref(&*ev), v);
                 crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
                 Self::hold(st, &ev, Some(v));
-                crate::device::Fence::note_gpu_signal_state(&target, &ev, v);
                 crate::passlog::line(|| format!("Gf {v}"));
             }
         }
