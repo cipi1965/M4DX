@@ -25,9 +25,16 @@ use objc2_metal::*;
 use crate::device::{Device, Mtl, Texture};
 use crate::wire;
 
-pub fn on() -> bool {
+fn on() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| !std::env::var("M4DX_TEX_ZERO").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// A colour attachment with undefined contents (DiscardResource, aliasing) must load as a clear: its texture may be
+/// losslessly compressed, so what the pass doesn't write could decode as NaN. On the GPUs where this matters (Apple8,
+/// Apple9) ShaderWrite turns compression off, and such a texture reads as ordinary old data, as on other GPUs.
+pub fn clear_undefined(t: &Texture) -> bool {
+    on() && !t.mtl.usage().contains(MTLTextureUsage::ShaderWrite)
 }
 
 /// A device's pending and running clears.
