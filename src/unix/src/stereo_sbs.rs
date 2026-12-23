@@ -243,6 +243,7 @@ pub(crate) fn make_twin(t: &Texture) -> Option<Arc<Texture>> {
         heap: None,
         rt_views: Default::default(),
         rtc: None,
+        alone: true,
     }))
 }
 

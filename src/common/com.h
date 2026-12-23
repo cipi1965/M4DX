@@ -27,6 +27,17 @@ inline void m4dx_log_line(const char *line)
     do { char b_[1024]; int n_ = std::snprintf(b_, sizeof(b_) - 1, "m4dx: " __VA_ARGS__); if (n_ < 0) n_ = 0; if (n_ > (int)sizeof(b_) - 2) n_ = (int)sizeof(b_) - 2; \
          b_[n_] = '\n'; b_[n_ + 1] = 0; m4dx_log_line(b_); } while (0)
 
+/* Methods that overlays and middleware (Steam overlay, NVIDIA Streamline, RTSS, ...) hook by patching their
+ * first bytes with an x86-64 jump. In an ARM64EC build the vtable would point at ARM64 code, so the patched
+ * x86 bytes run natively and fault (EXCEPTION_ILLEGAL_INSTRUCTION; Returnal + Streamline on
+ * IDXGIFactory::CreateSwapChain). hybrid_patchable makes the vtable slot an x86-64 stub in .hexpthk that
+ * jumps to the ARM64EC body: hooks patch the stub and work as on x86-64. No effect on x86-64 builds. */
+#if defined(__arm64ec__) || defined(_M_ARM64EC)
+#define M4DX_HOOKABLE __attribute__((hybrid_patchable))
+#else
+#define M4DX_HOOKABLE
+#endif
+
 namespace m4dx {
 
 inline LONG call(UINT code, void *params) { return m4dx_unix_call(code, params); }

@@ -72,6 +72,8 @@ pub struct QueueState {
     /// M4DX_GPU_EVENT: the last value `timeline` was signalled with (only for Signals that signal a fence's shared event).
     tl_signalled: u64,
     next_value: u64,
+    /// The last batch of new-texture clears this queue's commits wait for (texinit.rs).
+    texinit: u64,
     /// next_value as the device sees it, for deferred resource release (Device::release_after_gpu).
     submitted: Arc<std::sync::atomic::AtomicU64>,
     /// Command allocators with the timeline value after which they can be reset.
@@ -268,7 +270,7 @@ impl Queue {
             enc: Encoder::create(device)?,
             deferred: Arc::new(Deferred::default()),
             idle: Default::default(),
-            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, tl_signalled: 0, next_value: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new(), wait_probe: None, held: Vec::new() }),
+            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, tl_signalled: 0, next_value: 0, texinit: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new(), wait_probe: None, held: Vec::new() }),
         })
     }
 
@@ -377,9 +379,12 @@ impl Queue {
             }
             DeferredOp::Wait(f, ev, v) => {
                 crate::idle::mark(crate::idle::QT_SIGNAL);
-                gate_wait(&f, &ev, v);
+                let gpu = gate_wait(&f, &ev, v, self as *const Self as usize);
                 let mut st = self.lock_now();
-                self.wait_gpu(&mut st, &f, &ev, v);
+                match gpu {
+                    Some(g) => self.wait_gpu_event(&mut st, &g, v),
+                    None => self.wait_gpu(&mut st, &f, &ev, v),
+                }
             }
             DeferredOp::Present(sc, back, sync_interval) => {
                 crate::idle::mark(crate::idle::QT_PRESENT);
@@ -398,15 +403,12 @@ impl Queue {
     /// event) reaches `value`. Call with the queue state locked.
     pub fn wait_gpu(&self, st: &mut QueueState, f: &crate::device::Fence, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
         if crate::gpuevent::on() {
-            st.waited = true;
             // A GPU signal of the value was issued on the fence's GPU event: wait there (free on Apple8).
-            if let Some(ev) = f.gpu_wait_event(event, value) {
-                crate::stats::count(crate::stats::GPU_EVENT_WAITS, 1);
-                crate::passlog::line(|| format!("Wg {value}"));
-                self.flush_before_wait(st);
-                self.mtl.waitForEvent_value(&ev, value);
+            if let Some(ev) = f.gpu_wait_event(event, value, self as *const Self as usize) {
+                self.wait_gpu_event(st, &ev, value);
                 return;
             }
+            st.waited = true;
             crate::passlog::line(|| format!("Ws {value} {}", event.signaledValue()));
             f.note_shared_wait(event, value);
             if event.signaledValue() < value {
@@ -419,6 +421,16 @@ impl Queue {
         if wait_check() {
             self.wait_check(st, f, event, value);
         }
+    }
+
+    /// M4DX_GPU_EVENT: the GPU side of a queue Wait on a fence's GPU event (another queue's, which it was asked to
+    /// signal `value` on). Call with the queue state locked.
+    pub fn wait_gpu_event(&self, st: &mut QueueState, ev: &ProtocolObject<dyn MTLEvent>, value: u64) {
+        st.waited = true;
+        crate::stats::count(crate::stats::GPU_EVENT_WAITS, 1);
+        crate::passlog::line(|| format!("Wg {value}"));
+        self.flush_before_wait(st);
+        self.mtl.waitForEvent_value(ev, value);
     }
 
     /// M4DX_WAIT_CHECK=1: signals this queue's probe event right after a Wait and, when the GPU gets there,
@@ -701,6 +713,10 @@ impl Queue {
         }
         // Encoding may have created resources (upload-ring chunks); they must be resident too.
         self.device.commit_residency();
+        // New targets are cleared before anything can read them.
+        if let Some((ev, v)) = crate::texinit::before_commit(&self.device, &mut st.texinit) {
+            self.mtl.waitForEvent_value(ProtocolObject::from_ref(&*ev), v);
+        }
         let mut ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(*c)).collect();
         // GPU-side failures (faults, invalid resources) are otherwise silent: log the first ones.
         let opts = MTL4CommitOptions::new();
@@ -4596,7 +4612,14 @@ impl Encoder {
                 let src = it.undef.undefined(v.texture, v.mip, v.slice, v.slices, 1);
                 if src != 0 {
                     if !crate::discard::force_load() {
-                        att.setLoadAction(MTLLoadAction::DontCare);
+                        // Where no draw writes, a compressed texture would keep undecodable contents (NaN: texinit.rs).
+                        // Only those: the GPU skips empty tiles with DontCare (Hellblade: 1.3 % less GPU work).
+                        if crate::texinit::clear_undefined(&tex) {
+                            att.setLoadAction(MTLLoadAction::Clear);
+                            att.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 });
+                        } else {
+                            att.setLoadAction(MTLLoadAction::DontCare);
+                        }
                     }
                     crate::passlog::ev(|| format!("N c{i} {:x} {} {} {}x{} {}/{}", v.texture, src, tex.mtl.pixelFormat().0, (tex.width >> v.mip).max(1), (tex.height >> v.mip).max(1), v.mip, v.slice));
                 }
@@ -7370,9 +7393,15 @@ fn forward_order() -> bool {
 /// Metal 4 queue wait that hasn't resolved after ~4 s is dropped without an error (research/gpu_wait_contention.md),
 /// so GPU waits for values only the CPU (or a later Signal) will provide can't be left on the GPU. The app's thread
 /// no longer drains the queue at a Wait. Read once.
+/// Why it exists: a GPU wait for a value the CPU signals later stalls the queue long after the signal (Hellblade with AMD
+/// ids, whose async compute path waits on a CPU-signalled fence before each direct submit: a 0.5-1 ms idle gap in
+/// 71 % of frames). Why it is off (M2 Pro, macOS 27.2.1, 2026-12-20, same session): it buys Hellblade +1-3 % average
+/// fps, but holding cross-queue Waits on the CPU cost Satisfactory's async compute 15 % (~14 ms a frame held), and
+/// releasing them to the owner's GPU event (`Fence::gate_open`) cost Hellblade's tail instead (still p99 15.1 -> 19.6
+/// ms, 1 % low 60 -> 49). Off, both run as before.
 pub(crate) fn wait_gate() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_WAIT_GATE").is_ok_and(|v| !v.is_empty() && v != "0"))
+    *V.get_or_init(|| std::env::var("M4DX_WAIT_GATE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// M4DX_WAIT_CHECK: queue Waits encoded on the GPU whose probe hasn't fired yet, by id.
@@ -7436,19 +7465,23 @@ pub(crate) fn wait_check() -> bool {
 /// without the gate would use) reaches `value`, or a GPU signal of at least `value` is encoded against it while it is
 /// still the fence's event. After a CPU rewind the old event goes to u64::MAX once its pending GPU signals land
 /// (`Fence::cpu_signal`), which ends the wait as it ends a GPU wait on it.
-fn gate_wait(f: &crate::device::Fence, ev: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+/// Returns the GPU event the Wait must go to when another queue's GPU-event promise opened the gate (`Fence::gate_open`).
+fn gate_wait(f: &crate::device::Fence, ev: &ProtocolObject<dyn MTLSharedEvent>, value: u64, queue: usize) -> Option<Mtl<ProtocolObject<dyn MTLEvent>>> {
     let t = std::time::Instant::now();
     let mut watched = false;
     let mut warned = false;
     loop {
         let seq = crate::device::gate_seq();
-        if ev.signaledValue() >= value || f.gpu_promised(ev, value) {
+        let open = if ev.signaledValue() >= value { Some(None) } else { f.gate_open(ev, value, queue) };
+        if let Some(gpu) = open {
             if watched {
                 crate::stats::add_time(crate::stats::WAIT_GATED, t.elapsed().as_nanos() as u64);
+                crate::device::gate_hold(queue, false);
             }
-            return;
+            return gpu;
         }
         if !watched {
+            crate::device::gate_hold(queue, true);
             crate::device::gate_watch(ev, value);
             watched = true;
         }

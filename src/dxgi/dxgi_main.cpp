@@ -24,7 +24,8 @@ extern "C" void m4dx_stereo_virtual_mode(HMONITOR m, UINT *width); /* stereo_win
 
 using namespace m4dx;
 
-namespace {
+// Named, not anonymous: M4DX_HOOKABLE (com.h) needs external linkage on ARM64EC.
+namespace m4dx_dxgi_impl {
 
 class Factory;
 
@@ -529,7 +530,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void **out) override;
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override { return queue_->QueryInterface(riid, out); }
-    HRESULT STDMETHODCALLTYPE Present(UINT sync_interval, UINT flags) override
+    M4DX_HOOKABLE HRESULT STDMETHODCALLTYPE Present(UINT sync_interval, UINT flags) override
     {
         if (flags & DXGI_PRESENT_TEST)
             return S_OK;
@@ -557,7 +558,7 @@ public:
         long ms = e ? std::atol(e) : 3000;
         Sleep((DWORD)(ms > 0 ? ms : 3000));
     }
-    HRESULT STDMETHODCALLTYPE Present1(UINT sync_interval, UINT flags, const DXGI_PRESENT_PARAMETERS *) override
+    M4DX_HOOKABLE HRESULT STDMETHODCALLTYPE Present1(UINT sync_interval, UINT flags, const DXGI_PRESENT_PARAMETERS *) override
     {
         return Present(sync_interval, flags);
     }
@@ -568,7 +569,7 @@ public:
         return buffers_[idx]->QueryInterface(riid, out);
     }
     UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return current_; }
-    HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags) override
+    M4DX_HOOKABLE HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags) override
     {
         /* The app must have released every back buffer reference (DXGI rule); ours go now. */
         for (auto *b : buffers_)
@@ -630,13 +631,13 @@ public:
         current_ = 0;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags, const UINT *, IUnknown *const *) override
+    M4DX_HOOKABLE HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags, const UINT *, IUnknown *const *) override
     {
         return ResizeBuffers(count, w, h, fmt, flags);
     }
     /* Windowed: the client area takes the mode's size (as in DXGI). Fullscreen: the display mode stays (see
      * SetFullscreenState) and the window keeps covering the output. */
-    HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC *mode) override
+    M4DX_HOOKABLE HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC *mode) override
     {
         if (!mode)
             return DXGI_ERROR_INVALID_CALL;
@@ -693,7 +694,7 @@ public:
      * frame and covers the output (topmost); winemac then shows it like a borderless full-screen window (no
      * menu bar or Dock). The buffers keep the size the app gives them; the layer scales them to the window.
      * Leaving restores the window's style and rect. With M4DX_DXGI_OUTPUTS=0 the swapchain stays windowed. */
-    HRESULT STDMETHODCALLTYPE SetFullscreenState(WINBOOL fs, IDXGIOutput *target) override
+    M4DX_HOOKABLE HRESULT STDMETHODCALLTYPE SetFullscreenState(WINBOOL fs, IDXGIOutput *target) override
     {
         if (!outputs_enabled()) {
             if (fs)
@@ -1033,7 +1034,7 @@ public:
     WINBOOL STDMETHODCALLTYPE IsWindowedStereoEnabled() override { return FALSE; }
     UINT STDMETHODCALLTYPE GetCreationFlags() override { return flags_; }
 
-    HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(IUnknown *device, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1 *desc,
+    M4DX_HOOKABLE HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(IUnknown *device, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1 *desc,
                                                      const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fs, IDXGIOutput *restrict_output, IDXGISwapChain1 **out) override
     {
         if (!device || !desc || !out)
@@ -1057,7 +1058,7 @@ public:
             (*out)->SetFullscreenState(TRUE, restrict_output);
         return hr;
     }
-    HRESULT STDMETHODCALLTYPE CreateSwapChain(IUnknown *device, DXGI_SWAP_CHAIN_DESC *desc, IDXGISwapChain **out) override
+    M4DX_HOOKABLE HRESULT STDMETHODCALLTYPE CreateSwapChain(IUnknown *device, DXGI_SWAP_CHAIN_DESC *desc, IDXGISwapChain **out) override
     {
         if (!desc)
             return DXGI_ERROR_INVALID_CALL;
@@ -1233,7 +1234,8 @@ SwapChain::~SwapChain()
 }
 HRESULT STDMETHODCALLTYPE SwapChain::GetParent(REFIID riid, void **out) { return factory_->QueryInterface(riid, out); }
 
-} // namespace
+} // namespace m4dx_dxgi_impl
+using namespace m4dx_dxgi_impl;
 
 extern "C" HRESULT WINAPI CreateDXGIFactory2(UINT flags, REFIID riid, void **out)
 {
@@ -1251,3 +1253,19 @@ extern "C" HRESULT WINAPI DXGIGetDebugInterface1(UINT, REFIID, void **out)
     if (out) *out = nullptr;
     return E_NOINTERFACE;
 }
+// The D3D10/D3D11-on-DXGI entry points Wine's d3d10core/d3d11 import from dxgi.dll. M4DX is D3D12-only: they fail
+// cleanly instead of being missing. Upstream Wine 11.23 (ARM64 macOS) aborts the process on an unimplemented import
+// when a game probes D3D10 after D3D11 (Returnal under FEX, 2026-12-21); CrossOver's builtins never reached it.
+extern "C" HRESULT WINAPI DXGID3D10CreateDevice(HMODULE, IDXGIFactory *, IDXGIAdapter *, UINT, const void *, void **device)
+{
+    if (device) *device = nullptr;
+    return DXGI_ERROR_UNSUPPORTED;
+}
+extern "C" HRESULT WINAPI DXGID3D10CreateLayeredDevice(void *, UINT, const void *, REFIID, void **device)
+{
+    if (device) *device = nullptr;
+    return DXGI_ERROR_UNSUPPORTED;
+}
+extern "C" SIZE_T WINAPI DXGID3D10GetLayeredDeviceSize(const void *, UINT) { return 0; }
+extern "C" HRESULT WINAPI DXGID3D10RegisterLayers(const void *, UINT) { return E_NOTIMPL; }
+extern "C" HRESULT WINAPI DXGIDeclareAdapterRemovalSupport(void) { return S_OK; }

@@ -49,6 +49,8 @@ pub struct Device {
     timelines: Mutex<Vec<(std::sync::Arc<crate::gpuevent::Timeline>, std::sync::Arc<std::sync::atomic::AtomicU64>)>>,
     /// Released resources the GPU may still use, each with the (timeline, value) pairs to wait for.
     graveyard: Mutex<Vec<(Parked, Vec<(std::sync::Arc<crate::gpuevent::Timeline>, u64)>)>>,
+    /// Clears of new targets (texinit.rs).
+    pub texinit: crate::texinit::TexInit,
 }
 
 /// A released handle's object waiting for the GPU. Handles are already used from any thread.
@@ -152,6 +154,7 @@ impl Device {
     /// would otherwise keep itself alive (Device -> graveyard -> Parked -> Arc<Device>). If the GPU
     /// doesn't finish within the deadline, the resources are leaked rather than freed under it.
     pub fn drain_released(&self) {
+        crate::texinit::finish(self);
         let parked = std::mem::take(&mut *self.graveyard.lock().unwrap());
         if parked.is_empty() {
             return;
@@ -203,7 +206,7 @@ impl Device {
         let desc = MTLResidencySetDescriptor::new();
         unsafe { desc.setInitialCapacity(1024) };
         let residency = mtl.newResidencySetWithDescriptor_error(&desc).ok()?;
-        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), residency_lock: Mutex::new(()), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new(), null_fragment: std::sync::OnceLock::new(), resolves: std::sync::OnceLock::new(), so_kernels: std::sync::OnceLock::new(), timestamps: std::sync::OnceLock::new(), placeholders: Mutex::new(std::collections::HashMap::new()), tessellator_tables: std::sync::OnceLock::new(), timelines: Mutex::new(Vec::new()), graveyard: Mutex::new(Vec::new()) })
+        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), residency_lock: Mutex::new(()), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new(), null_fragment: std::sync::OnceLock::new(), resolves: std::sync::OnceLock::new(), so_kernels: std::sync::OnceLock::new(), timestamps: std::sync::OnceLock::new(), placeholders: Mutex::new(std::collections::HashMap::new()), tessellator_tables: std::sync::OnceLock::new(), timelines: Mutex::new(Vec::new()), graveyard: Mutex::new(Vec::new()), texinit: Default::default() })
     }
 
     // add/remove/commit hold residency_lock: with only the dirty flag, a submit on one thread
@@ -349,6 +352,9 @@ pub struct Texture {
     pub rt_views: std::sync::Mutex<Vec<(MTLPixelFormat, Mtl<ProtocolObject<dyn MTLTexture>>)>>,
     /// M4DX_RT_COMPRESS candidates (crate::rtc): the profile decision and the ShaderWrite twin.
     pub rtc: Option<Box<crate::rtc::Rtc>>,
+    /// At creation no live resource shared this texture's memory: committed, or a target placed where the heap was free.
+    /// A clear before its first use then can't overwrite anything (texinit.rs).
+    pub alone: bool,
 }
 
 /// A texture's shape, from D3D12_RESOURCE_DESC.
@@ -496,6 +502,13 @@ impl Texture {
             }
         };
         let mips = tex.mipmapLevelCount() as u32;
+        let alone = heap.is_none_or(|(h, off)| {
+            let len = device.mtl.heapTextureSizeAndAlignWithDescriptor(&desc).size as u64;
+            let target = s.flags & (wire::M4DX_TEXTURE_RENDER_TARGET | wire::M4DX_TEXTURE_DEPTH_STENCIL) != 0;
+            let free = target && h.is_free(off, len);
+            h.occupy(&*tex as *const _ as *const u8 as usize, off, len);
+            free
+        });
         Some(Texture {
             device: device.clone(),
             mtl: Mtl(tex),
@@ -509,6 +522,7 @@ impl Texture {
             heap: heap.map(|(h, _)| h.clone()),
             rt_views: Default::default(),
             rtc: rtc.map(Box::new),
+            alone,
         })
     }
 }
@@ -530,6 +544,8 @@ pub struct Heap {
     pub size: u64,
     /// GPU address of heap offset 0 (base + pad); 0 for host heaps. Frame capture/replay maps VAs with it.
     pub va: u64,
+    /// The memory of every live placed resource: Metal object address -> (start, end) offsets.
+    ranges: Mutex<std::collections::HashMap<usize, (u64, u64)>>,
 }
 
 pub fn storage_options(kind: u32) -> MTLResourceOptions {
@@ -555,7 +571,7 @@ impl Heap {
         let base = unsafe { h.newBufferWithLength_options_offset(256, opts, 0) }.map_or(0, |b| b.gpuAddress());
         let pad = base.next_multiple_of(VA_ALIGN) - base;
         device.add_resident(ProtocolObject::from_ref(&*h));
-        Some(Heap { device: device.clone(), mtl: Some(Mtl(h)), host: 0, kind, pad, size: size.max(1), va: base + pad })
+        Some(Heap { device: device.clone(), mtl: Some(Mtl(h)), host: 0, kind, pad, size: size.max(1), va: base + pad, ranges: Default::default() })
     }
 
     /// A heap over existing application memory (Wine shares the address space): nothing is
@@ -564,7 +580,21 @@ impl Heap {
         if ptr == 0 || ptr % HOST_PAGE != 0 || size == 0 {
             return None;
         }
-        Some(Heap { device: device.clone(), mtl: None, host: ptr, kind, pad: 0, size, va: 0 })
+        Some(Heap { device: device.clone(), mtl: None, host: ptr, kind, pad: 0, size, va: 0, ranges: Default::default() })
+    }
+
+    /// Records a placed resource's memory.
+    fn occupy(&self, key: usize, off: u64, len: u64) {
+        self.ranges.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (off, off + len.max(1)));
+    }
+
+    /// No live resource overlaps this memory.
+    fn is_free(&self, off: u64, len: u64) -> bool {
+        !self.ranges.lock().unwrap_or_else(|e| e.into_inner()).values().any(|&(a, b)| a < off + len.max(1) && off < b)
+    }
+
+    fn vacate(&self, key: usize) {
+        self.ranges.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
     }
 }
 
@@ -581,6 +611,9 @@ impl Drop for Heap {
 
 impl Drop for Texture {
     fn drop(&mut self) {
+        if let Some(h) = &self.heap {
+            h.vacate(&*self.mtl.0 as *const _ as *const u8 as usize);
+        }
         // The PE side releases a resource only after the GPU is done with it (D3D12 rule).
         if self.heap.is_none() {
             self.device.remove_resident(ProtocolObject::from_ref(&*self.mtl.0));
@@ -656,6 +689,29 @@ static GATE_CV: std::sync::Condvar = std::sync::Condvar::new();
 
 pub(crate) fn gate_seq() -> u64 {
     *GATE_SEQ.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// M4DX_WAIT_GATE: queues whose thread holds a Wait on the CPU right now (`crate::queue::gate_wait`), by address.
+static GATE_HOLDERS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// M4DX_WAIT_GATE: `queue`'s thread starts (`true`) or stops holding a Wait on the CPU. Stopping wakes the other held
+/// Waits: a GPU-event promise of `queue`'s may open their gate now (`Fence::gate_open`).
+pub(crate) fn gate_hold(queue: usize, on: bool) {
+    {
+        let mut h = GATE_HOLDERS.lock().unwrap_or_else(|e| e.into_inner());
+        if on {
+            h.push(queue);
+        } else if let Some(i) = h.iter().position(|&q| q == queue) {
+            h.swap_remove(i);
+        }
+    }
+    if !on {
+        gate_wake();
+    }
+}
+
+fn gate_holding(queue: usize) -> bool {
+    GATE_HOLDERS.lock().unwrap_or_else(|e| e.into_inner()).contains(&queue)
 }
 
 fn gate_wake() {
@@ -761,6 +817,31 @@ impl Fence {
         gate_wake();
     }
 
+    /// M4DX_WAIT_GATE: whether a Wait held on the CPU for `value` on `event` can go to the GPU: a GPU signal of the
+    /// value is encoded against `event`, or `event` was replaced. Promises on the GPU event (Signals called, not
+    /// encoded yet) don't count: a queue's own are Signals it reaches only past the Wait, and with them the fence
+    /// ping-pong stress test stalled (the shared event a released Wait went to could miss its signal across a rewind).
+    ///
+    /// One exception, decided under the same lock as the event the Wait then goes to: another queue owns the fence's
+    /// GPU event alone and was asked to signal at least `value` on it (`gpu_wait_event`). Returned as `Some(Some(ev))`:
+    /// the Wait goes to the GPU on `ev`, which only that queue's Signal sets, so it can't miss a shared-event signal or a
+    /// rewind. Without it, every cross-queue Wait whose Signal wasn't encoded yet was held on the CPU (Satisfactory's
+    /// async compute: ~14 ms a frame held, -15 %). Not while the owner's thread itself holds a Wait on the CPU: its
+    /// promised Signal then waits for the CPU too, and a GPU wait for it would park this queue's later work behind it
+    /// (Hellblade with AMD ids: still p99 14.8 -> 19.8 ms, 1 % low 63 -> 48). `Some(None)`: open, the Wait picks its event itself; None: closed.
+    pub fn gate_open(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64, queue: usize) -> Option<Option<Mtl<ProtocolObject<dyn MTLEvent>>>> {
+        let st = self.lock();
+        // A rewind replaced `event` since the Wait: as a GPU wait encoded on it before the rewind, the Wait goes on the
+        // old event, which goes to u64::MAX once its pending GPU signals land (cpu_signal). Held on the CPU, it would miss
+        // a value set and rewound again before it looked (vkd3d test_fence_ping_pong_deadlock_stress rewinds to 0 in a loop).
+        if !std::ptr::eq(&*st.event.0, event) || st.pending.iter().any(|&v| v >= value) {
+            return Some(None);
+        }
+        let g = st.gpu.as_ref()?;
+        (crate::gpuevent::on() && !g.multi && g.owner != queue && g.promised.iter().any(|&v| v >= value) && !gate_holding(g.owner))
+            .then(|| Some(Mtl(g.ev.0.clone())))
+    }
+
     /// M4DX_WAIT_GATE: whether `event` is still the fence's event and a queue has already encoded a GPU signal
     /// of at least `value` against it: a GPU wait for `value` then ends when that queue's earlier work does.
     pub fn gpu_promised(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) -> bool {
@@ -816,13 +897,16 @@ impl Fence {
     /// the Wait was called): Some when `event` is still current and hasn't reached the value, and the owner of the
     /// GPU event (the only queue that signalled the fence since the last CPU Signal) was asked to signal at least
     /// the value. None: wait on `event` (reached, or the CPU, another queue or a forward gets it there).
-    pub fn gpu_wait_event(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) -> Option<Mtl<ProtocolObject<dyn MTLEvent>>> {
+    /// Not when `queue` (the waiting queue) owns the GPU event: its promises may be Signals queued after this Wait
+    /// (M4DX_WAIT_GATE encodes a Wait after Signals called later on the app's thread have promised), which the queue
+    /// can only reach past the Wait (vkd3d test_fence_ping_pong_deadlock_stress deadlocked on its own GPU event).
+    pub fn gpu_wait_event(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64, queue: usize) -> Option<Mtl<ProtocolObject<dyn MTLEvent>>> {
         let st = self.lock();
         if !std::ptr::eq(&*st.event.0, event) || st.event.signaledValue() >= value {
             return None;
         }
         let g = st.gpu.as_ref()?;
-        (!g.multi && g.promised.iter().any(|&v| v >= value)).then(|| Mtl(g.ev.0.clone()))
+        (!g.multi && g.owner != queue && g.promised.iter().any(|&v| v >= value)).then(|| Mtl(g.ev.0.clone()))
     }
 
     /// M4DX_GPU_EVENT: a queue Wait for `value` was encoded on the shared event `event`.
@@ -1064,6 +1148,7 @@ impl Buffer {
             return Some(b);
         };
         let buf = unsafe { mtl.newBufferWithLength_options_offset(size.max(1) as usize, opts, (offset + heap.pad) as usize) }?;
+        heap.occupy(&*buf as *const _ as *const u8 as usize, offset, size.max(1));
         Some(Buffer::wrap(&heap.device, buf, heap.kind, Some(heap.clone())))
     }
 
@@ -1076,6 +1161,9 @@ impl Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        if let Some(h) = self.heap.as_ref().filter(|_| !self.host) {
+            h.vacate(&*self.mtl.0 as *const _ as *const u8 as usize);
+        }
         if self.heap.is_none() || self.host {
             self.device.remove_resident(ProtocolObject::from_ref(&*self.mtl.0));
         }

@@ -13,6 +13,9 @@
 #                                       PE side (x86_64 games run emulated there and load x86_64 PE DLLs; an
 #                                       ARM64EC PE side needs an ARM64EC Wine build tree, not set up yet).
 #                                       M4DX_ARM64_PE=0: unix side and replay only (no Wine build tree needed).
+#                                       M4DX_ARM64_PE=ec: the PE side as ARM64EC in out/arm64ec-windows instead,
+#                                       linked against WINE_BUILD = an arm64ec,aarch64 Wine build tree (11.23+), so
+#                                       under FEX only the game's own code is emulated.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/env.sh"
@@ -22,6 +25,11 @@ WINE_BUILD="${WINE_BUILD:-$HOME/Developer/toolchains/wine-11.0-build}"
 OUT="$ROOT/out"
 # The PE side is x86_64 in both builds (same build directory, so both arches share one PE build).
 BUILD="$ROOT/build/x86_64-windows"
+CROSS="$ROOT/build-cross/x86_64-windows.txt"
+PE_DIR=x86_64-windows
+if [ "$ARCH" = arm64 ] && [ "${M4DX_ARM64_PE:-1}" = ec ]; then
+  BUILD="$ROOT/build/arm64ec-windows"; CROSS="$ROOT/build-cross/arm64ec-windows.txt"; PE_DIR=arm64ec-windows
+fi
 PE=1
 [ "$ARCH" = arm64 ] && [ "${M4DX_ARM64_PE:-1}" = 0 ] && PE=0
 # One build id for both halves (tools/build-id.sh): the PE side embeds it through meson's vcs_tag, the
@@ -37,9 +45,9 @@ esac
 if [ "$PE" = 0 ]; then
   echo "arm64: unix side only (M4DX_ARM64_PE=0)"
 else
-  [ "$ARCH" = arm64 ] && echo "arm64: x86_64 PE side + aarch64 unix side (see research/arm64.md)"
+  [ "$ARCH" = arm64 ] && echo "arm64: $PE_DIR PE side + aarch64 unix side (see research/arm64.md)"
   if [ ! -d "$BUILD" ]; then
-    meson setup "$BUILD" "$ROOT" --cross-file "$ROOT/build-cross/x86_64-windows.txt" \
+    meson setup "$BUILD" "$ROOT" --cross-file "$CROSS" \
       -Dwine_build_path="$WINE_BUILD" --prefix "$OUT"
   fi
   meson compile -C "$BUILD"
