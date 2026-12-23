@@ -9,6 +9,7 @@ use objc2_metal::*;
 
 
 use crate::formats::mtl_format;
+use crate::faultlog::Ev;
 use crate::wire;
 
 /// Metal objects used here are thread-safe for the way the layer uses them
@@ -124,6 +125,12 @@ impl Device {
     /// don't retain resources, so the object waits here until every queue's timeline passes the
     /// value it had submitted at release time.
     pub fn release_after_gpu(&self, obj: crate::handles::Object) {
+        match &obj {
+            crate::handles::Object::Heap(h) if h.va != 0 => crate::faultlog::rec(Ev::HeapRelease, h.va - h.pad, h.size, 0),
+            crate::handles::Object::Buffer(b) => crate::faultlog::rec(Ev::BufRelease, b.gpu_va, b.mtl.length() as u64, 0),
+            crate::handles::Object::Texture(t) if t.heap.is_none() => crate::faultlog::rec(Ev::TexRelease, t.mtl.gpuResourceID().to_raw(), MTLResource::allocatedSize(&*t.mtl.0) as u64, 0),
+            _ => {}
+        }
         let waits: Vec<_> = self
             .timelines
             .lock()
@@ -498,6 +505,7 @@ impl Texture {
                     None => return None,
                 };
                 device.add_resident(ProtocolObject::from_ref(&*t));
+                crate::faultlog::rec(Ev::TexNew, t.gpuResourceID().to_raw(), MTLResource::allocatedSize(&*t) as u64, s.dxgi_format as u64);
                 t
             }
         };
@@ -571,6 +579,7 @@ impl Heap {
         let base = unsafe { h.newBufferWithLength_options_offset(256, opts, 0) }.map_or(0, |b| b.gpuAddress());
         let pad = base.next_multiple_of(VA_ALIGN) - base;
         device.add_resident(ProtocolObject::from_ref(&*h));
+        crate::faultlog::rec(Ev::HeapNew, base, d.size() as u64, kind as u64);
         Some(Heap { device: device.clone(), mtl: Some(Mtl(h)), host: 0, kind, pad, size: size.max(1), va: base + pad, ranges: Default::default() })
     }
 
@@ -605,6 +614,7 @@ impl Drop for Heap {
     fn drop(&mut self) {
         if let Some(m) = &self.mtl {
             self.device.remove_resident(ProtocolObject::from_ref(&*m.0));
+            crate::faultlog::rec(Ev::HeapFree, self.va - self.pad, m.size() as u64, 0);
         }
     }
 }
@@ -617,6 +627,7 @@ impl Drop for Texture {
         // The PE side releases a resource only after the GPU is done with it (D3D12 rule).
         if self.heap.is_none() {
             self.device.remove_resident(ProtocolObject::from_ref(&*self.mtl.0));
+            crate::faultlog::rec(Ev::TexFree, self.mtl.gpuResourceID().to_raw(), MTLResource::allocatedSize(&*self.mtl.0) as u64, 0);
         }
         if let Some(t) = self.rtc.as_ref().and_then(|r| r.twin_if_created()) {
             self.device.remove_resident(ProtocolObject::from_ref(t));
@@ -1119,6 +1130,7 @@ impl Buffer {
     pub fn create(device: &std::sync::Arc<Device>, size: u64, kind: u32) -> Option<Buffer> {
         let buf = device.mtl.newBufferWithLength_options(size.max(1) as usize, storage_options(kind) | MTLResourceOptions::HazardTrackingModeUntracked)?;
         device.add_resident(ProtocolObject::from_ref(&*buf));
+        crate::faultlog::rec(Ev::BufNew, buf.gpuAddress(), buf.length() as u64, kind as u64);
         Some(Buffer::wrap(device, buf, kind, None))
     }
 
@@ -1143,6 +1155,7 @@ impl Buffer {
             let ptr = std::ptr::NonNull::new((heap.host + offset) as *mut std::ffi::c_void)?;
             let buf = unsafe { heap.device.mtl.newBufferWithBytesNoCopy_length_options_deallocator(ptr, len as usize, MTLResourceOptions::StorageModeShared | MTLResourceOptions::HazardTrackingModeUntracked, None) }?;
             heap.device.add_resident(ProtocolObject::from_ref(&*buf));
+            crate::faultlog::rec(Ev::BufNew, buf.gpuAddress(), buf.length() as u64, wire::M4DX_HEAP_READBACK as u64);
             let mut b = Buffer::wrap(&heap.device, buf, wire::M4DX_HEAP_READBACK, Some(heap.clone()));
             b.host = true;
             return Some(b);
@@ -1166,6 +1179,7 @@ impl Drop for Buffer {
         }
         if self.heap.is_none() || self.host {
             self.device.remove_resident(ProtocolObject::from_ref(&*self.mtl.0));
+            crate::faultlog::rec(Ev::BufFree, self.gpu_va, self.mtl.length() as u64, 0);
         }
     }
 }

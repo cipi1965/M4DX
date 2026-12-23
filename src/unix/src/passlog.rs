@@ -22,7 +22,12 @@
 //! (a draw whose shaders differ from the previous draw's in the pass), `Tc <texture> <dxgi> <flags> <usage>` (texture created),
 //! `Tb <bytes> <src storage> <dst storage> <cmd flags>` (a CopyBufferRegion encoded), `te` / `tq` (a copy's encoder barrier /
 //! All->All queue barrier in the open compute encoder), `tes` / `tqs` / `Qs <after> <before>` (one left out by
-//! M4DX_BARRIER_RELAX c / q), `fa <n>` (M4DX_BARRIER_RELAX=f: a pass ordered all earlier fragment work, n attachments forgotten).
+//! M4DX_BARRIER_RELAX c / q), `fa <n>` (M4DX_BARRIER_RELAX=f: a pass ordered all earlier fragment work, n attachments forgotten),
+//! `Cm <queue> <value> <command buffers>` (a commit; `!E <queue> <value> ...` names a failed one), and GPU memory, to match
+//! a gpuEvent report's fault address (hex): `Ha <address> <size> <kind>` / `Hr <address>` / `Hf <address> <size>` (a heap,
+//! or a committed buffer's own: created, released by the app, freed), `Ba` / `Br` / `Bf` (the same for buffers; `Br` alone
+//! is a placed one), `Ta` / `Tr` / `Tf` (committed textures, by resource ID: Metal gives them no address). faultlog.rs keeps
+//! the same lines in memory without the pass log.
 use std::cell::RefCell;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};

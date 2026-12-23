@@ -215,17 +215,22 @@ fn profile_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("M4DX_RT_COMPRESS_PROFILE").filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(p));
     }
-    // The Windows executable when it is among the arguments (Wine), else this process's.
+    let name = exe_name();
+    // M4DX_DXBC_BINDINGS: its own profile (module doc, "Profiles and M4DX_DXBC_BINDINGS").
+    let mode = if crate::sig::dxbc_decl_bindings() >= 1 { ".decl" } else { "" };
+    Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Caches/M4DX/rtc").join(format!("{name}{mode}.txt")))
+}
+
+/// The application's name, usable in a file name: the Windows executable when it is among the arguments (Wine), else
+/// this process's.
+pub(crate) fn exe_name() -> String {
     let exe = std::env::args()
         .filter(|a| a.to_ascii_lowercase().ends_with(".exe"))
         .last()
         .map(|a| a.rsplit(['\\', '/']).next().unwrap_or("").to_string())
         .or_else(|| std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())))
         .unwrap_or_else(|| "unknown".into());
-    let name: String = exe.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect();
-    // M4DX_DXBC_BINDINGS: its own profile (module doc, "Profiles and M4DX_DXBC_BINDINGS").
-    let mode = if crate::sig::dxbc_decl_bindings() >= 1 { ".decl" } else { "" };
-    Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Caches/M4DX/rtc").join(format!("{name}{mode}.txt")))
+    exe.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect()
 }
 
 fn profile() -> &'static Mutex<Profile> {
