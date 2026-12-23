@@ -147,7 +147,7 @@ static float2 warpSrc(constant P &p, texture2d<float> tDisp, sampler sl, float2 
     float off = 0;
     if (p.hasDepth > 0.5f && k > 0) {
         bool useG = p.envG > 0 && eyeR > 0.5f;
-        half hk_ = half(k), oMin = half(-p.maxDisp * p.popOut * k), oMax = half(p.maxDisp * k); int n = int(p.steps);
+        half hk_ = half(k), oMin = half(-p.maxDisp * p.popOut * k), oMax = half(p.maxDisp * k); int n = max(1, int(ceil(p.steps * k)));   // same step size for any share of the shift
         half offh = oMax, prevF = 1, prevO = oMin; bool hit = false; half hitO = 0; int hk = 0;
         for (int i = 0; i <= n; i++) {
             half o = mix(oMin, oMax, half(i) / half(n));
