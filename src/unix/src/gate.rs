@@ -14,11 +14,17 @@
 //!   queues that only wait for each other's Signals (Satisfactory's async compute, both ways each frame) resolve at the
 //!   calls, and a Signal behind a Wait only the CPU can end doesn't let anything go to the GPU before it;
 //! - a rewind replaced the event the Wait was called on: it goes on the old event, as without the gate;
-//! - an app thread has been blocked on the hold for `drain_grace`, waiting for this queue's thread (a synchronous Present, a queue
-//!   release, a Signal with a lower value): that thread may be the one that signals the value next.
+//! - an app thread has been blocked on the hold for `drain_grace`, waiting for this queue's thread (a synchronous
+//!   Present, a queue release, a Signal with a lower value): that thread may be the one that signals the value next.
 //!
 //! `M4DX_WAIT_GATE=1` is the above. For A/B runs, `=owner` lets a Wait go on any promise of the owner's, whatever is queued
 //! ahead of it, and `=hold` on none (every Wait whose value isn't reached or encoded is held).
+//!
+//! Measured before the second rule asked for more than the owner's thread not holding a Wait at that moment (M2 Pro, macOS
+//! 27.2.1, 2026-12-20, Hellblade standing still, gate off -> on, p99 ms / 1 % low fps): releasing on any promise 14.7/62.9 ->
+//! 19.8/48.2; not while the owner's thread holds 16.1/58.7 -> 20.2/46.5 and 15.7/60.9 -> 19.6/49.1 (no better); never on a
+//! promise 16.2/57.6 -> 15.1/60.5, but that cost Satisfactory 15 %. Whether the rule as it is now keeps Hellblade's tail
+//! isn't measured: that Waits queued ahead of the promised Signal are the cause is a hypothesis (gate_* in M4DX_STATS).
 //!
 //! Lock order: a queue's op queue, then `GATE`, then a fence.
 use std::collections::VecDeque;
