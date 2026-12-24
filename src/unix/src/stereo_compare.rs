@@ -9,7 +9,10 @@
 //!
 //! `M4DX_STEREO_COMPARE_COUNT=<k>` (default 1) dumps k presents from the n-th on, every `M4DX_STEREO_COMPARE_EVERY`
 //! (default 1): a sequence for temporal work (background history). Each dumped present also writes this eye's envelope
-//! map as raw RG16Float `<prefix>-<present>-env.f16` (eye size). Each one blocks the present until written.
+//! map as raw RG16Float `<prefix>-<present>-env.f16` (eye size). A single dump blocks the present until written. A
+//! sequence stays in memory (~70 MB per present at 1920x1200 per eye) and is written by a thread 30 presents after its
+//! end: writing takes ~200 ms per present, and a game slowed to 5 fps moves 200 ms' worth between two of its frames.
+//! `<prefix>-times.txt` then lists the ms between dumped presents.
 //! `M4DX_STEREO_COMPARE_TRIGGER=<file>`: the sequence starts at the first present (n-th or later) at which that file
 //! exists, so a test driver can start it at a phase of its own (a camera move) whatever the load time.
 //!
@@ -55,6 +58,8 @@ struct State {
     start: Option<u64>,
     reproject: Option<crate::stereo_reproject::Reproject>,
 }
+/// The sequence's dumps, until it is over.
+static HELD: Mutex<Vec<(Pending, std::time::Instant)>> = Mutex::new(Vec::new());
 static STATE: Mutex<State> = Mutex::new(State { presents: 0, start: None, reproject: None });
 
 /// What the compare frame's command buffer copies out, read back by `finish` once the GPU is past it.
@@ -97,6 +102,13 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
         }
     };
     let k = st.presents - base;
+    // Presents are throttled to the frame latency (3 at most here), so 30 later the GPU is past every dump.
+    if k == count * every + 30 {
+        let held = std::mem::take(&mut *HELD.lock().unwrap());
+        if !held.is_empty() {
+            std::thread::spawn(move || write_held(held));
+        }
+    }
     if k % every != 0 || k / every >= count {
         return None;
     }
@@ -243,6 +255,10 @@ fn rgba8(px: &[u8], f: MTLPixelFormat) -> Vec<u8> {
 /// PNGs. A debug path: blocking here once is fine.
 #[cold]
 pub fn finish(p: Pending, last: u64, done: impl Fn() -> u64) {
+    if seq().0 > 1 {
+        HELD.lock().unwrap().push((p, std::time::Instant::now()));
+        return;
+    }
     let t0 = std::time::Instant::now();
     while done() < last {
         if t0.elapsed().as_secs() > 10 {
@@ -251,7 +267,29 @@ pub fn finish(p: Pending, last: u64, done: impl Fn() -> u64) {
         }
         std::thread::yield_now();
     }
-    let prefix = std::env::var("M4DX_STEREO_COMPARE_PATH").unwrap_or_else(|_| "/tmp/m4dx-stereo-compare".into());
+    write(&p);
+}
+
+fn write_held(held: Vec<(Pending, std::time::Instant)>) {
+    let mut t = String::from("present ms_since_previous\n");
+    for (i, (p, at)) in held.iter().enumerate() {
+        let ms = if i == 0 { 0.0 } else { at.duration_since(held[i - 1].1).as_secs_f64() * 1e3 };
+        t += &format!("{} {ms:.1}\n", p.n);
+    }
+    let _ = std::fs::write(format!("{}-times.txt", prefix()), t);
+    let n = held.len();
+    for (p, _) in held {
+        write(&p);
+    }
+    eprintln!("m4dx: stereo compare: sequence written, {n} presents");
+}
+
+fn prefix() -> String {
+    std::env::var("M4DX_STEREO_COMPARE_PATH").unwrap_or_else(|_| "/tmp/m4dx-stereo-compare".into())
+}
+
+fn write(p: &Pending) {
+    let prefix = prefix();
     for (name, buf, w, h, f) in &p.out {
         let len = (w * h * bytes_per_pixel(*f).unwrap_or(4)) as usize;
         let px = unsafe { std::slice::from_raw_parts(buf.cpu_ptr as *const u8, len) };
