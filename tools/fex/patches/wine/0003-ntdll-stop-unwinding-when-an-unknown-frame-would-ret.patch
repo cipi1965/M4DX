@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless422 <54172631+Shadowless422@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:29:39 +0100
+Subject: [PATCH] ntdll: stop unwinding when an unknown frame would return to
+ itself
+
+On arm64 the unwinder passes pc - 4 for frames that made a call, so the invalid leaf function test (pc == Lr) never matched from the second step on and call_seh_handlers looped forever, holding the loader lock (Returnal under FEX, 2026-12-22).
+
+Written by the M5 Max session of M4DX, 2026-12-22. Licence: LGPL-2.1-or-later, like Wine.
+---
+ dlls/ntdll/unwind.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/dlls/ntdll/unwind.c b/dlls/ntdll/unwind.c
+index 7fd4bab..df4e8e2 100644
+--- a/dlls/ntdll/unwind.c
++++ b/dlls/ntdll/unwind.c
+@@ -801,6 +801,8 @@ NTSTATUS WINAPI RtlVirtualUnwind2( ULONG type, ULONG_PTR base, ULONG_PTR pc,
+     if (limit_low || limit_high) FIXME( "limits not supported\n" );
+ 
+     if (!func && pc == context->Lr) return STATUS_BAD_FUNCTION_TABLE;  /* invalid leaf function */
++    /* same for a frame that made a call: callers pass pc - 4 then, and Pc = Lr would return to it forever */
++    if (!func && pc + 4 == context->Lr) return STATUS_BAD_FUNCTION_TABLE;
+ 
+     context->ContextFlags |= CONTEXT_UNWOUND_TO_CALL;
+ 
+-- 
+2.54.0 (Apple Git-157)
+

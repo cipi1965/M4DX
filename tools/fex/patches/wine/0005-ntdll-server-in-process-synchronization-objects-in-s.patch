@@ -1,0 +1,1014 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless422 <54172631+Shadowless422@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 20:00:44 +0100
+Subject: [PATCH] ntdll, server: in-process synchronization objects in shared
+ memory on macOS
+
+With WINE_SHMSYNC=1 in the environment that starts the server, events, semaphores and mutexes live in memory shared by the server and
+all processes, and waits use os_sync_wait_on_address (macOS 14.4 or later). It plugs into the code that Wine has for the ntsync driver
+of Linux. See include/wine/shmsync.h for the design and for the differences from Windows. Off by default.
+
+A closed object keeps its last state until its slot is used again, so that a thread that still waits for it sees the final signal,
+also when the owner of a closed mutex ends. The sync tests of kernel32 and ntdll pass.
+
+Written by the M2 Pro sessions of M4DX, 2026-12-24. Licence: LGPL-2.1-or-later, like Wine.
+---
+ dlls/ntdll/unix/server.c       |   3 +
+ dlls/ntdll/unix/sync.c         | 166 ++++++++++++-
+ dlls/ntdll/unix/thread.c       |   2 +
+ dlls/ntdll/unix/unix_private.h |   3 +
+ include/wine/shmsync.h         | 435 +++++++++++++++++++++++++++++++++
+ server/inproc_sync.c           | 264 ++++++++++++++++++++
+ server/thread.c                |   4 +
+ 7 files changed, 876 insertions(+), 1 deletion(-)
+ create mode 100644 include/wine/shmsync.h
+
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 1215677..068101e 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1693,6 +1693,9 @@ void server_init_process( struct thread_data *data )
+             {
+                 inproc_device_fd = wine_server_receive_fd( &handle );
+                 assert( handle == reply->inproc_device );
++#ifdef __APPLE__
++                init_shmsync();
++#endif
+             }
+         }
+     }
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 269990c..482b9ac 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -450,6 +450,157 @@ static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_
+     return errno_to_status( errno );
+ }
+ 
++#elif defined(__APPLE__) && __has_include(<os/os_sync_wait_on_address.h>)
++
++/* objects in shared memory, see wine/shmsync.h. "obj" is the id of an object instead of a file descriptor. */
++
++#include "wine/shmsync.h"
++
++#define SHMSYNC 1
++
++static struct shmsync_memory *shmsync;
++
++/* map the shared memory; called once, before the process has other threads */
++void init_shmsync(void)
++{
++    if (inproc_device_fd < 0) return;
++    if (__builtin_available( macOS 14.4, * ))
++    {
++        shmsync = mmap( NULL, sizeof(*shmsync), PROT_READ | PROT_WRITE, MAP_SHARED, inproc_device_fd, 0 );
++        if (shmsync != MAP_FAILED) return;
++    }
++    fprintf( stderr, "wine: cannot map the shared memory of WINE_SHMSYNC: %s\n", strerror( errno ));
++    exit(1);
++}
++
++static NTSTATUS shmsync_status( int err )
++{
++    switch (err)
++    {
++    case 0:         return STATUS_SUCCESS;
++    case ESTALE:    return STATUS_INVALID_HANDLE;
++    case EOVERFLOW: return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
++    case EPERM:     return STATUS_MUTANT_NOT_OWNED;
++    default:        return errno_to_status( err );
++    }
++}
++
++static NTSTATUS linux_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
++{
++    uint32_t prev;
++    NTSTATUS ret = shmsync_status( shmsync_release_semaphore( shmsync, obj, count, &prev ));
++    if (!ret && prev_count) *prev_count = prev;
++    return ret;
++}
++
++static NTSTATUS linux_query_semaphore_obj( int obj, SEMAPHORE_BASIC_INFORMATION *info )
++{
++    uint64_t gen;
++    struct shmsync_object *sem = shmsync_get( shmsync, obj, &gen );
++    info->CurrentCount = STATE_VALUE( atomic_load( &sem->state ));
++    info->MaximumCount = sem->max;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS linux_set_event_obj( int obj, LONG *prev_state )
++{
++    int prev;
++    NTSTATUS ret = shmsync_status( shmsync_set_event( shmsync, obj, &prev ));
++    if (!ret && prev_state) *prev_state = prev;
++    return ret;
++}
++
++static NTSTATUS linux_reset_event_obj( int obj, LONG *prev_state )
++{
++    int prev;
++    NTSTATUS ret = shmsync_status( shmsync_reset_event( shmsync, obj, &prev ));
++    if (!ret && prev_state) *prev_state = prev;
++    return ret;
++}
++
++static NTSTATUS linux_pulse_event_obj( int obj, LONG *prev_state )
++{
++    int prev;
++    NTSTATUS ret = shmsync_status( shmsync_pulse_event( shmsync, obj, &prev ));
++    if (!ret && prev_state) *prev_state = prev;
++    return ret;
++}
++
++static NTSTATUS linux_query_event_obj( int obj, EVENT_BASIC_INFORMATION *info )
++{
++    uint64_t gen;
++    struct shmsync_object *event = shmsync_get( shmsync, obj, &gen );
++    info->EventType = event->kind == SHMSYNC_MANUAL_EVENT ? NotificationEvent : SynchronizationEvent;
++    info->EventState = STATE_VALUE( atomic_load( &event->state ));
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS linux_release_mutex_obj( int obj, LONG *prev_count )
++{
++    uint32_t prev;
++    NTSTATUS ret = shmsync_status( shmsync_release_mutex( shmsync, obj, GetCurrentThreadId(), 0, &prev ));
++    if (!ret && prev_count) *prev_count = 1 - prev;
++    return ret;
++}
++
++static NTSTATUS linux_query_mutex_obj( int obj, MUTANT_BASIC_INFORMATION *info )
++{
++    uint64_t gen, state;
++    struct shmsync_object *mutex = shmsync_get( shmsync, obj, &gen );
++
++    state = atomic_load( &mutex->state );
++    info->AbandonedState = (state & STATE_ABANDONED) != 0;
++    info->OwnedByCaller = STATE_VALUE( state ) == GetCurrentThreadId();
++    info->CurrentCount = STATE_VALUE( state ) ? 1 - mutex->count : 1;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_TYPE type,
++                                 int alert_fd, const LARGE_INTEGER *timeout )
++{
++    uint32_t tid = GetCurrentThreadId();
++    unsigned int index = 0;
++    uint64_t deadline = 0;
++    BOOL poll = FALSE;
++    int ret;
++
++    if (timeout && timeout->QuadPart != TIMEOUT_INFINITE)
++    {
++        LONGLONG ticks = -timeout->QuadPart;
++
++        if (timeout->QuadPart > 0)
++        {
++            LARGE_INTEGER now;
++            NtQuerySystemTime( &now );
++            ticks = timeout->QuadPart - now.QuadPart;
++        }
++        if (ticks > 0)
++        {
++            static mach_timebase_info_data_t timebase;
++            if (!timebase.denom) mach_timebase_info( &timebase );
++            if (ticks < (LONGLONG)TICKSPERSEC * 86400 * 365)  /* longer = no timeout */
++                deadline = mach_absolute_time() + ticks * 100 * timebase.denom / timebase.numer;
++        }
++        else poll = TRUE;
++    }
++
++    if (count == 1 && alert_fd <= 0) ret = shmsync_wait_one( shmsync, objs[0], tid, poll, deadline );
++    else ret = shmsync_wait_many( shmsync, count, objs, type == WaitAll && count > 1, max( alert_fd, 0 ), tid, poll, deadline, &index );
++
++    if (!ret && index == count)
++    {
++        static const LARGE_INTEGER zero;
++
++        ret = server_wait( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_ALERTABLE, &zero );
++        assert( ret == STATUS_USER_APC );
++        return ret;
++    }
++    if (type == WaitAll) index = 0;
++    if (!ret) return index;
++    if (ret == EOWNERDEAD) return STATUS_ABANDONED + index;
++    return STATUS_TIMEOUT;
++}
++
+ #else /* NTSYNC_IOC_EVENT_READ */
+ 
+ static NTSTATUS linux_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
+@@ -635,7 +786,9 @@ static void release_inproc_sync( struct inproc_sync *sync )
+     LONG ref = InterlockedDecrement( &sync->refcount );
+ 
+     assert( ref >= 0 );
++#ifndef SHMSYNC
+     if (!ref) close( fd );
++#endif
+ }
+ 
+ static struct inproc_sync *get_cached_inproc_sync( HANDLE handle )
+@@ -676,10 +829,16 @@ static NTSTATUS get_server_inproc_sync( HANDLE handle, struct inproc_sync *sync
+         {
+             obj_handle_t fd_handle;
+             sync->refcount = 1;
++#ifdef SHMSYNC
++            (void)fd_handle;
++            sync->fd = (unsigned int)reply->type >> 3;
++            sync->type = reply->type & 7;
++#else
+             sync->fd = wine_server_receive_fd( &fd_handle );
+             assert( wine_server_ptr_handle(fd_handle) == handle );
+-            sync->access = reply->access;
+             sync->type = reply->type;
++#endif
++            sync->access = reply->access;
+             sync->closed = 0;
+         }
+     }
+@@ -885,8 +1044,13 @@ static int get_inproc_alert_fd(void)
+         {
+             if (!server_call_unlocked( req ))
+             {
++#ifdef SHMSYNC
++                (void)token;
++                data->alert_fd = fd = reply->handle;
++#else
+                 data->alert_fd = fd = wine_server_receive_fd( &token );
+                 assert( token == reply->handle );
++#endif
+             }
+         }
+         SERVER_END_REQ;
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 23e2263..52e5d78 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1140,7 +1140,9 @@ static void contexts_from_server( CONTEXT *context, struct context_data server_c
+ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
+ {
+     struct thread_data *data = get_thread_data();
++#ifndef __APPLE__  /* not a file descriptor there */
+     close( data->alert_fd );
++#endif
+     close( data->wait_fd[0] );
+     close( data->wait_fd[1] );
+     close( data->reply_fd );
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 996620b..3cb26cb 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -232,6 +232,9 @@ extern USHORT supported_machines[8];
+ extern BOOL process_exiting;
+ extern HANDLE keyed_event;
+ extern int inproc_device_fd;
++#ifdef __APPLE__
++extern void init_shmsync(void);
++#endif
+ extern timeout_t server_start_time;
+ extern sigset_t server_block_set;
+ extern pthread_mutex_t fd_cache_mutex;
+diff --git a/include/wine/shmsync.h b/include/wine/shmsync.h
+new file mode 100644
+index 0000000..fd0c395
+--- /dev/null
++++ b/include/wine/shmsync.h
+@@ -0,0 +1,435 @@
++/*
++ * In-process synchronization objects in shared memory, for macOS
++ *
++ * Copyright 2026 the M4DX authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* This does for macOS what the ntsync driver does for Linux: events, semaphores and mutexes that threads signal and wait on
++ * without a request to the server. The server creates the objects and signals its own ones; it is only used with
++ * WINE_SHMSYNC=1 in the environment that starts the server.
++ *
++ * All objects live in one shared memory file that the server creates and every process maps. An object is a slot of 64 bytes;
++ * the processes know it by a number made of its index and a generation, which changes when the slot is reused.
++ *
++ * - "state" holds the whole state of an object in 64 bits (value, generation, flags), so every change is one compare and swap.
++ * - A wait on one object sleeps on the address of its state and sets STATE_WAITERS, so that signalling needs no system call
++ *   when nobody waits.
++ * - A wait on several objects (or an alertable one, which also waits on the thread's alert event) sleeps on one of 64 counters
++ *   that belong to threads by their number, and sets the bit of that counter in "buckets" of each object. Signalling an object
++ *   takes its bits, increments those counters and wakes their sleepers, which look at their objects again.
++ * There are no lists and no locks in shared memory, so a process that is killed at any point leaves nothing behind.
++ *
++ * Differences from Windows, the same as in other implementations of this kind (esync, fsync, msync):
++ * - two SetEvent calls on an auto-reset event may release one waiter only, if it has not run in between;
++ * - waiters are not served in order; PulseEvent may miss waiters;
++ * - waiting for all of several objects takes them one by one and gives them back if one is lost to another thread. */
++
++#ifndef __WINE_WINE_SHMSYNC_H
++#define __WINE_WINE_SHMSYNC_H
++
++#include <stdatomic.h>
++#include <stdint.h>
++#include <errno.h>
++#include <unistd.h>
++#include <mach/mach_time.h>
++#include <os/clock.h>
++#include <os/os_sync_wait_on_address.h>
++
++#define SHMSYNC_BUCKETS     64
++#define SHMSYNC_INDEX_BITS  18
++#define SHMSYNC_GEN_BITS    11  /* an id has 29 bits */
++#define SHMSYNC_MAX_OBJECTS (1u << SHMSYNC_INDEX_BITS)
++
++enum shmsync_kind { SHMSYNC_FREE, SHMSYNC_AUTO_EVENT, SHMSYNC_MANUAL_EVENT, SHMSYNC_SEMAPHORE, SHMSYNC_MUTEX };
++
++struct shmsync_object
++{
++    _Atomic(uint64_t) state;    /* see below */
++    _Atomic(uint64_t) buckets;  /* counters that waits on several objects sleep on */
++    uint32_t          kind;     /* enum shmsync_kind */
++    uint32_t          max;      /* maximum count of a semaphore */
++    uint32_t          count;    /* recursion count of a mutex, only used by its owner */
++    uint32_t          pad[9];
++};
++
++struct shmsync_bucket
++{
++    _Atomic(uint32_t) counter;
++    uint32_t          pad[31];
++};
++
++struct shmsync_memory
++{
++    struct shmsync_bucket buckets[SHMSYNC_BUCKETS];
++    struct shmsync_object objects[SHMSYNC_MAX_OBJECTS];
++};
++
++/* state: bits 0-31 value (event: signaled, semaphore: count, mutex: thread id of the owner), 32-42 generation, then flags */
++#define STATE_VALUE(s)     ((uint32_t)(s))
++#define STATE_GEN_SHIFT    32
++#define STATE_GEN_MASK     ((uint64_t)((1u << SHMSYNC_GEN_BITS) - 1) << STATE_GEN_SHIFT)
++#define STATE_WAITERS      ((uint64_t)1 << 48)  /* a thread may be sleeping on the state */
++#define STATE_ABANDONED    ((uint64_t)1 << 49)  /* the owner of the mutex has ended */
++#define STATE_PULSE        ((uint64_t)1 << 50)  /* bits 50-63: number of pulses of a manual event */
++#define STATE_PULSES(s)    ((s) >> 50)
++#define STATE_WITH_VALUE(s,v) (((s) & ~(uint64_t)0xffffffff) | (uint32_t)(v))
++
++static inline int shmsync_make_id( unsigned int index, uint64_t state )
++{
++    return index | (unsigned int)((state & STATE_GEN_MASK) >> STATE_GEN_SHIFT) << SHMSYNC_INDEX_BITS;
++}
++
++static inline struct shmsync_object *shmsync_get( struct shmsync_memory *mem, int id, uint64_t *gen )
++{
++    *gen = (uint64_t)((unsigned int)id >> SHMSYNC_INDEX_BITS) << STATE_GEN_SHIFT;
++    return &mem->objects[id & (SHMSYNC_MAX_OBJECTS - 1)];
++}
++
++/* wake the threads that wait for this object after its state has changed; old = the state before the change */
++static inline void shmsync_wake( struct shmsync_memory *mem, struct shmsync_object *obj, uint64_t old, int all )
++{
++    uint64_t buckets;
++
++    if (old & STATE_WAITERS)
++    {
++        if (all) os_sync_wake_by_address_all( &obj->state, 8, OS_SYNC_WAKE_BY_ADDRESS_SHARED );
++        else os_sync_wake_by_address_any( &obj->state, 8, OS_SYNC_WAKE_BY_ADDRESS_SHARED );
++    }
++    if (!atomic_load( &obj->buckets )) return;
++    buckets = atomic_exchange( &obj->buckets, 0 );
++    while (buckets)
++    {
++        struct shmsync_bucket *bucket = &mem->buckets[__builtin_ctzll( buckets )];
++        atomic_fetch_add( &bucket->counter, 1 );
++        os_sync_wake_by_address_all( &bucket->counter, 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED );
++        buckets &= buckets - 1;
++    }
++}
++
++/* the functions below return 0 or an errno value; ESTALE = the object no longer exists */
++
++static inline int shmsync_set_event( struct shmsync_memory *mem, int id, int *prev )
++{
++    uint64_t gen, state, new;
++    struct shmsync_object *obj = shmsync_get( mem, id, &gen );
++    int manual = obj->kind == SHMSYNC_MANUAL_EVENT;
++
++    state = atomic_load( &obj->state );
++    do
++    {
++        if ((state & STATE_GEN_MASK) != gen) return ESTALE;
++        new = STATE_WITH_VALUE( state, 1 );
++        /* nobody can go on sleeping on a manual event; one of the waiters of an auto-reset event sets the flag again */
++        new &= ~STATE_WAITERS;
++    } while (!atomic_compare_exchange_weak( &obj->state, &state, new ));
++    if (prev) *prev = STATE_VALUE( state );
++    shmsync_wake( mem, obj, state, manual );
++    return 0;
++}
++
++/* a manual event releases all threads that wait now: they see that the number of pulses has changed.
++ * An auto-reset event is set for a moment, if somebody waits. */
++static inline int shmsync_pulse_event( struct shmsync_memory *mem, int id, int *prev )
++{
++    uint64_t gen, state;
++    struct shmsync_object *obj = shmsync_get( mem, id, &gen );
++    int ret, i;
++
++    state = atomic_load( &obj->state );
++    if ((state & STATE_GEN_MASK) != gen) return ESTALE;
++    if (obj->kind != SHMSYNC_MANUAL_EVENT)
++    {
++        if (!(state & STATE_WAITERS) && !atomic_load( &obj->buckets ))
++        {
++            while (STATE_VALUE( state ) &&
++                   !atomic_compare_exchange_weak( &obj->state, &state, STATE_WITH_VALUE( state, 0 ) )) {}
++            if (prev) *prev = STATE_VALUE( state );
++            return 0;
++        }
++        if ((ret = shmsync_set_event( mem, id, prev ))) return ret;
++        for (i = 0; i < 20 && STATE_VALUE( atomic_load( &obj->state )); i++) usleep( 10 );
++        state = atomic_load( &obj->state );
++        while ((state & STATE_GEN_MASK) == gen && STATE_VALUE( state ) &&
++               !atomic_compare_exchange_weak( &obj->state, &state, STATE_WITH_VALUE( state, 0 ) )) {}
++        return 0;
++    }
++    while (!atomic_compare_exchange_weak( &obj->state, &state, (STATE_WITH_VALUE( state, 0 ) & ~STATE_WAITERS) + STATE_PULSE ))
++        if ((state & STATE_GEN_MASK) != gen) return ESTALE;
++    if (prev) *prev = STATE_VALUE( state );
++    shmsync_wake( mem, obj, state, 1 );
++    return 0;
++}
++
++static inline int shmsync_reset_event( struct shmsync_memory *mem, int id, int *prev )
++{
++    uint64_t gen, state;
++    struct shmsync_object *obj = shmsync_get( mem, id, &gen );
++
++    state = atomic_load( &obj->state );
++    do
++    {
++        if ((state & STATE_GEN_MASK) != gen) return ESTALE;
++        if (!STATE_VALUE( state )) break;
++    } while (!atomic_compare_exchange_weak( &obj->state, &state, STATE_WITH_VALUE( state, 0 ) ));
++    if (prev) *prev = STATE_VALUE( state );
++    return 0;
++}
++
++static inline int shmsync_release_semaphore( struct shmsync_memory *mem, int id, uint32_t count, uint32_t *prev )
++{
++    uint64_t gen, state;
++    struct shmsync_object *obj = shmsync_get( mem, id, &gen );
++
++    state = atomic_load( &obj->state );
++    do
++    {
++        if ((state & STATE_GEN_MASK) != gen) return ESTALE;
++        if (count > obj->max - STATE_VALUE( state )) return EOVERFLOW;
++    } while (!atomic_compare_exchange_weak( &obj->state, &state,
++                                            STATE_WITH_VALUE( state, STATE_VALUE( state ) + count ) & ~STATE_WAITERS ));
++    if (prev) *prev = STATE_VALUE( state );
++    if (count) shmsync_wake( mem, obj, state, count > 1 );
++    return 0;
++}
++
++static inline int shmsync_release_mutex( struct shmsync_memory *mem, int id, uint32_t tid, uint64_t flags, uint32_t *prev )
++{
++    uint64_t gen, state;
++    struct shmsync_object *obj = shmsync_get( mem, id, &gen );
++
++    state = atomic_load( &obj->state );
++    if ((state & STATE_GEN_MASK) != gen) return ESTALE;
++    if (!tid || STATE_VALUE( state ) != tid) return EPERM;
++    if (prev) *prev = obj->count;
++    if (--obj->count) return 0;
++    while (!atomic_compare_exchange_weak( &obj->state, &state, (STATE_WITH_VALUE( state, 0 ) & ~STATE_WAITERS) | flags )) {}
++    shmsync_wake( mem, obj, state, 0 );
++    return 0;
++}
++
++/* the thread has ended: make a mutex that it owns abandoned */
++static inline void shmsync_abandon_mutex( struct shmsync_memory *mem, int id, uint32_t tid )
++{
++    uint64_t gen, state;
++    struct shmsync_object *obj = shmsync_get( mem, id, &gen );
++
++    state = atomic_load( &obj->state );
++    if ((state & STATE_GEN_MASK) != gen || !tid || STATE_VALUE( state ) != tid) return;
++    obj->count = 0;
++    while (!atomic_compare_exchange_weak( &obj->state, &state, (STATE_WITH_VALUE( state, 0 ) & ~STATE_WAITERS) | STATE_ABANDONED )) {}
++    shmsync_wake( mem, obj, state, 0 );
++}
++
++/* would shmsync_acquire succeed? */
++static inline int shmsync_is_signaled( const struct shmsync_object *obj, uint64_t gen, uint64_t state, uint32_t tid )
++{
++    if ((state & STATE_GEN_MASK) != gen) return 0;
++    if (obj->kind == SHMSYNC_MUTEX) return !STATE_VALUE( state ) || STATE_VALUE( state ) == tid;
++    return STATE_VALUE( state ) != 0;
++}
++
++/* take the object if it is signaled: 1 = taken, 0 = not signaled, -1 = taken, and its last owner has ended;
++ * flags = STATE_WAITERS if the caller has slept on the state, because others may still do. */
++static inline int shmsync_acquire( struct shmsync_object *obj, uint64_t gen, uint32_t tid, uint64_t flags )
++{
++    uint64_t state = atomic_load( &obj->state ), new;
++
++    do
++    {
++        if (!shmsync_is_signaled( obj, gen, state, tid )) return 0;
++        switch (obj->kind)
++        {
++        case SHMSYNC_MANUAL_EVENT:
++            return 1;
++        case SHMSYNC_MUTEX:
++            if (STATE_VALUE( state ) == tid)
++            {
++                obj->count++;
++                return 1;
++            }
++            new = STATE_WITH_VALUE( state, tid ) & ~STATE_ABANDONED;
++            break;
++        default:
++            new = STATE_WITH_VALUE( state, STATE_VALUE( state ) - 1 );
++            break;
++        }
++    } while (!atomic_compare_exchange_weak( &obj->state, &state, new | flags ));
++
++    if (obj->kind == SHMSYNC_MUTEX)
++    {
++        obj->count = 1;
++        if (state & STATE_ABANDONED) return -1;
++    }
++    /* if a semaphore was released again before this thread ran, the next sleeper has not been woken */
++    if (obj->kind == SHMSYNC_SEMAPHORE && flags && STATE_VALUE( new ))
++        os_sync_wake_by_address_any( &obj->state, 8, OS_SYNC_WAKE_BY_ADDRESS_SHARED );
++    return 1;
++}
++
++/* give an object back that shmsync_acquire took, for a failed wait for all */
++static inline void shmsync_undo_acquire( struct shmsync_memory *mem, struct shmsync_object *obj, int id, uint32_t tid, int result )
++{
++    switch (obj->kind)
++    {
++    case SHMSYNC_AUTO_EVENT: shmsync_set_event( mem, id, NULL ); break;
++    case SHMSYNC_SEMAPHORE:  shmsync_release_semaphore( mem, id, 1, NULL ); break;
++    case SHMSYNC_MUTEX:      shmsync_release_mutex( mem, id, tid, result < 0 ? STATE_ABANDONED : 0, NULL ); break;
++    }
++}
++
++/* sleep until the value at the address is no longer "value", a wakeup, a signal or the deadline (0 = none).
++ * Returns ETIMEDOUT or 0. */
++static inline int shmsync_sleep( void *addr, uint64_t value, size_t size, uint64_t deadline )
++{
++    int ret;
++
++    if (deadline)
++        ret = os_sync_wait_on_address_with_deadline( addr, value, size, OS_SYNC_WAIT_ON_ADDRESS_SHARED,
++                                                     OS_CLOCK_MACH_ABSOLUTE_TIME, deadline );
++    else
++        ret = os_sync_wait_on_address( addr, value, size, OS_SYNC_WAIT_ON_ADDRESS_SHARED );
++    return ret < 0 && errno == ETIMEDOUT ? ETIMEDOUT : 0;
++}
++
++/* has a manual event been pulsed since the wait began? */
++static inline int shmsync_was_pulsed( struct shmsync_object *obj, uint64_t start )
++{
++    uint64_t state;
++
++    if (obj->kind != SHMSYNC_MANUAL_EVENT) return 0;
++    state = atomic_load( &obj->state );
++    return !((state ^ start) & STATE_GEN_MASK) && STATE_PULSES( state ) != STATE_PULSES( start );
++}
++
++/* wait for one object. deadline: mach_absolute_time() value, 0 = none; poll: don't sleep at all.
++ * Returns 0, EOWNERDEAD (taken, abandoned mutex) or ETIMEDOUT. */
++static inline int shmsync_wait_one( struct shmsync_memory *mem, int id, uint32_t tid, int poll, uint64_t deadline )
++{
++    uint64_t gen, state, slept = 0;
++    struct shmsync_object *obj = shmsync_get( mem, id, &gen );
++    uint64_t start = atomic_load( &obj->state );
++    int ret, timed_out = poll;
++
++    for (;;)
++    {
++        if (slept && shmsync_was_pulsed( obj, start )) return 0;
++        if ((ret = shmsync_acquire( obj, gen, tid, slept ))) return ret < 0 ? EOWNERDEAD : 0;
++        if (timed_out) return ETIMEDOUT;
++
++        state = atomic_load( &obj->state );
++        if ((state & STATE_GEN_MASK) != gen)
++        {
++            /* the object is gone, nobody can signal it any more */
++            uint32_t never = 0;
++            timed_out = shmsync_sleep( &never, 0, sizeof(never), deadline ) == ETIMEDOUT;
++            continue;
++        }
++        if (shmsync_is_signaled( obj, gen, state, tid )) continue;
++        if (!(state & STATE_WAITERS))
++        {
++            if (!atomic_compare_exchange_strong( &obj->state, &state, state | STATE_WAITERS )) continue;
++            state |= STATE_WAITERS;
++        }
++        slept = STATE_WAITERS;
++        timed_out = shmsync_sleep( &obj->state, state, 8, deadline ) == ETIMEDOUT;
++    }
++}
++
++/* wait for any or all of several objects, and for the alert event (id, or 0 if none).
++ * Returns 0, EOWNERDEAD or ETIMEDOUT; *index = object that ended the wait, "count" if it was the alert event. */
++static inline int shmsync_wait_many( struct shmsync_memory *mem, unsigned int count, const int *ids, int all, int alert,
++                                     uint32_t tid, int poll, uint64_t deadline, unsigned int *index )
++{
++    unsigned int nb = (tid >> 2) % SHMSYNC_BUCKETS, i;
++    struct shmsync_bucket *bucket = &mem->buckets[nb];
++    uint64_t bit = (uint64_t)1 << nb, gen;
++    int ret, timed_out = poll, results[64], slept = 0;
++    uint64_t start[64];
++    struct shmsync_object *obj;
++    uint32_t counter = 0;
++
++    if (!poll && !all) for (i = 0; i < count; i++) start[i] = atomic_load( &shmsync_get( mem, ids[i], &gen )->state );
++
++    for (;;)
++    {
++        if (!poll)
++        {
++            counter = atomic_load( &bucket->counter );
++            for (i = 0; i < count; i++)
++            {
++                obj = shmsync_get( mem, ids[i], &gen );
++                if (!(atomic_load( &obj->buckets ) & bit)) atomic_fetch_or( &obj->buckets, bit );
++            }
++            if (alert)
++            {
++                obj = shmsync_get( mem, alert, &gen );
++                if (!(atomic_load( &obj->buckets ) & bit)) atomic_fetch_or( &obj->buckets, bit );
++            }
++        }
++
++        if (!all)
++        {
++            for (i = 0; i < count; i++)
++            {
++                obj = shmsync_get( mem, ids[i], &gen );
++                if (!(ret = shmsync_acquire( obj, gen, tid, 0 )) && !(slept && shmsync_was_pulsed( obj, start[i] ))) continue;
++                *index = i;
++                return ret < 0 ? EOWNERDEAD : 0;
++            }
++        }
++        else
++        {
++            for (i = 0; i < count; i++)
++            {
++                obj = shmsync_get( mem, ids[i], &gen );
++                if (!shmsync_is_signaled( obj, gen, atomic_load( &obj->state ), tid )) break;
++            }
++            if (i == count)
++            {
++                int abandoned = 0;
++                for (i = 0; i < count; i++)
++                {
++                    obj = shmsync_get( mem, ids[i], &gen );
++                    if (!(results[i] = shmsync_acquire( obj, gen, tid, 0 ))) break;
++                    if (results[i] < 0) abandoned = 1;
++                }
++                if (i == count)
++                {
++                    *index = 0;
++                    return abandoned ? EOWNERDEAD : 0;
++                }
++                while (i--) shmsync_undo_acquire( mem, shmsync_get( mem, ids[i], &gen ), ids[i], tid, results[i] );
++                continue;
++            }
++        }
++
++        if (alert)
++        {
++            obj = shmsync_get( mem, alert, &gen );
++            if (shmsync_is_signaled( obj, gen, atomic_load( &obj->state ), tid ))
++            {
++                *index = count;
++                return 0;
++            }
++        }
++        if (timed_out) return ETIMEDOUT;
++        timed_out = shmsync_sleep( &bucket->counter, counter, 4, deadline ) == ETIMEDOUT;
++        slept = 1;
++    }
++}
++
++#endif  /* __WINE_WINE_SHMSYNC_H */
+diff --git a/server/inproc_sync.c b/server/inproc_sync.c
+index 522d9a4..d04f31c 100644
+--- a/server/inproc_sync.c
++++ b/server/inproc_sync.c
+@@ -223,6 +223,262 @@ static int get_obj_inproc_sync( struct object *obj, int *type )
+     return fd;
+ }
+ 
++#elif defined(__APPLE__) && __has_include(<os/os_sync_wait_on_address.h>)
++
++/* objects in shared memory instead of a driver, see wine/shmsync.h; only with WINE_SHMSYNC=1 */
++
++#include <fcntl.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include "wine/shmsync.h"
++
++static struct shmsync_memory *shmsync;
++static unsigned int free_count, next_unused = 1;  /* index 0 is not used */
++static unsigned int *free_slots, free_first, free_size;
++
++int get_inproc_device_fd(void)
++{
++    static int fd = -2;
++    const char *env;
++    char name[32];
++
++    if (fd != -2) return fd;
++    fd = -1;
++    if (!(env = getenv( "WINE_SHMSYNC" )) || atoi( env ) != 1) return fd;
++    if (__builtin_available( macOS 14.4, * ))
++    {
++        snprintf( name, sizeof(name), "/wine-shmsync-%x", (int)getpid() );
++        shm_unlink( name );
++        if ((fd = shm_open( name, O_RDWR | O_CREAT | O_EXCL, 0600 )) == -1) return fd;
++        shm_unlink( name );
++        fcntl( fd, F_SETFD, FD_CLOEXEC );
++        if (!ftruncate( fd, sizeof(*shmsync) ))
++        {
++            shmsync = mmap( NULL, sizeof(*shmsync), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
++            if (shmsync != MAP_FAILED)
++            {
++                fprintf( stderr, "wineserver: synchronization objects in shared memory (WINE_SHMSYNC)\n" );
++                return fd;
++            }
++        }
++        shmsync = NULL;
++        close( fd );
++        fd = -1;
++    }
++    return fd;
++}
++
++struct inproc_sync
++{
++    struct object          obj;  /* object header */
++    enum inproc_sync_type  type;
++    int                    id;
++    struct list            entry;
++};
++
++static struct list inproc_mutexes = LIST_INIT( inproc_mutexes );
++
++/* a mutex whose last handle was closed while a thread owned it: other threads may still wait for that thread to end */
++struct closed_mutex
++{
++    struct list entry;
++    int         id;
++};
++
++static struct list closed_mutexes = LIST_INIT( closed_mutexes );
++
++static void inproc_sync_dump( struct object *obj, int verbose );
++static int inproc_sync_signal( struct object *obj, unsigned int access, int signal );
++static void inproc_sync_destroy( struct object *obj );
++
++static const struct object_ops inproc_sync_ops =
++{
++    .size    = sizeof(struct inproc_sync),
++    .type    = &no_type,
++    .dump    = inproc_sync_dump,
++    .signal  = inproc_sync_signal,
++    .destroy = inproc_sync_destroy,
++};
++
++int get_inproc_sync_fd( struct inproc_sync *sync )
++{
++    if (!sync) return -1;
++    return sync->id;
++}
++
++static struct inproc_sync *create_shmsync( enum inproc_sync_type type, enum shmsync_kind kind, unsigned int value, unsigned int max )
++{
++    struct shmsync_object *slot;
++    struct inproc_sync *sync;
++    unsigned int index;
++    uint64_t state;
++
++    if (!(sync = alloc_object( &inproc_sync_ops ))) return NULL;
++    sync->type = type;
++    sync->id   = 0;
++    list_init( &sync->entry );
++
++    /* use the slot that has been free for the longest time, and only when there are many: until then, threads that still wait
++     * for the closed object see its last state */
++    if (free_count > SHMSYNC_MAX_OBJECTS / 16 || (free_count && next_unused == SHMSYNC_MAX_OBJECTS))
++    {
++        index = free_slots[free_first];
++        free_first = (free_first + 1) % free_size;
++        free_count--;
++    }
++    else if (next_unused < SHMSYNC_MAX_OBJECTS) index = next_unused++;
++    else
++    {
++        set_error( STATUS_TOO_MANY_OPENED_FILES );
++        release_object( sync );
++        return NULL;
++    }
++
++    slot = &shmsync->objects[index];
++    state = atomic_load( &slot->state ) & STATE_GEN_MASK;
++    if (slot->kind != SHMSYNC_FREE)
++    {
++        /* a new generation: threads that still wait for the old object leave the slot */
++        state = (state + ((uint64_t)1 << STATE_GEN_SHIFT)) & STATE_GEN_MASK;
++        atomic_store( &slot->state, state );
++        shmsync_wake( shmsync, slot, STATE_WAITERS, 1 );
++    }
++    state = STATE_WITH_VALUE( state, value );
++    slot->kind  = kind;
++    slot->max   = max;
++    slot->count = kind == SHMSYNC_MUTEX ? max : 0;
++    atomic_store( &slot->buckets, 0 );
++    atomic_store( &slot->state, state );
++    sync->id = shmsync_make_id( index, state );
++    if (kind == SHMSYNC_MUTEX) list_add_tail( &inproc_mutexes, &sync->entry );
++    return sync;
++}
++
++struct inproc_sync *create_inproc_internal_sync( int manual, int signaled )
++{
++    return create_shmsync( INPROC_SYNC_INTERNAL, manual ? SHMSYNC_MANUAL_EVENT : SHMSYNC_AUTO_EVENT, !!signaled, 1 );
++}
++
++struct inproc_sync *create_inproc_event_sync( int manual, int signaled )
++{
++    return create_shmsync( INPROC_SYNC_EVENT, manual ? SHMSYNC_MANUAL_EVENT : SHMSYNC_AUTO_EVENT, !!signaled, 1 );
++}
++
++struct inproc_sync *create_inproc_mutex_sync( thread_id_t owner, unsigned int count )
++{
++    return create_shmsync( INPROC_SYNC_MUTEX, SHMSYNC_MUTEX, owner, count );
++}
++
++struct inproc_sync *create_inproc_semaphore_sync( unsigned int initial, unsigned int max )
++{
++    return create_shmsync( INPROC_SYNC_SEMAPHORE, SHMSYNC_SEMAPHORE, initial, max );
++}
++
++static void inproc_sync_dump( struct object *obj, int verbose )
++{
++    struct inproc_sync *sync = (struct inproc_sync *)obj;
++    assert( obj->ops == &inproc_sync_ops );
++    fprintf( stderr, "Inproc sync type=%d, id=%x\n", sync->type, sync->id );
++}
++
++void signal_inproc_sync( struct inproc_sync *sync )
++{
++    if (debug_level) fprintf( stderr, "set_inproc_event %x\n", sync->id );
++    shmsync_set_event( shmsync, sync->id, NULL );
++}
++
++void reset_inproc_sync( struct inproc_sync *sync )
++{
++    if (debug_level) fprintf( stderr, "reset_inproc_event %x\n", sync->id );
++    shmsync_reset_event( shmsync, sync->id, NULL );
++}
++
++static int inproc_sync_signal( struct object *obj, unsigned int access, int signal )
++{
++    struct inproc_sync *sync = (struct inproc_sync *)obj;
++    assert( obj->ops == &inproc_sync_ops );
++
++    assert( sync->type == INPROC_SYNC_INTERNAL || sync->type == INPROC_SYNC_EVENT ); /* never called for mutex / semaphore */
++    assert( signal == 0 || signal == 1 ); /* never called from signal_object */
++
++    if (signal) signal_inproc_sync( sync );
++    else reset_inproc_sync( sync );
++    return 1;
++}
++
++static void inproc_sync_destroy( struct object *obj )
++{
++    struct inproc_sync *sync = (struct inproc_sync *)obj;
++    unsigned int index = sync->id & (SHMSYNC_MAX_OBJECTS - 1);
++    struct closed_mutex *closed;
++
++    assert( obj->ops == &inproc_sync_ops );
++    list_remove( &sync->entry );
++    if (!index) return;
++
++    /* the slot keeps its state until it is used again, because threads may still wait for the object */
++    if (sync->type == INPROC_SYNC_MUTEX && STATE_VALUE( atomic_load( &shmsync->objects[index].state )) &&
++        (closed = malloc( sizeof(*closed) )))
++    {
++        closed->id = sync->id;
++        list_add_tail( &closed_mutexes, &closed->entry );
++    }
++
++    if (free_count == free_size)
++    {
++        unsigned int i, new_size = free_size ? free_size * 2 : 4096, *new_slots;
++        if (!(new_slots = malloc( new_size * sizeof(*new_slots) ))) return;  /* the slot is lost */
++        for (i = 0; i < free_count; i++) new_slots[i] = free_slots[(free_first + i) % free_size];
++        free( free_slots );
++        free_slots = new_slots;
++        free_size  = new_size;
++        free_first = 0;
++    }
++    free_slots[(free_first + free_count++) % free_size] = index;
++}
++
++void abandon_inproc_mutexes( thread_id_t tid )
++{
++    struct closed_mutex *closed, *next;
++    struct inproc_sync *mutex;
++
++    LIST_FOR_EACH_ENTRY( mutex, &inproc_mutexes, struct inproc_sync, entry )
++        shmsync_abandon_mutex( shmsync, mutex->id, tid );
++
++    LIST_FOR_EACH_ENTRY_SAFE( closed, next, &closed_mutexes, struct closed_mutex, entry )
++    {
++        uint64_t gen, state;
++        struct shmsync_object *obj = shmsync_get( shmsync, closed->id, &gen );
++
++        shmsync_abandon_mutex( shmsync, closed->id, tid );
++        state = atomic_load( &obj->state );
++        if ((state & STATE_GEN_MASK) == gen && STATE_VALUE( state )) continue;
++        list_remove( &closed->entry );
++        free( closed );
++    }
++}
++
++static int get_obj_inproc_sync( struct object *obj, int *type )
++{
++    struct object *sync;
++    int id = -1;
++
++    if (!(sync = get_obj_sync( obj ))) return -1;
++    if (sync->ops == &inproc_sync_ops)
++    {
++        struct inproc_sync *inproc = (struct inproc_sync *)sync;
++        *type = inproc->type;
++        id = inproc->id;
++    }
++
++    release_object( sync );
++    return id;
++}
++
++#define SHMSYNC 1
++
+ #else /* NTSYNC_IOC_EVENT_READ */
+ 
+ int get_inproc_device_fd(void)
+@@ -284,7 +540,15 @@ DECL_HANDLER(get_inproc_sync_fd)
+     reply->access = get_handle_access( current->process, req->handle );
+ 
+     if ((fd = get_obj_inproc_sync( obj, &reply->type )) < 0) set_error( STATUS_NOT_IMPLEMENTED );
++#ifdef SHMSYNC
++    else
++    {
++        /* no file descriptor: the id (29 bits) goes above the type (3 bits) */
++        reply->type = (unsigned int)reply->type | (unsigned int)fd << 3;
++    }
++#else
+     else send_client_fd( current->process, fd, req->handle );
++#endif
+ 
+     release_object( obj );
+ }
+diff --git a/server/thread.c b/server/thread.c
+index 986cf5d..093135d 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -2398,7 +2398,11 @@ DECL_HANDLER(get_inproc_alert_fd)
+     if ((fd = get_inproc_sync_fd( current->alert_sync )) < 0) set_error( STATUS_INVALID_PARAMETER );
+     else
+     {
++#ifdef __APPLE__
++        reply->handle = fd;  /* id of an object in shared memory, see inproc_sync.c */
++#else
+         reply->handle = get_thread_id( current ) | 1; /* arbitrary token */
+         send_client_fd( current->process, fd, reply->handle );
++#endif
+     }
+ }
+-- 
+2.54.0 (Apple Git-157)
+

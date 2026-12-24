@@ -70,7 +70,7 @@ for r in range(a.rounds):
 for arm in arms: stop(arm)
 
 def mid(v): return st.median(v) if v else float("nan")
-def half(v): return (max(v) - min(v)) / 2 / mid(v) * 100 if v else float("nan")
+def half(v): return (max(v) - min(v)) / 2 / mid(v) * 100 if v and mid(v) else float("nan")
 base = arms[0]["name"]; print(f"# {time.strftime('%F %T')}  rounds {a.rounds}  load {load0:.1f} -> {os.getloadavg()[0]:.1f}  {time.time() - t0:.0f} s; ns per operation, cold_* in us per function")
 for arm in arms: print(f"# {arm['name']}: {arm['kind']} {arm.get('dll_sha1', '')} {' '.join(f'{k}={v}' for k, v in arm['env'].items())}")
 print(f"{'test':18}" + "".join(f"{x['name']:>12}{'+-%':>6}" for x in arms) + "".join(f"{x['name'] + '/' + base:>12}" for x in arms[1:]))
