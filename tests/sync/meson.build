@@ -11,6 +11,12 @@ executable('copysynctest', 'copysync.cpp',
   install : true,
   install_dir : 'tests',
 )
+executable('eclfoldtest', 'eclfold.cpp',
+  dependencies : m4dxbridge_dep,
+  link_args : ['-ld3d12', '-ldxgi', '-luser32'],
+  install : true,
+  install_dir : 'tests',
+)
 executable('dispatchordertest', 'dispatch.cpp',
   dependencies : m4dxbridge_dep,
   link_args : ['-ld3d12', '-ldxgi', '-luser32'],

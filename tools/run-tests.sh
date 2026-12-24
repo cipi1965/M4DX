@@ -67,6 +67,8 @@ check inpasstest-split env M4DX_INPASS_SPLIT=1 "$RUN" "$T/inpasstest.exe" "Z:$RO
 check inpasstest-keepl env M4DX_PASS_KEEP=l "$RUN" "$T/inpasstest.exe" "Z:$ROOT/tests/sync" 64 ABCDFG
 check inpasstest-nokeep env M4DX_PASS_KEEP=0 "$RUN" "$T/inpasstest.exe" "Z:$ROOT/tests/sync" 64 ABCDFG
 check dispatchordertest "$RUN" "$T/dispatchordertest.exe" "Z:$ROOT/tests/sync"
+# The order between two calls submitted back to back; with M4DX_ECL_FOLD=1 also below.
+check eclfoldtest   "$RUN" "$T/eclfoldtest.exe" "Z:$ROOT/tests/sync"
 # DIRECT + COMPUTE queues ordered by Signal/Wait both ways, with per-frame fences released while queue Waits on them
 # are pending (UE4 async compute): with the fences' own GPU event waits and with M4DX_GPU_EVENT=0 (shared events only).
 check asynccomputetest "$RUN" "$T/asynccomputetest.exe" "Z:$ROOT/tests/sync"
@@ -96,6 +98,31 @@ check depthtest-norelax env M4DX_BARRIER_RELAX=0 "$RUN" "$T/depthtest.exe" "Z:$R
 check bctest-norelax env M4DX_BARRIER_RELAX=0 "$RUN" "$T/bctest.exe" "Z:$ROOT/tests/bc"
 check gathertest-norelax env M4DX_BARRIER_RELAX=0 "$RUN" "$T/gathertest.exe" "Z:$ROOT/tests/gather"
 check dispatchordertest-overlap env M4DX_DISPATCH_OVERLAP=1 "$RUN" "$T/dispatchordertest.exe" "Z:$ROOT/tests/sync"
+# M4DX_ECL_FOLD=1 (opt-in): no barrier encoder at the start of an ExecuteCommandLists call, its first encoders wait
+# instead. Most tests here wait on a fence after every call, and a call on an idle queue needs no wait, so
+# M4DX_ECL_IDLE=0 makes every call ask for it. `-chunks`: a commit after every list and as many chunks on helper threads
+# as the call allows, so the wait crosses both; `-qt1`: the same without helper threads.
+EF="M4DX_ECL_FOLD=1 M4DX_ECL_IDLE=0"
+EFC="$EF M4DX_QUEUE_CHUNK=1 M4DX_QUEUE_PAR_CHUNKS=64"
+for t in eclfoldtest synctest copysynctest rrnarrowtest dispatchordertest readbacktest timestamptest tsordertest; do
+  check "$t-eclfold" env $EF "$RUN" "$T/$t.exe" "Z:$ROOT/tests/sync"
+done
+for t in eclfoldtest copysynctest rrnarrowtest tsordertest; do
+  check "$t-eclfold-chunks" env $EFC "$RUN" "$T/$t.exe" "Z:$ROOT/tests/sync"
+done
+check eclfoldtest-eclfold-qt1 env $EFC M4DX_QUEUE_THREADS=1 "$RUN" "$T/eclfoldtest.exe" "Z:$ROOT/tests/sync"
+check inpasstest-eclfold env $EF "$RUN" "$T/inpasstest.exe" "Z:$ROOT/tests/sync" 64 ABCDFG
+check asynccomputetest-keep-eclfold env $EF "$RUN" "$T/asynccomputetest.exe" "Z:$ROOT/tests/sync" 48 keep
+check computetest-eclfold env $EF "$RUN" "$T/computetest.exe" "Z:$ROOT/tests/compute"
+check depthtest-eclfold env $EF "$RUN" "$T/depthtest.exe" "Z:$ROOT/tests/triangle"
+check discardtest-eclfold env $EF "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
+check clearfoldtest-eclfold env $EF "$RUN" "$T/clearfoldtest.exe"
+# The switch really was on: folded calls and no barrier encoder at a call's start in the pass log; and tsordertest's
+# calls with only a ResolveQueryData got the encoder after all (`X k`).
+EFL="${TMPDIR:-/tmp}/m4dx-eclfold.passlog"
+check eclfold-used sh -c "rm -f \"$EFL\"; env $EF M4DX_PASSLOG=\"$EFL\" \"$RUN\" \"$T/eclfoldtest.exe\" \"Z:$ROOT/tests/sync\" 2>&1 | grep -q '^PASS' && grep -q '^X f' \"$EFL\" && ! grep -q '^X\$' \"$EFL\" && echo PASS"
+check eclfold-used-ts sh -c "rm -f \"$EFL\"; env $EF M4DX_PASSLOG=\"$EFL\" \"$RUN\" \"$T/tsordertest.exe\" \"Z:$ROOT/tests/sync\" 2>&1 | grep -q '^PASS' && grep -q '^X k' \"$EFL\" && echo PASS"
+rm -f "$EFL"
 # DXGI outputs, 0x0 swapchains, windowed ResizeTarget and fullscreen state (#289, #296); fs covers the screen ~1 s.
 check windowtest     "$RUN" "$T/windowtest.exe" caption
 check windowtest-popup "$RUN" "$T/windowtest.exe" popup

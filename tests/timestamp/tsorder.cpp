@@ -23,6 +23,10 @@
  *  J. A copy into READBACK, then ResolveQueryData into the same bytes in a later list: the timestamp wins.
  *  K. The entry of H written again after a dispatch, resolved into READBACK and into CUSTOM + GPU copy in
  *     a later list: the same value, after H.
+ * Then 20 times, two calls back to back:
+ *  L. Dispatches and EndQuery in one call; the next call has only ResolveQueryData of it into READBACK (done on
+ *     the CPU with M4DX_TS_MODE=cpu, so with M4DX_ECL_FOLD=1 its command buffer has nothing that waits for the first
+ *     call: M4DX_PASSLOG `X k`): a new value each time, the one a third call resolves after both completed.
  * Usage: tsordertest.exe <dir with sync_write_cs.dxil>
  */
 #include <windows.h>
@@ -246,6 +250,41 @@ int main(int argc, char **argv)
         if (j == magic || j < h) { std::printf("  J (call %d): a copy in an earlier list won over the resolve: %llu\n", it, (unsigned long long)j); bad_h++; }
         if (!(k > h) || k < j || k_copy != k) { std::printf("  K (call %d): the rewritten entry resolved wrong: %llu, copy %llu\n", it, (unsigned long long)k, (unsigned long long)k_copy); bad_h++; }
     }
+    // L: readback[24], and [26] resolved again once both calls completed. The fence is at 22.
+    int bad_l = 0;
+    UINT64 last_l = 0, fence_v = 22;
+    for (int it = 0; it < 20 && !bad_l; it++) {
+        CHECK(readback->Map(0, nullptr, (void **)&z)); z[24] = z[26] = 0; readback->Unmap(0, nullptr);
+        for (int i = 0; i < 3; i++) { CHECK(ha[i]->Reset()); CHECK(hl[i]->Reset(ha[i], nullptr)); }
+        dispatches(hl[0], 2);
+        hl[0]->EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, 5);
+        hl[1]->ResolveQueryData(qh, D3D12_QUERY_TYPE_TIMESTAMP, 5, 1, readback, 192);
+        hl[2]->ResolveQueryData(qh, D3D12_QUERY_TYPE_TIMESTAMP, 5, 1, readback, 208);
+        for (int i = 0; i < 3; i++) CHECK(hl[i]->Close());
+        ID3D12CommandList *c1[] = { hl[0] }, *c2[] = { hl[1] }, *c3[] = { hl[2] };
+        queue->ExecuteCommandLists(1, c1);
+        queue->ExecuteCommandLists(1, c2);
+        CHECK(queue->Signal(fence, ++fence_v));
+        CHECK(fence->SetEventOnCompletion(fence_v, ev));
+        if (WaitForSingleObject(ev, 10000) != WAIT_OBJECT_0) { std::printf("FAIL: GPU timeout (L)\n"); return 1; }
+        CHECK(readback->Map(0, nullptr, (void **)&r));
+        UINT64 l = r[24];
+        readback->Unmap(0, nullptr);
+        queue->ExecuteCommandLists(1, c3);
+        CHECK(queue->Signal(fence, ++fence_v));
+        CHECK(fence->SetEventOnCompletion(fence_v, ev));
+        if (WaitForSingleObject(ev, 10000) != WAIT_OBJECT_0) { std::printf("FAIL: GPU timeout (L, again)\n"); return 1; }
+        CHECK(readback->Map(0, nullptr, (void **)&r));
+        UINT64 again = r[26];
+        readback->Unmap(0, nullptr);
+        if (it == 0) std::printf("L: %llu, again %llu\n", (unsigned long long)l, (unsigned long long)again);
+        if (!(l > t1) || l <= last_l || l != again) {
+            std::printf("  L (round %d): a call with only the resolve read %llu, later %llu (the round before: %llu)\n", it,
+                        (unsigned long long)l, (unsigned long long)again, (unsigned long long)last_l);
+            bad_l++;
+        }
+        last_l = l;
+    }
 
     std::printf("D: t0 %llu t1 %llu (calibration %llu..%llu)\n", (unsigned long long)t0, (unsigned long long)t1,
                 (unsigned long long)cal_gpu0, (unsigned long long)cal_gpu1);
@@ -262,7 +301,7 @@ int main(int argc, char **argv)
     if (!a_custom || a_copy != a_custom || a_custom < t1 || a_custom > cal_gpu1) { std::printf("  A: the GPU read of the CUSTOM buffer missed the timestamp\n"); bad++; }
     if (b_val != magic) { std::printf("  B: the deferred resolve overwrote the later copy\n"); bad++; }
     if ((UINT32)(c_val & 0xffffffffu) != imm) { std::printf("  C: the deferred resolve overwrote the later immediate write\n"); bad++; }
-    if (bad || bad_h) { std::printf("FAIL\n"); return 1; }
+    if (bad || bad_h || bad_l) { std::printf("FAIL\n"); return 1; }
     std::printf("PASS\n");
     return 0;
 }
