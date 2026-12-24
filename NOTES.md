@@ -213,3 +213,5 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
   - draw to X, a copy | draw to X: 0 / 0. The state is lost there too (unit test), but no wrong pixel on this GPU, nor without the copy.
 - Fix: the state before that wait is kept aside (`HeldTail`), the list's later barriers go into both, and the list's end hands it on unless an
   encoder took the wait. Inside a list the encoding stays the same. Not seen in a game; opt-in until its GPU cost is measured.
+- Gap, only outside `M4DX_ENCODE_ASYNC=queue` (no `SyncTail`): a UAV clear done as a copy, then a UAV barrier in the *next* list, still doesn't wait for
+  Blit, because that list starts with `uav_access` = shader stages only.
