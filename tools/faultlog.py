@@ -7,6 +7,9 @@
 Per queue, the first COMMITS (default 3) commits that didn't complete: from a `!H` line's reached value for the
 stalled queue, else from the first `!E` value (the others of a stall file: no completion is recorded, so their last
 commits). Each with its command buffers' passes, pipelines and dispatches. --commit: only that one.
+
+A first `!E` can be a commit that had finished: Metal holds back completion reports behind a queue wait and turns them
+into errors at a GPU reset. Trust a `.stall` file's `!H` more, and check whether the frame's present was committed.
 """
 import argparse
 import collections
@@ -78,7 +81,7 @@ def main():
             first[r[0]], why[r[0]] = int(r[1]) + 1, "after the last completed one"
         elif tag == "!E" and why.get(r[0]) != "after the last completed one":
             v = int(r[1])
-            first[r[0]], why[r[0]] = min(v, first.get(r[0], v)), "failed"
+            first[r[0]], why[r[0]] = min(v, first.get(r[0], v)), "first reported as failed, may have finished"
     for q in dict.fromkeys(k[0] for k in cs):
         ks = [k for k in cs if k[0] == q]
         if q in first:

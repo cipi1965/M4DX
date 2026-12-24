@@ -20,6 +20,9 @@
 //! `Cm <queue> <value> <command buffers>`: a commit; `!E <queue> <value> <code>`: the failed one;
 //! `!H <queue> <reached> <wanted>`: a stall: every commit of the queue up to value `reached` has completed, and the frame
 //! waits for `wanted`.
+//! The first `!E` of a queue is not proof that this commit hung: Metal holds back the feedback of finished commits behind
+//! a queue wait, and reports them as failed too when the GPU is reset (Returnal, M2 Pro, 2026-12-24: 11 finished commits).
+//! `!H` counts GPU-signalled values, and a frame's present is committed only after the frame's work has finished.
 //! Command buffers, by address (Metal reuses them: a `Cb` line owns the lines of its buffer back to the last `Pb`):
 //! `Pb <cb>`: encoding starts; `Cb <cb> <queue> <value>`: committed, as part of that `Cm`;
 //! `Pr <cb> <width>x<height> <kind> c<colour MTLPixelFormat> d<depth MTLPixelFormat>`: a render pass (attachment 0's
