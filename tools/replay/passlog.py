@@ -4,7 +4,7 @@
 
 Usage: passlog.py LOG [--frames A-B] [--gpu OUT/gpu.csv] [--dump FRAME]
 Per frame: render encoders (and their load/store), clear passes, compute encoders, queue and
-producer barriers, ECL barriers, fence waits/signals, carried passes (K), UAV barriers kept inside a
+producer barriers, ECL barrier encoders (ecl_folded: calls without one, M4DX_ECL_FOLD), fence waits/signals, carried passes (K), UAV barriers kept inside a
 pass (h), pipelines created (A lines, with how many only read UAVs from vertex-side stages); consecutive render encoders with identical
 attachments and what separated them; clears whose target is the next pass's attachment.
 """
@@ -59,8 +59,12 @@ def analyse(ev):
         if k == 'S':
             st['submits'] += 1
             between.add('submit')
+        elif k == 'X' and t[1:] == ['f']:
+            st['ecl_folded'] += 1
         elif k == 'X':
             st['ecl_barriers'] += 1
+            if t[1:] == ['k']:  # this call's `X f` got an encoder after all
+                st['ecl_folded'] -= 1
         elif k == 'L':
             st['lists'] += 1
             between.add('list')

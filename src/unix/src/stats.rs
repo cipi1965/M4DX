@@ -165,7 +165,12 @@ pub const FENCE_RELEASES: usize = 84;
 pub const FENCE_RELEASE_DEFERRED: usize = 85;
 // DLSS upscales run on Metal's temporal scaler (count only, upscale.rs).
 pub const UPSCALES: usize = 86;
-const N_SLOTS: usize = 87;
+// The barrier encoder at the start of an ExecuteCommandLists call (count only, queue.rs ecl_fold): calls that had
+// none with M4DX_ECL_FOLD=1, their first encoders waiting instead, and calls that got one (all of them without the
+// flag). In neither: calls on an idle queue and calls without lists, which need no barrier.
+pub const ECL_FOLDED: usize = 87;
+pub const ECL_KEPT: usize = 88;
+const N_SLOTS: usize = 89;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -178,7 +183,7 @@ const NAMES: [&str; N_SLOTS] = [
     "shared_signals", "shared_waits", "gpu_event_signals", "gpu_event_waits", "gpu_event_empty_commits",
     "stereo_present_gpu", "stereo_snap_gpu", "rtc_copies", "rtc_twins", "clears_batched", "clears_carried",
     "spec_dropped_encoders", "spec_dropped_barriers", "present_backpressure", "present_dropped",
-    "gpu_event_wait_flushes", "fence_releases", "fence_release_deferred", "upscales"];
+    "gpu_event_wait_flushes", "fence_releases", "fence_release_deferred", "upscales", "ecl_folded", "ecl_kept"];
 
 struct Slot {
     n: AtomicU64,

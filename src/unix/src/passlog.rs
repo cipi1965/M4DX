@@ -3,7 +3,9 @@
 //! encoded at Close are written when they are committed). For tools/replay/passlog.py.
 //!
 //! Lines: `S <queue> <frame>` (an ExecuteCommandLists call), `L` (a list starts), `X` (the call's
-//! leading barrier), `R ...` (render encoder opened: attachments with load/store), `r <draws> <end
+//! leading barrier: an encoder), `X f` (no encoder for it: the call's first encoders wait instead, their `Q`
+//! lines; M4DX_ECL_FOLD), `X k` (after an `X f`: an encoder after all, at the end of the call's first command buffer),
+//! `R ...` (render encoder opened: attachments with load/store), `r <draws> <end
 //! reason>` (it ended), `C`/`c <n> <end reason>` (compute encoder: dispatches and copies), `K ...`
 //! (a clear pass), `k rts` (SetRenderTargets of the same views kept the pass open), `k` (the pass stays open for the next list, Carry), `kn <why>` (it can't: Interp::carry_block), `k p` (a list of only state and barriers handed the previous list's pass on, M4DX_PASS_KEEP), `kb` (a transition kept in the open pass, M4DX_PASS_KEEP; `kw <after> <before>` when a later UAV-writing draw must end the pass), `B <tex> <before> <after>` (a D3D12 barrier), `Q <after> <before>` (a queue
 //! barrier taken by an encoder), `P <stages>` (a producer barrier), `W`/`G` (fence wait / signal

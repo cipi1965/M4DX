@@ -303,6 +303,17 @@ pub fn begin(cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
     }
 }
 
+/// M4DX_ECL_FOLD (queue.rs ecl_fold_end): `cb`, about to end with no encoder in it, has CPU jobs. They read
+/// timestamps of earlier command buffers once `cb` has completed (`drain`), so it must not complete before those:
+/// it needs an encoder that waits for all earlier work. False if a deferred stamp gets it one anyway (`settle`).
+pub fn job_needs_encoder(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> bool {
+    if !cpu_mode() || OPEN.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let k = key(cb);
+    !DEFER.with(|d| d.borrow().iter().any(|x| x.cb == k)) && cpu_lock().open.iter().any(|(o, _)| *o == k)
+}
+
 /// Whether `cb` has timestamps waiting to be resolved.
 pub fn pending(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> bool {
     let k = key(cb);

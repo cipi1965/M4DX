@@ -12,6 +12,7 @@
   u_*                        UAV-barrier waits by the stages they wait for (M4DX_UAV_TRACK); u_list_start_all:
                              a list's first one waiting for every shader stage
   v_geo / v_geo_all          deferred geometry waits taken by draws / those waiting for every stage
+  X_ecl / X_ecl_folded       ExecuteCommandLists calls with a barrier encoder / without (M4DX_ECL_FOLD: in Q_all)
 and, per frame, compute encoders whose first wait includes render stages (first_wait_compute_on_render) and
 render encoders whose first wait includes Dispatch (first_wait_render_on_compute).
 usage: barrier_census.py LOG [A-B]"""
@@ -73,8 +74,11 @@ for line in open(log):
     elif k == 'v':
         c['v_geo'] += 1
         if int(t[1], 16) == ALL: c['v_geo_all'] += 1
+    elif k == 'X' and t[1:] == ['f']:
+        c['X_ecl_folded'] += 1
     elif k == 'X':
         c['X_ecl'] += 1
+        if t[1:] == ['k']: c['X_ecl_folded'] -= 1  # this call's `X f` got an encoder after all
     if k in ('R', 'C'):
         first_in_list = False
 keys = sorted({k for c in frames.values() for k in c})

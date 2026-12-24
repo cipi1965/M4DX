@@ -80,7 +80,7 @@ def parse(path, a, b):
                 c[('kind', 'uav', cl)] += 1
             if why & (TR_D | TR_N | TR_U):
                 c[('kind', 'transition', cl)] += 1
-        elif k == 'X':
+        elif k == 'X' and t[1:] != ['f']:  # `X f`: a call without the barrier encoder (M4DX_ECL_FOLD)
             c[('m', 'X', 'internal')] += 1
             c[('m', 'X', '*')] += 1
             c[('m', '*', 'internal')] += 1
