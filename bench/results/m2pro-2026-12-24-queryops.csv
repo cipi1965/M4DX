@@ -1,0 +1,7 @@
+# Apple M2 Pro (applegpu_g14s), macOS Version 27.2.1 (Build 26B131)
+# 267 queries, 60 rounds, sums correct
+# GPU clock 1387 MHz, 91 % of the time at its highest state
+arm,us_per_encoder,q1,q3,us_without_the_empty_encoder
+empty,1.30,1.26,1.36,0.00
+serial,247.45,244.74,249.81,246.15
+parallel,3.17,2.62,3.28,1.87
