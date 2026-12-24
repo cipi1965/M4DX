@@ -84,7 +84,7 @@ Run on an idle GPU. Together they take about a minute.
 
 | Program | Question | Reading the result |
 |---|---|---|
-| `vfetch` (`--code` compiles only, no GPU work) | Does the M2 Pro's driver read vertices byte by byte, and what does it cost? | `code` lines near 140 / 278 bytes for `pos` mean yes; nearly equal values mean drop it. The shaders are tiny, so the time ratio is an upper bound |
+| `vfetch` (`--code` compiles only, no GPU work) | What do byte-by-byte vertex reads cost? The M2 Pro's driver does make them: `--code` gave pos 140 / 278 bytes, ue 206 / 400, full 230 / 662, packed 198 / 344 (fixed / dynamic, macOS 27.2.1, 2026-12-24). The M5 Max: 232 / 254, 294 / 330, 304 / 368, 302 / 374 | The shaders are tiny, so the time ratio is an upper bound |
 | `queryops` | Price of the one-thread query kernel | serial minus parallel under 50 us: drop. Over 100 us: also consider adding up on the CPU, as `M4DX_TS_MODE=cpu` does for timestamps, which removes three encoders |
 | `descread` (build it for x86_64) | Price of reading a descriptor back | Under 40 ns per slot through Rosetta: drop |
 
