@@ -458,6 +458,9 @@ impl Swapchain {
             waited_ms += 1000;
             if waited_ms % 10_000 == 0 {
                 eprintln!("m4dx: present thread: frame {first} not rendered after {} s", waited_ms / 1000);
+                if waited_ms == 10_000 {
+                    crate::faultlog::stall(Arc::as_ptr(&self.queue) as u64, pq.main_tl.value(), first_tl);
+                }
             }
         }
         let mut job = take_newest(pq, mail, None);
