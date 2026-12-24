@@ -92,8 +92,7 @@ pub const TS_MATERIALIZED: usize = 49;
 pub const SUBMIT_THREAD_CPU: usize = 50;
 pub const QUEUE_PAR_CPU: usize = 51;
 // research/gpu_wait_contention.md. gpu_errors: commits whose feedback reported an error (count only).
-// wait_gated: M4DX_WAIT_GATE queue Waits held on the queue's thread until the fence value was signalled or
-// promised by an encoded GPU signal (time = how long). wait_check_bad / wait_long (M4DX_WAIT_CHECK, count only):
+// wait_gated: M4DX_WAIT_GATE queue Waits held on the queue's thread until the GPU could get past them (time = how long). wait_check_bad / wait_long (M4DX_WAIT_CHECK, count only):
 // queue Waits the GPU went past with the fence below the value, and Waits that took over 1 s on the GPU.
 pub const GPU_ERRORS: usize = 52;
 pub const WAIT_GATED: usize = 53;
@@ -165,7 +164,20 @@ pub const FENCE_RELEASES: usize = 84;
 pub const FENCE_RELEASE_DEFERRED: usize = 85;
 // DLSS upscales run on Metal's temporal scaler (count only, upscale.rs).
 pub const UPSCALES: usize = 86;
-const N_SLOTS: usize = 87;
+// M4DX_WAIT_GATE (gate.rs), count only unless said: how each queue Wait got to the GPU. gate_reached / gate_encoded: at once, the
+// value was there / a GPU signal of it encoded. gate_released: on another queue's Signal of it on the GPU event (or an
+// earlier one of its own), at once or after a hold. gate_refused_holding / gate_refused_ahead: held although such a Signal was called,
+// because the signalling queue's thread was holding a Wait itself / wasn't, but had an unresolved one queued ahead of
+// the Signal. gate_late_hold (count and time): a queue's thread held a Wait ahead of a Signal another queue's Wait had
+// already been released to. gate_yielded: let go for an app thread blocked on the queue. All held: wait_gated.
+pub const GATE_REACHED: usize = 87;
+pub const GATE_ENCODED: usize = 88;
+pub const GATE_RELEASED: usize = 89;
+pub const GATE_REFUSED_HOLDING: usize = 90;
+pub const GATE_REFUSED_AHEAD: usize = 91;
+pub const GATE_LATE_HOLD: usize = 92;
+pub const GATE_YIELDED: usize = 93;
+const N_SLOTS: usize = 94;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -178,7 +190,8 @@ const NAMES: [&str; N_SLOTS] = [
     "shared_signals", "shared_waits", "gpu_event_signals", "gpu_event_waits", "gpu_event_empty_commits",
     "stereo_present_gpu", "stereo_snap_gpu", "rtc_copies", "rtc_twins", "clears_batched", "clears_carried",
     "spec_dropped_encoders", "spec_dropped_barriers", "present_backpressure", "present_dropped",
-    "gpu_event_wait_flushes", "fence_releases", "fence_release_deferred", "upscales"];
+    "gpu_event_wait_flushes", "fence_releases", "fence_release_deferred", "upscales",
+    "gate_reached", "gate_encoded", "gate_released", "gate_refused_holding", "gate_refused_ahead", "gate_late_hold", "gate_yielded"];
 
 struct Slot {
     n: AtomicU64,

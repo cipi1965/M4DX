@@ -76,12 +76,21 @@ pub struct Timeline {
     cv: Condvar,
 }
 
+/// `value` for `fence` once the timeline reaches `at`.
+struct Forward {
+    at: u64,
+    fence: FenceTarget,
+    value: u64,
+    /// Also signalled on the GPU, right after the timeline event's signal of this value (0: not).
+    gpu_at: u64,
+}
+
 #[derive(Default)]
 struct TimelineState {
     /// Completed commits above `done` (one below them hasn't reported yet).
     above: BTreeSet<u64>,
     /// Fence values to forward once `done` reaches the first element, in registration order.
-    fwd: std::collections::VecDeque<(u64, FenceTarget, u64)>,
+    fwd: std::collections::VecDeque<Forward>,
     /// Forwards registered so far, and how many of them the queue has already signalled on the GPU
     /// (`take_unsignalled_forwards`): each is signalled on the GPU at most once.
     registered: u64,
@@ -114,6 +123,17 @@ impl Timeline {
         self.gpu.load(Ordering::Acquire) >= value && self.ev.signaledValue() >= value
     }
 
+    /// Whether a GPU signal encoded after commit `at` has landed as the CPU sees it: the GPU does it right after the timeline
+    /// event's own signal of `at` (`Queue::signal_gpu`). No lock taken: called under a fence's.
+    pub fn reached(&self, at: u64) -> bool {
+        self.done.load(Ordering::Acquire) >= at || self.ev.signaledValue() >= at
+    }
+
+    /// Runs `f` on the fence listener's queue once the timeline event reaches `at`.
+    pub fn notify(&self, at: u64, f: impl Fn() + 'static) {
+        crate::device::listen(&self.ev, at, f);
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, TimelineState> {
         self.st.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -132,13 +152,16 @@ impl Timeline {
         }
         self.done.store(done, Ordering::Release);
         let mut ready = Vec::new();
-        while st.fwd.front().is_some_and(|(at, _, _)| *at <= done) {
+        while st.fwd.front().is_some_and(|f| f.at <= done) {
             ready.extend(st.fwd.pop_front());
         }
         drop(st);
         // Forwards first: a `wait` that returns (a rewind's wait_idle) finds them landed.
-        for (_, f, v) in ready {
-            crate::device::Fence::forward_landed(&f, v);
+        for f in ready {
+            // The GPU signal that took this forward over has landed already: an app may have seen the value and rewound the
+            // fence before this feedback came, and must not get the old value back.
+            let late = f.gpu_at != 0 && self.ev.signaledValue() >= f.gpu_at;
+            crate::device::Fence::forward_landed(&f.fence, f.value, late);
         }
         self.landed.fetch_max(done, Ordering::AcqRel);
         let _g = self.lock();
@@ -150,10 +173,10 @@ impl Timeline {
         let mut st = self.lock();
         if self.done.load(Ordering::Acquire) >= at {
             drop(st);
-            crate::device::Fence::forward_landed(&f, value);
+            crate::device::Fence::forward_landed(&f, value, false);
             return;
         }
-        st.fwd.push_back((at, f, value));
+        st.fwd.push_back(Forward { at, fence: f, value, gpu_at: 0 });
         st.registered += 1;
     }
 
@@ -164,17 +187,18 @@ impl Timeline {
     }
 
     /// The forwards still to land that the queue hasn't signalled on the GPU yet, one per fence (its highest value), in
-    /// registration order; they count as signalled from now on. A second GPU signal of one, encoded behind more work (a
+    /// registration order; they count as signalled from now on, behind the timeline event's signal of `at`. A second GPU signal of one, encoded behind more work (a
     /// Wait), could land after another queue had taken the fence higher and lower it again.
-    pub fn take_unsignalled_forwards(&self) -> Vec<(FenceTarget, u64)> {
+    pub fn take_unsignalled_forwards(&self, at: u64) -> Vec<(FenceTarget, u64)> {
         let mut st = self.lock();
         let skip = st.fwd.len().saturating_sub((st.registered - st.gpu_signalled) as usize);
         st.gpu_signalled = st.registered;
         let mut out: Vec<(FenceTarget, u64)> = Vec::new();
-        for (_, f, v) in st.fwd.iter().skip(skip) {
-            match out.iter_mut().find(|(g, _)| Arc::ptr_eq(g, f)) {
-                Some((_, w)) => *w = (*w).max(*v),
-                None => out.push((f.clone(), *v)),
+        for f in st.fwd.iter_mut().skip(skip) {
+            f.gpu_at = at;
+            match out.iter_mut().find(|(g, _)| Arc::ptr_eq(g, &f.fence)) {
+                Some((_, w)) => *w = (*w).max(f.value),
+                None => out.push((f.fence.clone(), f.value)),
             }
         }
         out
