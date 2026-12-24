@@ -242,10 +242,10 @@ fn settle(cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
     let Some(first) = d.first() else { return };
     let ts = unsafe { &*first.ts };
     let enc = match (cb.computeCommandEncoder(), ts.pad.as_ref()) {
-        (Some(enc), Some(pad)) => {
+        (Some(enc), Some(_)) => {
             crate::stats::barrier_kind("ts_tail", MTLStages::All.bits() as u64, hold_stages(false).bits() as u64);
             enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, hold_stages(false), MTL4VisibilityOptions::None);
-            unsafe { enc.fillBuffer_range_value(pad, objc2_foundation::NSRange { location: 0, length: 4 }, 0) };
+            ts.fill_pad(&enc);
             Some(enc)
         }
         (enc, _) => {
@@ -305,7 +305,7 @@ pub fn begin(cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
 
 /// M4DX_ECL_FOLD (queue.rs ecl_fold_end): `cb`, about to end with no encoder in it, has CPU jobs. They read
 /// timestamps of earlier command buffers once `cb` has completed (`drain`), so it must not complete before those:
-/// it needs an encoder that waits for all earlier work. False if a deferred stamp gets it one anyway (`settle`).
+/// it needs an encoder that waits for all earlier work (with work in it: `fill_pad`). False if a deferred stamp gets it one anyway (`settle`).
 pub fn job_needs_encoder(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> bool {
     if !cpu_mode() || OPEN.load(Ordering::Relaxed) == 0 {
         return false;
@@ -447,11 +447,18 @@ impl Timestamps {
     /// encoder): a 4-byte fill first, so the encoder isn't dropped as empty (its stamps would never be written)
     /// if no work follows. Later work in it runs after the stamp, as in the next encoder (case 2 of `inline`).
     pub fn write_in_kept(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, enc: InlineEnc<'_>, dst: &Arc<Buffer>, offset: u64) -> Result<(), &'static str> {
-        if let (InlineEnc::Compute(e), Some(pad)) = (&enc, self.pad.as_ref()) {
-            unsafe { e.fillBuffer_range_value(pad, objc2_foundation::NSRange { location: 0, length: 4 }, 0) };
+        if let InlineEnc::Compute(e) = &enc {
+            self.fill_pad(e);
         }
         crate::stats::count(crate::stats::TS_KEPT, 1);
         self.write_in(cb, enc, dst, offset)
+    }
+
+    /// A 4-byte fill in `enc`, so it isn't empty (M4DX_TS_INLINE; an empty encoder is dropped).
+    pub fn fill_pad(&self, enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>) {
+        if let Some(pad) = &self.pad {
+            unsafe { enc.fillBuffer_range_value(pad, objc2_foundation::NSRange { location: 0, length: 4 }, 0) };
+        }
     }
 
     /// M4DX_TS_INLINE with no encoder open on `cb`: the stamp goes at the start of the next encoder begun

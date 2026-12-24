@@ -715,7 +715,7 @@ impl Queue {
         }
         let cb = self.begin(st)?;
         ecl_kept("X");
-        encode_ecl_barrier(&cb)?;
+        encode_ecl_barrier(&cb, None)?;
         crate::timestamps::end(&cb);
         Some(Mtl(cb))
     }
@@ -1070,7 +1070,7 @@ fn spec_miss_why(carried: bool, actual: &ChunkIn, guess: &ChunkIn) -> &'static s
             if enc_fold() && !lists.is_empty() {
                 ecl_open(&c)?;
             } else {
-                encode_ecl_barrier(&c).ok_or("no compute encoder")?;
+                encode_ecl_barrier(&c, None).ok_or("no compute encoder")?;
             }
         }
         let tailed = tail.is_some();
@@ -1090,7 +1090,7 @@ fn spec_miss_why(carried: bool, actual: &ChunkIn, guess: &ChunkIn) -> &'static s
             if carry.is_none() && clears.is_empty() && i + 1 < lists.len() && chunk_due(group_start) {
                 crate::stats::count(crate::stats::QUEUE_CHUNKS, 1);
                 if std::mem::take(&mut fold) {
-                    ecl_fold_end(&c, group_start.0)?;
+                    ecl_fold_end(&self.device, &c, group_start.0)?;
                 }
                 self.end_and_commit(st, &c);
                 c = self.begin(st).ok_or("no command buffer")?;
@@ -1099,7 +1099,7 @@ fn spec_miss_why(carried: bool, actual: &ChunkIn, guess: &ChunkIn) -> &'static s
         }
         let carried = match carry.take() {
             Some(k) => {
-                end_chunk_carry(k, &mut ecl, &c, last);
+                end_chunk_carry(k, &mut tail, &mut ecl, &c, last);
                 if crate::passlog::on() {
                     crate::passlog::write(&crate::passlog::take());
                 }
@@ -1109,7 +1109,7 @@ fn spec_miss_why(carried: bool, actual: &ChunkIn, guess: &ChunkIn) -> &'static s
         };
         ecl_close(&c);
         if fold {
-            ecl_fold_end(&c, group_start.0)?;
+            ecl_fold_end(&self.device, &c, group_start.0)?;
         }
         crate::passlog::line(|| "U p".to_string());
         self.end_and_commit(st, &c);
@@ -1326,7 +1326,7 @@ fn spec_miss_why(carried: bool, actual: &ChunkIn, guess: &ChunkIn) -> &'static s
                             if enc_fold() {
                                 ecl_open(&c)?;
                             } else {
-                                encode_ecl_barrier(&c).ok_or("no compute encoder")?;
+                                encode_ecl_barrier(&c, None).ok_or("no compute encoder")?;
                             }
                         }
                     }
@@ -1348,7 +1348,7 @@ fn spec_miss_why(carried: bool, actual: &ChunkIn, guess: &ChunkIn) -> &'static s
                 let n = encoders_here().wrapping_sub(chunk_start.0);
                 if (chunk_enc != 0 && n >= chunk_enc) || (chunk_us != 0 && chunk_start.1.elapsed().as_micros() as u64 >= chunk_us) {
                     if std::mem::take(&mut fold) {
-                        ecl_fold_end(&c, chunk_start.0)?;
+                        ecl_fold_end(&self.device, &c, chunk_start.0)?;
                     }
                     crate::passlog::line(|| format!("U {n}"));
                     crate::stats::count(crate::stats::QUEUE_CHUNKS, 1);
@@ -1368,7 +1368,7 @@ fn spec_miss_why(carried: bool, actual: &ChunkIn, guess: &ChunkIn) -> &'static s
         }
         if let Some(c) = cb {
             if fold {
-                ecl_fold_end(&c, chunk_start.0)?;
+                ecl_fold_end(&self.device, &c, chunk_start.0)?;
             }
             self.end_and_commit(&mut st, &c);
         }
@@ -1457,12 +1457,15 @@ struct ChunkOut {
 /// M4DX_QUEUE_THREADS: ends the render pass a chunk's last list left open, as `submit_now` ends the last
 /// one of a call. Before another chunk of the call (`!last`), which has no ExecuteCommandLists barrier
 /// and can't continue the pass, what the list's barriers left pending (Sync::tail) is issued here as
-/// the end-of-list barrier.
-fn end_chunk_carry(k: Carry, ecl: &mut Option<crate::discard::Ecl>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, last: bool) {
+/// the end-of-list barrier. `next`: the state for the next chunk.
+fn end_chunk_carry(k: Carry, next: &mut Option<SyncTail>, ecl: &mut Option<crate::discard::Ecl>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, last: bool) {
     let mut none = crate::discard::Ecl::default();
     let e = ecl.as_mut().unwrap_or(&mut none);
     let tail = if last { None } else { k.sync.tail() };
-    k.end(&e.scan, u32::MAX, &mut e.undef);
+    let again = k.end(&e.scan, u32::MAX, &mut e.undef);
+    if let Some(t) = next {
+        t.ecl_back(again);
+    }
     if let Some((after, before)) = tail {
         encode_tail_barrier(cb, after, before);
     }
@@ -1601,10 +1604,15 @@ fn new_cenc(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &'static str) -> Op
     cb.computeCommandEncoder()
 }
 
-/// The ExecuteCommandLists barrier encoder (see `Queue::ecl_barrier`), at the start of `cb`.
-fn encode_ecl_barrier(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> Option<()> {
+/// The ExecuteCommandLists barrier encoder (see `Queue::ecl_barrier`), at the start of `cb`. With `fill`, a 4-byte
+/// fill runs in it after the wait, for when `cb` itself has to run after all earlier work (ecl_fold_end): an encoder
+/// without work may be dropped as empty (timestamps::settle).
+fn encode_ecl_barrier(cb: &ProtocolObject<dyn MTL4CommandBuffer>, fill: Option<&crate::timestamps::Timestamps>) -> Option<()> {
     let enc = new_cenc(cb, "ecl")?;
     enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Dispatch | MTLStages::Blit, MTL4VisibilityOptions::Device);
+    if let Some(ts) = fill {
+        ts.fill_pad(&enc);
+    }
     enc.barrierAfterStages_beforeQueueStages_visibilityOptions(MTLStages::Dispatch | MTLStages::Blit, MTLStages::All, MTL4VisibilityOptions::Device);
     enc.endEncoding();
     Some(())
@@ -1656,13 +1664,14 @@ fn ecl_kept(what: &'static str) {
 /// (`enc0`: encoders_here() when it began). Every encoder in it waited for all earlier work, so it completes
 /// after the command buffers before it, as with the barrier encoder. One without encoders may complete before
 /// them. That matters only to a ResolveQueryData done by a CPU job when this command buffer completes, from
-/// timestamps earlier ones wrote: then it gets the barrier encoder after all (`X k`). Otherwise nothing waits
-/// for it alone: the queue's timeline and its event signals wait for every earlier commit, as they do for the
-/// empty commit of a Signal after a Wait (Queue::signal_gpu).
-fn ecl_fold_end(cb: &ProtocolObject<dyn MTL4CommandBuffer>, enc0: u32) -> Result<(), &'static str> {
+/// timestamps earlier ones wrote: then it gets the barrier encoder after all (`X k`), with a fill in it.
+/// Otherwise nothing waits for it alone: the queue's timeline and its event signals wait for every earlier commit,
+/// as they do for the empty commit of a Signal after a Wait (Queue::signal_gpu).
+fn ecl_fold_end(device: &Device, cb: &ProtocolObject<dyn MTL4CommandBuffer>, enc0: u32) -> Result<(), &'static str> {
     if encoders_here() == enc0 && crate::timestamps::job_needs_encoder(cb) {
         ecl_kept("X k");
-        return encode_ecl_barrier(cb).ok_or("no compute encoder");
+        let ts = device.timestamps.get().and_then(|t| t.as_ref().ok());
+        return encode_ecl_barrier(cb, ts).ok_or("no compute encoder");
     }
     crate::stats::count(crate::stats::ECL_FOLDED, 1);
     Ok(())
@@ -2004,7 +2013,7 @@ impl EncodeContext {
         }
         let carried = match carry.take() {
             Some(k) => {
-                end_chunk_carry(k, &mut ecl, &cur, last);
+                end_chunk_carry(k, &mut tail, &mut ecl, &cur, last);
                 log.extend(crate::passlog::take());
                 !last
             }
@@ -2394,6 +2403,9 @@ impl Encoder {
                                 it.prim(), c.start_vertex as _, c.vertex_count as _, c.instance_count as _, c.start_instance as _,
                             )
                         };
+                        if surely_draws(c.vertex_count, c.instance_count) {
+                            it.sync.worked(Sync::RENDER);
+                        }
                         crate::stats::lap(t, crate::stats::OP_DRAW_CALL);
                     }
                 }
@@ -2441,6 +2453,9 @@ impl Encoder {
                                 it.prim(), c.index_count as _, ty, ib.gpu_va + start, len as _, c.instance_count as _, c.base_vertex as _, c.start_instance as _,
                             )
                         };
+                        if len > 0 && surely_draws(c.index_count, c.instance_count) {
+                            it.sync.worked(Sync::RENDER);
+                        }
                         crate::stats::lap(t, crate::stats::OP_DRAW_CALL);
                     }
                 }
@@ -3589,6 +3604,7 @@ impl Encoder {
                     k.producer = std::mem::replace(&mut it.sync.producer, MTLStages::empty());
                     k.geo_pass = std::mem::take(&mut it.sync.geo_pass);
                     k.geo_drawn = std::mem::take(&mut it.sync.geo_drawn);
+                    k.ecl_unproven = std::mem::replace(&mut it.sync.ecl_unproven, MTLStages::empty());
                     k
                 } else {
                     std::mem::take(&mut it.sync)
@@ -4180,17 +4196,18 @@ impl Encoder {
             MTLSize { width: c.x as _, height: c.y as _, depth: c.z as _ },
             p.tg_size,
         );
+        it.sync.worked(Sync::COMPUTE);
         Ok(())
     }
 
     /// A draw with a GS/HS/DS pipeline: object/mesh threadgroups per gsemu, with the draw
     /// arguments and draw info in upload memory at kIRArgumentBufferDrawArgumentsBindPoint (4)
     /// and kIRArgumentBufferUniformsBindPoint (5), and for tessellation the tessellator tables
-    /// at kIRRuntimeTessellatorTablesBindPoint (7).
+    /// at kIRRuntimeTessellatorTablesBindPoint (7). False: nothing was drawn.
     #[allow(clippy::too_many_arguments)]
-    fn emulated_draw(&self, it: &Interp, up: &mut UploadRing, done: u64, retire: u64, emu: crate::pipeline::Emu, indexed: Option<(bool, u64, u32, i32)>, count: u32, instances: u32, start_vertex: u32, start_instance: u32) {
+    fn emulated_draw(&self, it: &Interp, up: &mut UploadRing, done: u64, retire: u64, emu: crate::pipeline::Emu, indexed: Option<(bool, u64, u32, i32)>, count: u32, instances: u32, start_vertex: u32, start_instance: u32) -> bool {
         use crate::gsemu;
-        let Some(prim) = gsemu::Prim::from_d3d(it.topology) else { return };
+        let Some(prim) = gsemu::Prim::from_d3d(it.topology) else { return false };
         let d = match emu {
             crate::pipeline::Emu::Geometry(cfg) => gsemu::geometry(&cfg, prim, indexed, count, instances, start_vertex, start_instance),
             crate::pipeline::Emu::Tessellation(mut cfg) => {
@@ -4203,9 +4220,9 @@ impl Encoder {
             }
         };
         if d.object_tg_count.0 == 0 || d.object_tg_count.1 == 0 {
-            return;
+            return false;
         }
-        let Some((cpu, gpu)) = up.alloc(&self.device, gsemu::SCRATCH_SIZE, done, retire) else { return };
+        let Some((cpu, gpu)) = up.alloc(&self.device, gsemu::SCRATCH_SIZE, done, retire) else { return false };
         gsemu::write_scratch(&d, cpu);
         let enc = it.enc.as_ref().unwrap();
         self.tset(gpu, 4);
@@ -4213,7 +4230,7 @@ impl Encoder {
         if let crate::pipeline::Emu::Tessellation(_) = emu {
             match self.device.tessellator_tables() {
                 Some(va) => self.tset(va, 7), // kIRRuntimeTessellatorTablesBindPoint
-                None => return,
+                None => return false,
             }
         }
         enc.setArgumentTable_atStages(&self.table, MTLRenderStages::Object | MTLRenderStages::Mesh | MTLRenderStages::Fragment);
@@ -4228,6 +4245,7 @@ impl Encoder {
             MTLSize { width: d.object_tg_size as _, height: 1, depth: 1 },
             MTLSize { width: d.mesh_tg_size as _, height: 1, depth: 1 },
         );
+        true
     }
 
     /// A strip draw whose PSO cut value isn't Metal's (see strip_cut_rewrite): copies the draw's
@@ -4587,7 +4605,9 @@ impl Encoder {
             }
             unsafe { std::ptr::write_unaligned(info.add(5), flags) };
         }
-        self.emulated_draw(it, up, done, retire, emu, indexed, count, instances, start_vertex, start_instance);
+        if self.emulated_draw(it, up, done, retire, emu, indexed, count, instances, start_vertex, start_instance) {
+            it.sync.worked(Sync::RENDER);
+        }
         self.so_after_draw(cb, it, up, done, retire, count, instances)
     }
 
@@ -5102,6 +5122,7 @@ impl Encoder {
         let k = it.carry.take().unwrap();
         it.sync.producer |= k.sync.producer;
         it.sync.geo_pass |= k.sync.geo_pass;
+        it.sync.ecl_unproven |= k.sync.ecl_unproven;
         for a in attachments(it.rts.as_ref()) {
             if a != 0 && !it.sync.attachments.contains(&a) {
                 it.sync.attachments.push(a);
@@ -5728,12 +5749,16 @@ pub(crate) struct Carry {
 
 impl Carry {
     /// Ends the pass as the list that opened it would have, at `pos` of `scan` (discard store actions).
-    fn end(mut self, scan: &crate::discard::Scan, pos: u32, undef: &mut crate::discard::Undef) {
+    /// Returns the stages of M4DX_ECL_FOLD's wait that the next encoder of the kind still needs (Sync::ecl_unproven):
+    /// the list's SyncTail was taken while the pass was open.
+    fn end(mut self, scan: &crate::discard::Scan, pos: u32, undef: &mut crate::discard::Undef) -> MTLStages {
+        let again = std::mem::replace(&mut self.sync.ecl_unproven, MTLStages::empty());
         crate::stats::pass_end(crate::stats::PASS_END_LIST);
         crate::passlog::ev(|| format!("r {} {}", self.draws, crate::stats::pass_end_name(crate::stats::PASS_END_LIST)));
         resolve_stores(&self.enc, std::mem::take(&mut self.dstore), scan, pos, undef);
         self.sync.end(ProtocolObject::from_ref(&*self.enc), Sync::RENDER);
         self.enc.endEncoding();
+        again
     }
 }
 
@@ -5854,8 +5879,10 @@ impl Interp {
     fn end_carry(&mut self) {
         if let Some(k) = self.carry.take() {
             let tail = k.sync.tail();
-            k.end(&self.scan, self.pos, &mut self.undef);
+            let again = k.end(&self.scan, self.pos, &mut self.undef);
             self.sync.inherit(tail);
+            self.sync.ecl_unproven |= again;
+            self.sync.ecl_back(again);
         }
     }
 
@@ -5960,6 +5987,12 @@ impl Interp {
             }
         }
     }
+}
+
+/// A draw of `count` vertices or indices surely runs vertex work (Sync::worked): enough for one primitive of any
+/// topology but a patch, and at least one instance.
+fn surely_draws(count: u32, instances: u32) -> bool {
+    count >= 3 && instances > 0
 }
 
 fn read<T: Copy>(rec: &[u8]) -> Result<T, &'static str> {
@@ -6120,6 +6153,11 @@ struct Sync {
     /// list in the SyncTail until an encoder takes it (`taken`). That one's producer barrier then orders the later
     /// encoders of its kind (producer_scope).
     ecl_wait: MTLStages,
+    /// M4DX_ECL_FOLD: the kinds whose `ecl_wait` the open encoder took without any work since that surely runs on the
+    /// GPU (`worked`: a draw or dispatch with nonzero counts; not ExecuteIndirect, whose counts aren't known, nor a
+    /// pass's loads, clears and stores). Whether Metal passes a wait on through an encoder or a stage without work
+    /// isn't known, so if it ends like that the wait stays for the next encoder of the kind too (`ecl_back`).
+    ecl_unproven: MTLStages,
     /// M4DX_COPY_NARROW: the last D3D12 state each resource was transitioned to in this call.
     states: Vec<(u64, u32)>,
     /// (after, before) stages of the D3D12 barriers recorded since the pending barrier was last taken
@@ -6265,6 +6303,15 @@ impl SyncTail {
     fn call_start() -> SyncTail {
         SyncTail { pending: Sync::slots(MTLStages::All, MTLStages::All), ecl_wait: Sync::COMPUTE | Sync::RENDER, ..SyncTail::default() }
     }
+
+    /// `Sync::ecl_back` for a carried render pass that ended after its list's tail was taken (Carry::end's result).
+    fn ecl_back(&mut self, stages: MTLStages) {
+        if !stages.is_empty() {
+            Sync::or_into(&mut self.pending, MTLStages::All, stages);
+            self.ecl_wait |= stages;
+            crate::stats::barrier_kind("ecl_again", MTLStages::All.bits() as u64, stages.bits() as u64);
+        }
+    }
 }
 
 impl Default for Sync {
@@ -6280,7 +6327,7 @@ impl Default for Sync {
         let geo_wait = if narrow_stages() { MTLStages::All } else { MTLStages::empty() };
         let uav_access = if uav_track() { Sync::SHADERS } else { MTLStages::empty() };
         let start = Sync::slots(start.0, start.1);
-        Sync { inpass_rr: false, inpass_last: (MTLStages::empty(), MTLStages::empty()), pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_res: Vec::new(), rr: false, geo_drawn: false, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, uav_geo_deferred: true, tailed: false, app: start, int_before: MTLStages::empty(), ecl_wait: MTLStages::empty(), states: Vec::new(), recorded: None, dov: DispatchDeps::default(), rr_keys: Vec::new(), qcov: None, crun: None, rtf: None }
+        Sync { inpass_rr: false, inpass_last: (MTLStages::empty(), MTLStages::empty()), pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_res: Vec::new(), rr: false, geo_drawn: false, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, uav_geo_deferred: true, tailed: false, app: start, int_before: MTLStages::empty(), ecl_wait: MTLStages::empty(), ecl_unproven: MTLStages::empty(), states: Vec::new(), recorded: None, dov: DispatchDeps::default(), rr_keys: Vec::new(), qcov: None, crun: None, rtf: None }
     }
 }
 
@@ -6390,11 +6437,31 @@ impl Sync {
         }
         self.app[k] = None;
         self.int_before &= !Sync::KINDS[k];
+        self.ecl_unproven |= self.ecl_wait & Sync::KINDS[k];
         self.ecl_wait &= !Sync::KINDS[k];
         // The pending barrier was taken in full: no recorded D3D12 barrier is left for the list's end.
         if self.pending.iter().all(|p| p.is_none()) {
             self.recorded = None;
         }
+    }
+
+    /// The open encoder (running `stages`) got work that surely runs on the GPU, after the barriers it took so far:
+    /// its producer barrier passes M4DX_ECL_FOLD's wait on (`ecl_unproven`).
+    fn worked(&mut self, stages: MTLStages) {
+        self.ecl_unproven &= !stages;
+    }
+
+    /// The open encoder (running `stages`) ends. If it took M4DX_ECL_FOLD's wait and had no work that surely runs,
+    /// the next encoder of the kind waits for everything as well (M4DX_STATS `barrier_kinds` `ecl_again`).
+    fn ecl_back(&mut self, stages: MTLStages) {
+        let s = self.ecl_unproven & stages;
+        if s.is_empty() {
+            return;
+        }
+        self.ecl_unproven &= !s;
+        self.ecl_wait |= s;
+        self.need(MTLStages::All, s);
+        crate::stats::barrier_kind("ecl_again", MTLStages::All.bits() as u64, s.bits() as u64);
     }
 
     /// The barrier encoders of slot `k` take now (Sync::split).
@@ -6790,6 +6857,7 @@ impl Sync {
     /// The M4DX_STATS `barrier_kinds` name of the queue barrier an encoder of slot `k` takes in `emit`. The wait at
     /// the start of a call with M4DX_ECL_FOLD: `ecl_first` for the kind that comes first, `ecl_second` for the other
     /// one, which then waits for the call's encoders before it as well (the barrier encoder's order didn't need that).
+    /// Again for the next encoder of the kind after one without sure work (`ecl_back`).
     fn wait_kind(&self, k: usize) -> &'static str {
         match (self.ecl_wait.intersects(Sync::KINDS[k]), self.ecl_wait.intersects(Sync::KINDS[1 - k])) {
             (false, _) => "emit",
@@ -6883,6 +6951,7 @@ impl Sync {
         self.qcov = None;
         self.crun = None;
         self.rtf = None;
+        self.ecl_back(stages);
         let mut before = std::mem::replace(&mut self.producer, MTLStages::empty());
         let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
         if self.rr && stages == Sync::RENDER && before.intersects(geometry) && std::mem::take(&mut self.geo_drawn) && !Sync::full() && barrier_mode() == 0 {
@@ -7641,22 +7710,24 @@ pub(crate) fn enc_fold() -> bool {
 /// first list starts with that wait pending for both kinds (SyncTail::call_start), and it goes on from list to
 /// list and chunk to chunk until an encoder of the kind takes it (Sync::ecl_wait).
 /// The order is the barrier encoder's or stronger:
-/// - later encoders of a kind wait for its first one (the producer barrier in Sync::end), which waited;
+/// - later encoders of a kind wait for its first one (the producer barrier in Sync::end), which waited; if that one
+///   had no work that surely runs on the GPU, the next one waits for all earlier work itself too (Sync::ecl_unproven);
 /// - copies, UAV clears, resolves, M4DX's own passes, upscales and timestamps have a barrier of their own on
 ///   everything before them; they leave the wait pending for the others;
 /// - work after the call never relied on the encoder: the next call, Present and the stereo copies start with a
 ///   barrier on everything. A call without encoders: ecl_fold_end.
 /// It needs the default state machine: the wait handed on per kind (tail_wanted, M4DX_LIST_CARRY,
-/// M4DX_PRODUCER_NARROW), every copy encoder ending through Sync::end (M4DX_ENC_FOLD), and timestamps inside
-/// encoders (M4DX_TS_INLINE: one at command-buffer level waits only for earlier work of its own command buffer).
+/// M4DX_PRODUCER_NARROW) in queue mode (M4DX_ENCODE_ASYNC), every copy encoder ending through Sync::end
+/// (M4DX_ENC_FOLD), and timestamps inside encoders (M4DX_TS_INLINE: one at command-buffer level waits only for
+/// earlier work of its own command buffer).
 /// With one of these off the barrier encoder stays, as it does for lists encoded at Close.
 fn ecl_fold() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         let on = std::env::var("M4DX_ECL_FOLD").is_ok_and(|v| v.trim() == "1");
-        let can = tail_wanted() && list_carry() && producer_narrow() && enc_fold() && crate::timestamps::inline();
+        let can = crate::encode_pool::deferred_submit() && tail_wanted() && list_carry() && producer_narrow() && enc_fold() && crate::timestamps::inline();
         if on && !can {
-            eprintln!("m4dx: M4DX_ECL_FOLD=1 needs the default barrier modes and M4DX_LIST_CARRY, M4DX_PRODUCER_NARROW, M4DX_ENC_FOLD and M4DX_TS_INLINE on: ignored");
+            eprintln!("m4dx: M4DX_ECL_FOLD=1 needs M4DX_ENCODE_ASYNC=queue, the default barrier modes and M4DX_LIST_CARRY, M4DX_PRODUCER_NARROW, M4DX_ENC_FOLD and M4DX_TS_INLINE on: ignored");
         }
         on && can
     })
@@ -7797,6 +7868,7 @@ mod tests {
         };
         let mut s = Sync::default();
         s.adopt_tail(SyncTail::call_start());
+        assert!(s.pending == [all(Sync::COMPUTE), all(Sync::RENDER)] && s.app == s.pending);
         // A list with only copies (barriers of their own) and one without work hand it on for both kinds.
         s.pending_all();
         let mut s = next(&mut s);
@@ -7807,12 +7879,32 @@ mod tests {
         // part still goes on, also after another copy.
         assert!(s.producer_for(Sync::COMPUTE, Sync::COMPUTE) == Sync::COMPUTE);
         s.taken(0, MTLStages::All);
+        s.worked(Sync::COMPUTE);
+        s.ecl_back(Sync::COMPUTE);
         s.pending_all();
         let mut s = next(&mut s);
         assert!(s.pending == [None, all(Sync::RENDER)] && s.app == s.pending);
         assert_eq!((s.wait_kind(0), s.wait_kind(1)), ("emit", "ecl_second"));
+        // A render encoder without work that surely runs (`worked`) takes it and leaves it for the next one.
         s.taken(1, MTLStages::All);
-        // Taken by both kinds: M4DX's own waits end with the list again.
+        assert!(s.pending == [None, None] && s.ecl_wait.is_empty());
+        s.ecl_back(Sync::RENDER);
+        assert!(s.pending == [None, all(Sync::RENDER)] && s.app == s.pending && s.ecl_unproven.is_empty());
+        let mut s = next(&mut s);
+        assert_eq!((s.wait_kind(0), s.wait_kind(1)), ("emit", "ecl_second"));
+        // The same when the pass is carried into the next list, whose state is taken before the pass ends.
+        s.taken(1, MTLStages::All);
+        let again = std::mem::replace(&mut s.ecl_unproven, MTLStages::empty());
+        let mut t = s.take_tail();
+        assert!(t == SyncTail::default());
+        t.ecl_back(again);
+        assert!(t.pending == [None, all(Sync::RENDER)] && t.ecl_wait == Sync::RENDER);
+        let mut s = Sync::default();
+        s.adopt_tail(t);
+        // Taken by both kinds, with work in both: M4DX's own waits end with the list again.
+        s.taken(1, MTLStages::All);
+        s.worked(Sync::RENDER);
+        s.ecl_back(Sync::RENDER);
         s.pending_all();
         assert!(s.take_tail() == SyncTail::default());
     }
