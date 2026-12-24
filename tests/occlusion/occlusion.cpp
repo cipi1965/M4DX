@@ -7,7 +7,7 @@
  * render target, a query open across many of them, a list that SetPredication makes M4DX split, and thousands in
  * one list (upwards, downwards and shuffled through the heap, inside one query that spans them all, then upwards
  * alone). That is more than one render pass holds in M4DX (queue.rs occlusion_in_pass).
- * tools/run-tests.sh also runs it with room for only a few queries per pass and with all query work outside the pass.
+ * tools/run-tests.sh also runs it with the old one-thread kernel, with room for only a few queries per pass and with all query work outside the pass.
  * No window. Usage: occlusiontest.exe <dir with triangle_vs.dxil / triangle_ps.dxil> [queries in the long cases, 2500]
  */
 #include <windows.h>

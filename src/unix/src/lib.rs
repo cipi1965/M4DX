@@ -32,6 +32,7 @@ pub mod idle;
 pub mod macview;
 pub mod msc;
 pub mod msc_dump;
+pub mod occlusion;
 pub mod pacing;
 pub mod passlog;
 pub mod pipeline;

@@ -189,9 +189,15 @@ check discardtest-queue env M4DX_ENCODE_ASYNC=queue "$RUN" "$T/discardtest.exe" 
 check discardtest-off env M4DX_DISCARD=0 "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
 check discardtest-store env M4DX_DISCARD_STORE=1 "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
 check discardtest-store-queue env M4DX_DISCARD_STORE=1 M4DX_ENCODE_ASYNC=queue "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
-# Occlusion queries with exact counts; again with few query records per pass, with few counters per region, and with all
-# query work outside the pass.
-check occlusiontest "$RUN" "$T/occlusiontest.exe" "Z:$ROOT/tests/triangle"
+# Occlusion queries with exact counts, summed by one GPU thread per query (occlusion.rs); again by the old one-thread
+# kernel, with few query records per pass, with few counters per region, and with all query work outside the pass. The
+# counts are also right if queries end their render pass, only slowly, so the first run's passes are counted: thousands then.
+OCCLOG="${TMPDIR:-/tmp}/m4dx-occlusion.passlog"
+rm -f "$OCCLOG"
+check occlusiontest env M4DX_PASSLOG="$OCCLOG" "$RUN" "$T/occlusiontest.exe" "Z:$ROOT/tests/triangle"
+check occlusiontest-passes sh -c "n=\$(grep -c '^R ' \"$OCCLOG\"); echo \"\$n render passes\"; [ \"\$n\" -gt 0 ] && [ \"\$n\" -lt 500 ] && echo PASS"
+rm -f "$OCCLOG"
+check occlusiontest-serial env M4DX_QOPS=serial "$RUN" "$T/occlusiontest.exe" "Z:$ROOT/tests/triangle"
 check occlusiontest-split env M4DX_VIS_SLOTS=16 M4DX_QOPS_CAP=5 "$RUN" "$T/occlusiontest.exe" "Z:$ROOT/tests/triangle" 300
 check occlusiontest-region env M4DX_VIS_SLOTS=17 "$RUN" "$T/occlusiontest.exe" "Z:$ROOT/tests/triangle" 300
 check occlusiontest-outside env M4DX_QUERY_IN_PASS=0 "$RUN" "$T/occlusiontest.exe" "Z:$ROOT/tests/triangle" 100

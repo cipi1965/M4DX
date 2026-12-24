@@ -65,6 +65,16 @@ fn source() -> String {
                  else { *o.a = *o.a != 0 ? 1 : 0; }\n\
              }\n\
          }\n\
+         /* The same as one record per query and one thread per record (occlusion.rs): the sum of n counters from seg on,\n\
+            added to the query's value (flags bit 0) or replacing it, and 0 or 1 for a binary query (bit 1). */\n\
+         struct QRec { device ulong *dst; device const ulong *seg; uint n; uint flags; };\n\
+         struct QRecArgs { device const QRec *recs; };\n\
+         kernel void query_sum(constant QRecArgs &q [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n\
+             QRec r = q.recs[i];\n\
+             ulong s = (r.flags & 1) ? *r.dst : 0;\n\
+             for (uint k = 0; k < r.n; k++) s += r.seg[k];\n\
+             *r.dst = (r.flags & 2) ? ulong(s != 0) : s;\n\
+         }\n\
          /* Strip draws whose IBStripCutValue isn't Metal's cut (the all-ones value of the index type):\n\
             the indices widened to 32 bits. mode bit 0: 32-bit source; bit 1: 0xffff is the cut.\n\
             Indices past the buffer's end (avail) read as 0, like D3D12's out-of-bounds fetches. */\n\
