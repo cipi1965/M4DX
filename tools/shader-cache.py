@@ -22,7 +22,7 @@ prune picks:
 Options:
   --cache DIR       default $M4DX_SHADER_CACHE or ~/Library/Caches/M4DX/msc
   --pso DIR         default ~/Library/Caches/M4DX/pso
-  --root DIR        also look for installed converters below DIR (4 levels; repeatable). Always searched: this tree's
+  --root DIR        also look for installed converters below DIR (3 levels; repeatable). Always searched: this tree's
                     out/, ~/Developer/toolchains, /usr/local/lib, $M4DX_DXILCONV_PATH, $M4DX_MSC_PATH
   --ignore DIR      converters below DIR don't count as installed (repeatable)
   --gone-runs DIR   run directories <name>-YYYYmmdd-HHMMSS of such launches (repeatable; the launch lasts until the
@@ -106,9 +106,9 @@ def installed(roots, ignore):
     for r in roots:
         r = os.path.abspath(r)
         for d, dirs, files in os.walk(r, followlinks=False):
-            if d[len(r) :].count("/") >= 4:
+            if d[len(r) :].count("/") >= 3:
                 dirs[:] = []
-            dirs[:] = [x for x in dirs if x not in ("target", ".git", "node_modules", "drive_c")]
+            dirs[:] = [x for x in dirs if x not in ("target", "build", ".git", "src", "drive_c") and "-build" not in x]
             for f in files:
                 if f in found:
                     add(os.path.join(d, f))

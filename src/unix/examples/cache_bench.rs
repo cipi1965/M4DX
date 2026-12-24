@@ -69,13 +69,15 @@ fn main() {
     };
     let cold = pass(&|code, s| {
         s.n += 1;
-        let r = (|| {
+        let r: Option<()> = (|| {
             let dxil = if dxilconv::is_dxbc_bytecode(code) { cpu(&mut s.dxbc, || dxilconv::convert(code)).ok()? } else { code.to_vec() };
             let dxil = cpu(&mut s.rewrite, || dxilconv::rewrite(&dxil, flags, &[])).ok()?.map_or(dxil, |r| r.0);
             s.dxil ^= pso_cache::library_id(&dxil, "");
             let c = cpu(&mut s.msc, || conv.convert_with(&dxil, None, &o)).ok()?;
             s.metallib ^= pso_cache::library_id(&c.metallib, &c.entry_point);
-            cpu(&mut s.store, || shader_cache::store(&shader_cache::key_pre(code, 0, flags, &[], &o)?, &c).into())
+            let k = shader_cache::key_pre(code, 0, flags, &[], &o)?;
+            cpu(&mut s.store, || shader_cache::store(&k, &c));
+            Some(())
         })();
         s.failed += r.is_none() as u64;
     });
