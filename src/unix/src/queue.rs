@@ -4337,32 +4337,37 @@ impl Encoder {
             wire::M4DX_QUERY_OCCLUSION_BEGIN => it.occlusion.len() + !it.occlusion.contains(&slot) as usize,
             _ => it.occlusion.iter().filter(|&&q| q != slot).count(),
         };
-        // Ops this call adds: one add per active query, plus a zero or a bool.
+        // What this call adds at most: a record (serial: a step) per active query, and one for this query.
         let need = it.occlusion.len() as u32 + 1;
-        if it.qops.as_ref().map_or(0, |q| q.n) + need > qops_cap() {
+        if it.qops.as_ref().map_or(0, |q| q.len()) + need > qops_cap() {
             return false;
         }
         if it.qops.is_none() {
             let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
             let Ok(k) = k else { return false };
-            let Some(pso) = k.pipeline(&self.device, "query_ops") else { return false };
+            let Some(pso) = k.pipeline(&self.device, if qops_serial() { "query_ops" } else { "query_sum" }) else {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| eprintln!("m4dx: no kernel for occlusion queries inside a pass: every Begin/EndQuery ends its render pass (slow)"));
+                return false;
+            };
             let bytes = 16 + 24 * qops_cap() as u64;
             let Some((cpu, gpu)) = up.alloc(&self.device, bytes, done, retire) else { return false };
             unsafe {
                 std::ptr::copy_nonoverlapping((gpu + 16).to_le_bytes().as_ptr(), cpu, 8);
                 std::ptr::write_bytes(cpu.add(8), 0, 8);
             }
-            it.qops = Some(QueryOps { cb: cb.retain(), pso, table: self.table.0.clone(), cpu, gpu, n: 0 });
+            let recs = (!qops_serial()).then(Default::default);
+            it.qops = Some(QueryOps { cb: cb.retain(), pso, table: self.table.0.clone(), cpu, gpu, n: 0, recs });
         }
         let q = it.qops.as_mut().unwrap();
         if let Some((_, _, seg)) = it.visibility.take() {
             for &a in &it.occlusion {
-                q.push(1, 8, seg, a);
+                q.add(a, seg);
             }
         }
         match c.kind {
             wire::M4DX_QUERY_OCCLUSION_BEGIN => {
-                q.push(0, (c.size.clamp(8, 256) & !7) as u32, slot, 0);
+                q.begin(slot, (c.size.clamp(8, 256) & !7) as u32);
                 if !it.occlusion.contains(&slot) {
                     it.occlusion.push(slot);
                 }
@@ -4370,7 +4375,7 @@ impl Encoder {
             _ => {
                 it.occlusion.retain(|&a| a != slot);
                 if c.kind == wire::M4DX_QUERY_BINARY_END {
-                    q.push(2, 8, slot, 0);
+                    q.boolean(slot);
                 }
             }
         }
@@ -5434,24 +5439,69 @@ fn vis_slots() -> u64 {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_VIS_SLOTS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1024).clamp(16, VIS_MAX_OFFSET / 8))
 }
-/// Deferred occlusion operations per render pass (clear.rs `query_ops`; 24 bytes each). M4DX_QOPS_CAP overrides.
+/// Occlusion queries per render pass (occlusion.rs; 24 bytes each), or steps with M4DX_QOPS=serial. M4DX_QOPS_CAP overrides.
 fn qops_cap() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_QOPS_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(1024))
 }
 
-/// Occlusion-query work recorded while a render pass stays open, run by `query_ops` when the
-/// pass ends: a 16-byte header (ops address, count) followed by the ops, in upload memory.
+/// M4DX_QOPS=serial: a pass's occlusion arithmetic as a list of steps that one GPU thread walks (`query_ops`), as
+/// before 2026-12-24, instead of one record and one thread per query (`query_sum`), for A/B runs.
+fn qops_serial() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_QOPS").is_ok_and(|v| v.trim() == "serial"))
+}
+
+/// Occlusion-query work recorded while a render pass stays open, run when the pass ends: a 16-byte header (address of
+/// what follows, count) and the records of `recs`, or with M4DX_QOPS=serial the steps, in upload memory.
 struct QueryOps {
     cb: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
     pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     table: Retained<ProtocolObject<dyn MTL4ArgumentTable>>,
     cpu: *mut u8,
     gpu: u64,
+    /// Steps written (M4DX_QOPS=serial).
     n: u32,
+    /// None: M4DX_QOPS=serial.
+    recs: Option<crate::occlusion::Recs>,
 }
 
 impl QueryOps {
+    fn len(&self) -> u32 {
+        self.recs.as_ref().map_or(self.n, |r| r.len())
+    }
+
+    /// BeginQuery: the query (`size` bytes) counts from zero.
+    fn begin(&mut self, q: u64, size: u32) {
+        match &mut self.recs {
+            Some(r) => r.begin(q),
+            None => self.push(0, size, q, 0),
+        }
+    }
+
+    /// The segment counted at `seg` ended while `q` was active.
+    fn add(&mut self, q: u64, seg: u64) {
+        match &mut self.recs {
+            Some(r) => r.add(q, seg),
+            None => self.push(1, 8, seg, q),
+        }
+    }
+
+    /// EndQuery of a binary query.
+    fn boolean(&mut self, q: u64) {
+        match &mut self.recs {
+            Some(r) => r.boolean(q),
+            None => self.push(2, 8, q, 0),
+        }
+    }
+
+    /// Writes the records out. Returns the number of threads to run.
+    fn finish(&self) -> u32 {
+        let Some(r) = self.recs.as_ref().map(|r| r.as_slice()) else { return 1 };
+        unsafe { std::ptr::copy_nonoverlapping(r.as_ptr() as *const u8, self.cpu.add(16), size_of_val(r)) };
+        r.len() as u32
+    }
+
     fn push(&mut self, kind: u32, size: u32, a: u64, b: u64) {
         let mut op = [0u8; 24];
         op[..4].copy_from_slice(&kind.to_le_bytes());
@@ -5902,15 +5952,16 @@ impl Interp {
             self.sync.end(ProtocolObject::from_ref(&*e), Sync::RENDER);
             e.endEncoding();
             self.pass_vis = false;
-            // Occlusion work recorded inside the pass: one 1-thread kernel, right after it.
-            if let Some(q) = self.qops.take() {
+            // Occlusion work recorded inside the pass: one kernel, right after it (nothing after a lone EndQuery).
+            if let Some(q) = self.qops.take().filter(|q| q.len() > 0) {
                 if let Some(enc) = new_cenc(&q.cb, "qops") {
+                    let threads = q.finish() as usize;
                     self.sync.internal(ProtocolObject::from_ref(&*enc));
                     enc.setComputePipelineState(&q.pso);
                     unsafe { q.table.setAddress_atIndex(q.gpu, 0) };
                     self.tab0_clobbered = true;
                     enc.setArgumentTable(Some(&q.table));
-                    enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
+                    enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: threads, height: 1, depth: 1 }, MTLSize { width: threads.min(64), height: 1, depth: 1 });
                     enc.endEncoding();
                 }
             }
