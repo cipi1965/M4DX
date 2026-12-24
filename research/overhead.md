@@ -60,9 +60,12 @@ memory; native arm64 about 65 ns.
 
 In the DXIL pass (`m4dx_rewrite.cpp`, next to `f16RTZ`), replace every division that carries fast-math flags in a vertex shader:
 
-    r = rsqrt(|b|);  a / b  ->  a * (b < 0 ? -r*r : r*r)
+    a / b                 ->  r = rsqrt(|b|);  a * (b < 0 ? -r*r : r*r)
+    a / sqrt(d)           ->  a * rsqrt(d)
+    a / max(k, sqrt(d))   ->  a * rsqrt(max(d, k*k))        (k a positive constant)
 
-About 25 lines there and 15 in `dxilconv.rs`, switch `M4DX_VS_FAST_DIV=1`, off by default. Divisions the game marked `precise` stay as they are.
+More than half of the divisions in Unreal's shaders have a divisor of the last two kinds. The choice depends only on the division's own operands, so
+two shaders with the same position maths get the same code. About 40 lines there and 15 in `dxilconv.rs`, switch `M4DX_VS_FAST_DIV=1`, off by default. Divisions the game marked `precise` stay as they are.
 Position maths must give the same bits in every shader that computes it, otherwise a depth-equal pass drops pixels. Tests (offline, Apple8 code run in
 an emulator):
 
