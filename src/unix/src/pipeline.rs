@@ -878,13 +878,13 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     };
     // M4DX_PSO_STAGES: the converted shader from memory, or convert it holding its slot (concurrent
     // requests for it wait). Debug replacement and dumps bypass the memo (they're read per call).
-    let memo = pre_key.filter(|_| stage_memo_cap() > 0 && std::env::var_os("M4DX_SHADER_REPLACE").is_none() && std::env::var_os("M4DX_SHADER_DUMP").is_none() && std::env::var_os("M4DX_DUMP_REFLECTION").is_none()).map(stage_slot);
+    let memo = pre_key.as_ref().filter(|_| stage_memo_cap() > 0 && std::env::var_os("M4DX_SHADER_REPLACE").is_none() && std::env::var_os("M4DX_SHADER_DUMP").is_none() && std::env::var_os("M4DX_DUMP_REFLECTION").is_none()).map(|k| stage_slot(k.id));
     let mut held = memo.as_ref().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
     if let Some(s) = held.as_ref().and_then(|g| (**g).clone()) {
         crate::stats::count(crate::stats::STAGE_MEMO_HIT, 1);
         return Ok(s);
     }
-    let c = match pre_key.and_then(|k| crate::stats::timed(crate::stats::MSC_CACHE_LOAD, || crate::shader_cache::load(k))) {
+    let c = match pre_key.as_ref().and_then(|k| crate::stats::timed(crate::stats::MSC_CACHE_LOAD, || crate::shader_cache::load(k))) {
         Some(c) => {
             crate::stats::count(crate::stats::MSC_CACHE_HIT, 1);
             c
@@ -895,7 +895,7 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
                     crate::msc_dump::failure(hash, e, &rootsig.map_or(String::new(), |r| r.src.describe()), &crate::sig::bindings(code).map_or(String::new(), |b| describe_bindings(&b)));
                 }
             })?;
-            if let Some(k) = pre_key {
+            if let Some(k) = &pre_key {
                 crate::shader_cache::store(k, &c);
             }
             c

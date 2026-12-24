@@ -177,7 +177,14 @@ pub const GATE_REFUSED_HOLDING: usize = 90;
 pub const GATE_REFUSED_AHEAD: usize = 91;
 pub const GATE_LATE_HOLD: usize = 92;
 pub const GATE_YIELDED: usize = 93;
-const N_SLOTS: usize = 94;
+// Opening pipeline archive files (M4DX_PSO_ARCHIVE; pso_archive times only the creation from one), and time
+// a pipeline creation waited for another thread making the same pipeline (counted only when it had to wait).
+pub const PSO_ARCHIVE_OPEN: usize = 94;
+pub const PSO_DEDUPE_WAIT: usize = 95;
+// M4DX_CACHE_ID=content (count only): conversions hard-linked over from the path-and-mtime layout (they count
+// as msc_cache_hit too).
+pub const MSC_CACHE_LINKED: usize = 96;
+const N_SLOTS: usize = 97;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -191,7 +198,8 @@ const NAMES: [&str; N_SLOTS] = [
     "stereo_present_gpu", "stereo_snap_gpu", "rtc_copies", "rtc_twins", "clears_batched", "clears_carried",
     "spec_dropped_encoders", "spec_dropped_barriers", "present_backpressure", "present_dropped",
     "gpu_event_wait_flushes", "fence_releases", "fence_release_deferred", "upscales",
-    "gate_reached", "gate_encoded", "gate_released", "gate_refused_holding", "gate_refused_ahead", "gate_late_hold", "gate_yielded"];
+    "gate_reached", "gate_encoded", "gate_released", "gate_refused_holding", "gate_refused_ahead", "gate_late_hold", "gate_yielded",
+    "pso_archive_open", "pso_dedupe_wait", "msc_cache_linked"];
 
 struct Slot {
     n: AtomicU64,
@@ -400,7 +408,7 @@ pub fn timed_cpu<R>(slot: usize, cpu_slot: usize, f: impl FnOnce() -> R) -> R {
 
 /// The calling thread's user + system CPU time in ns (THREAD_EXTENDED_INFO). Not
 /// clock_gettime(CLOCK_THREAD_CPUTIME_ID): under Rosetta that returns 24 MHz ticks as nanoseconds.
-fn thread_cpu_ns() -> u64 {
+pub fn thread_cpu_ns() -> u64 {
     #[repr(C)]
     struct ThreadExtendedInfo {
         user_ns: u64,
