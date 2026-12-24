@@ -1,0 +1,20 @@
+# Apple M2 Pro (applegpu_g14s), macOS Version 27.2.1 (Build 26B131)
+code,pos,140,278
+code,ue,206,400
+code,full,230,662
+code,packed,198,344
+# GPU clock 1397 MHz, 100 % of the time at its highest state
+# 40 rounds, pictures equal. ns are per vertex of the mesh
+layout,mesh,fixed_us,dynamic_us,fixed_ns,dynamic_ns,ratio,ratio_q1,ratio_q3
+pos,grid,1630.6,1588.3,0.518,0.505,0.995,0.936,1.021
+pos,culled,1594.5,1594.5,0.507,0.507,1.013,0.954,1.061
+pos,unique,881.4,883.2,0.187,0.187,1.001,1.000,1.011
+ue,grid,1586.7,1555.0,0.504,0.494,0.990,0.934,1.018
+ue,culled,1540.6,1516.5,0.490,0.482,0.995,0.948,1.040
+ue,unique,881.0,883.5,0.187,0.187,1.002,1.001,1.014
+full,grid,1881.6,2208.5,0.598,0.702,1.179,1.129,1.256
+full,culled,1815.5,2211.4,0.577,0.703,1.219,1.167,1.275
+full,unique,1263.2,2068.7,0.268,0.438,1.653,1.500,1.759
+packed,grid,1608.4,1632.9,0.511,0.519,1.020,0.959,1.079
+packed,culled,1613.2,1619.1,0.513,0.515,1.013,0.976,1.093
+packed,unique,881.4,890.6,0.187,0.189,1.008,1.000,1.030
