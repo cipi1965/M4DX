@@ -193,3 +193,11 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
 - Fix (`src/unix/src/texinit.rs`, `M4DX_TEX_ZERO=0` off): new colour/depth targets that overlap no live resource are cleared on an
   internal queue before the next commit; undefined colour attachments load as Clear(0) instead of DontCare. Test: `zeroinittest`.
 - `M4DX_RT_COMPRESS_ONLY=<dxgi>:<w>x<h>` compresses exactly those shapes, independent of creation order (capture/replay of such bugs).
+## 2026-12-24: upload memory a list keeps across a split
+- M4DX ends the command buffer in the middle of a list at SetPredication, at ExecuteIndirect with an emulated pipeline and after 8192
+  records. Upload chunks then count as free once that command buffer is done, but the list went on using three things in them: its
+  occlusion counters, its SO statistics counters, and the indirect arguments read back for emulated draws. With about 1 MB of uploads
+  around the split, root arguments could overwrite them: wrong query results, and samples counted into other commands' arguments.
+- Fix: `UploadRing::hold` keeps those chunks until the later command buffer is done. Test: `occlusiontest`, "list split by a predicate"
+  (occlusion counters only; the SO counters and the indirect arguments were checked in a CPU model, not by a test).
+- With M4DX_BIND_DIET=1 (opt-in), a list could also start with a stale descriptor heap slot after query work at the end of the list before.

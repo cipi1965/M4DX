@@ -249,6 +249,14 @@ impl UploadRing {
         self.alloc(device, size, done, retire)
     }
 
+    /// Memory from before a split of the list (`Sink::split`) that the next command buffer still uses: its chunk,
+    /// found by a GPU address in it, isn't reused before the GPU passed `retire`.
+    fn hold(&mut self, gpu: u64, retire: u64) {
+        if let Some(c) = self.chunks.iter_mut().find(|c| (c.0.gpu_va..c.0.gpu_va + UPLOAD_CHUNK).contains(&gpu)) {
+            c.1 = c.1.max(retire);
+        }
+    }
+
     /// The chunk buffer and offset of the most recent allocation (for GPU copies out of it).
     fn last(&self) -> (Retained<ProtocolObject<dyn MTLBuffer>>, u64) {
         (self.chunks[self.cur.unwrap()].0.mtl.0.clone(), self.last_off)
@@ -2146,6 +2154,8 @@ impl Encoder {
         mut clears: Option<(&mut Vec<PendingClear>, bool)>,
     ) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str> {
         let mut it = Interp::default();
+        // The previous list may have ended with a QueryOps write of slot 0 (`tab0_clobbered` is per list).
+        self.tab_forget(0);
         it.carry = carry.as_mut().and_then(|c| c.take());
         // M4DX_CLEAR_FOLD=l: clears the previous list of the call left pending, as if recorded at this list's
         // start (its first command that isn't clear-neutral flushes them, or its first pass takes them over).
@@ -2227,6 +2237,7 @@ impl Encoder {
                 self.flush_clears(&cur, &mut it);
                 cur = sink.split(&cur, false)?;
                 (done, retire) = sink.window();
+                it.hold_counters(up, retire);
                 records = 0;
             }
             let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const _) };
@@ -2244,7 +2255,7 @@ impl Encoder {
             let mut predicate: Option<(*const u64, u32)> = None;
             // ExecuteIndirect with an emulated (mesh) pipeline: (records in upload memory, count,
             // stride, kind), drawn one by one after a GPU round trip.
-            let mut emu_indirect: Option<(*const u32, u32, u64, u32)> = None;
+            let mut emu_indirect: Option<(*const u32, u64, u32, u64, u32)> = None;
             it.op = h.op as u32;
             if !it.pending_clears.is_empty() && !clear_neutral(h.op as u32) {
                 let keep = h.op as u32 == wire::M4DX_OP_BARRIER && {
@@ -2911,13 +2922,13 @@ impl Encoder {
                         let n = c.max_count.min(4096);
                         let bytes_n = (n as u64 * stride).max(4);
                         if n > 0 && bytes_n <= UPLOAD_CHUNK {
-                            let (cpu, _) = up.alloc(&self.device, bytes_n, done, retire).ok_or("upload ring")?;
+                            let (cpu, gpu) = up.alloc(&self.device, bytes_n, done, retire).ok_or("upload ring")?;
                             let (chunk, off) = up.last();
                             let enc = new_cenc(cb, "ei_emu").ok_or("no compute encoder")?;
                             it.sync.internal(ProtocolObject::from_ref(&*enc));
                             unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&src.0, src.1 as _, &chunk, off as _, bytes_n as _) };
                             enc.endEncoding();
-                            emu_indirect = Some((cpu as *const u32, n, stride, c.kind));
+                            emu_indirect = Some((cpu as *const u32, gpu, n, stride, c.kind));
                         }
                     } else if {
                         it.rr_any_args = tlabs.is_some();
@@ -3487,9 +3498,11 @@ impl Encoder {
                 wire::M4DX_OP_NOP => {}
                 _ => return Err("unknown command"),
             }
-            if let Some((ptr, n, stride, kind)) = emu_indirect {
+            if let Some((ptr, gpu, n, stride, kind)) = emu_indirect {
                 cur = sink.split(&cur, true)?;
                 (done, retire) = sink.window();
+                it.hold_counters(up, retire);
+                up.hold(gpu, retire); // read below, between the draws' own uploads
                 let emu = it.pipeline.as_ref().and_then(|p| p.emu);
                 for i in 0..n as usize {
                     let w = |k: usize| unsafe { std::ptr::read_volatile((ptr as *const u8).add(i * stride as usize + k * 4) as *const u32) };
@@ -3516,6 +3529,7 @@ impl Encoder {
                 it.predicate_skip = if op == 0 { v == 0 } else { v != 0 };
                 cur = next;
                 (done, retire) = sink.window();
+                it.hold_counters(up, retire);
             }
             it.undef.after_op(h.op as u32, rec);
             // A draw after a discard of an attachment of its pass: the pass must store it again.
@@ -5915,6 +5929,17 @@ impl Interp {
         let r = (b.clone(), *off + *used * 8, *gpu + *used * 8);
         *used += 1;
         Some(r)
+    }
+
+    /// After a split: the counters that live as long as the list (occlusion segments, SO statistics) stay in
+    /// upload memory of the command buffer before.
+    fn hold_counters(&self, up: &mut UploadRing, retire: u64) {
+        if let Some((_, _, gpu, _)) = &self.vis_region {
+            up.hold(*gpu, retire);
+        }
+        if self.so_stats.is_some() {
+            up.hold(self.so_stats_gpu, retire);
+        }
     }
 
     fn vis_free(&self) -> u64 {

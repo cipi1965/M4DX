@@ -189,6 +189,12 @@ check discardtest-queue env M4DX_ENCODE_ASYNC=queue "$RUN" "$T/discardtest.exe" 
 check discardtest-off env M4DX_DISCARD=0 "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
 check discardtest-store env M4DX_DISCARD_STORE=1 "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
 check discardtest-store-queue env M4DX_DISCARD_STORE=1 M4DX_ENCODE_ASYNC=queue "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
+# Occlusion queries with exact counts; again with few query records per pass, with few counters per region, and with all
+# query work outside the pass.
+check occlusiontest "$RUN" "$T/occlusiontest.exe" "Z:$ROOT/tests/triangle"
+check occlusiontest-split env M4DX_VIS_SLOTS=16 M4DX_QOPS_CAP=5 "$RUN" "$T/occlusiontest.exe" "Z:$ROOT/tests/triangle" 300
+check occlusiontest-region env M4DX_VIS_SLOTS=17 "$RUN" "$T/occlusiontest.exe" "Z:$ROOT/tests/triangle" 300
+check occlusiontest-outside env M4DX_QUERY_IN_PASS=0 "$RUN" "$T/occlusiontest.exe" "Z:$ROOT/tests/triangle" 100
 check d3d11probe    "$RUN" "$T/d3d11probe.exe"
 # M4DX_ENC_FOLD, M4DX_TS_INLINE, M4DX_GPU_EVENT and M4DX_TEX_USAGE_NARROW=1 are on by default (2026-12-07); the
 # sync, copy, clear, fence and texture tests again with all four off (the paths from before that date).
