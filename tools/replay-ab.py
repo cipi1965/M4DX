@@ -290,7 +290,7 @@ def one_capture(cap, arms, a, root):
     key = "minstr" if a.cpu_only else "mcyc" if "mcyc" in main else "gpu_ms"
     res["verdict"] = "pictures differ" if not same_pictures else main.get(key, "undecided")
     print(f"  VERDICT {name}: {res['verdict']} ({key} {res['metrics'][key]['delta_pct']:+.2f} % +- {res['metrics'][key]['ci95_pct']:.2f})")
-    json.dump(res, open(os.path.join(work, "result.json"), "w"), indent=1)
+    json.dump(res, open(os.path.join(work, "result.json"), "w"), indent=1, default=lambda v: v.item())   # numpy scalars
     if not a.keep:
         for j in done:
             if same_pictures or not j["tag"].startswith("img"):
