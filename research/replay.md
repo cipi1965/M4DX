@@ -31,6 +31,9 @@ It rests on these replayer options (2026-12-24):
   `M4DX_RT_COMPRESS` or `M4DX_TEX_USAGE_NARROW` is set) lets the build decide; a placed texture whose usage differs gets memory of its
   own and its contents are copied through an alias in the captured layout. Set it when a branch changes texture layouts.
 - `--pack DIR` turns `capture.bin` into `capture.binz` (4 MiB LZFSE blocks, threads both ways; no new dependency).
+- `tools/replay/vertex_census.py <capture dir>` (CPU only, reads .bin and .binz): vertex layouts, strides and unique vertices of the
+  largest G-buffer and shadow draws, vertices per layout type, and what draws after a mid-pass depth copy write (`--after-copy`).
+  `--indices --check` tests the parsing: every index must lie inside every bound vertex buffer.
 Captures also leave out private heap memory no live resource covers (`heap_bytes_unused` in meta.json).
 
 ## Usage
