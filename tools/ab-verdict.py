@@ -300,7 +300,7 @@ def text(res, want, unit):
             elif v == "no difference":
                 v += f" above {want:g} %"
             else:
-                v += f", needs ~{r['more'] * 2} more {unit}"
+                v += f", needs ~{r['more'] * 2} more {unit}" if r["more"] < 1000 else ", far too noisy to tell"
             u = UNIT.get(m, "" if HIGHER.search(m) or "MHz" in m else "ms")
             out.append(f"  {m:14} {r['base']:9.3f} -> {r['value']:9.3f} {u:8} {r['diff']:+6.2f} %  ({r['lo']:+.2f} .. {r['hi']:+.2f})  {r['pairs']:3} pairs  {v}")
     out += [f"  ! {w}" for w in res["warnings"]]
