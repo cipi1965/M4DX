@@ -456,11 +456,11 @@ impl Swapchain {
         let mut waited_ms = 0u64;
         while !pq.main_tl.wait(first_tl, 1000) {
             waited_ms += 1000;
+            if waited_ms == 3000 {
+                crate::faultlog::stall(Arc::as_ptr(&self.queue) as u64, pq.main_tl.value(), first_tl);
+            }
             if waited_ms % 10_000 == 0 {
                 eprintln!("m4dx: present thread: frame {first} not rendered after {} s", waited_ms / 1000);
-                if waited_ms == 10_000 {
-                    crate::faultlog::stall(Arc::as_ptr(&self.queue) as u64, pq.main_tl.value(), first_tl);
-                }
             }
         }
         let mut job = take_newest(pq, mail, None);
@@ -668,6 +668,7 @@ impl Swapchain {
         att.setLoadAction(MTLLoadAction::DontCare);
         att.setStoreAction(MTLStoreAction::Store);
         let enc = cb.renderCommandEncoderWithDescriptor(&rp).ok_or("no present encoder")?;
+        crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Present);
         full_barrier(ProtocolObject::from_ref(&*enc));
         enc.setRenderPipelineState(&ps.pipeline);
         unsafe { ps.table.setTexture_atIndex(back.mtl.gpuResourceID(), 0) };

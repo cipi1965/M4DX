@@ -29,7 +29,7 @@ use std::sync::{Mutex, OnceLock, RwLock, RwLockReadGuard, TryLockError};
 /// Every option that can change while the game runs.
 static REG: &[&Opt] = &[
     &crate::WAIT_SKIP_REACHED,
-    &crate::queue::WAIT_GATE,
+    &crate::gate::WAIT_GATE,
     &crate::queue::STATE_DIET,
     &crate::queue::BIND_DIET,
     &crate::queue::DISPATCH_OVERLAP,
@@ -48,6 +48,8 @@ enum Kind {
     Set,
     /// A number, clamped.
     Num { default: u64, min: u64, max: u64 },
+    /// One of these words; its place is the value. Anything else is the first.
+    Names(&'static [&'static str]),
 }
 
 /// An option read from its environment variable, or from M4DX_AB's arm in force.
@@ -74,21 +76,38 @@ impl Opt {
         Opt::new(name, Kind::Num { default, min, max })
     }
 
+    pub const fn names(name: &'static str, words: &'static [&'static str]) -> Opt {
+        Opt::new(name, Kind::Names(words))
+    }
+
+    /// The value `v` as it is written in the variable.
+    fn text(&self, v: u64) -> String {
+        match self.kind {
+            Kind::Names(w) => w.get(v as usize).map_or(v.to_string(), |w| w.to_string()),
+            _ => v.to_string(),
+        }
+    }
+
     /// The value the variable `v` gives (None: not set).
-    fn from_env(&self, v: Option<&str>) -> u64 {
+    pub(crate) fn from_env(&self, v: Option<&str>) -> u64 {
         match self.kind {
             Kind::One => v.is_some_and(|v| v.trim() == "1") as u64,
             Kind::Set => v.is_some_and(|v| !v.is_empty() && v != "0") as u64,
             Kind::Num { default, min, max } => v.and_then(|v| v.trim().parse().ok()).unwrap_or(default).clamp(min, max),
+            Kind::Names(w) => v.and_then(|v| w.iter().position(|x| *x == v.trim())).unwrap_or(0) as u64,
         }
     }
 
     /// An M4DX_AB value: only what plainly names one, so that a typo can't become an A/A comparison.
     fn from_arm(&self, v: &str) -> Option<u64> {
+        if let Kind::Names(w) = self.kind {
+            return w.iter().position(|x| *x == v.trim()).map(|i| i as u64);
+        }
         let n: u64 = v.trim().parse().ok()?;
         match self.kind {
             Kind::One | Kind::Set => (n <= 1).then_some(n),
             Kind::Num { min, max, .. } => (min..=max).contains(&n).then_some(n),
+            Kind::Names(_) => None,
         }
     }
 
@@ -459,7 +478,7 @@ impl Run {
 static CLOCK: Mutex<Option<usize>> = Mutex::new(None);
 
 fn label(a: &Arm) -> String {
-    a.iter().map(|(o, v)| format!("{}:{v}", o.name)).collect::<Vec<_>>().join("+")
+    a.iter().map(|(o, v)| format!("{}:{}", o.name, o.text(*v))).collect::<Vec<_>>().join("+")
 }
 
 /// The `q` quantile of sorted frame times, in ms.
@@ -548,6 +567,10 @@ mod tests {
         for bad in ["", "T_A", "T_A=1", "T_X=0|1", "T_A=0|2", "T_A=0|", "T_B=8|101", "T_A=0|1,T_B=1|2|3", "T_A=0|1,T_A=1|0"] {
             assert!(parse(bad, &[&A, &B, &C]).is_err(), "{bad}");
         }
+        // Named values, by name only.
+        let arms = parse("M4DX_WAIT_GATE=0|hold|owner", REG).unwrap();
+        assert_eq!(arms.iter().map(label).collect::<Vec<_>>(), ["M4DX_WAIT_GATE:0", "M4DX_WAIT_GATE:hold", "M4DX_WAIT_GATE:owner"]);
+        assert!(parse("M4DX_WAIT_GATE=0|2", REG).is_err() && parse("M4DX_WAIT_GATE=0|holt", REG).is_err());
         assert!(parse("M4DX_RT_COMPRESS=0|1", REG).err().unwrap().contains("can't change while the game runs"));
     }
 

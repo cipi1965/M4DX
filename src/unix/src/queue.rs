@@ -48,6 +48,8 @@ struct DeferredState {
     /// The thread is running an op it took off `ops`.
     busy: bool,
     started: bool,
+    /// App threads in `Queue::drain`, and since when there is one.
+    drainers: (u32, Option<std::time::Instant>),
 }
 
 pub enum DeferredOp {
@@ -55,8 +57,8 @@ pub enum DeferredOp {
     Submit(Vec<Vec<u8>>),
     /// With M4DX_GPU_EVENT, the fence's GPU event the call promised the signal on (Fence::gpu_promise).
     Signal(Arc<crate::device::Fence>, u64, Option<Mtl<ProtocolObject<dyn MTLEvent>>>),
-    /// M4DX_WAIT_GATE=1: ID3D12CommandQueue::Wait on the fence's event at the call, held on the queue's thread
-    /// until the value is signalled or promised (`gate_wait`), then encoded.
+    /// M4DX_WAIT_GATE: ID3D12CommandQueue::Wait on the fence's event at the call, held on the queue's thread
+    /// until the GPU can get past it (crate::gate), then encoded.
     Wait(Arc<crate::device::Fence>, Mtl<ProtocolObject<dyn MTLSharedEvent>>, u64),
     /// M4DX_PRESENT_ASYNC=1: IDXGISwapChain::Present of this back buffer with this sync interval.
     Present(Arc<crate::swapchain::Swapchain>, Arc<crate::device::Texture>, u32),
@@ -70,7 +72,7 @@ pub struct QueueState {
     timeline: Mtl<ProtocolObject<dyn MTLSharedEvent>>,
     /// The timeline as the CPU sees it (`timeline` itself, or with M4DX_GPU_EVENT the commit feedback handlers).
     tl: Arc<crate::gpuevent::Timeline>,
-    /// M4DX_GPU_EVENT: a queue Wait was encoded after the last commit.
+    /// A queue Wait was encoded after the last commit.
     waited: bool,
     /// M4DX_GPU_EVENT: the last value `timeline` was signalled with (only for Signals that signal a fence's shared event).
     tl_signalled: u64,
@@ -335,18 +337,26 @@ impl Queue {
         let mut waited = false;
         let _probe = (st.busy || !st.ops.is_empty()).then(|| crate::idle::scope(crate::idle::DRAIN));
         while st.busy || !st.ops.is_empty() {
-            waited = true;
+            if !waited {
+                waited = true;
+                st.drainers.0 += 1;
+                st.drainers.1.get_or_insert(t);
+                crate::device::gate_wake(); // a held Wait sees the drainer
+            }
             st = d.cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         if waited {
+            st.drainers.0 -= 1;
+            if st.drainers.0 == 0 {
+                st.drainers.1 = None;
+            }
             crate::stats::add_time(crate::stats::QUEUE_DRAIN, t.elapsed().as_nanos() as u64);
         }
     }
 
-    /// M4DX_WAIT_GATE: gives a Wait to the queue's thread, which holds it (`gate_wait`).
-    pub fn enqueue_wait(self: &Arc<Self>, f: Arc<crate::device::Fence>, ev: Mtl<ProtocolObject<dyn MTLSharedEvent>>, value: u64) {
+    /// M4DX_WAIT_GATE: a Wait is being given to the queue's thread (gate.rs).
+    pub fn wait_queued(&self) {
         self.waits.fetch_add(1, Relaxed);
-        self.enqueue(DeferredOp::Wait(f, ev, value));
     }
 
     /// The queue's thread still has such a Wait. While it does, later ones must follow it there even if M4DX_AB has
@@ -358,10 +368,15 @@ impl Queue {
 
     /// M4DX_ENCODE_ASYNC=queue: queues an op for this queue's thread (started on first use).
     pub fn enqueue(self: &Arc<Self>, op: DeferredOp) {
+        self.enqueue_with(|| op);
+    }
+
+    /// `enqueue` of an op made with the op queue locked (M4DX_WAIT_GATE numbers Waits and Signals in that order).
+    pub fn enqueue_with(self: &Arc<Self>, op: impl FnOnce() -> DeferredOp) {
         let ticket = crate::encode_pool::ticket();
         let d = &self.deferred;
         let mut st = d.st.lock().unwrap_or_else(|e| e.into_inner());
-        st.ops.push_back((op, ticket));
+        st.ops.push_back((op(), ticket));
         if !st.started {
             st.started = true;
             // SAFETY: a Queue is already used from any app thread (its mutable state is behind mutexes).
@@ -432,11 +447,14 @@ impl Queue {
             }
             DeferredOp::Wait(f, ev, v) => {
                 crate::idle::mark(crate::idle::QT_SIGNAL);
-                let gpu = gate_wait(&f, &ev, v, self as *const Self as usize);
+                let go = crate::gate::wait(self as *const Self as usize, &ev, v, || {
+                    self.deferred.st.lock().unwrap_or_else(|e| e.into_inner()).drainers.1.map(|t| t.elapsed())
+                });
                 let mut st = self.lock_now();
-                match gpu {
-                    Some(g) => self.wait_gpu_event(&mut st, &g, v),
-                    None => self.wait_gpu(&mut st, &f, &ev, v),
+                match go {
+                    crate::gate::Go::Gpu { ev, .. } => self.wait_gpu_event(&mut st, &ev, v),
+                    crate::gate::Go::Encoded => self.wait_shared_event(&mut st, &f, &ev, v),
+                    crate::gate::Go::Reached | crate::gate::Go::Ungated => self.wait_gpu(&mut st, &f, &ev, v),
                 }
                 self.waits.fetch_sub(1, Relaxed);
             }
@@ -456,13 +474,18 @@ impl Queue {
     /// The GPU side of ID3D12CommandQueue::Wait: later commits on this queue start after `event` (`f`'s current
     /// event) reaches `value`. Call with the queue state locked.
     pub fn wait_gpu(&self, st: &mut QueueState, f: &crate::device::Fence, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+        // A GPU signal of the value was issued on the fence's GPU event: wait there (free on Apple8).
+        if let Some(ev) = crate::gpuevent::on().then(|| f.gpu_wait_event(event, value, self as *const Self as usize)).flatten() {
+            self.wait_gpu_event(st, &ev, value);
+            return;
+        }
+        self.wait_shared_event(st, f, event, value);
+    }
+
+    /// `wait_gpu` on the fence's shared event.
+    fn wait_shared_event(&self, st: &mut QueueState, f: &crate::device::Fence, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+        st.waited = true;
         if crate::gpuevent::on() {
-            // A GPU signal of the value was issued on the fence's GPU event: wait there (free on Apple8).
-            if let Some(ev) = f.gpu_wait_event(event, value, self as *const Self as usize) {
-                self.wait_gpu_event(st, &ev, value);
-                return;
-            }
-            st.waited = true;
             crate::passlog::line(|| format!("Ws {value} {}", event.signaledValue()));
             f.note_shared_wait(event, value);
             if event.signaledValue() < value {
@@ -610,11 +633,10 @@ impl Queue {
             self.signal_pending_on_gpu(st, forward_order());
             crate::passlog::line(|| format!("Gs {value}"));
         }
-        let ev = f.event();
+        let ev = f.begin_gpu_signal(value, &st.tl, st.next_value, st.waited);
         self.mtl.signalEvent_value(ProtocolObject::from_ref(&*ev), value);
         crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
         Self::hold(st, &ev, Some(value));
-        f.note_gpu_signal(&ev, value);
     }
 
     /// Keeps `ev` (a fence's shared event a Wait, or a Signal of `signal`, was just encoded on) alive until the GPU is
@@ -645,12 +667,12 @@ impl Queue {
         if !forwards {
             return;
         }
-        for (target, v) in st.tl.take_unsignalled_forwards() {
-            if let Some(ev) = crate::device::Fence::forward_event(&target, v) {
+        for (target, v) in st.tl.take_unsignalled_forwards(st.next_value) {
+            let (ev, below) = crate::device::Fence::begin_gpu_signal_state(&target, v, &st.tl, st.next_value, false);
+            if below {
                 self.mtl.signalEvent_value(ProtocolObject::from_ref(&*ev), v);
                 crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
                 Self::hold(st, &ev, Some(v));
-                crate::device::Fence::note_gpu_signal_state(&target, &ev, v);
                 crate::passlog::line(|| format!("Gf {v}"));
             }
         }
@@ -691,6 +713,7 @@ impl Queue {
         let cb = self.device.mtl.newCommandBuffer()?;
         cb.beginCommandBufferWithAllocator(alloc);
         crate::timestamps::begin(&cb);
+        crate::faultlog::cb_begin(&cb);
         st.allocators[idx].1 = st.next_value + 1;
         Some(cb)
     }
@@ -810,7 +833,8 @@ impl Queue {
                 let k = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 if k <= 20 || k.is_power_of_two() {
                     let (q, value, tag, n) = who;
-                    eprintln!("m4dx: GPU error {}: {} ({k} commits with errors so far) queue {q:x} value {value} tag {tag} cbs {n}", e.code(), e.localizedDescription());
+                    eprintln!("m4dx: GPU error {}: {} ({k} commits with errors so far) queue {q:x} value {value} tag {tag} cbs {n} gpu {:.6}..{:.6}", e.code(), e.localizedDescription(), fb.GPUStartTime(), fb.GPUEndTime());
+                    // `gpu`: when it ran (seconds, 0 if Metal has no time): a hung commit started, those behind it may not have.
                     // The full error: MTL4 reports most GPU faults as code 1 ("timeout"), the errors under it say more.
                     if k <= 3 {
                         eprintln!("m4dx: GPU error {k} detail: {}", nserror_text(&e, 0));
@@ -830,6 +854,9 @@ impl Queue {
         crate::stats::count(crate::stats::COMMITS, 1);
         st.next_value += 1;
         crate::faultlog::rec(crate::faultlog::Ev::Commit, self as *const Self as u64, st.next_value, ptrs.len() as u64);
+        for cb in cbs {
+            crate::faultlog::cb_commit(cb, self as *const Self as u64, st.next_value);
+        }
         if !gpu_event {
             self.mtl.signalEvent_value(ProtocolObject::from_ref(&*st.timeline.0), st.next_value);
             crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
@@ -1787,6 +1814,7 @@ impl Allocator {
             let cb = enc.device.mtl.newCommandBuffer().ok_or("no command buffer")?;
             cb.beginCommandBufferWithAllocator(alloc);
             crate::timestamps::begin(&cb);
+            crate::faultlog::cb_begin(&cb);
             Ok(cb)
         };
         let mut sink = CollectSink { begin: &begin, window, out: Vec::new() };
@@ -1904,6 +1932,7 @@ impl EncodeContext {
             let cb = enc.device.mtl.newCommandBuffer().ok_or("no command buffer")?;
             cb.beginCommandBufferWithAllocator(alloc);
             crate::timestamps::begin(&cb);
+            crate::faultlog::cb_begin(&cb);
             Ok(cb)
         };
         let mut sink = CollectSink { begin: &begin, window, out: Vec::new() };
@@ -1933,6 +1962,7 @@ impl EncodeContext {
             let cb = enc.device.mtl.newCommandBuffer().ok_or("no command buffer")?;
             cb.beginCommandBufferWithAllocator(alloc);
             crate::timestamps::begin(&cb);
+            crate::faultlog::cb_begin(&cb);
             Ok(cb)
         };
         let mut sink = CollectSink { begin: &begin, window, out: Vec::new() };
@@ -2880,6 +2910,7 @@ impl Encoder {
                             };
                             enc.setComputePipelineState(p.state.get().unwrap());
                             it.cpso = None;
+                            crate::faultlog::dispatch(cb, p.hash, 0);
                             self.bind_root(&mut it, 1, up, done, retire)?;
                             crate::calls::n(crate::calls::K::DispatchIndirect, c.max_count as u64);
                             for i in 0..c.max_count as u64 {
@@ -3156,6 +3187,7 @@ impl Encoder {
                     }
                     crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
                     let enc = cb.renderCommandEncoderWithDescriptor(&rp).ok_or("no resolve encoder")?;
+                    crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Resolve);
                     crate::passlog::ev(|| "K m".to_string());
                     it.sync.transfer(ProtocolObject::from_ref(&*enc));
                     enc.endEncoding();
@@ -3641,6 +3673,7 @@ impl Encoder {
         att.setClearColor(MTLClearColor { red: v[0], green: v[1], blue: v[2], alpha: v[3] });
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
+        crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| format!("K c {:x}:{}:{}:{} {}x{}", c.texture, c.mip, c.slice, att.texture().map_or(0, |t| t.pixelFormat().0), tex.width >> c.mip, tex.height >> c.mip));
         sync.pass(ProtocolObject::from_ref(&*enc), &[c.texture]);
         sync.end(ProtocolObject::from_ref(&*enc), Sync::RENDER);
@@ -3714,6 +3747,7 @@ impl Encoder {
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return Ok(()) };
+        crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| "K x".to_string());
         sync.pass(ProtocolObject::from_ref(&*enc), &[handle]);
         enc.setRenderPipelineState(&pipeline);
@@ -3864,6 +3898,7 @@ impl Encoder {
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return Ok(()) };
+        crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| "K x".to_string());
         sync.transfer(ProtocolObject::from_ref(&*enc));
         enc.setRenderPipelineState(&pipeline);
@@ -3904,6 +3939,7 @@ impl Encoder {
         }
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
+        crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| format!("K d {:x}:{}:{}:{} {}x{} f{}", c.texture, c.mip, c.slice, tex.mtl.pixelFormat().0, tex.width >> c.mip, tex.height >> c.mip, c.flags));
         sync.pass(ProtocolObject::from_ref(&*enc), &[c.texture]);
         sync.end(ProtocolObject::from_ref(&*enc), Sync::RENDER);
@@ -4020,6 +4056,7 @@ impl Encoder {
         rp.setRenderTargetArrayLength(n as _);
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
+        crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| format!("K l {:x}:{}:{}:{} {w}x{h} n{n}", c.texture, c.mip, c.slice, att.texture().map_or(0, |t| t.pixelFormat().0)));
         crate::stats::count(crate::stats::CLEARS_BATCHED, n as u64 - 1);
         sync.pass(ProtocolObject::from_ref(&*enc), &[c.texture]);
@@ -4073,6 +4110,7 @@ impl Encoder {
         rp.setRenderTargetHeight(h as _);
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
+        crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| {
             let mut l = format!("K g {} {w}x{h}", group.len());
             for p in group {
@@ -4124,6 +4162,7 @@ impl Encoder {
             }
         };
         crate::passlog::ev(|| format!("D {:x} {}", p.hash, c.x as u64 * c.y as u64 * c.z as u64));
+        crate::faultlog::dispatch(cb, p.hash, c.x as u64 * c.y as u64 * c.z as u64);
         // M4DX_BIND_DIET: not again for the pipeline the encoder has (`cpso` holds it, so its address
         // can't come back as another pipeline's).
         let same = it.cpso.as_ref().is_some_and(|c| Arc::ptr_eq(c, &p));
@@ -4888,6 +4927,7 @@ impl Encoder {
         let t = crate::stats::ops_enabled().then(std::time::Instant::now);
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return false };
+        crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Draw);
         if let Some(t) = t {
             crate::stats::op_time(crate::stats::OP_RENDER_OPEN, t.elapsed().as_nanos() as u64);
         }
@@ -5059,6 +5099,7 @@ impl Encoder {
             }
         }
         let k = it.carry.take().unwrap();
+        crate::faultlog::pass_continues();
         it.sync.producer |= k.sync.producer;
         it.sync.geo_pass |= k.sync.geo_pass;
         for a in attachments(it.rts.as_ref()) {
@@ -5180,6 +5221,7 @@ impl Encoder {
         }
         it.pass_uav_any |= p.uav_access;
         crate::passlog::draw_pso(p.shader_hashes);
+        crate::faultlog::draw(cb, p.shader_hashes);
         let t_state = crate::stats::ops_enabled().then(std::time::Instant::now);
         let enc = it.enc.as_ref().unwrap();
         let any_args = it.rr_any_args;
@@ -7445,23 +7487,6 @@ fn forward_order() -> bool {
 
 /// M4DX_LIST_SYNC=1: every command list waits for all earlier work (no per-call barrier).
 /// `M4DX_ECL_IDLE=0`: the ExecuteCommandLists barrier even when the queue is idle (the old path).
-/// `M4DX_WAIT_GATE=1` (default off; needs M4DX_ENCODE_ASYNC=queue, the default): ID3D12CommandQueue::Wait goes to
-/// the queue's thread like Signal and ExecuteCommandLists, which holds it (and everything queued after it) on the CPU
-/// until the fence has the value or a queue has encoded a GPU signal of it, and only then encodes the GPU wait. A
-/// Metal 4 queue wait that hasn't resolved after ~4 s is dropped without an error (research/gpu_wait_contention.md),
-/// so GPU waits for values only the CPU (or a later Signal) will provide can't be left on the GPU. The app's thread
-/// no longer drains the queue at a Wait.
-/// Why it exists: a GPU wait for a value the CPU signals later stalls the queue long after the signal (Hellblade with AMD
-/// ids, whose async compute path waits on a CPU-signalled fence before each direct submit: a 0.5-1 ms idle gap in
-/// 71 % of frames). Why it is off (M2 Pro, macOS 27.2.1, 2026-12-20, same session): it buys Hellblade +1-3 % average
-/// fps, but holding cross-queue Waits on the CPU cost Satisfactory's async compute 15 % (~14 ms a frame held), and
-/// releasing them to the owner's GPU event (`Fence::gate_open`) cost Hellblade's tail instead (still p99 15.1 -> 19.6
-/// ms, 1 % low 60 -> 49). Off, both run as before.
-pub(crate) fn wait_gate() -> bool {
-    WAIT_GATE.on()
-}
-pub(crate) static WAIT_GATE: Opt = Opt::one("M4DX_WAIT_GATE");
-
 /// M4DX_WAIT_CHECK: queue Waits encoded on the GPU whose probe hasn't fired yet, by id.
 struct Outstanding {
     t: std::time::Instant,
@@ -7517,38 +7542,6 @@ fn wait_watchdog() {
 pub(crate) fn wait_check() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_WAIT_CHECK").is_ok_and(|v| !v.is_empty() && v != "0"))
-}
-
-/// M4DX_WAIT_GATE: blocks the queue's thread until `ev` (the fence's event when the app called Wait, as the GPU wait
-/// without the gate would use) reaches `value`, or a GPU signal of at least `value` is encoded against it while it is
-/// still the fence's event. After a CPU rewind the old event goes to u64::MAX once its pending GPU signals land
-/// (`Fence::cpu_signal`), which ends the wait as it ends a GPU wait on it.
-/// Returns the GPU event the Wait must go to when another queue's GPU-event promise opened the gate (`Fence::gate_open`).
-fn gate_wait(f: &crate::device::Fence, ev: &ProtocolObject<dyn MTLSharedEvent>, value: u64, queue: usize) -> Option<Mtl<ProtocolObject<dyn MTLEvent>>> {
-    let t = std::time::Instant::now();
-    let mut watched = false;
-    let mut warned = false;
-    loop {
-        let seq = crate::device::gate_seq();
-        let open = if ev.signaledValue() >= value { Some(None) } else { f.gate_open(ev, value, queue) };
-        if let Some(gpu) = open {
-            if watched {
-                crate::stats::add_time(crate::stats::WAIT_GATED, t.elapsed().as_nanos() as u64);
-                crate::device::gate_hold(queue, false);
-            }
-            return gpu;
-        }
-        if !watched {
-            crate::device::gate_hold(queue, true);
-            crate::device::gate_watch(ev, value);
-            watched = true;
-        }
-        if !warned && t.elapsed() > std::time::Duration::from_secs(3) {
-            warned = true;
-            eprintln!("m4dx: queue Wait for fence value {value} held on the CPU for over 3 s (the fence is at {})", ev.signaledValue());
-        }
-        crate::device::gate_wait_change(seq, std::time::Duration::from_millis(100));
-    }
 }
 
 /// M4DX_ENC_FOLD: fewer MTL4 compute-encoder boundaries, each 10-20 µs of GPU time on Apple8 and 3-7 µs on

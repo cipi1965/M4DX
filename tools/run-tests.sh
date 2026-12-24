@@ -124,6 +124,13 @@ check fenceevents-gate env M4DX_WAIT_GATE=1 M4DX_WAIT_CHECK=1 "$RUN" "$T/fenceev
 # A queue Wait unresolved for 6 s: Metal 4 drops queue waits after ~4 s, so it needs M4DX_WAIT_GATE
 # (research/gpu_wait_contention.md); without it the test fails.
 check longwait-gate env M4DX_WAIT_GATE=1 "$RUN" "$T/longwait.exe" 6
+# The Wait patterns of Hellblade (cpu) and Satisfactory (cross), and a Present that drains a queue holding a Wait the same
+# thread signals next, with the gate off and on.
+for m in cpu cross present; do
+  n=200; [ $m = present ] && n=30
+  check "gatepatterns-$m"      "$RUN" "$T/gatepatterns.exe" $m $n
+  check "gatepatterns-$m-gate" env M4DX_WAIT_GATE=1 "$RUN" "$T/gatepatterns.exe" $m $n
+done
 check fencelat      "$RUN" "$T/fencelat.exe" 8 20
 check latencytest-presentasync env M4DX_PRESENT_ASYNC=1 "$RUN" "$T/latencytest.exe" "Z:$ROOT/tests/sync"
 # Presented frames in order (M4DX_PRESENT_VERIFY reads back what each present shows): plain and waitable
@@ -141,7 +148,7 @@ done
 check "presentorder-sync1-2buf" sh -c "M4DX_PRESENT_VERIFY=1 ORDER=1 DRAW=1 FRAMES=200 CPU_US=0 SYNC=1 BUFFERS=2 LISTS=6 DISPATCHES=20 \"$RUN\" \"$T/presentbench.exe\" \"Z:$ROOT/tests/presentbench\" 2>&1 | grep -q ' 0 out of sequence, 0 frames dropped' && echo PASS"
 # Options changing while frames are rendered (M4DX_AB, src/unix/src/ab.rs): the frames stay in order, and every block is
 # measured. Then the reader of those lines, on made-up series.
-check "presentorder-ab" sh -c "M4DX_AB='M4DX_QUEUE_CHUNK=8|1|0,M4DX_QUEUE_THREADS=2|4|1,M4DX_STATE_DIET=0|1|1,M4DX_BIND_DIET=0|1|0,M4DX_DISPATCH_OVERLAP=0|1|0,M4DX_WAIT_GATE=0|1|0' M4DX_AB_BLOCK=10f M4DX_AB_DROP=4f M4DX_AB_BLOCKS=12 M4DX_PRESENT_QUEUE=0 M4DX_PRESENT_VERIFY=1 ORDER=1 DRAW=1 FRAMES=400 CPU_US=0 SYNC=0 LISTS=6 DISPATCHES=20 \"$RUN\" \"$T/presentbench.exe\" \"Z:$ROOT/tests/presentbench\" 2>&1 | awk '/ 0 out of sequence/ { ok = 1 } /m4dx ab: block=/ { n++ } END { exit !(ok && n >= 11) }' && echo PASS"
+check "presentorder-ab" sh -c "M4DX_AB='M4DX_QUEUE_CHUNK=8|1|0,M4DX_QUEUE_THREADS=2|4|1,M4DX_STATE_DIET=0|1|1,M4DX_BIND_DIET=0|1|0,M4DX_DISPATCH_OVERLAP=0|1|0,M4DX_WAIT_GATE=0|1|hold' M4DX_AB_BLOCK=10f M4DX_AB_DROP=4f M4DX_AB_BLOCKS=12 M4DX_PRESENT_QUEUE=0 M4DX_PRESENT_VERIFY=1 ORDER=1 DRAW=1 FRAMES=400 CPU_US=0 SYNC=0 LISTS=6 DISPATCHES=20 \"$RUN\" \"$T/presentbench.exe\" \"Z:$ROOT/tests/presentbench\" 2>&1 | awk '/ 0 out of sequence/ { ok = 1 } /m4dx ab: block=/ { n++ } END { exit !(ok && n >= 11) }' && echo PASS"
 check "ab-verdict" sh -c "python3 \"$ROOT/tools/ab-verdict.py\" --self-test && echo PASS"
 # Present pacing (pacing.rs): SyncInterval 2 must run at <= refresh / 2 (>= 15 ms per frame at 120 Hz or slower),
 # shown or not.

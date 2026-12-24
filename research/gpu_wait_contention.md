@@ -226,3 +226,40 @@ Wine or M4DX. Machine: **M5 Max 40-core GPU (Mac17,6), macOS 27.2.1**; one run o
 - So this vkd3d failure isn't evidence of an M4DX fence bug. It takes thousands of commits in flight.
 - `bench/sigorder.m` (same machine): a GPU `signalEvent` with a lower value doesn't lower a shared event, and two
   signals on one queue landed in order in 2000 of 2000 rounds, for `MTLEvent` and `MTLSharedEvent`.
+
+## Wait gate, second look (2026-12-23, branch `gate-default`)
+
+From the code and unit tests (M5 Max 40-core GPU, macOS 27.2.1); no game or vkd3d run yet.
+
+**Rule.** Hellblade standing still, M2 Pro, macOS 27.2.1, 2026-12-20, median of 3 runs, gate off -> on:
+
+| rule for releasing a Wait to the signalling queue's GPU event | fps | p99 ms | 1 % low | wait_gated in 2 s |
+|---|---|---|---|---|
+| any promise (802a004) | 89.4 -> 91.3 | 14.7 -> 19.8 | 62.9 -> 48.2 | 301, 8 ms |
+| not while that queue's thread holds a Wait (733d87d), run 1 | 89.3 -> 91.8 | 16.1 -> 20.2 | 58.7 -> 46.5 | |
+| the same, run 2 | 88.8 -> 93.1 | 15.7 -> 19.6 | 60.9 -> 49.1 | 309, 9 ms |
+| never (d9f88a2) | 90.4 -> 91.5 | 16.2 -> 15.1 | 57.6 -> 60.5 | 677, 2433 ms |
+
+- Proven: 733d87d misses a Wait still queued ahead of the promised Signal while the thread encodes what comes before it.
+  Now such a Wait refuses the release unless it can be resolved itself (`gate.rs`, `Waits::advance`).
+- Not proven: that this is what makes Hellblade's tail. Against it: only 8-9 ms in 2 s are held at all, so the Waits
+  that need the CPU are short. Two other differences between the arms fit too. "Never" also holds each Wait until the other
+  queue's GPU work is done, as a Signal that only forwards never counted as encoded, so the queue has no GPU wait pending at
+  all; and with the gate the app's thread no longer drains the queue at each Wait, which paces it.
+- `M4DX_STATS=1` tells: `gate_refused_ahead` counts what the new rule catches and the old one didn't, `gate_late_hold`
+  (with `M4DX_WAIT_GATE=owner`) how often and how long a queue held a Wait ahead of a Signal already relied on. Both
+  near 0 in Hellblade: the hypothesis is wrong, and the rule can't fix the tail.
+
+**Deadlock.** Wait, Present, then the CPU Signal of the waited value on one app thread: the synchronous Present drains the
+queue, whose thread holds the Wait for good. The same with a queue release. A hold now ends 5 ms after an app thread blocks on it.
+
+**Rewinds.** A GPU signal pending at a rewind was forwarded by a listener on the replaced event, so raising that event
+for a later CPU Signal would have forwarded it early. It now lands when the signalling queue's timeline event reaches the
+last commit before it, which the queue signals just ahead of the fence. Nothing listens for it on the fence's event, so the
+replaced event can get every value the fence takes. Unit tests that fail on ed0092d: `device.rs`, `fence_tests`.
+
+- Exception, `M4DX_GPU_EVENT=0`: a Signal right after a Wait with no commit between keeps the old behaviour. The timeline
+  doesn't tell when it lands: on an idle M5 Max (native probe) a queue `signalEvent` does wait for an earlier `waitForEvent`
+  that no commit follows, unlike the case under GPU load in research/compute_sideq.md.
+- Left as it was: a rewind with nothing pending takes the replaced event to u64::MAX at once, so a GPU Wait on it for a
+  value the fence never had is released early; D3D12 would keep it.
