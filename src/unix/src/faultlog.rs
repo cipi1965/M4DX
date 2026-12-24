@@ -336,6 +336,37 @@ mod tests {
         assert!(at(" Ha abc0000 10000 0") < at(" Hf abc0000 10000 0") && at(" Hf abc0000") < at(" !E f00 7 1"));
     }
 
+    /// Real Metal objects: a command buffer's lines, in order, under one address, up to its commit.
+    #[test]
+    fn command_buffer() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let (Some(alloc), Some(cb)) = (dev.newCommandAllocator(), dev.newCommandBuffer()) else { return };
+        let td = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLPixelFormat::RGBA16Float, 64, 32, true) };
+        td.setUsage(MTLTextureUsage::RenderTarget);
+        td.setStorageMode(MTLStorageMode::Private);
+        let tex = dev.newTextureWithDescriptor(&td).unwrap();
+        cb.beginCommandBufferWithAllocator(&alloc);
+        cb_begin(&cb);
+        let rp = MTL4RenderPassDescriptor::new();
+        let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(0) };
+        att.setTexture(Some(&tex));
+        att.setLevel(1);
+        pass(&cb, &rp, Kind::Draw);
+        draw(&cb, [1, 2]);
+        draw(&cb, [1, 2]);
+        draw(&cb, [1, 3]);
+        dispatch(&cb, 4, 5);
+        cb.endCommandBuffer();
+        cb_commit(&cb, 0xaa, 9);
+        let mut out = Vec::new();
+        write(&mut out).unwrap();
+        let a = format!("{:x}", addr(&cb));
+        let s = String::from_utf8(out).unwrap();
+        let got: Vec<String> = s.lines().filter_map(|l| l.split_once(' ')).filter(|(_, l)| l.split(' ').nth(1) == Some(&*a)).map(|(_, l)| l.replace(&a, "@")).collect();
+        let want = ["Pb @", "Pr @ 32x16 draw c115 d0", "Pg @ 0000000000000001 0000000000000002", "Pg @ 0000000000000001 0000000000000003", "Pd @ 0000000000000004 5", "Cb @ aa 9"];
+        assert_eq!(got, want);
+    }
+
     #[test]
     fn lines() {
         assert_eq!(text(Ev::HeapFree as u64, 0x11e18e0000, 0x20000, 0), "Hf 11e18e0000 20000 0");
