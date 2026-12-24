@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! What GPU memory existed, and when, for GPU page faults: heaps, buffers and committed textures (created, released by
-//! the app, freed) and commits, kept in memory and written to a file at the first GPU error. macOS's gpuEvent report has
+//! the app, freed) and commits, kept in memory and written to a file at the first GPU error, and at the first stall (the
+//! present thread has waited 10 s for a frame's GPU work: a hung GPU may never report an error). macOS's gpuEvent report has
 //! the fault address; this says what is, or was, there.
 //!
 //! On by default: an event is a few atomic stores (a game makes thousands of memory events and tens of thousands of
@@ -8,6 +9,7 @@
 //! happen (Returnal under FEX, M2 Pro, 2026-12-23). The same lines go to the pass log when that is on.
 //!
 //! `M4DX_FAULTLOG`: unset, `~/Library/Caches/M4DX/gpufault/<exe>-<pid>.txt`; `0` off; else the file to write.
+//! A stall goes to the same name with `.stall` added, so a GPU error after it still gets its own file.
 //!
 //! File: `<seconds since the first event> <event> ...`, oldest first, addresses and sizes in hex:
 //! `Ha <address> <size> <kind>` / `Hr <address>` / `Hf <address> <size>`: a heap, or a committed buffer's own;
@@ -15,7 +17,9 @@
 //! `Ta <id> <size>` / `Tr` / `Tf`: a committed texture (Metal gives it no address: its resource ID);
 //! `Pr <pipeline> <queues> <0 graphics, 1 compute>`: a pipeline the app released while that many queues had work running
 //! (freed once they are past it; an identifier, not a GPU address);
-//! `Cm <queue> <value> <command buffers>`: a commit; `!E <queue> <value> <code>`: the failed one.
+//! `Cm <queue> <value> <command buffers>`: a commit; `!E <queue> <value> <code>`: the failed one;
+//! `!H <queue> <reached> <wanted>`: a stall: every commit of the queue up to value `reached` has completed, and the frame
+//! waits for `wanted`.
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::OnceLock;
@@ -36,8 +40,9 @@ pub enum Ev {
     PsoRelease,
     Commit,
     Error,
+    Stall,
 }
-const TAGS: [&str; 12] = ["Ha", "Hr", "Hf", "Ba", "Br", "Bf", "Ta", "Tr", "Tf", "Pr", "Cm", "!E"];
+const TAGS: [&str; 13] = ["Ha", "Hr", "Hf", "Ba", "Br", "Bf", "Ta", "Tr", "Tf", "Pr", "Cm", "!E", "!H"];
 
 struct Slot {
     /// Position in the event order + 1; 0 while empty or being written.
@@ -96,7 +101,7 @@ fn start() -> Instant {
 
 fn text(e: u64, a: u64, b: u64, c: u64) -> String {
     let tag = TAGS.get(e as usize).copied().unwrap_or("?");
-    if e == Ev::Commit as u64 || e == Ev::Error as u64 {
+    if e == Ev::Commit as u64 || e == Ev::Error as u64 || e == Ev::Stall as u64 {
         format!("{tag} {a:x} {b} {c}")
     } else {
         format!("{tag} {a:x} {b:x} {c}")
@@ -106,7 +111,7 @@ fn text(e: u64, a: u64, b: u64, c: u64) -> String {
 pub fn rec(e: Ev, a: u64, b: u64, c: u64) {
     if on() {
         let v = [start().elapsed().as_nanos() as u64, e as u64, a, b, c];
-        if matches!(e, Ev::Commit | Ev::Error) { COMMITS.push(v) } else { MEMORY.push(v) }
+        if matches!(e, Ev::Commit | Ev::Error | Ev::Stall) { COMMITS.push(v) } else { MEMORY.push(v) }
     }
     // The pass log has its own `!E` line, with the frame tag.
     if e != Ev::Error {
@@ -118,16 +123,29 @@ pub fn rec(e: Ev, a: u64, b: u64, c: u64) {
 pub fn error(queue: u64, value: u64, code: u64) {
     rec(Ev::Error, queue, value, code);
     static DONE: AtomicBool = AtomicBool::new(false);
-    if !on() || DONE.swap(true, Relaxed) {
-        return;
+    if on() && !DONE.swap(true, Relaxed) {
+        save("");
     }
-    let path = match std::env::var_os("M4DX_FAULTLOG").filter(|p| !p.is_empty()) {
+}
+
+/// A frame's GPU work has not completed for 10 s: writes the file, at the first stall of the process.
+pub fn stall(queue: u64, reached: u64, wanted: u64) {
+    rec(Ev::Stall, queue, reached, wanted);
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if on() && !DONE.swap(true, Relaxed) {
+        save(".stall");
+    }
+}
+
+fn save(suffix: &str) {
+    let mut path = match std::env::var_os("M4DX_FAULTLOG").filter(|p| !p.is_empty()) {
         Some(p) => std::path::PathBuf::from(p),
         None => {
             let Some(home) = std::env::var_os("HOME") else { return };
             std::path::PathBuf::from(home).join("Library/Caches/M4DX/gpufault").join(format!("{}-{}.txt", crate::rtc::exe_name(), std::process::id()))
         }
     };
+    path.as_mut_os_string().push(suffix);
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
@@ -199,5 +217,6 @@ mod tests {
         assert_eq!(text(Ev::HeapFree as u64, 0x11e18e0000, 0x20000, 0), "Hf 11e18e0000 20000 0");
         assert_eq!(text(Ev::PsoRelease as u64, 0xab, 2, 1), "Pr ab 2 1");
         assert_eq!(text(Ev::Commit as u64, 0xab, 11288, 1), "Cm ab 11288 1");
+        assert_eq!(text(Ev::Stall as u64, 0xab, 11288, 11290), "!H ab 11288 11290");
     }
 }
