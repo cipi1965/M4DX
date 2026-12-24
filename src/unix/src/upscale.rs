@@ -3,8 +3,14 @@
 //! (MetalFX, MTL4FXTemporalScaler) in the command buffer being encoded.
 //!
 //! One scaler per NGX feature instance (its temporal history), rebuilt when the formats or sizes change. Textures whose
-//! usage the scaler can't take (M4DX leaves ShaderWrite out of textures it compresses, M4DX_RT_COMPRESS) go through a
-//! scratch texture with the right usage: inputs copied in before, the output copied out after.
+//! usage the scaler can't take go through a scratch texture with the right usage: inputs copied in before, the output
+//! copied out after. MetalFX asks for ShaderRead on the inputs and ShaderRead|ShaderWrite|RenderTarget on the output
+//! (M5 Max, macOS 27.2.1; bench/fxoutbench.m prints it), so the output is copied when the game created it:
+//! - with ALLOW_UNORDERED_ACCESS but not ALLOW_RENDER_TARGET (all DLSS asks for): no RenderTarget, every frame of every
+//!   launch. `M4DX_FX_OUTPUT_RT=1` creates such textures with RenderTarget (`output_shape`), and the copy goes away.
+//! - with both, and M4DX_RT_COMPRESS compressed it (a launch before this one saw it, but never as a UAV): through the
+//!   ShaderWrite twin, this launch only; the profile then knows the UAV use.
+//! - without ALLOW_UNORDERED_ACCESS (not valid for DLSS): no ShaderWrite, every frame.
 //!
 //! Conventions that differ between DLSS and MetalFX are knobs until settled on real frames:
 //! `M4DX_FX_JITTER=<sx>,<sy>` and `M4DX_FX_MV=<sx>,<sy>` multiply the jitter and the motion-vector scale (default 1,1).
@@ -18,7 +24,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ProtocolObject};
 use objc2_metal::*;
 
-use crate::device::{Device, Texture};
+use crate::device::{Device, TexShape, Texture};
 use crate::handles;
 use crate::wire;
 
@@ -77,6 +83,28 @@ fn auto_exposure(flags: u32) -> u32 {
     } else {
         flags & !wire::M4DX_UPSCALE_AUTO_EXPOSURE
     }
+}
+
+/// `M4DX_FX_OUTPUT_RT=1`: textures that may be a DLSS output (`output_shape`) also get RenderTarget usage. Default off.
+/// Read once: a texture's heap size and its creation must agree.
+pub fn output_rt() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_FX_OUTPUT_RT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether a texture of this shape, created as `fmt`, could be a DLSS output that lacks only RenderTarget: a plain 2D
+/// UAV texture in a colour format games upscale to. By shape, because the game creates it before M4DX can know its use.
+/// These textures have ShaderWrite and PixelFormatView, so they are uncompressed on Apple8 and Apple9 already.
+pub fn output_shape(s: &TexShape, fmt: MTLPixelFormat) -> bool {
+    use MTLPixelFormat as F;
+    let deny = wire::M4DX_TEXTURE_RENDER_TARGET | wire::M4DX_TEXTURE_DEPTH_STENCIL | wire::M4DX_TEXTURE_CPU_ACCESS;
+    s.flags & wire::M4DX_TEXTURE_UNORDERED != 0
+        && s.flags & deny == 0
+        && s.dimension == 3
+        && s.depth_or_array <= 1
+        && s.mips <= 1
+        && s.samples <= 1
+        && matches!(fmt, F::RGBA16Float | F::RGBA32Float | F::RG11B10Float | F::RGB10A2Unorm | F::RGBA8Unorm | F::BGRA8Unorm)
 }
 
 pub fn warn(e: &str) {
@@ -267,8 +295,8 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
         if games[i].usage().contains(need) {
             continue;
         }
-        // M4DX_RT_COMPRESS dropped ShaderWrite (the scaler writes the output, may read inputs as storage): record it as a
-        // UAV use, so the next session creates the texture with ShaderWrite and this per-frame copy goes away.
+        // If M4DX_RT_COMPRESS dropped ShaderWrite (the scaler writes the output, may read inputs as storage): record it as
+        // a UAV use, so the next session creates the texture with ShaderWrite and this per-frame copy goes away.
         if need.contains(MTLTextureUsage::ShaderWrite) {
             if let Some(r) = owners[i].rtc.as_deref() {
                 r.note_uav();
@@ -327,5 +355,54 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
     }
     close_sync(&post);
     crate::stats::count(crate::stats::UPSCALES, 1);
+    let copies = used.iter().flatten().count() + twin.is_some() as usize;
+    if copies != 0 {
+        crate::stats::count(crate::stats::UPSCALE_COPIES, copies as u64);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{M4DX_TEXTURE_CPU_ACCESS as CPU, M4DX_TEXTURE_RENDER_TARGET as RT, M4DX_TEXTURE_UNORDERED as UAV};
+
+    // R16G16B16A16_FLOAT, R10G10B10A2_UNORM, R11G11B10_FLOAT and the TYPELESS formats of R16G16B16A16, R10G10B10A2, R8G8B8A8.
+    const FORMATS: [u32; 6] = [10, 24, 26, 9, 23, 27];
+
+    fn usage(dxgi: u32, flags: u32, compress: bool) -> MTLTextureUsage {
+        TexShape::simple_2d(1814, 1178, dxgi, flags).descriptor_with(compress).unwrap().0.usage()
+    }
+
+    #[test]
+    fn output_usage_by_creation_flags() {
+        for f in FORMATS {
+            // Both flags: what MetalFX asks for, whatever the format.
+            assert!(usage(f, RT | UAV, false).contains(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite | MTLTextureUsage::RenderTarget));
+            // Compressed by M4DX_RT_COMPRESS, and created without UAV: no ShaderWrite.
+            assert!(!usage(f, RT | UAV, true).contains(MTLTextureUsage::ShaderWrite));
+            assert!(!usage(f, RT, false).contains(MTLTextureUsage::ShaderWrite));
+            // UAV only: RenderTarget only with M4DX_FX_OUTPUT_RT=1.
+            let u = usage(f, UAV, false);
+            assert!(u.contains(MTLTextureUsage::ShaderWrite));
+            assert_eq!(u.contains(MTLTextureUsage::RenderTarget), output_rt());
+        }
+    }
+
+    #[test]
+    fn output_shapes() {
+        let ok = |s: &TexShape| crate::formats::texture_format(s.dxgi_format, false).is_some_and(|f| output_shape(s, f));
+        let s = TexShape::simple_2d(1814, 1178, 10, UAV);
+        for f in FORMATS {
+            assert!(ok(&TexShape { dxgi_format: f, ..s }));
+        }
+        // Already a target, not a UAV, CPU-visible; R32_UINT; mips, arrays, 3D.
+        for flags in [RT | UAV, 0, RT, UAV | CPU] {
+            assert!(!ok(&TexShape { flags, ..s }));
+        }
+        assert!(!ok(&TexShape { dxgi_format: 42, ..s }));
+        assert!(!ok(&TexShape { mips: 2, ..s }));
+        assert!(!ok(&TexShape { depth_or_array: 6, ..s }));
+        assert!(!ok(&TexShape { dimension: 4, ..s }));
+    }
 }

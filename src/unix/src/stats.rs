@@ -165,7 +165,9 @@ pub const FENCE_RELEASES: usize = 84;
 pub const FENCE_RELEASE_DEFERRED: usize = 85;
 // DLSS upscales run on Metal's temporal scaler (count only, upscale.rs).
 pub const UPSCALES: usize = 86;
-const N_SLOTS: usize = 87;
+// Full-texture copies recorded around the scaler (count only): textures through a scratch, and M4DX_RT_COMPRESS's twin.
+pub const UPSCALE_COPIES: usize = 87;
+const N_SLOTS: usize = 88;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -178,7 +180,7 @@ const NAMES: [&str; N_SLOTS] = [
     "shared_signals", "shared_waits", "gpu_event_signals", "gpu_event_waits", "gpu_event_empty_commits",
     "stereo_present_gpu", "stereo_snap_gpu", "rtc_copies", "rtc_twins", "clears_batched", "clears_carried",
     "spec_dropped_encoders", "spec_dropped_barriers", "present_backpressure", "present_dropped",
-    "gpu_event_wait_flushes", "fence_releases", "fence_release_deferred", "upscales"];
+    "gpu_event_wait_flushes", "fence_releases", "fence_release_deferred", "upscales", "upscale_copies"];
 
 struct Slot {
     n: AtomicU64,
