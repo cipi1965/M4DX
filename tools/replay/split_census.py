@@ -44,9 +44,10 @@ def parse_R(line):
     for a in f[3:]:
         p = a.split(':')
         # (texture, mip, slice): one subresource; mip chains reuse the texture, not the target.
+        # Texture 0 is a placeholder (null RTV, M4DX_ATT_TRIM): no target.
         if p[0].startswith('c') and len(p) > 3 and p[1] != '0':
             texs.add((p[1], p[2], p[3]))
-        elif p[0] == 'd':
+        elif p[0] == 'd' and p[1] != '0':
             depth = (p[1], p[2], p[3])
             texs.add(depth)
     return w, h, texs, depth, ' ro' in line

@@ -2121,6 +2121,8 @@ impl Encoder {
         if let Some((c, _)) = clears.as_mut() {
             it.pending_clears = std::mem::take(*c);
         }
+        // Without `clears` the caller doesn't say whether this is the call's last list.
+        it.next_list = carry.is_some() && clears.as_ref().map_or(true, |c| c.1);
         if let Some(t) = tail.as_mut().and_then(|t| t.take()) {
             it.sync.adopt_tail(t);
         }
@@ -4636,8 +4638,8 @@ impl Encoder {
         let mut dstore: Vec<crate::discard::PendingStore> = Vec::new();
         // Depth and stencil attachments set up below (for the stats count).
         let mut ds_bound = (false, false);
-        // M4DX_ATT_TRIM: what the pass's first draw can touch (Pipeline::att_use).
-        let use_ = if att_trim() != 0 { it.pipeline.as_ref().and_then(|p| att_lookahead(it, p)) } else { None };
+        // M4DX_ATT_TRIM: the attachments the pass can do without, and those of them that got a placeholder below.
+        let spare = if att_trim() != 0 { att_trim_set(it, mask) } else { 0 };
         let mut trim = 0u16;
         for i in 0..rts.count.min(8) as usize {
             let v = &rts.rt[i];
@@ -4647,9 +4649,9 @@ impl Encoder {
             let Some(tex) = (unsafe { handles::texture(v.texture) }) else { continue };
             layers = layers.min(v.slices.max(1));
             let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(i) };
-            // No channel written (write mask 0): a placeholder of the same format and size, DontCare/DontCare;
-            // the view's texture isn't loaded or stored. Its pending clear stays pending (flush_clears below).
-            if use_.is_some_and(|u| (u[1] >> (4 * i)) & 0xf == 0) && v.slices <= 1 {
+            // M4DX_ATT_TRIM: no draw writes it (write mask 0): a placeholder of the same format and size,
+            // DontCare/DontCare; the view's texture is neither loaded nor stored.
+            if spare & (1 << i) != 0 {
                 let (tw, th) = ((tex.width >> v.mip).max(1), (tex.height >> v.mip).max(1));
                 let f = tex.attachment(v.format).pixelFormat();
                 if let Some(ph) = self.device.placeholder(f, tw, th, tex.mtl.sampleCount() as u32) {
@@ -4732,10 +4734,9 @@ impl Encoder {
             w = w.min(tex.width >> v.mip);
             h = h.min(tex.height >> v.mip);
         }
-        // M4DX_ATT_TRIM: no depth or stencil test or write in the first draw: a placeholder depth-stencil
-        // attachment (same format, size, samples), DontCare/DontCare; the DSV's texture is left alone.
-        let ds_trim = rts.has_depth != 0 && rts.depth.slices <= 1 && use_.is_some_and(|u| u[0] & 0xf == 0);
-        let ds_ph = if ds_trim {
+        // M4DX_ATT_TRIM: no draw tests or writes depth or stencil: a placeholder depth-stencil attachment
+        // (same format, size, samples), DontCare/DontCare; the DSV's texture is left alone.
+        let ds_ph = if spare & 0x100 != 0 {
             unsafe { handles::texture(rts.depth.texture) }.and_then(|t| self.device.placeholder(t.mtl.pixelFormat(), t.width, t.height, t.mtl.sampleCount() as u32).map(|p| (p, t.width, t.height, t.mtl.pixelFormat())))
         } else {
             None
@@ -4752,6 +4753,8 @@ impl Encoder {
                 sa.setStoreAction(MTLStoreAction::DontCare);
             }
             trim |= 0x100;
+            // One slice, as the DSV: a layered colour view doesn't make the pass layered (as below).
+            layers = layers.min(rts.depth.slices.max(1));
             w = w.min(tw);
             h = h.min(th);
         } else if rts.has_depth != 0 {
@@ -4850,9 +4853,9 @@ impl Encoder {
                 it.pending_clears.insert(k, PendingClear::Rtv(c));
             }
         }
-        // DontCare loads that survived the folded clears (placeholders come below).
+        // DontCare loads that survived the folded clears (no placeholders: null RTVs' come below, `trim` is left out).
         if crate::stats::enabled() && crate::discard::mode() != 0 {
-            let mut n = (0..8).filter(|&i| mask & (1 << i) != 0 && unsafe { rp.colorAttachments().objectAtIndexedSubscript(i) }.loadAction() == MTLLoadAction::DontCare).count();
+            let mut n = (0..8).filter(|&i| mask & (1 << i) != 0 && trim & (1 << i) == 0 && unsafe { rp.colorAttachments().objectAtIndexedSubscript(i) }.loadAction() == MTLLoadAction::DontCare).count();
             // Only attachments begin_render set up: the depth/stencil getters create descriptors, and a
             // pass with them touched measured ~4 % slower on the GPU (hzd4, M5 Max and M2 Pro).
             if ds_bound.0 && rp.depthAttachment().loadAction() == MTLLoadAction::DontCare {
@@ -4925,14 +4928,16 @@ impl Encoder {
             for i in 0..8 {
                 let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(i) };
                 if let Some(t) = att.texture() {
-                    let tex = if i < rts.count.min(8) as usize && mask & (1 << i) != 0 { rts.rt[i].texture } else { 0 };
+                    // A placeholder (null RTV, M4DX_ATT_TRIM) is texture 0: nothing happens to the view's texture.
+                    let tex = if i < rts.count.min(8) as usize && mask & (1 << i) != 0 && trim & (1 << i) == 0 { rts.rt[i].texture } else { 0 };
                     l += &format!(" c{i}:{tex:x}:{}:{}:{}:{}{}", att.level(), att.slice() + att.depthPlane(), t.pixelFormat().0, la(att.loadAction()), sa(att.storeAction()));
                     x += &format!(" c{i}:{}", tx(&t));
                 }
             }
             let da = rp.depthAttachment();
             if let Some(t) = da.texture() {
-                l += &format!(" d:{:x}:{}:{}:{}:{}{}", rts.depth.texture, da.level(), da.slice(), t.pixelFormat().0, la(da.loadAction()), sa(da.storeAction()));
+                let tex = if trim & 0x100 == 0 { rts.depth.texture } else { 0 };
+                l += &format!(" d:{tex:x}:{}:{}:{}:{}{}", da.level(), da.slice(), t.pixelFormat().0, la(da.loadAction()), sa(da.storeAction()));
                 x += &format!(" d:{}", tx(&t));
             }
             let st = rp.stencilAttachment();
@@ -5030,12 +5035,15 @@ impl Encoder {
         let Some(k) = it.carry.as_ref() else { return false };
         let rts_bytes = |r: &wire::m4dx_cmd_set_render_targets| unsafe { std::slice::from_raw_parts(r as *const _ as *const u8, size_of::<wire::m4dx_cmd_set_render_targets>()) }.to_vec();
         let same = it.rts.as_ref().is_some_and(|r| rts_bytes(r) == rts_bytes(&k.rts));
-        if att_trim_conflict(k.pass_trim, p) {
-            crate::passlog::ev(|| format!("Kx trim {:x}", k.pass_trim));
-            return false;
-        }
         if !same || pass_key(it.rts.as_ref(), Some(p)) != k.pass_mask || !it.pending_clears.is_empty() || it.occlusion_seen || it.visibility.is_some() {
             crate::passlog::ev(|| format!("Kx same={same} key={} clears={} occ={}", pass_key(it.rts.as_ref(), Some(p)) == k.pass_mask, it.pending_clears.len(), it.occlusion_seen));
+            return false;
+        }
+        // M4DX_ATT_TRIM: this draw would touch an attachment the pass replaced by a placeholder. Main has no such split,
+        // so it's counted; none is expected (att_lookahead trims no pass that a later list may continue).
+        if att_trim_conflict(k.pass_trim, p) {
+            crate::passlog::ev(|| format!("Kx trim {:x}", k.pass_trim));
+            crate::stats::count(crate::stats::ATT_TRIM_SPLIT, 1);
             return false;
         }
         let enc = k.enc.clone();
@@ -5149,7 +5157,8 @@ impl Encoder {
             it.op = crate::stats::PASS_END_ATTACHMENTS;
             it.end_render();
         }
-        // M4DX_ATT_TRIM: this draw would touch an attachment the pass replaced by a placeholder.
+        // M4DX_ATT_TRIM: this draw would touch an attachment the pass replaced by a placeholder. None is expected
+        // (att_lookahead reads every draw of the pass), but correct rendering must not depend on that.
         if it.enc.is_some() && att_trim_conflict(it.pass_trim, &p) {
             crate::passlog::ev(|| format!("Nx {:x}", it.pass_trim));
             crate::stats::count(crate::stats::ATT_TRIM_SPLIT, 1);
@@ -5567,12 +5576,14 @@ struct Interp {
     /// Colour attachments of the open render pass: slots bound and declared by the pipeline (low
     /// byte), placeholder slots declared but unbound (high byte).
     pass_mask: u16,
-    /// M4DX_ATT_TRIM: attachments of the open pass replaced by a placeholder because its first draw's
-    /// pipeline can't touch them (bits 0-7 colour slots, bit 8 depth/stencil). A later draw that would
-    /// touch one ends the pass (att_trim_conflict).
+    /// M4DX_ATT_TRIM: attachments of the open pass replaced by a placeholder because none of its draws
+    /// touches them (bits 0-7 colour slots, bit 8 depth/stencil; att_trim_set). A draw that would touch
+    /// one after all ends the pass (att_trim_conflict).
     pass_trim: u16,
     /// M4DX_ATT_TRIM: the list's records from the one being encoded on (address, length), for att_lookahead.
     rest: (usize, usize),
+    /// M4DX_ATT_TRIM: another list of the call follows and may continue the last pass of this one (Carry).
+    next_list: bool,
     ib: wire::m4dx_cmd_set_index_buffer,
     heaps: (u64, u64),
     blend_factor: [f32; 4],
@@ -7285,54 +7296,112 @@ fn inpass_split() -> bool {
     *V.get_or_init(|| std::env::var("M4DX_INPASS_SPLIT").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// M4DX_ATT_TRIM=1 (opt-in): a render pass whose first draw's pipeline writes no channel of a colour
-/// target, or neither tests nor writes depth or stencil, attaches a placeholder (same format, size and
-/// samples, DontCare load and store) in its place, so the target isn't loaded and stored by the tile
-/// memory (tools/replay/frag_audit.py counts the candidates). The decision covers the draws up to the next
-/// record that surely ends the pass (att_lookahead); a later draw that would touch a trimmed attachment
-/// (or one in a list continuing the pass) ends the pass. Off: main's encoding exactly.
+/// M4DX_ATT_TRIM=1 (opt-in): a render pass attaches a placeholder (same format, size and samples, DontCare load and
+/// store) in place of a colour target none of its draws writes a channel of, and of a depth-stencil buffer none of them
+/// tests or writes, so tile memory doesn't load and store them (att_trim_set). Depth that is tested but never written
+/// stays attached, with its load and its store. tools/replay/frag_audit.py shows what a frame could save at most
+/// (`L1_trim`). Off: main's encoding exactly. Before it could be a default: every placeholder stays allocated and
+/// resident until the device is released (Device::placeholder), also those of sizes no longer in use.
 fn att_trim() -> u8 {
     static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_ATT_TRIM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-/// M4DX_ATT_TRIM: the union of `Pipeline::att_use` over the draws a pass opened by the current draw (with
-/// `p`) is expected to hold: the list's records from here until one that ends a render pass for sure
-/// (other render targets, a dispatch, copy, clear or resolve). Records that may or may not end it
-/// (barriers, queries) don't stop the scan: a draw after them only makes the pass trim less. None: a
-/// record couldn't be read (trim nothing). A pass continued past the scan (next list) is checked per draw.
-fn att_lookahead(it: &Interp, p: &Arc<Pipeline>) -> Option<[u32; 2]> {
-    let (ptr, len) = it.rest;
-    if ptr == 0 {
-        return None;
+/// M4DX_ATT_TRIM: the attachments (Interp::pass_trim's bits) the render pass about to open for the current draw can do
+/// without. `mask`: the colour slots it attaches.
+fn att_trim_set(it: &Interp, mask: u8) -> u16 {
+    let (Some(r), Some(p)) = (&it.rts, &it.pipeline) else { return 0 };
+    if it.rest.0 == 0 {
+        return 0;
     }
-    let mut b: &[u8] = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
-    let mut cur: Option<Arc<Pipeline>> = Some(p.clone());
-    let mut acc = [0u32; 2];
-    let mut n = 0u32;
-    while b.len() >= size_of::<wire::m4dx_cmd_header>() {
+    let undefined = |v: &wire::m4dx_rt_view, mip: u32, plane: u8| it.undef.undefined(v.texture, mip, v.slice, v.slices, plane) != 0;
+    let cand = att_trim_candidates(r, mask, &it.pending_clears, undefined);
+    let records: &[u8] = unsafe { std::slice::from_raw_parts(it.rest.0 as *const u8, it.rest.1) };
+    att_lookahead(records, r, it.next_list, cand, att_touched(p), |h| unsafe { handles::pipeline(h) }.map(|q| att_touched(&q)))
+}
+
+/// The attachments (Interp::pass_trim's bits) a pass doesn't need if none of its draws touches them. These it needs in
+/// any case, as without the switch:
+/// - contents undefined (`undefined`: view, level, plane; DiscardResource, aliasing): the pass defines them, a colour
+///   target that may be compressed as zeros (texinit::clear_undefined). Without the attachment the next call, which no
+///   longer knows they were undefined, would load whatever the memory held (old pixels, NaN);
+/// - a pending clear of the texture: the pass takes it over as its load action; else it needs a pass of its own;
+/// - a view of several slices: a placeholder has one.
+fn att_trim_candidates(
+    r: &wire::m4dx_cmd_set_render_targets,
+    mask: u8,
+    clears: &[PendingClear],
+    undefined: impl Fn(&wire::m4dx_rt_view, u32, u8) -> bool,
+) -> u16 {
+    let free = |v: &wire::m4dx_rt_view, mip: u32, planes: &[u8]| {
+        v.slices <= 1 && !clears.iter().any(|c| c.texture() == v.texture) && !planes.iter().any(|&b| undefined(v, mip, b))
+    };
+    let mut cand = 0u16;
+    for i in 0..r.count.min(8) as usize {
+        if mask & (1 << i) != 0 && free(&r.rt[i], r.rt[i].mip, &[1]) {
+            cand |= 1 << i;
+        }
+    }
+    // Depth and stencil go together, and a pass's depth attachment is always level 0 (begin_render).
+    if r.has_depth != 0 && free(&r.depth, 0, &[1, 2]) {
+        cand |= 0x100;
+    }
+    cand
+}
+
+/// The attachments among `cand` (Interp::pass_trim's bits) that no draw of a render pass touches. `b`: the list's
+/// records from the draw that opens the pass on; `rts`: the pass's render targets; `touched`: what that draw's pipeline
+/// touches (att_touched); `graphics`: the same by the handle of a SetPipelineState, None if it's no graphics pipeline.
+///
+/// The scan stops at the first record that ends any render pass (encode_stream_carry): other render targets, a
+/// dispatch, copy, clear or resolve, and work of M4DX's own that needs another encoder (ExecuteIndirect with a count
+/// buffer or root arguments, WriteBufferImmediate, SetPredication, an upscale, every query but occlusion). Barriers and
+/// occlusion queries may leave the pass open; a draw after them that isn't in the pass only makes it trim less. If the
+/// list ends first and another list of the call follows (`next_list`), that one may continue the pass (Carry) with
+/// draws not seen here. A split there would store and reload every attachment, so such a pass isn't trimmed at all
+/// (Returnal: about 9 of its 121 passes per frame are left open for another list).
+fn att_lookahead(
+    mut b: &[u8],
+    rts: &wire::m4dx_cmd_set_render_targets,
+    next_list: bool,
+    mut cand: u16,
+    mut touched: u16,
+    graphics: impl Fn(u64) -> Option<u16>,
+) -> u16 {
+    // The opening draw itself: what its record needed other encoders for is done.
+    let mut first = true;
+    while cand != 0 && b.len() >= size_of::<wire::m4dx_cmd_header>() {
         let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(b.as_ptr() as *const _) };
         let size = h.size as usize;
         if size < size_of::<wire::m4dx_cmd_header>() || size > b.len() {
-            return None;
+            return 0;
         }
+        let rec = &b[..size];
         match h.op as u32 {
-            wire::M4DX_OP_SET_PIPELINE if size >= size_of::<wire::m4dx_cmd_set_handle>() => {
-                let c: wire::m4dx_cmd_set_handle = unsafe { std::ptr::read_unaligned(b.as_ptr() as *const _) };
-                if unsafe { handles::compute_pipeline(c.handle) }.is_none() {
-                    cur = unsafe { handles::pipeline(c.handle) };
+            wire::M4DX_OP_SET_PIPELINE => {
+                let Ok(c) = read::<wire::m4dx_cmd_set_handle>(rec) else { return 0 };
+                if let Some(t) = graphics(c.handle) {
+                    touched = t;
                 }
             }
-            wire::M4DX_OP_DRAW | wire::M4DX_OP_DRAW_INDEXED | wire::M4DX_OP_EXECUTE_INDIRECT => {
-                let Some(q) = &cur else { return None };
-                acc[0] |= q.att_use[0];
-                acc[1] |= q.att_use[1];
-                n += 1;
+            wire::M4DX_OP_DRAW | wire::M4DX_OP_DRAW_INDEXED => cand &= !touched,
+            wire::M4DX_OP_EXECUTE_INDIRECT => {
+                let Ok(c) = read::<wire::m4dx_cmd_execute_indirect>(rec) else { return 0 };
+                if !first && (c.kind == wire::M4DX_INDIRECT_DISPATCH || (c.max_count > 0 && (c.count_buffer != 0 || c.npatch != 0))) {
+                    return cand;
+                }
+                cand &= !touched;
             }
-            wire::M4DX_OP_SET_RENDER_TARGETS if size >= size_of::<wire::m4dx_cmd_set_render_targets>() => {
-                let c: wire::m4dx_cmd_set_render_targets = unsafe { std::ptr::read_unaligned(b.as_ptr() as *const _) };
-                if !(c.has_depth & 6 == 0 && it.rts.as_ref().is_some_and(|r| same_views(r, &c))) {
-                    break;
+            wire::M4DX_OP_SET_RENDER_TARGETS => {
+                let Ok(c) = read::<wire::m4dx_cmd_set_render_targets>(rec) else { return 0 };
+                if !(same_rts() && c.has_depth & 6 == 0 && same_views(rts, &c)) {
+                    return cand;
+                }
+            }
+            wire::M4DX_OP_WRITE_QUERY => {
+                let Ok(c) = read::<wire::m4dx_cmd_write_query>(rec) else { return 0 };
+                if !matches!(c.kind, wire::M4DX_QUERY_OCCLUSION_BEGIN | wire::M4DX_QUERY_OCCLUSION_END | wire::M4DX_QUERY_BINARY_END) {
+                    return cand;
                 }
             }
             wire::M4DX_OP_DISPATCH
@@ -7343,23 +7412,33 @@ fn att_lookahead(it: &Interp, p: &Arc<Pipeline>) -> Option<[u32; 2]> {
             | wire::M4DX_OP_CLEAR_RTV
             | wire::M4DX_OP_CLEAR_DSV
             | wire::M4DX_OP_CLEAR_UAV
-            | wire::M4DX_OP_RESOLVE => break,
+            | wire::M4DX_OP_RESOLVE
+            | wire::M4DX_OP_WRITE_IMMEDIATE
+            | wire::M4DX_OP_SET_PREDICATION
+            | wire::M4DX_OP_UPSCALE => return cand,
             _ => {}
         }
+        first = false;
         b = &b[size..];
     }
-    (n > 0).then_some(acc)
+    if next_list { 0 } else { cand }
+}
+
+/// The attachments (Interp::pass_trim's bits) a draw with `p` may touch: the colour slots it writes a channel of, and
+/// depth-stencil if it tests or writes depth or stencil (Pipeline::att_use).
+fn att_touched(p: &Pipeline) -> u16 {
+    let mut m = if p.att_use[0] & 0xf != 0 { 0x100u16 } else { 0 };
+    for i in 0..8 {
+        if (p.att_use[1] >> (4 * i)) & 0xf != 0 {
+            m |= 1 << i;
+        }
+    }
+    m
 }
 
 /// A draw with `p` would touch an attachment trimmed from the open pass (`pass_trim`).
 fn att_trim_conflict(trim: u16, p: &Pipeline) -> bool {
-    if trim == 0 {
-        return false;
-    }
-    if trim & 0x100 != 0 && p.att_use[0] & 0xf != 0 {
-        return true;
-    }
-    (0..8).any(|i| trim & (1 << i) != 0 && (p.att_use[1] >> (4 * i)) & 0xf != 0)
+    trim != 0 && trim & att_touched(p) != 0
 }
 
 /// M4DX_PASS_KEEP=1 (the default): a resource transition recorded while a render pass is open, that no draw
@@ -7815,6 +7894,104 @@ mod tests {
         for (b, a) in [(0x0, 0x1), (0x400, 0x0), (0x100, 0x1), (0x1, 0x100), (0x8, 0x0)] {
             assert!(!keep_states(b, a, false), "{b:#x} -> {a:#x}");
         }
+    }
+
+    fn zero<T>() -> T {
+        unsafe { std::mem::zeroed() }
+    }
+
+    /// `c` as a record: its header filled in.
+    fn full<T: Copy>(op: u32, c: T) -> Vec<u8> {
+        let mut v = vec![0u8; size_of::<T>()];
+        let h = wire::m4dx_cmd_header { op: op as _, flags: 0, size: size_of::<T>() as _ };
+        unsafe {
+            std::ptr::write_unaligned(v.as_mut_ptr() as *mut T, c);
+            std::ptr::write_unaligned(v.as_mut_ptr() as *mut wire::m4dx_cmd_header, h);
+        }
+        v
+    }
+
+    #[test]
+    fn att_trim_candidate_rules() {
+        use wire::*;
+        let view = |texture: u64| m4dx_rt_view { texture, slices: 1, ..zero() };
+        let mut r = m4dx_cmd_set_render_targets { count: 3, has_depth: 1, depth: view(9), ..zero() };
+        (r.rt[0], r.rt[1], r.rt[2]) = (view(1), view(2), view(3));
+        let defined = |_: &m4dx_rt_view, _: u32, _: u8| false;
+        assert_eq!(att_trim_candidates(&r, 7, &[], defined), 0x107);
+        // Slot 1 isn't attached.
+        assert_eq!(att_trim_candidates(&r, 5, &[], defined), 0x105);
+        // Undefined contents: the pass must define them. One undefined plane keeps depth and stencil.
+        assert_eq!(att_trim_candidates(&r, 7, &[], |v, _, plane| v.texture == 2 && plane == 1), 0x105);
+        assert_eq!(att_trim_candidates(&r, 7, &[], |v, _, plane| v.texture == 9 && plane == 2), 0x007);
+        // Pending clears of an attached texture (any view of it) belong in the pass.
+        let rtv = PendingClear::Rtv(m4dx_cmd_clear_rtv { texture: 1, mip: 3, ..zero() });
+        let dsv = PendingClear::Dsv(m4dx_cmd_clear_dsv { texture: 9, ..zero() });
+        assert_eq!(att_trim_candidates(&r, 7, &[rtv], defined), 0x106);
+        assert_eq!(att_trim_candidates(&r, 7, &[rtv, dsv], defined), 0x006);
+        // Layered views.
+        r.rt[2].slices = 6;
+        r.depth.slices = 6;
+        assert_eq!(att_trim_candidates(&r, 7, &[], defined), 0x003);
+    }
+
+    #[test]
+    fn att_trim_lookahead() {
+        use wire::*;
+        // By handle: a pipeline that writes colour 0, one that writes colour 0 and tests depth; else (compute) none.
+        fn graphics(h: u64) -> Option<u16> {
+            match h {
+                1 => Some(0x001),
+                2 => Some(0x101),
+                _ => None,
+            }
+        }
+        let rts = m4dx_cmd_set_render_targets { count: 2, has_depth: 1, ..zero() };
+        let pso = |handle: u64| full(M4DX_OP_SET_PIPELINE, m4dx_cmd_set_handle { handle, ..zero() });
+        let query = |kind: u32| full(M4DX_OP_WRITE_QUERY, m4dx_cmd_write_query { kind, ..zero() });
+        let indirect = |kind: u32, count_buffer: u64, npatch: u32| {
+            full(M4DX_OP_EXECUTE_INDIRECT, m4dx_cmd_execute_indirect { kind, count_buffer, npatch, max_count: 2, ..zero() })
+        };
+        // The pass's first draw writes colour 0: colour 1 and depth (0x102) can go unless a later draw touches them.
+        let scan = |next_list: bool, records: &[Vec<u8>]| -> u16 {
+            let b: Vec<u8> = records.concat();
+            att_lookahead(&b, &rts, next_list, 0x103, 0x001, graphics)
+        };
+        let draw = || rec(M4DX_OP_DRAW);
+
+        // The end of the list: of the pass too, unless another list follows.
+        assert_eq!(scan(false, &[draw()]), 0x102);
+        assert_eq!(scan(true, &[draw()]), 0);
+        // A later draw of the pass tests depth; a compute pipeline bound in between changes nothing.
+        assert_eq!(scan(false, &[draw(), pso(2), rec(M4DX_OP_DRAW_INDEXED), pso(1), draw()]), 0x002);
+        assert_eq!(scan(false, &[draw(), pso(2), pso(7), draw()]), 0x002);
+
+        // Records that end every render pass: the draw after them isn't in it, nor are the next list's.
+        let mut stops = vec![
+            full(M4DX_OP_SET_RENDER_TARGETS, m4dx_cmd_set_render_targets { count: 1, ..rts }),
+            full(M4DX_OP_SET_RENDER_TARGETS, m4dx_cmd_set_render_targets { has_depth: 3, ..rts }),
+            indirect(M4DX_INDIRECT_DRAW, 5, 0),
+            indirect(M4DX_INDIRECT_DRAW_INDEXED, 0, 1),
+            indirect(M4DX_INDIRECT_DISPATCH, 0, 0),
+        ];
+        stops.extend([M4DX_QUERY_TIMESTAMP, M4DX_QUERY_ZERO, M4DX_QUERY_SO_BEGIN, M4DX_QUERY_SO_END].map(query));
+        stops.extend([M4DX_OP_COPY_BUFFER, M4DX_OP_COPY_BUFFER_TO_TEXTURE, M4DX_OP_COPY_TEXTURE_TO_BUFFER, M4DX_OP_COPY_TEXTURE].map(rec));
+        stops.extend([M4DX_OP_CLEAR_RTV, M4DX_OP_CLEAR_DSV, M4DX_OP_CLEAR_UAV, M4DX_OP_RESOLVE, M4DX_OP_DISPATCH].map(rec));
+        stops.extend([M4DX_OP_WRITE_IMMEDIATE, M4DX_OP_SET_PREDICATION, M4DX_OP_UPSCALE].map(rec));
+        for (i, s) in stops.into_iter().enumerate() {
+            assert_eq!(scan(true, &[draw(), s, pso(2), draw()]), 0x102, "stop {i}");
+        }
+        // Records that may leave it open: the draw after them counts.
+        let mut goes_on = vec![full(M4DX_OP_SET_RENDER_TARGETS, rts), indirect(M4DX_INDIRECT_DRAW, 0, 0)];
+        goes_on.extend([M4DX_QUERY_OCCLUSION_BEGIN, M4DX_QUERY_OCCLUSION_END, M4DX_QUERY_BINARY_END].map(query));
+        goes_on.extend([M4DX_OP_BARRIER, M4DX_OP_DISCARD, M4DX_OP_SET_VIEWPORTS].map(rec));
+        for (i, s) in goes_on.into_iter().enumerate() {
+            assert_eq!(scan(false, &[draw(), s, pso(2), draw()]), 0x002, "goes on {i}");
+        }
+        // An ExecuteIndirect with a count buffer that opens the pass itself doesn't end it.
+        assert_eq!(scan(false, &[indirect(M4DX_INDIRECT_DRAW, 5, 0), pso(2), draw()]), 0x002);
+        // A record that can't be read: nothing is trimmed.
+        assert_eq!(scan(false, &[draw(), draw()[..12].to_vec()]), 0);
     }
 
     #[test]

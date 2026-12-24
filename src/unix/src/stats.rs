@@ -166,7 +166,7 @@ pub const FENCE_RELEASE_DEFERRED: usize = 85;
 // DLSS upscales run on Metal's temporal scaler (count only, upscale.rs).
 pub const UPSCALES: usize = 86;
 // M4DX_ATT_TRIM (queue.rs, count only): attachments replaced by a placeholder, and passes ended because a
-// later draw would touch one.
+// later draw (in the same list, or the first one of the list that would have continued the pass) touches one.
 pub const ATT_TRIM: usize = 87;
 pub const ATT_TRIM_SPLIT: usize = 88;
 const N_SLOTS: usize = 89;

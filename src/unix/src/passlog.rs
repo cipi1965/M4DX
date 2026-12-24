@@ -29,6 +29,9 @@
 //! is a placed one), `Ta` / `Tr` / `Tf` (committed textures, by resource ID: Metal gives them no address). faultlog.rs keeps
 //! the same lines in memory without the pass log. `Dz <use> <write masks> <ro> <scissor>`
 //! (what the draw's pipeline does to the attachments, Pipeline::att_use; when it changes within the pass).
+//! M4DX_ATT_TRIM, <slots> in hex (bits 0-7 colour, 100 depth/stencil: Interp::pass_trim): `Nt <slots>` (after `R`:
+//! attachments replaced by placeholders, which `R` shows as texture 0, like a null RTV's), `Nx <slots>` (a draw touches
+//! one of them: the pass ends), `Kx trim <slots>` (the same for a draw that would have continued the previous list's pass).
 use std::cell::RefCell;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};

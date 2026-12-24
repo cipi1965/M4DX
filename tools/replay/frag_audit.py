@@ -8,7 +8,9 @@ Per pass position (frames with the modal pass count only): attachments with load
 draws' attachment use (depth test/write, stencil test/write, blend-with-destination, write mask, scissor),
 then per plane: `unused` (no draw tests or writes it: its Load and its Store are both waste), `ro` (tested,
 never written: Store is a no-op), `ovr?` (colour: no draw blends, full write mask, full scissor: an overwrite
-candidate whose coverage the passlog can't prove). Bytes are uncompressed attachment sizes.
+candidate whose coverage the passlog can't prove). Bytes are uncompressed attachment sizes. Read a log taken
+without M4DX_ATT_TRIM; `L1_trim` is the most the switch could save: it leaves passes alone that another list of
+the call may continue, layered views, and attachments that were undefined or had a clear pending.
 """
 import argparse, collections, os, statistics as st, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
