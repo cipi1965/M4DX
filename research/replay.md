@@ -8,6 +8,31 @@ commit, so a script can diff a base build against a PR build and gate on both.
 Status: prototype (2026-12-05). Works end to end on HZD (see "Results"). Machine for all numbers: M5 Max 40-core
 GPU, macOS 27.2.1, CrossOver 26.3.
 
+## Quick A/B: tools/replay-ab.py (2026-12-24)
+
+`tools/replay-ab.py` compares two builds or two settings on recorded frames: pictures, GPU busy ms and Mcycles, CPU
+instructions, bridge and encode ms, encoder/barrier counts, pipeline creation time, each with a 95 % interval and a verdict.
+
+```sh
+tools/replay-ab.py -c hellblade,hzd -b "M4DX_RT_COMPRESS=0"   # this tree: default against one setting
+tools/replay-ab.py -c all -a wt-main -b wt-mybranch           # two built worktrees
+tools/replay-ab.py -c all -b wt-mybranch --cpu-only           # encode work only, no GPU work
+tools/replay-ab.py -c all                                     # A/A: must say "same"
+```
+
+It rests on these replayer options (2026-12-24):
+- `--loops N` runs the recorded window N times in one process, so 10 recorded frames give seconds of steady GPU work with
+  every pipeline already made. Before each pass the handle maps and the CPU-visible memory go back to the window's start
+  (pages the window changes are saved in the first pass), objects the window releases are kept, fence values move up by 2^32.
+  GPU memory carries on, so pictures come from the first pass only.
+- `--cpu-only` commits an empty command buffer in place of the encoded ones, and skips the snapshot's GPU contents.
+- `--layout captured|natural`: a capture now records the MTLTextureUsage each texture was created with and the
+  M4DX_RT_COMPRESS decision. `captured` (default) creates them the same way, so raw heap contents fit. `natural` (default when
+  `M4DX_RT_COMPRESS` or `M4DX_TEX_USAGE_NARROW` is set) lets the build decide; a placed texture whose usage differs gets memory of its
+  own and its contents are copied through an alias in the captured layout. Set it when a branch changes texture layouts.
+- `--pack DIR` turns `capture.bin` into `capture.binz` (4 MiB LZFSE blocks, threads both ways; no new dependency).
+Captures also leave out private heap memory no live resource covers (`heap_bytes_unused` in meta.json).
+
 ## Usage
 
 ```sh
@@ -152,4 +177,5 @@ build already emitted it with the same number, so its capture hzd4 replays too).
 - CPU writes made after ExecuteCommandLists but before the GPU runs the work (legal when the work waits on a
   fence signalled later) are recorded at the next submit or CPU signal, i.e. after the submit in replay order.
   Not seen on HZD; if it shows up, diff before GPU-side Signal/Wait too.
-- Capture size: ~7 GB per HZD gameplay capture. No compression yet; most of it is static texture data.
+- Capture size: see "Quick A/B"; `--pack` compresses. A capture made before 2026-12-24 has no texture layouts.
+- MetalFX (DLSS bridge) history isn't recorded: a replay's scaler starts empty. Capture with DLSS off.

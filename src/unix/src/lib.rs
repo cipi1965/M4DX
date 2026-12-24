@@ -12,6 +12,7 @@ use objc2_metal::*;
 
 pub mod calls;
 pub mod capture;
+pub mod capture_pack;
 pub mod clear;
 pub mod device;
 pub mod discard;
