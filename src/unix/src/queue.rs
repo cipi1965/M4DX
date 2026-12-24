@@ -793,7 +793,8 @@ impl Queue {
                 let k = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 if k <= 20 || k.is_power_of_two() {
                     let (q, value, tag, n) = who;
-                    eprintln!("m4dx: GPU error {}: {} ({k} commits with errors so far) queue {q:x} value {value} tag {tag} cbs {n}", e.code(), e.localizedDescription());
+                    eprintln!("m4dx: GPU error {}: {} ({k} commits with errors so far) queue {q:x} value {value} tag {tag} cbs {n} gpu {:.6}..{:.6}", e.code(), e.localizedDescription(), fb.GPUStartTime(), fb.GPUEndTime());
+                    // `gpu`: when it ran (seconds, 0 if Metal has no time): a hung commit started, those behind it may not have.
                     // The full error: MTL4 reports most GPU faults as code 1 ("timeout"), the errors under it say more.
                     if k <= 3 {
                         eprintln!("m4dx: GPU error {k} detail: {}", nserror_text(&e, 0));
