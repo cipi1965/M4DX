@@ -91,13 +91,13 @@ Run on an idle GPU. Together they take about a minute.
 | `queryops` | Price of the one-thread query kernel | serial minus parallel under 50 us: drop. Over 100 us: also consider adding up on the CPU, as `M4DX_TS_MODE=cpu` does for timestamps, which removes three encoders |
 | `descread` (build it for x86_64) | Price of reading a descriptor back | Under 40 ns per slot through Rosetta: drop |
 
-### Results (M2 Pro 16-core GPU, macOS 27.2.1, 2026-12-24)
+### Results (M2 Pro 16-core GPU, macOS 27.2.1, 2026-12-24; `bench/results/m2pro-2026-12-24-*.csv`)
 
 | Program | Result | What it means |
 |---|---|---|
 | `queryops`, 267 queries | one thread 246 us per kernel, one thread per query 1.9 us (empty encoder subtracted) | 0.46 us per step. 487 steps (Returnal's median) are 0.22 ms per frame in which nothing else on the queue runs. 7,800 queries would be about 7 ms |
-| `vfetch`, dynamic / fixed stride | `full` 1.18 (grid), 1.22 (culled), 1.65 (each vertex used once). `pos`, `ue` and `packed` 0.99-1.02 | Only wide layouts pay. Unreal's shaders read 1-2 attributes (58 of 60 samples), so Returnal gains nothing. HZD's read 4.4 on average and up to 10 (60 samples), but their formats aren't known: packed formats cost little |
-| `descread`, x86_64 through Rosetta, one slot | both words 151 ns, only the ID word 77 ns, cached memory 17 ns | Reading the ID first halves the cost, a cached copy saves about 90 % |
+| `vfetch`, dynamic / fixed stride | `full` 1.18 (grid), 1.22 (culled), 1.65 (each vertex used once). `pos`, `ue` and `packed` 0.99-1.02 | Only wide layouts pay: 0.10-0.17 ms per million vertices with `full`. Unreal's shaders read 1-2 attributes (58 of 60 samples), so Returnal gains nothing. HZD's read 4.4 on average and up to 10 (60 samples), but their formats aren't known: packed formats cost little |
+| `descread`, x86_64 through Rosetta, one slot | both words 151 ns, only the ID word 77 ns, cached memory 17 ns | Reading the ID first halves the cost, a cached copy saves about 90 %. The cost grows with the number of slots (8 slots: 1297, 610 and 21 ns) |
 
 ## Dropped
 
