@@ -4,14 +4,17 @@
 upscalers, frame generation, game settings, vendor ids or lower picture quality.
 
 **How this was found:** reading the code on main (9fa2ae5), Apple8 machine code from `metal-tt`, and logs and traces the M2 Pro session made
-earlier. Every idea was checked a second time by someone who hadn't proposed it. **Nothing here was timed on a GPU.** Unless a line says
-"measured", the milliseconds are estimates for the 16-core M2 Pro, and "chance" is a judgement of how likely a measurable gain is.
+earlier. Every idea was checked a second time by someone who hadn't proposed it. Unless a line says "measured", the milliseconds are estimates
+for the 16-core M2 Pro, and "chance" is a judgement of how likely a measurable gain is. Three small benchmarks have run on the M2 Pro since
+(results below); no idea has been measured in a game yet.
 
 ## Short version
 
-- No single large cost is left. With each estimate multiplied by its chance, the GPU ideas are worth about 0.4 ms of a Returnal frame and 0.35 ms of
-  an HZD frame, a little under 2 % each. If every one worked at the top of its range: about 1.4 ms each. `RTC_FB_IGNORE` (+1.2 % in HZD, measured) is extra.
-- Ready to build: cheaper divisions in vertex shaders, and a shorter float-to-half conversion. Three more need a benchmark first (below).
+- In Returnal and HZD no single large cost is left. With each estimate multiplied by its chance, the GPU ideas are worth about 0.45 ms of a Returnal
+  frame and 0.35 ms of an HZD frame, around 2 % each. `RTC_FB_IGNORE` (+1.2 % in HZD, measured) is extra.
+- **The occlusion-query kernel was far more expensive than expected** (0.46 us per step, measured). That is 0.22 ms in Returnal. If Satisfactory's menu
+  really issues about 7,800 queries per frame (#320), it would be about 7 ms there. Fixed on branch `query-ops-parallel`, not yet run in a game.
+- Being built: cheaper divisions in vertex shaders and a shorter float-to-half conversion (branch `shader-rewrites`).
 - Most CPU savings don't raise fps while a game is limited by the GPU. They matter for CPU-limited scenes and for stutter.
 - The largest blocks nobody has broken down are compute in Returnal (10.6 ms) and in HZD (5.0 ms). Traces that already exist may be enough.
 
@@ -23,11 +26,11 @@ earlier. Every idea was checked a second time by someone who hadn't proposed it.
 | 2 | **HZD's small passes.** 81 one-draw passes in 8 chains, each a render pass of its own; five shaders make 51 of them | HZD 0.15-0.45 (ceiling 0.7), Returnal at most 0.2 | 0.35 | Benchmark one chain as passes against dispatches |
 | 3 | **HZD's G-buffer pass is split by a depth copy.** Readers of the copy could use the source while nobody writes it | HZD about 0.35 | 0.3 | Look up whether later G-buffer draws write depth or stencil. If they do, drop it |
 | 4 | **Waits held for fences only the CPU signals** (a mode of #343) | Hellblade 0.13-0.35 | 0.4 | Add as an arm to the #343 runs |
-| 5 | **Vertex data read byte by byte** because the stride is dynamic (Apple7/8 only) | Returnal 0.05-0.3, HZD 0.02-0.15 | 0.35 | `bench/vfetch.m` on the M2 Pro, then ~200 lines |
+| 5 | **Vertex data read byte by byte** because the stride is dynamic (Apple7/8 only) | Returnal about 0, HZD unknown | 0.2 | Only wide layouts pay (below). Needs HZD's vertex count and formats from a capture before anyone writes the ~200 lines |
 | 6 | **Compute encoders that hold only a barrier**, 16.5 of 20.5 per Returnal frame | Returnal 0-0.2 | 0.45 | Branch boundary-idle 3ca0ca6 in Returnal |
 | 7 | **Float-to-half conversion** takes about 10 instructions more than it needs | Returnal 0.05-0.2 | 0.5 | Build: bit-exact for all 4,278,190,082 non-NaN floats. vkd3d `test_fp16_rounding_behavior_legacy` is the gate |
 | 8 | **HZD's G-buffer has a target most shaders never write**, which weakens hidden-surface removal | HZD 0.06-0.36 | 0.3 | Log the draw order first. If shaders that write it are mixed through the pass, drop it |
-| 9 | **Occlusion queries are added up on one GPU thread** while everything waits, about 487 steps | Returnal 0.03-0.2 | 0.45 | `bench/queryops.m`. Drop if serial minus parallel is under 0.05 ms |
+| 9 | **Occlusion queries are added up on one GPU thread** while everything waits, about 487 steps | Returnal 0.15-0.22, Satisfactory's menu possibly several ms | 0.7 | Built: `query-ops-parallel`. Satisfactory first, then Returnal |
 | 10 | **Read-only depth is stored and loaded again** (ATT_TRIM, x-frag 4803be4) | Returnal 0.07-0.2 | 0.25 | Run the existing branch in Returnal |
 
 Only in the first session after an install or a resolution change: `RT_COMPRESS` has to learn the profile again, which costs HZD 1.2 ms per frame
@@ -88,7 +91,13 @@ Run on an idle GPU. Together they take about a minute.
 | `queryops` | Price of the one-thread query kernel | serial minus parallel under 50 us: drop. Over 100 us: also consider adding up on the CPU, as `M4DX_TS_MODE=cpu` does for timestamps, which removes three encoders |
 | `descread` (build it for x86_64) | Price of reading a descriptor back | Under 40 ns per slot through Rosetta: drop |
 
-The two GPU programs have been compiled but never run.
+### Results (M2 Pro 16-core GPU, macOS 27.2.1, 2026-12-24)
+
+| Program | Result | What it means |
+|---|---|---|
+| `queryops`, 267 queries | one thread 246 us per kernel, one thread per query 1.9 us (empty encoder subtracted) | 0.46 us per step. 487 steps (Returnal's median) are 0.22 ms per frame in which nothing else on the queue runs. 7,800 queries would be about 7 ms |
+| `vfetch`, dynamic / fixed stride | `full` 1.18 (grid), 1.22 (culled), 1.65 (each vertex used once). `pos`, `ue` and `packed` 0.99-1.02 | Only wide layouts pay. Unreal's shaders read 1-2 attributes (58 of 60 samples), so Returnal gains nothing. HZD's read 4.4 on average and up to 10 (60 samples), but their formats aren't known: packed formats cost little |
+| `descread`, x86_64 through Rosetta, one slot | both words 151 ns, only the ID word 77 ns, cached memory 17 ns | Reading the ID first halves the cost, a cached copy saves about 90 % |
 
 ## Dropped
 
