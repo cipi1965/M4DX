@@ -110,6 +110,31 @@ int main(int argc, char **argv)
     EXPECT(t[0] == 0.25f && t[1] == 0.5f && t[2] == 0.75f && t[3] == 1.0f);
     rb->Unmap(0, nullptr);
 
+    /* 1b. The same clears through copies of the descriptors: engines create views in a staging heap and copy them. */
+    std::printf("UAV clears through copied descriptors\n");
+    D3D12_CPU_DESCRIPTOR_HANDLE c4 = { c0.ptr + 4 * inc }, c5 = { c0.ptr + 5 * inc };
+    dev->CopyDescriptorsSimple(1, c4, c0, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const UINT one = 1;
+    dev->CopyDescriptors(1, &c5, &one, 1, &c1, &one, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const UINT uval2[4] = { 0x12345678, 0, 0, 0 };
+    const float fval2[4] = { 4.0f, 3.0f, 2.0f, 1.0f };
+    alloc->Reset();
+    list->Reset(alloc, nullptr);
+    list->ClearUnorderedAccessViewUint({ 0 }, c4, ubuf, uval2, 0, nullptr);
+    list->ClearUnorderedAccessViewFloat({ 0 }, c5, tex, fval2, 0, nullptr);
+    list->CopyBufferRegion(rb, 0, ubuf, 0, N * 4);
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    if (!submit_and_wait()) { std::printf("FAIL: timeout\n"); return 1; }
+    CHECK(rb->Map(0, nullptr, (void **)&m));
+    bad = 0;
+    for (UINT i = 0; i < N; i++) bad += ((uint32_t *)m)[i] != 0x12345678;
+    std::printf("  buffer: %u of %u words wrong (word0 = 0x%08x)\n", bad, N, ((uint32_t *)m)[0]);
+    EXPECT(bad == 0);
+    t = (const float *)(m + 4096 + 7 * 256 + 7 * 16);
+    std::printf("  texture mip 1 texel (7,7) = %g %g %g %g\n", t[0], t[1], t[2], t[3]);
+    EXPECT(t[0] == 4.0f && t[1] == 3.0f && t[2] == 2.0f && t[3] == 1.0f);
+    rb->Unmap(0, nullptr);
+
     /* 2. timestamps */
     std::printf("timestamp queries\n");
     D3D12_QUERY_HEAP_DESC qhd = { D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2, 0 };
