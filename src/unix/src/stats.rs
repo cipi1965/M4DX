@@ -193,7 +193,8 @@ static LAST: AtomicU64 = AtomicU64::new(0);
 fn start() -> Option<&'static Instant> {
     static T0: OnceLock<Option<Instant>> = OnceLock::new();
     T0.get_or_init(|| {
-        std::env::var_os("M4DX_STATS").map(|_| {
+        // M4DX_AB's blocks are measured with these counters.
+        (std::env::var_os("M4DX_STATS").is_some() || crate::ab::on()).then(|| {
             crate::gpufreq::enabled(); // M4DX_STATS_GPUFREQ: first sample (baseline of the first window)
             Instant::now()
         })
@@ -340,6 +341,7 @@ pub fn gpu_span(start: f64, end: f64) {
     if !enabled() || !(end > start) || start <= 0.0 {
         return;
     }
+    crate::ab::gpu_span(start, end);
     let mut g = GPU.lock().unwrap();
     let s = start.max(g.0);
     if end > s {
@@ -388,6 +390,11 @@ pub fn timed_cpu<R>(slot: usize, cpu_slot: usize, f: impl FnOnce() -> R) -> R {
 /// The calling thread's user + system CPU time in ns (THREAD_EXTENDED_INFO). Not
 /// clock_gettime(CLOCK_THREAD_CPUTIME_ID): under Rosetta that returns 24 MHz ticks as nanoseconds.
 fn thread_cpu_ns() -> u64 {
+    this_thread_cpu().1
+}
+
+/// The calling thread (its pthread_t) and its CPU time in ns.
+pub fn this_thread_cpu() -> (usize, u64) {
     #[repr(C)]
     struct ThreadExtendedInfo {
         user_ns: u64,
@@ -403,10 +410,11 @@ fn thread_cpu_ns() -> u64 {
     const THREAD_EXTENDED_INFO: i32 = 5;
     let mut i = ThreadExtendedInfo { user_ns: 0, system_ns: 0, rest: [0; 8], name: [0; 64] };
     let mut n = (size_of::<ThreadExtendedInfo>() / 4) as u32;
-    if unsafe { thread_info(pthread_mach_thread_np(pthread_self()), THREAD_EXTENDED_INFO, &mut i, &mut n) } != 0 {
-        return 0;
+    let me = unsafe { pthread_self() };
+    if unsafe { thread_info(pthread_mach_thread_np(me), THREAD_EXTENDED_INFO, &mut i, &mut n) } != 0 {
+        return (me, 0);
     }
-    i.user_ns + i.system_ns
+    (me, i.user_ns + i.system_ns)
 }
 
 fn report(t0: &Instant) {
@@ -428,13 +436,42 @@ pub fn flush() {
     }
 }
 
+/// (calls, ns) of the slots over the periods already reported (`SLOTS` starts at 0 in each). Locked while a report
+/// moves a period's counts here, so `totals` never misses one that is on its way.
+static REPORTED: std::sync::Mutex<Totals> = std::sync::Mutex::new(Totals([(0, 0); N_SLOTS]));
+
+/// Calls and time by slot since the start.
+#[derive(Clone)]
+pub struct Totals([(u64, u64); N_SLOTS]);
+
+impl Totals {
+    pub fn n(&self, slot: usize) -> u64 {
+        self.0[slot].0
+    }
+    pub fn ns(&self, slot: usize) -> u64 {
+        self.0[slot].1
+    }
+    /// What came after `before`.
+    pub fn since(&self, before: &Totals) -> Totals {
+        Totals(std::array::from_fn(|i| (self.0[i].0.saturating_sub(before.0[i].0), self.0[i].1.saturating_sub(before.0[i].1))))
+    }
+}
+
+pub fn totals() -> Totals {
+    let r = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    Totals(std::array::from_fn(|i| (r.0[i].0 + SLOTS[i].n.load(Relaxed), r.0[i].1 + SLOTS[i].ns.load(Relaxed))))
+}
+
 fn write_report(now: u64, last: u64) {
     let mut line = format!("m4dx stats: t={:.1}s window={}ms", now as f64 / 1e3, now - last);
     let presents = SLOTS[PRESENT].n.load(Relaxed);
     let gpu_ns = std::mem::take(&mut GPU.lock().unwrap().1);
+    let mut reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
     for (i, s) in SLOTS.iter().enumerate() {
         let n = s.n.swap(0, Relaxed);
         let ns = s.ns.swap(0, Relaxed);
+        reported.0[i].0 += n;
+        reported.0[i].1 += ns;
         let max = s.max.swap(0, Relaxed);
         if n > 0 {
             if ns > 0 {
@@ -444,6 +481,7 @@ fn write_report(now: u64, last: u64) {
             }
         }
     }
+    drop(reported);
     if let Some(k) = KINDS.lock().unwrap().take() {
         let mut v: Vec<_> = k.into_iter().collect();
         v.sort_unstable_by(|a, b| b.1.cmp(&a.1));

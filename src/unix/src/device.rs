@@ -726,7 +726,8 @@ fn gate_holding(queue: usize) -> bool {
 }
 
 fn gate_wake() {
-    if crate::queue::wait_gate() {
+    // Also while M4DX_AB has the gate off: a Wait of the block before may still be held.
+    if crate::queue::WAIT_GATE.top() != 0 {
         *GATE_SEQ.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         GATE_CV.notify_all();
     }

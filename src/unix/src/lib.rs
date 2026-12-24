@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use objc2_metal::*;
 
+pub mod ab;
 pub mod calls;
 pub mod capture;
 pub mod clear;
@@ -353,6 +354,7 @@ unsafe extern "C" fn swapchain_colorspace(args: *mut c_void) -> NTSTATUS {
 unsafe extern "C" fn swapchain_present(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_swapchain_present_params| {
         let Some(sc) = (unsafe { handles::swapchain(p.swapchain) }) else { return STATUS_INVALID_HANDLE };
+        ab::on_present();
         match stats::timed(stats::PRESENT, || sc.present(p.index, p.sync_interval)) {
             Ok(()) => STATUS_SUCCESS,
             Err(e) => {
@@ -442,16 +444,16 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
         // go up; a rewind swaps the event and is decided at its Signal call, before this one), so the
         // caller doesn't wait for the queue's thread to drain either. HZD calls ~6 Waits per frame on the
         // app's submitting thread, most of them on values already reached.
-        if wait_skip_reached() && f.event().signaledValue() >= p.value {
+        if WAIT_SKIP_REACHED.on() && f.event().signaledValue() >= p.value {
             stats::count(stats::WAIT_SKIPPED, 1);
             passlog::line(|| format!("W- {:x} {:x} {}", p.queue, p.fence, p.value));
             return STATUS_SUCCESS;
         }
         // M4DX_WAIT_GATE=1: queued like Signal; the queue's thread holds it until the value is signalled or
         // promised by an encoded GPU signal (Metal 4 drops queue waits left unresolved for ~4 s).
-        if queue::wait_gate() && encode_pool::deferred_submit() && !capture::on() {
+        if (queue::wait_gate() || q.waits_queued()) && encode_pool::deferred_submit() && !capture::on() {
             let ev = device::Mtl(f.event());
-            stats::timed(stats::QUEUE_WAIT, || q.enqueue(queue::DeferredOp::Wait(f, ev, p.value)));
+            stats::timed(stats::QUEUE_WAIT, || q.enqueue_wait(f, ev, p.value));
             return STATUS_SUCCESS;
         }
         stats::timed(stats::QUEUE_WAIT, || {
@@ -463,11 +465,8 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
 }
 
 /// `M4DX_WAIT_SKIP_REACHED=1` (default off): ID3D12CommandQueue::Wait returns at once when the fence already
-/// has the value, without draining the queue's submit thread or encoding a GPU wait. Read once.
-fn wait_skip_reached() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_WAIT_SKIP_REACHED").is_ok_and(|v| !v.is_empty() && v != "0"))
-}
+/// has the value, without draining the queue's submit thread or encoding a GPU wait.
+pub(crate) static WAIT_SKIP_REACHED: ab::Opt = ab::Opt::set("M4DX_WAIT_SKIP_REACHED");
 
 unsafe extern "C" fn fence_get(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_fence_get_params| {
