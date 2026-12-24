@@ -16,6 +16,7 @@
 //!
 //!   cargo test --release --lib sync_fuzz_order -- --nocapture           FUZZ_SEED=<first> FUZZ_RUNS=<n> FUZZ_OPS=<n>
 //!   cargo test --release --lib sync_fuzz_gpu -- --ignored --nocapture   the same, FUZZ_REPEAT=<runs per program>
+//!   cargo test --release --lib sync_fuzz_in_pass -- --ignored --nocapture
 //! A failing program is reduced (operations taken out while it still fails) and printed.
 use super::*;
 use crate::device::{Heap, TexShape, Texture};
@@ -1170,6 +1171,10 @@ fn env(name: &str, default: u64) -> u64 {
 /// Encodes every call of the program, without committing, and checks the order of its commands. The missing orders,
 /// each as (text, signature).
 fn unordered(w: &World, ctx: &mut EncodeContext, l: &Lowered) -> Vec<(String, String)> {
+    unordered_digest(w, ctx, l, &mut 0)
+}
+
+fn unordered_digest(w: &World, ctx: &mut EncodeContext, l: &Lowered, digest: &mut u64) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for call in l.calls() {
         let mut map = Vec::new();
@@ -1194,6 +1199,7 @@ fn unordered(w: &World, ctx: &mut EncodeContext, l: &Lowered) -> Vec<(String, St
         let r = ctx.encode_lists(&lists, (0, 1), Some(SyncTail::default()), Some(ecl), true);
         let events = trace::stop();
         assert!(r.is_ok(), "encode: {:?}", r.err());
+        *digest = trace::digest(&events, *digest);
         let find = |mtl: usize| w.res.iter().find(|r| r.mtl == mtl).map(|r| r.mem as u32).or((mtl == &*w.query.1.mtl.0 as *const _ as *const u8 as usize).then_some(QUERIES));
         for f in trace::check(&events, &map, &|i| &l.items[i].accesses, &find) {
             let name = |i: usize| l.items[i].text.split_once(": ").map_or("?", |t| t.1).split(' ').next().unwrap().to_string();
@@ -1212,13 +1218,13 @@ fn sync_fuzz_order() {
     let mut ctx = EncodeContext::create(&w.device).unwrap();
     trace::install(&w.device);
     let (first, runs, ops) = (env("FUZZ_SEED", 1), env("FUZZ_RUNS", 3000), env("FUZZ_OPS", 24));
-    let (mut commands, mut pairs, mut failing) = (0, 0, 0);
+    let (mut commands, mut pairs, mut failing, mut digest) = (0, 0, 0, 0);
     // By signature: (programs, the shortest one, its first missing order).
     let mut found: BTreeMap<String, (u32, Program, String)> = BTreeMap::new();
     for seed in first..first + runs {
         let p = Program::random(seed, ops as u32, 0);
         let (l, before) = (lower(&w, &p), trace::pairs());
-        let bad = unordered(&w, &mut ctx, &l);
+        let bad = unordered_digest(&w, &mut ctx, &l, &mut digest);
         commands += l.items.iter().filter(|i| !i.barrier && i.split.is_none()).count();
         pairs += trace::pairs() - before;
         if bad.is_empty() {
@@ -1237,7 +1243,7 @@ fn sync_fuzz_order() {
     }
     let mut v: Vec<_> = found.into_iter().collect();
     v.sort_by_key(|(_, f)| std::cmp::Reverse(f.0));
-    println!("{runs} programs, {commands} commands, {pairs} pairs of commands that need an order: {failing} programs with one missing");
+    println!("{runs} programs, {commands} commands, {pairs} pairs of commands that need an order: {failing} programs with one missing; encoding {digest:016x}");
     for (sig, (n, p, text)) in v.iter().take(env("FUZZ_SHOW", 12) as usize) {
         println!("{n} x {sig}\n  {text}\n{}", lower(&w, p).text());
     }
@@ -1430,4 +1436,73 @@ fn sync_fuzz_gpu() {
     }
     println!("{done} programs x {repeat}: {wrong} with other contents than the serialised run, {both} of them with a missing order; {unstable} unstable");
     assert!(wrong == 0 && unstable == 0);
+}
+
+/// Two draws of one pass, the second reading what the first wrote as a UAV at another pixel, the transition between
+/// them encoded inside the pass (Sync::in_pass: queue barrier and Fragment -> Fragment encoder barrier).
+/// syncbench `ip` finds such a barrier without effect, inpasstest finds it works; here by sample count and draw length.
+#[test]
+#[ignore = "commits GPU work"]
+fn sync_fuzz_in_pass() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(w) = World::new() else { return eprintln!("no Metal device") };
+    let (b0, t0, runs) = (0, 6, env("FUZZ_RUNS", 50));
+    let mut wrong = 0;
+    for (samples, target) in [(1, 7), (4, MSAA)] {
+        for spin in [0, 400, 2000] {
+            let draw = |n: usize, p: Params, f: Flags| {
+                unsafe { std::ptr::write_unaligned((w.params.cpu_ptr + n as u64 * SLOT) as *mut Params, p) };
+                let mut c: m4dx_cmd_descriptor_heaps = zero();
+                c.resource_heap_va = w.params.gpu_va + n as u64 * SLOT;
+                let mut t: m4dx_cmd_set_render_targets = zero();
+                t.count = 1;
+                t.rt[0] = m4dx_rt_view { texture: w.res[target].handle, format: 28, mip: 0, slice: 0, slices: 1 };
+                let mut s: m4dx_cmd_set_scissors = zero();
+                s.count = 1;
+                s.rect[0] = m4dx_rect { left: 0, top: 0, right: SIZE as _, bottom: SIZE as _ };
+                let mut h: m4dx_cmd_set_handle = zero();
+                h.handle = w.pipeline(1, false, samples, f);
+                let mut d: m4dx_cmd_draw = zero();
+                (d.vertex_count, d.instance_count) = (3, 1);
+                [cmd(M4DX_OP_SET_DESCRIPTOR_HEAPS, 0, c), cmd(M4DX_OP_SET_RENDER_TARGETS, 0, t), cmd(M4DX_OP_SET_SCISSORS, 0, s), cmd(M4DX_OP_SET_PIPELINE, 0, h), cmd(M4DX_OP_DRAW, 0, d)].concat()
+            };
+            let (mut first, mut second): (Params, Params) = (zero(), zero());
+            (first.seed, first.spin, first.obn, first.ob[0]) = (7, spin, 1, w.res[b0].va);
+            (second.seed, second.ibn, second.ib[0]) = (9, 1, w.res[b0].va);
+            let known = Flags { known: true, ..Default::default() };
+            // The colours it drew: as they are, or resolved.
+            let out = if samples == 1 {
+                let mut c: m4dx_cmd_copy_texture = zero();
+                (c.src, c.dst) = (w.res[target].handle, w.res[t0].handle);
+                [transition(c.src, 4, 0x800, 0), transition(c.dst, 4, 0x400, 0), cmd(M4DX_OP_COPY_TEXTURE, 0, c)].concat()
+            } else {
+                let mut c: m4dx_cmd_resolve = zero();
+                (c.src, c.dst, c.format) = (w.res[target].handle, w.res[t0].handle, 28);
+                [transition(c.src, 4, 0x2000, 0), transition(c.dst, 4, 0x1000, 0), cmd(M4DX_OP_RESOLVE, 0, c)].concat()
+            };
+            let parts = [draw(0, first, Flags { ps_uav: true, ..known }), transition(w.res[b0].handle, 8, 0x80, 0), draw(1, second, known), out];
+            let live: Vec<bool> = w.res.iter().map(|r| r.name == "T0").collect();
+            w.reset();
+            {
+                let _s = Serial::on();
+                parts.iter().for_each(|p| {
+                    w.submit(&w.q, std::slice::from_ref(p));
+                    w.idle();
+                });
+            }
+            let good = w.contents(&live);
+            let (mut bad, mut most) = (0, 0);
+            for _ in 0..runs {
+                w.reset();
+                w.submit(&w.q, &[parts.concat()]);
+                w.idle();
+                let n = w.contents(&live)[t0].iter().zip(&good[t0]).filter(|(a, b)| a != b).count();
+                bad += (n > 0) as u32;
+                most = most.max(n);
+            }
+            wrong += bad;
+            println!("{samples} sample(s), first draw's loop {spin:4}: {bad} of {runs} wrong, at most {most} of {N} pixels");
+        }
+    }
+    println!("{wrong} wrong in all (M4DX_INPASS_SPLIT {})", inpass_split() as u8);
 }

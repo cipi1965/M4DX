@@ -3423,6 +3423,9 @@ impl Encoder {
                         if c.state_after & 0x8 != 0 && !k.uav && (c.texture != 0 || k.uav_any) && barrier_mode() == 0 && pass_war() {
                             (k.keep_due, k.keep_war) = (true, true);
                         }
+                        if c.state_before & 0x8 != 0 && k.uav && c.texture != 0 && pass_war() {
+                            k.uav_out.push(c.texture);
+                        }
                     }
                     if it.rebound && it.rts.as_ref().is_some_and(|r| binds(r, c.texture)) {
                         it.end_render();
@@ -3564,9 +3567,11 @@ impl Encoder {
         // SyncTail: as if they were recorded at the start of the next list (adopt_carry applies them, or the
         // pass ends there). Only with a tail: without one the list's leftover barrier would need an encoder
         // of its own (encode_tail_barrier) while the pass is still open.
+        let mut handed = false;
         if pass_keep_list() && tail.is_some() && it.carry.is_some() && it.enc.is_none() && it.cenc.is_none() && it.pending_clears.is_empty() {
             if let Some(slot) = carry.as_deref_mut() {
                 *slot = it.carry.take();
+                handed = pass_war();
                 crate::passlog::ev(|| "k p".to_string());
             }
         }
@@ -3610,6 +3615,7 @@ impl Encoder {
                     keep_due: std::mem::take(&mut it.keep_due),
                     keep_war: std::mem::take(&mut it.keep_war),
                     geo_war: std::mem::take(&mut it.geo_war),
+                    uav_out: std::mem::take(&mut it.uav_out),
                     draws: it.pl_draws,
                     dstore: std::mem::take(&mut it.dstore),
                 });
@@ -3635,7 +3641,12 @@ impl Encoder {
         // adopt_carry / end_carry); otherwise they are issued here, in every encode mode, since the next
         // list (encoded at Close, possibly before this one) can't know.
         if let Some(slot) = tail {
-            *slot = Some(it.sync.take_tail());
+            let recent = (it.sync.geo_recent, it.sync.recent_other);
+            let mut t = it.sync.take_tail();
+            if handed {
+                t.recent = recent;
+            }
+            *slot = Some(t);
         } else if let Some((after, before)) = it.sync.tail() {
             encode_tail_barrier(&cur, after, before);
         }
@@ -5144,6 +5155,7 @@ impl Encoder {
         it.inpass_war = war;
         it.hold_uav |= k.hold_uav;
         it.geo_war = k.geo_war;
+        it.uav_out = k.uav_out;
         // The list set the same render targets again: a barrier on one of them ends the pass.
         it.rebound = true;
         it.pl_draws = k.draws;
@@ -5188,8 +5200,8 @@ impl Encoder {
             it.end_render();
         }
         // A UAV barrier was kept inside the pass (hold_uav): vertex-side UAV accesses can't wait in it.
-        // The same for those that read what has left UNORDERED_ACCESS since (`uav_out`).
-        if it.enc.is_some() && it.hold_uav && (p.geo_uav_access || p.geo_reads && !it.uav_out.is_empty() && it.sync.geo_pending()) {
+        // The same for those that may read what has left UNORDERED_ACCESS since (`uav_out`).
+        if it.enc.is_some() && (it.hold_uav && p.geo_uav_access || p.geo_reads && !it.uav_out.is_empty() && it.sync.geo_pending()) {
             it.op = wire::M4DX_OP_BARRIER;
             it.end_render();
         }
@@ -5801,6 +5813,7 @@ pub(crate) struct Carry {
     keep_due: bool,
     keep_war: bool,
     geo_war: bool,
+    uav_out: Vec<u64>,
     draws: u32,
     /// Interp::dstore.
     dstore: Vec<crate::discard::PendingStore>,
@@ -6386,11 +6399,13 @@ pub(crate) struct SyncTail {
     uav_geo_deferred: bool,
     states: Vec<(u64, u32)>,
     unmet: Vec<Unmet>,
+    /// The list had no work and handed the pass before it on: `geo_recent`, `recent_other` for adopt_carry.
+    recent: (MTLStages, bool),
 }
 
 impl Default for SyncTail {
     fn default() -> SyncTail {
-        SyncTail { pending: [None, None], attachments: Vec::new(), geo_wait: MTLStages::empty(), geo_res: Vec::new(), uav_access: MTLStages::empty(), uav_geo_deferred: false, states: Vec::new(), unmet: Vec::new() }
+        SyncTail { pending: [None, None], attachments: Vec::new(), geo_wait: MTLStages::empty(), geo_res: Vec::new(), uav_access: MTLStages::empty(), uav_geo_deferred: false, states: Vec::new(), unmet: Vec::new(), recent: (MTLStages::empty(), false) }
     }
 }
 
@@ -6434,6 +6449,7 @@ impl Sync {
             }
             self.uav_geo_deferred = t.uav_geo_deferred;
             self.unmet = t.unmet;
+            (self.geo_recent, self.recent_other) = t.recent;
         } else {
             for (a, b) in t.pending.into_iter().flatten() {
                 self.need(a, b);
@@ -6461,6 +6477,7 @@ impl Sync {
             uav_geo_deferred: self.uav_geo_deferred,
             states: std::mem::take(&mut self.states),
             unmet: std::mem::take(&mut self.unmet),
+            recent: (MTLStages::empty(), false),
         }
     }
 
@@ -7745,18 +7762,19 @@ fn relax(bit: u8) -> bool {
     v & bit != 0 && barrier_mode() == 0 && !list_sync_full()
 }
 
-/// M4DX_SYNC_CHAIN=0: a transition waits for the stages of its before state only, as before 2026-12-24 (Unmet).
+/// M4DX_SYNC_CHAIN=1 (opt-in; on in the unit tests unless `=0`): a transition also waits for what the resource's
+/// transitions before it waited for, where no work has taken that wait yet (Unmet).
 fn sync_chain() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| !std::env::var("M4DX_SYNC_CHAIN").is_ok_and(|v| v.trim() == "0"))
+    *V.get_or_init(|| std::env::var("M4DX_SYNC_CHAIN").map_or(cfg!(test), |v| v.trim() == "1"))
 }
 
-/// M4DX_PASS_WAR=0: a render pass isn't ended, as before 2026-12-24, where one of its draws may write as a UAV what
-/// an earlier one reads (a pass continued from the previous list, or vertex shaders on both sides), nor where one
-/// reads in the vertex shader what an earlier one wrote, after more than one transition.
+/// M4DX_PASS_WAR=1 (opt-in; on in the unit tests unless `=0`): ends a render pass where one of its draws may write as a
+/// UAV what an earlier one reads (a pass continued from the previous list, or vertex shaders on both sides), and where
+/// one may read in the vertex shader what an earlier one wrote (after more than one transition, or some lists later).
 fn pass_war() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| !std::env::var("M4DX_PASS_WAR").is_ok_and(|v| v.trim() == "0"))
+    *V.get_or_init(|| std::env::var("M4DX_PASS_WAR").map_or(cfg!(test), |v| v.trim() == "1"))
 }
 
 /// Unmet entries kept at most (Sync::note_unmet).

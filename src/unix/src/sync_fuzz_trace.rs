@@ -7,6 +7,7 @@
 //!   earlier encoders; at the encoder's start it also covers the attachments' load;
 //! - a producer barrier makes the `before` stages of all later encoders wait for the `after` stages of the encoder so far;
 //! - an encoder barrier orders commands of one encoder; not fragment work before vertex work;
+//! - FUZZ_INPASS=1: an encoder barrier between fragment work of one pass isn't relied on (sync_fuzz_in_pass);
 //! - Apple GPUs run the vertex work of a whole render encoder before its fragment work (FUZZ_STRICT=1: not relied on);
 //! - waits are transitive, also through a stage of an encoder that did nothing (the ExecuteCommandLists
 //!   barrier's empty encoder relies on it).
@@ -71,6 +72,22 @@ pub fn start() {
 
 pub fn stop() -> Vec<Ev> {
     LOG.take().unwrap_or_default()
+}
+
+/// A number for the encoding: the same calls with the same stages give the same one.
+pub fn digest(events: &[Ev], mut h: u64) -> u64 {
+    let mut add = |v: u64| h = (h ^ v).wrapping_mul(0x100_0000_01b3).rotate_left(23);
+    for e in events {
+        match e {
+            Ev::Open(r, a) => [1, *r as u64, a.len() as u64].into_iter().for_each(&mut add),
+            Ev::End => add(2),
+            Ev::Queue(a, b) => [3, a.0 as u64, b.0 as u64].into_iter().for_each(&mut add),
+            Ev::Producer(a, b) => [4, a.0 as u64, b.0 as u64].into_iter().for_each(&mut add),
+            Ev::Encoder(a, b) => [5, a.0 as u64, b.0 as u64].into_iter().for_each(&mut add),
+            Ev::Cmd(p, w) => [6, *p as u64, matches!(w, What::Copy(..)) as u64].into_iter().for_each(&mut add),
+        }
+    }
+    h
 }
 
 /// Conflicting pairs of commands checked so far on this thread.
@@ -290,6 +307,7 @@ pub struct Fault {
 /// item's shader accesses; `find`: Metal resource -> memory.
 pub fn check<'a>(events: &[Ev], map: &[usize], accesses: &dyn Fn(usize) -> &'a Vec<Access>, find: &dyn Fn(usize) -> Option<u32>) -> Vec<Fault> {
     let mut g = Graph { strict: env("FUZZ_STRICT", 0) != 0, ..Default::default() };
+    let distrust = env("FUZZ_INPASS", 0) != 0;
     let mut touched: Vec<Touch> = Vec::new();
     let mut faults: Vec<Fault> = Vec::new();
     let (mut render, mut encoder, mut item) = (false, 0, 0);
@@ -330,7 +348,7 @@ pub fn check<'a>(events: &[Ev], map: &[usize], accesses: &dyn Fn(usize) -> &'a V
             }
             Ev::Encoder(a, b) => {
                 for s in stages(*b) {
-                    let w = g.own(stages(*a).filter(|&x| !(render && x == F && s == V)));
+                    let w = g.own(stages(*a).filter(|&x| !(render && x == F && (s == V || s == F && distrust))));
                     g.waits[s].or(&w);
                 }
                 g.segment();
