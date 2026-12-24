@@ -140,6 +140,14 @@ impl Device {
             .filter(|(e, v)| e.value() < *v)
             .map(|(e, v)| (e.clone(), v))
             .collect();
+        // Only those released with GPU work running: a game releases thousands of unused ones while it precompiles.
+        if !waits.is_empty() {
+            match &obj {
+                crate::handles::Object::Pipeline(p) => crate::faultlog::rec(Ev::PsoRelease, std::sync::Arc::as_ptr(p) as u64, waits.len() as u64, 0),
+                crate::handles::Object::ComputePipeline(p) => crate::faultlog::rec(Ev::PsoRelease, std::sync::Arc::as_ptr(p) as u64, waits.len() as u64, 1),
+                _ => {}
+            }
+        }
         let done = {
             let mut g = self.graveyard.lock().unwrap();
             let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *g).into_iter().partition(|(_, w)| w.iter().all(|(e, v)| e.value() >= *v));

@@ -13,6 +13,8 @@
 //! `Ha <address> <size> <kind>` / `Hr <address>` / `Hf <address> <size>`: a heap, or a committed buffer's own;
 //! `Ba` / `Br` / `Bf`: a buffer (`Br` alone: a placed one, or a committed one whose heap follows as `Hf`);
 //! `Ta <id> <size>` / `Tr` / `Tf`: a committed texture (Metal gives it no address: its resource ID);
+//! `Pr <pipeline> <queues> <0 graphics, 1 compute>`: a pipeline the app released while that many queues had work running
+//! (freed once they are past it; an identifier, not a GPU address);
 //! `Cm <queue> <value> <command buffers>`: a commit; `!E <queue> <value> <code>`: the failed one.
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
@@ -31,10 +33,11 @@ pub enum Ev {
     TexNew,
     TexRelease,
     TexFree,
+    PsoRelease,
     Commit,
     Error,
 }
-const TAGS: [&str; 11] = ["Ha", "Hr", "Hf", "Ba", "Br", "Bf", "Ta", "Tr", "Tf", "Cm", "!E"];
+const TAGS: [&str; 12] = ["Ha", "Hr", "Hf", "Ba", "Br", "Bf", "Ta", "Tr", "Tf", "Pr", "Cm", "!E"];
 
 struct Slot {
     /// Position in the event order + 1; 0 while empty or being written.
@@ -194,6 +197,7 @@ mod tests {
     #[test]
     fn lines() {
         assert_eq!(text(Ev::HeapFree as u64, 0x11e18e0000, 0x20000, 0), "Hf 11e18e0000 20000 0");
+        assert_eq!(text(Ev::PsoRelease as u64, 0xab, 2, 1), "Pr ab 2 1");
         assert_eq!(text(Ev::Commit as u64, 0xab, 11288, 1), "Cm ab 11288 1");
     }
 }
