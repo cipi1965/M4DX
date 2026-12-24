@@ -146,7 +146,9 @@ static void sampler_shadows(uintptr_t dst, size_t n)
 
 /* What ClearUnorderedAccessView* needs beyond the 24-byte descriptor. The resource keeps it, keyed by the
  * descriptor's contents: the clear gets both the resource and a CPU handle, which may be a copy
- * (CopyDescriptors) of the one CreateUnorderedAccessView wrote. */
+ * (CopyDescriptors) of the one CreateUnorderedAccessView wrote. Raw and structured buffer UAVs store nothing (their
+ * descriptor says it all), shared typed views (shared_typed_view) one entry per Metal view: apps write millions of
+ * distinct descriptors of one buffer. */
 struct UavInfo {
     uint64_t texture;   /* unix texture handle, 0 for buffers */
     uint32_t format, view_type, mip, first_slice, slices;
@@ -749,20 +751,32 @@ public:
         ReleaseSRWLockExclusive(&lock_);
         return ok;
     }
-    /* The UAV that wrote descriptor `d`, for ClearUnorderedAccessView* (UavInfo above). */
-    void set_uav_info(const GpuDescriptor &d, const UavInfo &info)
+    /* The UAV behind descriptor `d`, for ClearUnorderedAccessView* (UavInfo above). `shared`: `d` names a shared typed view. */
+    void set_uav_info(const GpuDescriptor &d, const UavInfo &info, bool shared = false)
     {
         AcquireSRWLockExclusive(&uav_lock_);
-        uavs_[d] = info;
+        uavs_[shared ? GpuDescriptor{ 0, d.texture_view_id, 0 } : d] = info;
         ReleaseSRWLockExclusive(&uav_lock_);
     }
     bool uav_info(const GpuDescriptor &d, UavInfo *info)
     {
+        const bool typed = d.metadata >> 63, in_buffer = is_buffer() && d.gpu_va - GetGPUVirtualAddress() < desc_.Width;
         AcquireSRWLockShared(&uav_lock_);
         auto it = uavs_.find(d);
         bool found = it != uavs_.end();
-        if (found)
+        if (!found && in_buffer && typed && (d.metadata & 0x80000000u)) {
+            it = uavs_.find({ 0, d.texture_view_id, 0 });
+            if ((found = it != uavs_.end())) {
+                *info = it->second;
+                info->buffer_va = d.gpu_va;
+                info->buffer_size = (d.metadata & 0xffff) * texel_info((DXGI_FORMAT)info->format).bytes;
+            }
+        } else if (found) {
             *info = it->second;
+        } else if (in_buffer && !typed) { /* raw or structured, with or without a counter */
+            *info = { 0, DXGI_FORMAT_UNKNOWN, 0, 0, 0, 0, d.gpu_va, d.metadata & 0xffffffffu };
+            found = true;
+        }
         ReleaseSRWLockShared(&uav_lock_);
         return found;
     }
@@ -3142,10 +3156,13 @@ public:
             buffer_descriptor(e, r, desc->Format, desc->Buffer.FirstElement, desc->Buffer.NumElements, desc->Buffer.StructureByteStride,
                               desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW, true, static_cast<Resource *>(counter),
                               desc->Buffer.CounterOffsetInBytes);
-            uint64_t size = e->metadata & 0xffffffffu;
-            if (e->gpu_va && (e->metadata >> 63))
-                size = (uint64_t)desc->Buffer.NumElements * texel_info(desc->Format).bytes;
-            r->set_uav_info(*e, { 0, (uint32_t)desc->Format, 0, 0, 0, 0, e->gpu_va, size });
+            /* Raw and structured views are cleared from the descriptor alone (Resource::uav_info). A typed one without a
+             * Metal format has a raw view's descriptor, so it needs its entry too. */
+            if (!e->gpu_va || desc->Format == DXGI_FORMAT_UNKNOWN || (desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW))
+                return;
+            uint64_t size = (uint64_t)desc->Buffer.NumElements * texel_info(desc->Format).bytes;
+            bool shared = typed_bounds_ && (e->metadata >> 63) && (e->metadata & 0x80000000u);
+            r->set_uav_info(*e, { 0, (uint32_t)desc->Format, 0, 0, 0, 0, e->gpu_va, size }, shared);
             return;
         }
         uint32_t fmt = desc && desc->Format ? desc->Format : r->desc().Format;

@@ -135,6 +135,27 @@ int main(int argc, char **argv)
     EXPECT(t[0] == 4.0f && t[1] == 3.0f && t[2] == 2.0f && t[3] == 1.0f);
     rb->Unmap(0, nullptr);
 
+    /* 1c. A structured UAV with a counter, elements 8..23 of 8 bytes, through a copy: only its own bytes change. */
+    D3D12_CPU_DESCRIPTOR_HANDLE c6 = { c0.ptr + 6 * inc }, c7 = { c0.ptr + 7 * inc };
+    ID3D12Resource *count = buffer(dev, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC stv = {};
+    stv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    stv.Buffer.FirstElement = 8; stv.Buffer.NumElements = 16; stv.Buffer.StructureByteStride = 8;
+    dev->CreateUnorderedAccessView(ubuf, count, &stv, c6);
+    dev->CopyDescriptorsSimple(1, c7, c6, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const UINT uval3[4] = { 0x0badf00d, 0, 0, 0 };
+    alloc->Reset();
+    list->Reset(alloc, nullptr);
+    list->ClearUnorderedAccessViewUint({ 0 }, c7, ubuf, uval3, 0, nullptr);
+    list->CopyBufferRegion(rb, 0, ubuf, 0, N * 4);
+    if (!submit_and_wait()) { std::printf("FAIL: timeout\n"); return 1; }
+    CHECK(rb->Map(0, nullptr, (void **)&m));
+    bad = 0;
+    for (UINT i = 0; i < N; i++) bad += ((uint32_t *)m)[i] != (i >= 16 && i < 48 ? 0x0badf00d : 0x12345678);
+    std::printf("  structured with counter: %u of %u words wrong\n", bad, N);
+    EXPECT(bad == 0);
+    rb->Unmap(0, nullptr);
+
     /* 2. timestamps */
     std::printf("timestamp queries\n");
     D3D12_QUERY_HEAP_DESC qhd = { D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2, 0 };
