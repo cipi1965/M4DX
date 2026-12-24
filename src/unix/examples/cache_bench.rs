@@ -39,7 +39,7 @@ fn main() {
     let conv = msc::get().expect("MSC");
     use dxilconv::rw;
     let flags = dxilconv::rewrite_flags() & !(rw::CULL_TO_CLIP | rw::RT_SAMPLES);
-    let o = msc::Options { no_cache: true, ..Default::default() };
+    let opts = || msc::Options { no_cache: true, ..Default::default() };
     let total = Mutex::new(Sum::default());
     let pass = |f: &(dyn Fn(&[u8], &mut Sum) + Sync)| {
         let next = AtomicUsize::new(0);
@@ -73,15 +73,15 @@ fn main() {
             let dxil = if dxilconv::is_dxbc_bytecode(code) { cpu(&mut s.dxbc, || dxilconv::convert(code)).ok()? } else { code.to_vec() };
             let dxil = cpu(&mut s.rewrite, || dxilconv::rewrite(&dxil, flags, &[])).ok()?.map_or(dxil, |r| r.0);
             s.dxil ^= pso_cache::library_id(&dxil, "");
-            let c = cpu(&mut s.msc, || conv.convert_with(&dxil, None, &o)).ok()?;
+            let c = cpu(&mut s.msc, || conv.convert_with(&dxil, None, &opts())).ok()?;
             s.metallib ^= pso_cache::library_id(&c.metallib, &c.entry_point);
-            let k = shader_cache::key_pre(code, 0, flags, &[], &o)?;
+            let k = shader_cache::key_pre(code, 0, flags, &[], &opts())?;
             cpu(&mut s.store, || shader_cache::store(&k, &c));
             Some(())
         })();
         s.failed += r.is_none() as u64;
     });
-    let warm = pass(&|code, s| s.hits += cpu(&mut s.hit, || shader_cache::key_pre(code, 0, flags, &[], &o).and_then(|k| shader_cache::load(&k))).is_some() as u64);
+    let warm = pass(&|code, s| s.hits += cpu(&mut s.hit, || shader_cache::key_pre(code, 0, flags, &[], &opts()).and_then(|k| shader_cache::load(&k))).is_some() as u64);
     let t = *total.lock().unwrap();
     let ms = |ns: u64| ns as f64 / 1e6 / t.n as f64;
     println!("{} {}: {} shaders ({} failed), {} threads", std::env::consts::ARCH, if std::env::var("M4DX_CACHE_ID").is_ok_and(|v| v == "content") { "content keys" } else { "path keys" }, t.n, t.failed, num(3));
