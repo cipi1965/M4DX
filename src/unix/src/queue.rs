@@ -673,6 +673,7 @@ impl Queue {
         let cb = self.device.mtl.newCommandBuffer()?;
         cb.beginCommandBufferWithAllocator(alloc);
         crate::timestamps::begin(&cb);
+        crate::faultlog::cb_begin(&cb);
         st.allocators[idx].1 = st.next_value + 1;
         Some(cb)
     }
@@ -812,6 +813,9 @@ impl Queue {
         crate::stats::count(crate::stats::COMMITS, 1);
         st.next_value += 1;
         crate::faultlog::rec(crate::faultlog::Ev::Commit, self as *const Self as u64, st.next_value, ptrs.len() as u64);
+        for cb in cbs {
+            crate::faultlog::cb_commit(cb, self as *const Self as u64, st.next_value);
+        }
         if !gpu_event {
             self.mtl.signalEvent_value(ProtocolObject::from_ref(&*st.timeline.0), st.next_value);
             crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
@@ -1767,6 +1771,7 @@ impl Allocator {
             let cb = enc.device.mtl.newCommandBuffer().ok_or("no command buffer")?;
             cb.beginCommandBufferWithAllocator(alloc);
             crate::timestamps::begin(&cb);
+            crate::faultlog::cb_begin(&cb);
             Ok(cb)
         };
         let mut sink = CollectSink { begin: &begin, window, out: Vec::new() };
@@ -1884,6 +1889,7 @@ impl EncodeContext {
             let cb = enc.device.mtl.newCommandBuffer().ok_or("no command buffer")?;
             cb.beginCommandBufferWithAllocator(alloc);
             crate::timestamps::begin(&cb);
+            crate::faultlog::cb_begin(&cb);
             Ok(cb)
         };
         let mut sink = CollectSink { begin: &begin, window, out: Vec::new() };
@@ -1913,6 +1919,7 @@ impl EncodeContext {
             let cb = enc.device.mtl.newCommandBuffer().ok_or("no command buffer")?;
             cb.beginCommandBufferWithAllocator(alloc);
             crate::timestamps::begin(&cb);
+            crate::faultlog::cb_begin(&cb);
             Ok(cb)
         };
         let mut sink = CollectSink { begin: &begin, window, out: Vec::new() };
@@ -2860,6 +2867,7 @@ impl Encoder {
                             };
                             enc.setComputePipelineState(p.state.get().unwrap());
                             it.cpso = None;
+                            crate::faultlog::dispatch(cb, p.hash, 0);
                             self.bind_root(&mut it, 1, up, done, retire)?;
                             crate::calls::n(crate::calls::K::DispatchIndirect, c.max_count as u64);
                             for i in 0..c.max_count as u64 {
@@ -3136,6 +3144,7 @@ impl Encoder {
                     }
                     crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
                     let enc = cb.renderCommandEncoderWithDescriptor(&rp).ok_or("no resolve encoder")?;
+                    crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Resolve);
                     crate::passlog::ev(|| "K m".to_string());
                     it.sync.transfer(ProtocolObject::from_ref(&*enc));
                     enc.endEncoding();
@@ -3621,6 +3630,7 @@ impl Encoder {
         att.setClearColor(MTLClearColor { red: v[0], green: v[1], blue: v[2], alpha: v[3] });
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
+        crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| format!("K c {:x}:{}:{}:{} {}x{}", c.texture, c.mip, c.slice, att.texture().map_or(0, |t| t.pixelFormat().0), tex.width >> c.mip, tex.height >> c.mip));
         sync.pass(ProtocolObject::from_ref(&*enc), &[c.texture]);
         sync.end(ProtocolObject::from_ref(&*enc), Sync::RENDER);
@@ -3694,6 +3704,7 @@ impl Encoder {
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return Ok(()) };
+        crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| "K x".to_string());
         sync.pass(ProtocolObject::from_ref(&*enc), &[handle]);
         enc.setRenderPipelineState(&pipeline);
@@ -3844,6 +3855,7 @@ impl Encoder {
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return Ok(()) };
+        crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| "K x".to_string());
         sync.transfer(ProtocolObject::from_ref(&*enc));
         enc.setRenderPipelineState(&pipeline);
@@ -3884,6 +3896,7 @@ impl Encoder {
         }
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
+        crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| format!("K d {:x}:{}:{}:{} {}x{} f{}", c.texture, c.mip, c.slice, tex.mtl.pixelFormat().0, tex.width >> c.mip, tex.height >> c.mip, c.flags));
         sync.pass(ProtocolObject::from_ref(&*enc), &[c.texture]);
         sync.end(ProtocolObject::from_ref(&*enc), Sync::RENDER);
@@ -4000,6 +4013,7 @@ impl Encoder {
         rp.setRenderTargetArrayLength(n as _);
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
+        crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| format!("K l {:x}:{}:{}:{} {w}x{h} n{n}", c.texture, c.mip, c.slice, att.texture().map_or(0, |t| t.pixelFormat().0)));
         crate::stats::count(crate::stats::CLEARS_BATCHED, n as u64 - 1);
         sync.pass(ProtocolObject::from_ref(&*enc), &[c.texture]);
@@ -4053,6 +4067,7 @@ impl Encoder {
         rp.setRenderTargetHeight(h as _);
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
+        crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| {
             let mut l = format!("K g {} {w}x{h}", group.len());
             for p in group {
@@ -4104,6 +4119,7 @@ impl Encoder {
             }
         };
         crate::passlog::ev(|| format!("D {:x} {}", p.hash, c.x as u64 * c.y as u64 * c.z as u64));
+        crate::faultlog::dispatch(cb, p.hash, c.x as u64 * c.y as u64 * c.z as u64);
         // M4DX_BIND_DIET: not again for the pipeline the encoder has (`cpso` holds it, so its address
         // can't come back as another pipeline's).
         let same = it.cpso.as_ref().is_some_and(|c| Arc::ptr_eq(c, &p));
@@ -4868,6 +4884,7 @@ impl Encoder {
         let t = crate::stats::ops_enabled().then(std::time::Instant::now);
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return false };
+        crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Draw);
         if let Some(t) = t {
             crate::stats::op_time(crate::stats::OP_RENDER_OPEN, t.elapsed().as_nanos() as u64);
         }
@@ -5039,6 +5056,7 @@ impl Encoder {
             }
         }
         let k = it.carry.take().unwrap();
+        crate::faultlog::pass_continues();
         it.sync.producer |= k.sync.producer;
         it.sync.geo_pass |= k.sync.geo_pass;
         for a in attachments(it.rts.as_ref()) {
@@ -5160,6 +5178,7 @@ impl Encoder {
         }
         it.pass_uav_any |= p.uav_access;
         crate::passlog::draw_pso(p.shader_hashes);
+        crate::faultlog::draw(cb, p.shader_hashes);
         let t_state = crate::stats::ops_enabled().then(std::time::Instant::now);
         let enc = it.enc.as_ref().unwrap();
         let any_args = it.rr_any_args;
