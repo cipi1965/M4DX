@@ -379,6 +379,7 @@ impl World {
                 geo_writes_uavs: f.geo_uav.is_some(),
                 geo_uav_access: f.geo_uav.is_some() || f.geo_uav_read.is_some(),
                 uav_access: f.ps_uav || f.ps_uav_read || f.geo_uav.is_some() || f.geo_uav_read.is_some(),
+                vb_slots: 0,
                 shader_hashes: [2, 2],
                 rr_geo: crate::uavres::UavUse { access: !keys.is_empty(), any: !f.known, test_keys: f.known.then_some(keys), ..Default::default() },
                 rtc_ps: Default::default(),
