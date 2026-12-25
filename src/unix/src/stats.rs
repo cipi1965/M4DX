@@ -178,9 +178,10 @@ pub const GATE_REFUSED_AHEAD: usize = 91;
 pub const GATE_LATE_HOLD: usize = 92;
 pub const GATE_YIELDED: usize = 93;
 // M4DX_TS_MERGE (count only): timestamps that took the previous one's slot, and ones held until their render pass ends.
-pub const TS_REUSED: usize = 94;
-pub const TS_HELD: usize = 95;
-const N_SLOTS: usize = 96;
+// 94-96 are left free for open branches that count there (#353, #354, #362, #367).
+pub const TS_REUSED: usize = 97;
+pub const TS_HELD: usize = 98;
+const N_SLOTS: usize = 99;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -195,7 +196,7 @@ const NAMES: [&str; N_SLOTS] = [
     "spec_dropped_encoders", "spec_dropped_barriers", "present_backpressure", "present_dropped",
     "gpu_event_wait_flushes", "fence_releases", "fence_release_deferred", "upscales",
     "gate_reached", "gate_encoded", "gate_released", "gate_refused_holding", "gate_refused_ahead", "gate_late_hold", "gate_yielded",
-    "ts_reused", "ts_held"];
+    "free94", "free95", "free96", "ts_reused", "ts_held"];
 
 struct Slot {
     n: AtomicU64,
