@@ -2930,6 +2930,9 @@ impl Encoder {
                             enc.endEncoding();
                             emu_indirect = Some((cpu as *const u32, gpu, n, stride, c.kind));
                         }
+                    } else if c.kind == wire::M4DX_INDIRECT_DRAW_INDEXED && it.ib.gpu_va == 0 {
+                        // No index buffer: every index reads as 0 (see DRAW_INDEXED), so no triangle or line covers a pixel.
+                        // How many the GPU will want isn't known here, and address 0 must not reach it: no draw.
                     } else if {
                         it.rr_any_args = tlabs.is_some();
                         let ok = self.prepare_draw(cb, &mut it, up, done, retire);
@@ -2937,14 +2940,31 @@ impl Encoder {
                         ok
                     } {
                         crate::calls::n(crate::calls::K::DrawIndirect, c.max_count as u64);
-                        let enc = it.enc.as_ref().unwrap();
                         let ib = it.ib;
+                        // The vertex shader reads its draw arguments (bind_draw_params) from the record itself, as the
+                        // runtime header's IRRuntimeDraw(Indexed)Primitives with an indirect buffer do.
+                        let params = it.pipeline.as_ref().is_some_and(|p| p.needs_draw_params);
+                        if params {
+                            let index_type = match c.kind {
+                                wire::M4DX_INDIRECT_DRAW_INDEXED => 1 + index_is_32(ib.format) as u32,
+                                _ => 0,
+                            };
+                            let (cpu, gpu) = up.alloc(&self.device, 4, done, retire).ok_or("upload ring")?;
+                            unsafe { std::ptr::write_unaligned(cpu as *mut u32, index_type) };
+                            self.tset(gpu, 5);
+                        }
+                        let enc = it.enc.as_ref().unwrap();
                         for i in 0..c.max_count as u64 {
                             if let Some((t, ts)) = tlabs {
                                 self.tset(t + i * ts, 2);
-                                enc.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
                             }
                             let at = base + i * stride;
+                            if params {
+                                self.tset(at, 4);
+                            }
+                            if params || tlabs.is_some() {
+                                enc.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
+                            }
                             if c.kind == wire::M4DX_INDIRECT_DRAW_INDEXED {
                                 let ty = if !index_is_32(ib.format) { MTLIndexType::UInt16 } else { MTLIndexType::UInt32 };
                                 unsafe { enc.drawIndexedPrimitives_indexType_indexBuffer_indexBufferLength_indirectBuffer(it.prim(), ty, ib.gpu_va, ib.size as _, at) };
@@ -5375,6 +5395,11 @@ impl Encoder {
             for (i, vb) in it.vbs.iter().enumerate().take(MAX_VERTEX_BUFFERS) {
                 if vb.gpu_va != 0 {
                     crate::calls::set(crate::calls::K::TableVb, self.tset_stride_diet(vb.gpu_va, vb.stride as u64, VERTEX_BUFFER_BASE + i));
+                } else if p.vb_slots & 1 << i != 0 {
+                    // No view: the fetch reads 0. The slot would still hold an earlier draw's buffer, freed since
+                    // perhaps, or address 0 in a new table.
+                    let Some(zeros) = self.device.null_vertices() else { return false };
+                    self.tset_stride_diet(zeros, 0, VERTEX_BUFFER_BASE + i);
                 }
             }
             MTLRenderStages::Vertex | MTLRenderStages::Fragment
@@ -7705,6 +7730,106 @@ mod tests {
 
     fn list(ops: &[u32]) -> Vec<u8> {
         ops.iter().flat_map(|&o| rec(o)).collect()
+    }
+
+    fn bytes<T>(v: &T) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(v as *const T as *const u8, size_of::<T>()) }
+    }
+
+    /// A record with its header filled in.
+    macro_rules! cmd {
+        ($t:ident, $op:expr, $($f:ident: $v:expr),*) => {{
+            let mut c: wire::$t = unsafe { std::mem::zeroed() };
+            c.h = wire::m4dx_cmd_header { op: $op as _, flags: 0, size: size_of::<wire::$t>() as _ };
+            $(c.$f = $v;)*
+            bytes(&c).to_vec()
+        }};
+    }
+
+    /// Slots of the argument table that the next draws read, by what the app bound. Encodes only: nothing is committed.
+    #[test]
+    fn no_draw_reads_an_unset_table_slot() {
+        let dev = Arc::new(Device::create().expect("Metal device"));
+        // Two attributes, from vertex-buffer slots 0 and 1.
+        let src = "#include <metal_stdlib>\nusing namespace metal;\nstruct I { float4 a [[attribute(0)]]; float4 b [[attribute(1)]]; };\n\
+                   vertex float4 vs(I i [[stage_in]]) { return i.a + i.b; }\n";
+        let lib = dev.mtl.newLibraryWithSource_options_error(&objc2_foundation::NSString::from_str(src), None).unwrap();
+        let vd = MTLVertexDescriptor::new();
+        for i in 0..2 {
+            unsafe {
+                let a = vd.attributes().objectAtIndexedSubscript(i);
+                a.setFormat(MTLVertexFormat::Float4);
+                a.setBufferIndex(VERTEX_BUFFER_BASE + i);
+                vd.layouts().objectAtIndexedSubscript(VERTEX_BUFFER_BASE + i).setStride(MTLBufferLayoutStrideDynamic);
+            }
+        }
+        let d = MTLRenderPipelineDescriptor::new();
+        d.setVertexFunction(lib.newFunctionWithName(&objc2_foundation::NSString::from_str("vs")).as_deref());
+        d.setVertexDescriptor(Some(&vd));
+        let state = dev.mtl.newRenderPipelineStateWithDescriptor_error(&d).unwrap();
+        let p = Pipeline {
+            state: crate::pso_defer::Lazy::ready(state),
+            depth_stencil: [None, None, None, None],
+            cull: MTLCullMode::None,
+            front_ccw: false,
+            fill: MTLTriangleFillMode::Fill,
+            depth_bias: (0.0, 0.0, 0.0),
+            depth_clip: true,
+            rootsig: None,
+            needs_draw_params: true,
+            vb_slots: 3,
+            skip: false,
+            rt_formats: [0; 8],
+            sample_count: 1,
+            emu: None,
+            so: None,
+            depth_variants: None,
+            strip_cut: 0,
+            geo_reads: false,
+            writes_uavs: false,
+            geo_writes_uavs: false,
+            geo_uav_access: false,
+            uav_access: false,
+            shader_hashes: [0; 2],
+            rr_geo: Default::default(),
+            rtc_ps: Default::default(),
+        };
+        let buf = Arc::new(crate::device::Buffer::create(&dev, 4096, wire::M4DX_HEAP_UPLOAD).unwrap());
+        let va = buf.gpu_va;
+        let (hp, hb) = (handles::into_handle(handles::Object::Pipeline(Arc::new(p))), handles::into_handle(handles::Object::Buffer(buf)));
+        let vb = |va| wire::m4dx_vertex_buffer_view { gpu_va: va, size: 256, stride: 16 };
+        let set = |slot: u32, va: u64| {
+            let mut views: [wire::m4dx_vertex_buffer_view; 32] = unsafe { std::mem::zeroed() };
+            views[0] = vb(va);
+            cmd!(m4dx_cmd_set_vertex_buffers, wire::M4DX_OP_SET_VERTEX_BUFFERS, start: slot, count: 1, vb: views)
+        };
+        let start = || [cmd!(m4dx_cmd_set_handle, wire::M4DX_OP_SET_PIPELINE, handle: hp), cmd!(m4dx_cmd_set_u32, wire::M4DX_OP_SET_TOPOLOGY, value: 4)].concat();
+        let draw = || cmd!(m4dx_cmd_draw, wire::M4DX_OP_DRAW, vertex_count: 3, instance_count: 1);
+        let indirect = |kind: u32, n: u32| cmd!(m4dx_cmd_execute_indirect, wire::M4DX_OP_EXECUTE_INDIRECT, args: hb, args_offset: 1024, kind: kind, stride: 20, max_count: n);
+        let ib = |va| cmd!(m4dx_cmd_set_index_buffer, wire::M4DX_OP_SET_INDEX_BUFFER, gpu_va: va, size: 64, format: 42);
+        let mut ctx = EncodeContext::create(&dev).unwrap();
+        let slot = |c: &EncodeContext, i: usize| c.enc.tab[i].load(Relaxed);
+
+        // ExecuteIndirect as the first draw of a new table: the shader's draw arguments are the record.
+        let l = [start(), set(0, va), set(1, va + 256), indirect(wire::M4DX_INDIRECT_DRAW, 2)].concat();
+        ctx.encode(&l, (0, 1)).unwrap();
+        assert_eq!(slot(&ctx, 4), va + 1024 + 20, "draw arguments of the second record");
+        assert!(slot(&ctx, 5) != UNKNOWN && slot(&ctx, 5) != 0, "index type");
+
+        // The next list binds slot 0 only: slot 1 must not keep the last list's buffer.
+        ctx.encode(&[start(), set(0, va), draw()].concat(), (1, 2)).unwrap();
+        assert_eq!((slot(&ctx, VERTEX_BUFFER_BASE), slot(&ctx, VERTEX_BUFFER_BASE + 1)), (va, dev.null_vertices().unwrap()));
+
+        // Indexed, with and without an index buffer (address 0 must not be drawn with).
+        let before = slot(&ctx, 4);
+        ctx.encode(&[start(), set(0, va), indirect(wire::M4DX_INDIRECT_DRAW_INDEXED, 1)].concat(), (2, 3)).unwrap();
+        assert_eq!(slot(&ctx, 4), before, "drawn without an index buffer");
+        ctx.encode(&[start(), set(0, va), ib(va + 512), indirect(wire::M4DX_INDIRECT_DRAW_INDEXED, 1)].concat(), (3, 4)).unwrap();
+        assert_eq!(slot(&ctx, 4), va + 1024);
+        drop(ctx);
+        for h in [hp, hb] {
+            unsafe { handles::release_now(h) };
+        }
     }
 
     #[test]

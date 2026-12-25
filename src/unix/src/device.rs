@@ -52,6 +52,8 @@ pub struct Device {
     placeholders: Mutex<std::collections::HashMap<(usize, u32, u32, u32), Mtl<ProtocolObject<dyn MTLTexture>>>>,
     /// MSC's tessellator lookup tables (build.rs), uploaded on the first tessellated draw.
     tessellator_tables: std::sync::OnceLock<Option<Mtl<ProtocolObject<dyn MTLBuffer>>>>,
+    /// Zeros (`null_vertices`).
+    null_vertices: std::sync::OnceLock<Option<Mtl<ProtocolObject<dyn MTLBuffer>>>>,
     /// Every queue's GPU timeline with the last value it has submitted (Queue::create).
     timelines: Mutex<Vec<(std::sync::Arc<crate::gpuevent::Timeline>, std::sync::Arc<std::sync::atomic::AtomicU64>)>>,
     /// Released resources the GPU may still use, each with the (timeline, value) pairs to wait for.
@@ -108,6 +110,21 @@ impl Device {
             .get_or_init(|| {
                 let b = self.mtl.newBufferWithLength_options(TABLES.len(), MTLResourceOptions::StorageModeShared)?;
                 unsafe { std::ptr::copy_nonoverlapping(TABLES.as_ptr(), b.contents().as_ptr() as *mut u8, TABLES.len()) };
+                self.add_resident(ProtocolObject::from_ref(&*b));
+                Some(Mtl(b))
+            })
+            .as_ref()
+            .map(|b| b.0.gpuAddress())
+    }
+
+    /// Zeros for vertex-buffer slots without a view, read with stride 0: D3D12 fetches 0 from a null view. Larger than any
+    /// attribute's offset (D3D12's largest vertex stride is 2048 bytes).
+    pub fn null_vertices(&self) -> Option<u64> {
+        const SIZE: usize = 4096;
+        self.null_vertices
+            .get_or_init(|| {
+                let b = self.mtl.newBufferWithLength_options(SIZE, MTLResourceOptions::StorageModeShared)?;
+                unsafe { std::ptr::write_bytes(b.contents().as_ptr() as *mut u8, 0, SIZE) };
                 self.add_resident(ProtocolObject::from_ref(&*b));
                 Some(Mtl(b))
             })
@@ -219,7 +236,7 @@ impl Device {
         let desc = MTLResidencySetDescriptor::new();
         unsafe { desc.setInitialCapacity(1024) };
         let residency = mtl.newResidencySetWithDescriptor_error(&desc).ok()?;
-        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), residency_lock: Mutex::new(()), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new(), null_fragment: std::sync::OnceLock::new(), resolves: std::sync::OnceLock::new(), so_kernels: std::sync::OnceLock::new(), timestamps: std::sync::OnceLock::new(), placeholders: Mutex::new(std::collections::HashMap::new()), tessellator_tables: std::sync::OnceLock::new(), timelines: Mutex::new(Vec::new()), graveyard: Mutex::new(Vec::new()), texinit: Default::default() })
+        Some(Device { mtl: Mtl(mtl), residency: Mtl(residency), residency_dirty: AtomicBool::new(false), residency_lock: Mutex::new(()), debug: Mutex::new(None), clear: std::sync::OnceLock::new(), rect_clear: std::sync::OnceLock::new(), null_fragment: std::sync::OnceLock::new(), resolves: std::sync::OnceLock::new(), so_kernels: std::sync::OnceLock::new(), timestamps: std::sync::OnceLock::new(), placeholders: Mutex::new(std::collections::HashMap::new()), tessellator_tables: std::sync::OnceLock::new(), null_vertices: std::sync::OnceLock::new(), timelines: Mutex::new(Vec::new()), graveyard: Mutex::new(Vec::new()), texinit: Default::default() })
     }
 
     // add/remove/commit hold residency_lock: with only the dirty flag, a submit on one thread
