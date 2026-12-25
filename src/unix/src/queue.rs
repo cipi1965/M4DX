@@ -1449,10 +1449,13 @@ fn encoders_here() -> u32 {
 fn plan_chunks(streams: &[&[u8]]) -> Option<Vec<usize>> {
     let total: usize = streams.iter().map(|s| s.len()).sum();
     let target = (total / (crate::encode_pool::queue_threads() * crate::encode_pool::queue_par_chunks())).max(1);
-    let rules = CutRules { ts_held: crate::timestamps::merge() == crate::timestamps::Merge::Pass, ei_carry: ei_carry() };
+    let merge = crate::timestamps::merge();
+    let every = CutRules { ts_held: merge == crate::timestamps::Merge::Pass, ei_carry: ei_carry() };
     let mut starts = vec![0];
     let mut acc = 0;
     for (i, s) in streams.iter().enumerate() {
+        // M4DX_TS_MERGE=auto: only boundaries with a timestamp between the draws join more than they do without it.
+        let rules = if i > 0 && merge == crate::timestamps::Merge::Auto && stamp_between(streams[i - 1], s) { CutRules { ts_held: true, ei_carry: true } } else { every };
         if i > 0 && acc >= target && !may_adopt_carry(s, rules) && !may_leave_pass(streams[i - 1], rules) && !(clear_carry() && tail_wanted() && may_leave_clears(streams[i - 1])) {
             starts.push(i);
             acc = 0;
@@ -1515,7 +1518,7 @@ struct CutRules {
 /// Only with `joining_is_safe`.
 fn ei_carry() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    joined_test() || *V.get_or_init(|| std::env::var("M4DX_EI_CARRY").is_ok_and(|v| v.trim() == "1")) && joining_is_safe()
+    joined_test() && !joined_auto() || *V.get_or_init(|| std::env::var("M4DX_EI_CARRY").is_ok_and(|v| v.trim() == "1")) && joining_is_safe()
 }
 
 /// What the switches that keep render passes open for longer (M4DX_TS_MERGE=pass, M4DX_EI_CARRY=1) need: a split pass happens to hide waits
@@ -1529,7 +1532,7 @@ pub(crate) fn joining_is_safe() -> bool {
     let safe = JOIN_NEEDS.iter().all(|(_, on)| on());
     if !safe {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| eprintln!("m4dx: M4DX_TS_MERGE=pass and M4DX_EI_CARRY need {}: left off", JOIN_NEEDS.map(|n| n.0).join(", ")));
+        ONCE.call_once(|| eprintln!("m4dx: M4DX_TS_MERGE=pass or auto and M4DX_EI_CARRY need {}: left off", JOIN_NEEDS.map(|n| n.0).join(", ")));
     }
     safe
 }
@@ -1542,6 +1545,16 @@ pub(crate) fn joined_test() -> bool {
 #[cfg(not(test))]
 #[inline(always)]
 pub(crate) fn joined_test() -> bool {
+    false
+}
+/// `joined_test` with M4DX_TS_MERGE=auto.
+#[cfg(test)]
+pub(crate) fn joined_auto() -> bool {
+    JOINED_AUTO.get()
+}
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) fn joined_auto() -> bool {
     false
 }
 
@@ -1562,6 +1575,32 @@ fn plain_indirect_draw(bytes: &[u8]) -> bool {
 /// The record is an EndQuery(TIMESTAMP).
 fn is_timestamp(rec: &[u8]) -> bool {
     read::<wire::m4dx_cmd_write_query>(rec).is_ok_and(|c| c.h.op as u32 == wire::M4DX_OP_WRITE_QUERY && c.kind == wire::M4DX_QUERY_TIMESTAMP)
+}
+
+/// A timestamp lies between the last draw (or other work) of list `prev` and the first of list `next`.
+fn stamp_between(prev: &[u8], next: &[u8]) -> bool {
+    /// Walks the records until `f` returns true.
+    fn records(mut bytes: &[u8], mut f: impl FnMut(u32, &[u8]) -> bool) {
+        while bytes.len() >= size_of::<wire::m4dx_cmd_header>() {
+            let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const _) };
+            let size = h.size as usize;
+            if size < size_of::<wire::m4dx_cmd_header>() || size > bytes.len() || f(h.op as u32, &bytes[..size]) {
+                return;
+            }
+            bytes = &bytes[size..];
+        }
+    }
+    let quiet = |op: u32| clear_neutral(op) || op == wire::M4DX_OP_BARRIER;
+    let (mut after, mut before) = (false, false);
+    records(prev, |op, rec| {
+        after = is_timestamp(rec) || after && quiet(op);
+        false
+    });
+    records(next, |op, rec| {
+        before |= is_timestamp(rec);
+        before || !quiet(op)
+    });
+    after || before
 }
 
 /// The list may continue the previous list's open render pass (Interp::adopt_carry): a draw comes before
@@ -2335,7 +2374,7 @@ impl Encoder {
                 // M4DX_EI_CARRY: also an ExecuteIndirect of draws that goes straight into the pass (no count buffer or root
                 // arguments to rewrite, no emulated pipeline: those open an encoder first).
                 let ei = op == wire::M4DX_OP_EXECUTE_INDIRECT
-                    && ei_carry()
+                    && (ei_carry() || it.carry.as_ref().is_some_and(|k| k.stamped) && crate::timestamps::merge() == crate::timestamps::Merge::Auto)
                     && it.pending_clears.is_empty()
                     && plain_indirect_draw(bytes)
                     && it.pipeline.as_ref().is_some_and(|p| p.emu.is_none());
@@ -3777,6 +3816,7 @@ impl Encoder {
                     draws: it.pl_draws,
                     dstore: std::mem::take(&mut it.dstore),
                     held: it.held.take(),
+                    stamped: std::mem::take(&mut it.stamped),
                 });
                 crate::passlog::ev(|| "k".to_string());
             }
@@ -5200,8 +5240,9 @@ impl Encoder {
                 crate::passlog::ev(|| "J r".to_string());
                 return Ok(true);
             }
-            let held = if it.enc.is_some() { Some(&mut it.held) } else { it.carry.as_mut().map(|k| &mut k.held) };
-            if let (crate::timestamps::Merge::Pass, None, Some(held)) = (merge, &it.cenc, held) {
+            let held = if it.enc.is_some() { Some((&mut it.held, &mut it.stamped)) } else { it.carry.as_mut().map(|k| (&mut k.held, &mut k.stamped)) };
+            if let (crate::timestamps::Merge::Pass | crate::timestamps::Merge::Auto, None, Some((held, stamped))) = (merge, &it.cenc, held) {
+                *stamped = true;
                 crate::passlog::ev(|| "J h".to_string());
                 ts.hold(cb, held, dst, offset)?;
                 #[cfg(test)]
@@ -5359,6 +5400,7 @@ impl Encoder {
         it.pl_draws = k.draws;
         it.dstore = k.dstore;
         it.held = k.held;
+        it.stamped = k.stamped;
         crate::stats::count(crate::stats::PASS_CARRIED, 1);
         #[cfg(test)]
         if it.op == wire::M4DX_OP_EXECUTE_INDIRECT {
@@ -5460,6 +5502,7 @@ impl Encoder {
             return false;
         }
         it.pl_draws += 1;
+        it.stamped = false;
         it.pass_uav |= p.writes_uavs;
         it.pass_geo_uav |= p.geo_writes_uavs;
         it.sync.note_draw_uavs(p.geo_uav_access, p.uav_access);
@@ -5993,6 +6036,8 @@ struct Interp {
     ecl_stamped: bool,
     /// M4DX_TS_MERGE=pass: timestamps recorded while the render pass was open, written when it ends.
     held: Option<crate::timestamps::Held>,
+    /// One of them came after the pass's last draw.
+    stamped: bool,
 }
 
 #[derive(Default)]
@@ -6059,6 +6104,8 @@ pub(crate) struct Carry {
     dstore: Vec<crate::discard::PendingStore>,
     /// Interp::held.
     held: Option<crate::timestamps::Held>,
+    /// Interp::stamped.
+    stamped: bool,
 }
 
 impl Carry {
@@ -8085,6 +8132,7 @@ thread_local! {
 thread_local! {
     static JOINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static JOIN_WITHOUT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    static JOINED_AUTO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Render passes that went on with an ExecuteIndirect, and timestamps held in an open pass, on this thread.
     static JOINS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
 }
@@ -8117,12 +8165,19 @@ impl Joined {
         JOINS.set((0, 0));
         Joined
     }
+
+    /// M4DX_TS_MERGE=auto instead, without M4DX_EI_CARRY.
+    fn auto() -> Joined {
+        JOINED_AUTO.set(true);
+        Joined::on()
+    }
 }
 
 #[cfg(test)]
 impl Drop for Joined {
     fn drop(&mut self) {
         JOINED.set(false);
+        JOINED_AUTO.set(false);
     }
 }
 
@@ -8639,6 +8694,19 @@ mod tests {
             assert_eq!((may_adopt_carry(&r, CutRules::default()), may_leave_pass(&r, CutRules::default())), (false, false));
             // With held timestamps a list that ends with one leaves its pass open.
             assert_eq!(may_leave_pass(&r, CutRules { ts_held: true, ..Default::default() }), leave);
+        }
+        // M4DX_TS_MERGE=auto: a timestamp between the last draw of a list and the first of the next one, not one before or after them.
+        let (t, d) = (ts(M4DX_QUERY_TIMESTAMP), ei(M4DX_INDIRECT_DRAW, 0, 0));
+        let (b, x) = (rec(M4DX_OP_BARRIER), rec(M4DX_OP_DISPATCH));
+        let cat = |v: &[&[u8]]| v.concat();
+        for (prev, next, want) in [
+            (cat(&[&d, &t, &b]), cat(&[&b, &d]), true),
+            (cat(&[&d]), cat(&[&b, &t, &d]), true),
+            (cat(&[&t, &d, &b]), cat(&[&d, &t]), false),
+            (cat(&[&d, &t, &x]), cat(&[&d]), false),
+            (cat(&[&d]), cat(&[&x, &t, &d]), false),
+        ] {
+            assert_eq!(stamp_between(&prev, &next), want);
         }
     }
 

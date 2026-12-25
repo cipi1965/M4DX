@@ -1383,12 +1383,22 @@ fn sync_fuzz_order_in_pass() {
 /// Fails too when nothing was joined: then it tested nothing.
 #[test]
 fn sync_fuzz_order_joined() {
+    joined(Joined::on);
+}
+
+/// The same with M4DX_TS_MERGE=auto.
+#[test]
+fn sync_fuzz_order_joined_auto() {
+    joined(Joined::auto);
+}
+
+fn joined(on: fn() -> Joined) {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     if World::new().is_none() {
         return eprintln!("no Metal device");
     }
     for vertex in 0..3 {
-        let _on = Joined::on();
+        let _on = on();
         let failing = order(env("FUZZ_RUNS", 3000), true, vertex);
         let (joins, held) = JOINS.get();
         println!("set {vertex}: {joins} passes went on with an ExecuteIndirect, {held} timestamps held in a pass");

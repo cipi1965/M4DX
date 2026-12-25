@@ -179,29 +179,35 @@ pub fn inline() -> bool {
 ///   before. Where the pass now goes on, the value is later: the end of the merged pass. Order stays monotonic and all work
 ///   before the timestamp is done by then (on a tile-based GPU the draws of a pass finish tile by tile, together),
 ///   but the time between two timestamps in one pass reads 0 and the first interval gets the whole pass.
+/// - `auto`: `pass`, and a list that starts with an ExecuteIndirect continues the pass (queue.rs `ei_carry`) only where a timestamp
+///   stood between the two lists' draws. A timestamp makes everything after it wait, so a pass cut there costs the store, the
+///   load and the overlap of the next pass's vertex work with this one's pixels; one cut at a bare list end keeps the overlap,
+///   and joining it can cost more than the store and load (Artisan). M4DX_EI_CARRY isn't needed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Merge {
     Off,
     Reuse,
     Pass,
+    Auto,
 }
 
 fn parse_merge(v: &str) -> Merge {
     match v.trim() {
         "reuse" => Merge::Reuse,
         "pass" => Merge::Pass,
+        "auto" => Merge::Auto,
         _ => Merge::Off,
     }
 }
 
-/// `Pass` only with the sync switches it needs (queue.rs `joining_is_safe`), otherwise `Off`.
+/// `Pass` and `Auto` only with the sync switches it needs (queue.rs `joining_is_safe`), otherwise `Off`.
 pub fn merge() -> Merge {
     static V: std::sync::OnceLock<Merge> = std::sync::OnceLock::new();
     if crate::queue::joined_test() {
-        return Merge::Pass;
+        return if crate::queue::joined_auto() { Merge::Auto } else { Merge::Pass };
     }
     let want = *V.get_or_init(|| if inline() { std::env::var("M4DX_TS_MERGE").map_or(Merge::Off, |v| parse_merge(&v)) } else { Merge::Off });
-    if want == Merge::Pass && !crate::queue::joining_is_safe() { Merge::Off } else { want }
+    if matches!(want, Merge::Pass | Merge::Auto) && !crate::queue::joining_is_safe() { Merge::Off } else { want }
 }
 
 thread_local! {
@@ -1174,6 +1180,7 @@ mod tests {
     fn merge_values() {
         assert_eq!(parse_merge(" reuse"), Merge::Reuse);
         assert_eq!(parse_merge("pass"), Merge::Pass);
+        assert_eq!(parse_merge("auto "), Merge::Auto);
         for v in ["", "0", "1", "on"] {
             assert_eq!(parse_merge(v), Merge::Off);
         }
