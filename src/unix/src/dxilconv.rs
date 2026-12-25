@@ -346,8 +346,9 @@ pub mod rw {
 }
 
 /// `flags` without the rewrites that don't fit the application's bytecode. FAST_DIV: D3D lets any DXBC division be a * (1/b), but
-/// in DXIL only one with fast-math flags, which MSC already shortens. `M4DX_FAST_DIV=1` takes compute shaders only (no vertex
-/// position changes, so depth-equal passes can't come apart), `=2` every stage.
+/// in DXIL only one with fast-math flags, which MSC already shortens. `M4DX_FAST_DIV=1` takes compute shaders only, `=2` every stage. With
+/// `=1`, positions can only change through a buffer that a compute shader wrote; every pass that reads it sees the same values. Counts and
+/// indices computed with a division can shift too (41 * (1/41) < 1, so a floor may be one lower): D3D allows that.
 pub fn flags_for(flags: u32, code: &[u8]) -> u32 {
     static ALL_STAGES: OnceLock<bool> = OnceLock::new();
     flags_for_stages(flags, code, *ALL_STAGES.get_or_init(|| std::env::var("M4DX_FAST_DIV").is_ok_and(|v| v == "2")))
