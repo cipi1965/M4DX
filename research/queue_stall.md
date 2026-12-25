@@ -57,6 +57,14 @@ ECL_WIDE don't cure it.
 It is Metal's, not M4DX's (research/gpu_wait_contention.md): the oldest Wait is skipped without an error. What the queue has behind it,
 already committed by `Queue::submit_now`, then runs early. In the random test copies read memory that hadn't been written.
 
+## Cost
+
+`bench/waitcost.m`, per commit in a queue that is never empty, 8 MB / 512 KB of copies behind each: a hand-over between two queues takes 41 / 25 us
+longer on a shared event than on an `MTLEvent`; a wait for the queue's own signal, with that signal, adds 26 / 17 us. Not measured in a game.
+The counter `own_waits` (M4DX_STATS) says how often a commit waited for its own queue.
+
 ## Test
 
-`src/unix/src/queue_fuzz.rs`, ignored by default. Its checker decides without M4DX whether a program must finish; it only runs those.
+`src/unix/src/queue_fuzz.rs`, ignored by default. Its checker decides without M4DX whether a program must finish; it only runs those. `reduced_programs` runs the small programs from above.
+With all fixes: 3100 random rounds from one thread and 3100 with a thread per queue, no stall and no wrong copy. The modes of M4DX_WAIT_GATE were
+not tested again.
