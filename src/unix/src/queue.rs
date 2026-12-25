@@ -5365,7 +5365,10 @@ impl Encoder {
                     crate::passlog::ev(|| format!("kw {:x} {:x}", t.0 .0, t.1 .0));
                 }
             } else {
-                it.sync.carry_in(e);
+                // Only for passes that go on because of M4DX_TS_MERGE or M4DX_EI_CARRY: the others stay as they were (it cost HZD's
+                // G-buffer pass 2 % of the frame's GPU time).
+                let new_join = k.stamped || it.op == wire::M4DX_OP_EXECUTE_INDIRECT;
+                it.sync.carry_in(e, new_join);
             }
         }
         let k = it.carry.take().unwrap();
@@ -7690,7 +7693,8 @@ impl Sync {
 
     /// The list's pending barrier, applied to the render pass it continues (Interp::adopt_carry, when
     /// no draw of the pass wrote UAVs): queue barriers for its draws; compute stages stay pending.
-    fn carry_in(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
+    /// `both`: with an encoder barrier too, as keep_in_pass has it.
+    fn carry_in(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, both: bool) {
         self.geo_recent = MTLStages::empty();
         self.recent_other = false;
         if let Some((after, before)) = self.view(1) {
@@ -7698,6 +7702,11 @@ impl Sync {
             if !render.is_empty() {
                 crate::passlog::ev(|| format!("q {:x} {:x}", after.0, render.0));
                 barrier("carry", enc, after, render);
+                if both && barrier_mode() != 2 {
+                    crate::passlog::ev(|| "qe".to_string());
+                    crate::stats::barrier_kind("enc_carry", MTLStages::Fragment.bits() as u64, render.bits() as u64);
+                    enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Fragment, render, MTL4VisibilityOptions::Device);
+                }
             }
             if render.intersects(MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh) {
                 self.geo_drawn = false;

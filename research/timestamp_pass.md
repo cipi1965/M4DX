@@ -179,10 +179,27 @@ So `M4DX_ECL_WIDE` is the one it can't do without: #360's lost wait between a pi
 **ECL_WIDE alone still failed in 1 of 2 runs, and that is not explained.** So `M4DX_EI_CARRY` and `M4DX_TS_MERGE=pass` both stay off, with one line in the log, unless these four and
 `M4DX_SYNC_CHAIN` ("The fifth switch", below) are on (`joining_is_safe`). `=reuse` joins nothing and needs none of them.
 
-One open point from the review: a join puts in a queue barrier only (`carry_in`), while `keep_in_pass` adds an encoder barrier because HZD's pictures were off in 0.04 % of the pixels
-without it. The megabase replay's own noise (about 0.1 %) would hide a fault of that size. The other point is answered: a barrier in the middle of a pass does hold back the reading
-of indirect arguments, which the joins rely on (`indbar`, M2 Pro: without a barrier 60 of 60 draws missing, with any mid-pass barrier 0 of 60). With all four Hellblade, the menu and
+Both points from the review are answered. A barrier in the middle of a pass holds back the reading of indirect arguments, which the joins rely on (`indbar`, M2 Pro: without a
+barrier 60 of 60 draws missing, with any mid-pass barrier 0 of 60). And the queue barrier alone (`carry_in`) is enough for what earlier passes and dispatches wrote: next section.
+With all four Hellblade, the menu and
 the first save are clean too (3 runs each, nothing above 8/255).
+
+## Is the queue barrier enough when a pass goes on?
+
+`keep_in_pass` adds an encoder barrier to its queue barrier, because HZD's pictures were off in 0.04 % of the pixels without it; `carry_in` didn't. One of five joined Artisan runs had shown a
+picture off by up to 10/255. M2 Pro, macOS 27.2.1, five sync switches everywhere:
+
+- `carried_pass_on_the_gpu` (new, run on request): the second part of a pass reads what was written before the pass. Colour target, depth buffer, a pixel shader's or a dispatch's
+  buffer: 0 of 200 runs wrong with the queue barrier alone; without a barrier 200 of 200.
+- Artisan, runs with a pixel off by more than 8/255: unjoined **1 of 20** (one pixel, 11/255), always joined 0 of 20, joined with the encoder barrier 0 of 20. So the replay has such a pixel
+  now and then by itself, and the one joined run proves nothing.
+- Always joined does differ from unjoined all the time by very little: 23 of 2.1 million pixels by 1/255 in the first frame, up to 6/255 later, the same in every run. Cutting every pass
+  at the list end (`M4DX_PASS_CARRY=0`) does the same kind of thing (8 pixels by 1/255, later up to 7/255). A missing wait would change from run to run. Probably rounding when a target is
+  stored and loaded between two parts (a guess). `auto` doesn't join in Artisan.
+- First save, 10 runs each of off, `auto`, `auto` with the encoder barrier: 4.6, 4.4, 4.4 pixels above 8/255 per 10 frames. Hub: 10,900, 11,100, 12,000, too noisy to say more.
+
+In Artisan's three joins no barrier is pending at all, in the hub in 0.7 of 32 and in the first save in 1 of 16 per frame. Joins made by the switches here now get the encoder barrier too,
+as a precaution: it costs nothing measurable (hub +0.04 % +- 0.19 GPU time, first save -0.14 % +- 0.82). Passes that main continues already are unchanged.
 
 ## `M4DX_TS_MERGE=auto`: join only where a timestamp cut the pass
 
