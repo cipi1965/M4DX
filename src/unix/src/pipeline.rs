@@ -1794,3 +1794,25 @@ impl ComputePipeline {
         })
     }
 }
+
+#[cfg(test)]
+mod uav_reads_tests {
+    use super::*;
+
+    /// Only UAV ranges are repeated, at the offset they have in the table (OFFSET_APPEND resolved), volatile unless told otherwise.
+    #[test]
+    fn uav_ranges_again_as_srvs() {
+        let range = |type_, base_register, space, count, flags, offset| {
+            // SAFETY: a plain-data wire record.
+            let mut r: wire::m4dx_root_range = unsafe { std::mem::zeroed() };
+            (r.type_, r.base_register, r.space, r.count, r.flags, r.offset) = (type_, base_register, space, count, flags, offset);
+            r
+        };
+        let mut v = Vec::new();
+        uav_read_ranges(&[range(1, 0, 0, 2, 0, u32::MAX), range(0, 0, 0, 1, 0, u32::MAX), range(1, 3, 1, 4, 8, u32::MAX), range(1, 9, 2, 1, 1, 20)], &mut v);
+        let got: Vec<_> = v.iter().map(|r| (r.BaseShaderRegister, r.RegisterSpace, r.NumDescriptors, r.Flags as u32, r.OffsetInDescriptorsFromTableStart)).collect();
+        let s = crate::dxilconv::rw::UAV_READS_SPACE;
+        assert_eq!(got, [(0, s, 2, 2, 0), (3, s + 1, 4, 8, 3), (9, s + 2, 1, 3, 20)]);
+        assert!(v.iter().all(|r| r.RangeType == IRDescriptorRangeTypeSRV));
+    }
+}

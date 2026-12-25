@@ -215,3 +215,7 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
   encoder took the wait. Inside a list the encoding stays the same. Not seen in a game; opt-in until its GPU cost is measured.
 - Gap, only outside `M4DX_ENCODE_ASYNC=queue` (no `SyncTail`): a UAV clear done as a copy, then a UAV barrier in the *next* list, still doesn't wait for
   Blit, because that list starts with `uav_access` = shader stages only.
+
+## 2026-12-25: typed-buffer UAVs that a shader only reads (`M4DX_UAV_READS`, opt-in)
+- MSC puts a texture fence before every read of a typed-buffer UAV, also in shaders without a UAV write, where it orders nothing. The switch makes
+  the converter read those UAVs as SRVs through hidden ranges. Rule, tests and results: `research/uav_reads.md`. Test: `uavreadtest`.
