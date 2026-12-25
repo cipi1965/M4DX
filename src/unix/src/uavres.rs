@@ -23,7 +23,7 @@ pub fn enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         let on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
-        (on("M4DX_UAV_RESOURCE") && on("M4DX_UAV_TRACK")) || on("M4DX_DISPATCH_OVERLAP")
+        (on("M4DX_UAV_RESOURCE") && on("M4DX_UAV_TRACK")) || crate::queue::DISPATCH_OVERLAP.top() != 0
     })
 }
 

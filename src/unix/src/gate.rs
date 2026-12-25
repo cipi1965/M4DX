@@ -28,7 +28,7 @@
 //!
 //! Lock order: a queue's op queue, then `GATE`, then a fence.
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use objc2::runtime::ProtocolObject;
@@ -47,23 +47,30 @@ enum Release {
     Never,
 }
 
-fn parse(v: Option<&str>) -> Option<Release> {
-    match v?.trim() {
-        "1" => Some(Release::Clear),
-        "owner" => Some(Release::Any),
-        "hold" => Some(Release::Never),
+/// `M4DX_WAIT_GATE`; M4DX_AB can change it (`M4DX_WAIT_GATE=0|hold`).
+pub(crate) static WAIT_GATE: crate::ab::Opt = crate::ab::Opt::names("M4DX_WAIT_GATE", &["0", "1", "owner", "hold"]);
+
+fn mode() -> Option<Release> {
+    release(WAIT_GATE.get())
+}
+
+fn release(option: u64) -> Option<Release> {
+    match option {
+        1 => Some(Release::Clear),
+        2 => Some(Release::Any),
+        3 => Some(Release::Never),
         _ => None,
     }
 }
 
-/// `M4DX_WAIT_GATE`. Read once.
-fn mode() -> Option<Release> {
-    static V: OnceLock<Option<Release>> = OnceLock::new();
-    *V.get_or_init(|| parse(std::env::var("M4DX_WAIT_GATE").ok().as_deref()))
+pub(crate) fn on() -> bool {
+    WAIT_GATE.on()
 }
 
-pub(crate) fn on() -> bool {
-    mode().is_some()
+/// The gate is on at some time of this run: Signals are numbered and held Waits woken also while M4DX_AB has it off,
+/// because a Wait of the block before may still be held and the next block's Waits look for earlier promises.
+pub(crate) fn tracked() -> bool {
+    WAIT_GATE.top() != 0
 }
 
 /// How long an app thread waits for a queue's thread to finish before that thread stops holding Waits. Holds that end by
@@ -413,6 +420,7 @@ mod tests {
 
     #[test]
     fn modes() {
+        let parse = |v: Option<&str>| release(WAIT_GATE.from_env(v));
         assert_eq!(parse(None), None);
         assert_eq!(parse(Some("0")), None);
         assert_eq!(parse(Some("")), None);

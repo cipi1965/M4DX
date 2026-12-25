@@ -13,6 +13,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 
+use crate::ab::Opt;
 use crate::device::{Buffer, Device, Mtl};
 use crate::handles;
 use crate::pipeline::{ComputePipeline, MAX_VERTEX_BUFFERS, Pipeline, RootSig, VERTEX_BUFFER_BASE};
@@ -28,6 +29,8 @@ pub struct Queue {
     deferred: Arc<Deferred>,
     /// M4DX_IDLE_PROBE: this queue's number, last submitting app thread and submit thread.
     pub idle: crate::idle::QueueIds,
+    /// M4DX_WAIT_GATE: Waits given to the queue's thread that it hasn't encoded yet.
+    waits: std::sync::atomic::AtomicUsize,
 }
 
 /// M4DX_ENCODE_ASYNC=queue: ExecuteCommandLists and Signal of one queue, run in order on the queue's own
@@ -316,6 +319,7 @@ impl Queue {
             enc: Encoder::create(device)?,
             deferred: Arc::new(Deferred::default()),
             idle: Default::default(),
+            waits: Default::default(),
             state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, tl_signalled: 0, next_value: 0, texinit: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new(), wait_probe: None, held: Vec::new() }),
         })
     }
@@ -356,6 +360,18 @@ impl Queue {
             }
             crate::stats::add_time(crate::stats::QUEUE_DRAIN, t.elapsed().as_nanos() as u64);
         }
+    }
+
+    /// M4DX_WAIT_GATE: a Wait is being given to the queue's thread (gate.rs).
+    pub fn wait_queued(&self) {
+        self.waits.fetch_add(1, Relaxed);
+    }
+
+    /// The queue's thread still has such a Wait. While it does, later ones must follow it there even if M4DX_AB has
+    /// turned the gate off since: the other path has the app's thread wait for the queue's, which may be holding a Wait
+    /// for a value that only the app's thread will signal.
+    pub fn waits_queued(&self) -> bool {
+        self.waits.load(Relaxed) != 0
     }
 
     /// M4DX_ENCODE_ASYNC=queue: queues an op for this queue's thread (started on first use).
@@ -448,6 +464,7 @@ impl Queue {
                     crate::gate::Go::Encoded => self.wait_shared_event(&mut st, &f, &ev, v),
                     crate::gate::Go::Reached | crate::gate::Go::Ungated => self.wait_gpu(&mut st, &f, &ev, v),
                 }
+                self.waits.fetch_sub(1, Relaxed);
             }
             DeferredOp::Present(sc, back, sync_interval) => {
                 crate::idle::mark(crate::idle::QT_PRESENT);
@@ -1165,6 +1182,8 @@ fn spec_miss_why(carried: bool, actual: &ChunkIn, guess: &ChunkIn) -> &'static s
     /// `one_cb` (M4DX_ENCODE_ASYNC=queue): the start-of-call barrier goes into the lists' command buffer
     /// instead of one of its own, so a call is one command buffer and one commit.
     fn submit_now(&self, lists: &[wire::m4dx_cmd_list], one_cb: bool) -> Result<(), &'static str> {
+        // M4DX_AB changes no option until the call is encoded.
+        let _options = crate::ab::encoding();
         // M4DX_STEREO=sbs: the right eye's lists follow the call's own (stereo_sbs.rs).
         let sbs;
         let own = lists;
@@ -2065,18 +2084,18 @@ const NO_STRIDE: u64 = u64::MAX;
 /// (pipeline, depth-stencil, raster, depth bias, blend colour, stencil reference, viewports, scissors) is
 /// not set again (research/metal_call_diet.md). Off, prepare_draw makes every call as before.
 pub(crate) fn state_diet() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_STATE_DIET").is_ok_and(|v| v == "1"))
+    STATE_DIET.on()
 }
+pub(crate) static STATE_DIET: Opt = Opt::one("M4DX_STATE_DIET");
 
 /// M4DX_BIND_DIET=1 (opt-in): argument-table writes of the value a slot already holds, re-binding
 /// the table to an encoder it is bound to, and root-argument uploads of the bytes the previous upload
 /// in the same command buffer had are left out (research/metal_call_diet.md). Metal reads the table's
 /// contents at each draw and dispatch, so a table bound once per encoder sees every later write.
 pub(crate) fn bind_diet() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_BIND_DIET").is_ok_and(|v| v == "1"))
+    BIND_DIET.on()
 }
+pub(crate) static BIND_DIET: Opt = Opt::one("M4DX_BIND_DIET");
 
 impl Encoder {
     pub fn create(device: &Arc<Device>) -> Option<Encoder> {
@@ -7399,9 +7418,9 @@ pub fn full_barrier(enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
 /// M4DX_DISPATCH_OVERLAP=1: encoder barriers between dispatches only where they may conflict
 /// (DispatchDeps). Off by default.
 pub(crate) fn dispatch_overlap() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_DISPATCH_OVERLAP").is_ok_and(|v| v == "1"))
+    DISPATCH_OVERLAP.on()
 }
+pub(crate) static DISPATCH_OVERLAP: Opt = Opt::one("M4DX_DISPATCH_OVERLAP");
 
 /// What a dispatch with pipeline `p` may access through the bound compute root arguments
 /// (M4DX_DISPATCH_OVERLAP): its UAVs (all written if the shader writes any UAV) and SRVs.

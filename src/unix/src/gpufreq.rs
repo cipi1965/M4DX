@@ -171,7 +171,7 @@ fn open() -> Option<Api> {
 fn api() -> Option<&'static Api> {
     static API: OnceLock<Option<Api>> = OnceLock::new();
     API.get_or_init(|| {
-        let on = std::env::var("M4DX_STATS_GPUFREQ").is_ok_and(|v| !v.is_empty() && v != "0");
+        let on = std::env::var("M4DX_STATS_GPUFREQ").is_ok_and(|v| !v.is_empty() && v != "0") || crate::ab::on();
         if on { open() } else { None }
     })
     .as_ref()
@@ -192,22 +192,29 @@ pub fn enabled() -> bool {
 
 static LAST: Mutex<Option<usize>> = Mutex::new(None);
 
-/// ` | gpu_clock mhz=.. active=..% at_max=..% ctrl=..` for the time since the previous call, or "".
-pub fn report() -> String {
-    let Some(a) = api() else { return String::new() };
+/// The GPU clock over a period: MHz (mean while not OFF), and % of the time active, and of that at the top clock.
+pub struct Clock {
+    pub mhz: f64,
+    pub active: f64,
+    pub at_max: f64,
+    ctrl: Vec<(String, f64)>,
+}
+
+/// The clock since the last call with the same `last` (None at the first, or without M4DX_STATS_GPUFREQ / M4DX_AB).
+pub fn measure(last: &Mutex<Option<usize>>) -> Option<Clock> {
+    let a = api()?;
     let cur = unsafe { (a.sample)(a.sub as Ref, a.subbed as Ref, std::ptr::null()) };
     if cur.is_null() {
-        return String::new();
+        return None;
     }
-    let prev = LAST.lock().unwrap().replace(cur as usize);
-    let Some(prev) = prev else { return String::new() };
+    let prev = last.lock().unwrap().replace(cur as usize)?;
     let mut res: Vec<f64> = Vec::new();
     let mut ctrl: Vec<(String, f64)> = Vec::new();
     unsafe {
         let d = (a.delta)(prev as Ref, cur, std::ptr::null());
         CFRelease(prev as Ref);
         if d.is_null() {
-            return String::new();
+            return None;
         }
         let key = cfstr(c"IOReportChannels");
         let arr = CFDictionaryGetValue(d, key);
@@ -227,18 +234,19 @@ pub fn report() -> String {
     let tot: f64 = res.iter().sum();
     let act: f64 = res.iter().skip(1).sum();
     if tot <= 0.0 {
-        return String::new();
+        return None;
     }
     let f = |k: usize| a.mhz.get(k).copied().unwrap_or(0.0);
     let fmax = (1..res.len()).map(f).fold(0.0, f64::max);
     let mhz = if act > 0.0 { (1..res.len()).map(|k| res[k] * f(k)).sum::<f64>() / act } else { 0.0 };
     let top: f64 = (1..res.len()).filter(|&k| fmax > 0.0 && f(k) >= fmax).map(|k| res[k]).sum();
-    let mut s = format!(
-        " | gpu_clock mhz={:.0} active={:.0}% at_max={:.0}%",
-        mhz,
-        act / tot * 100.0,
-        if act > 0.0 { top / act * 100.0 } else { 0.0 }
-    );
+    Some(Clock { mhz, active: act / tot * 100.0, at_max: if act > 0.0 { top / act * 100.0 } else { 0.0 }, ctrl })
+}
+
+/// ` | gpu_clock mhz=.. active=..% at_max=..% ctrl=..` for the time since the previous call, or "".
+pub fn report() -> String {
+    let Some(Clock { mhz, active, at_max, ctrl }) = measure(&LAST) else { return String::new() };
+    let mut s = format!(" | gpu_clock mhz={mhz:.0} active={active:.0}% at_max={at_max:.0}%");
     let ctot: f64 = ctrl.iter().filter(|c| c.0 != "IDLE_OFF").map(|c| c.1).sum();
     if ctot > 0.0 {
         s += " ctrl=";

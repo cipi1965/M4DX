@@ -788,7 +788,7 @@ pub(crate) fn gate_seq() -> u64 {
 }
 
 pub(crate) fn gate_wake() {
-    if crate::gate::on() || cfg!(test) {
+    if crate::gate::tracked() || cfg!(test) {
         *GATE_SEQ.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         GATE_CV.notify_all();
     }

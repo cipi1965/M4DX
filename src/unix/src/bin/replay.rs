@@ -862,6 +862,7 @@ impl Replay {
             m4dxbridge::stats::flush();
         }
         m4dxbridge::queue::COMMIT_TAG.store(self.frame, std::sync::atomic::Ordering::Relaxed);
+        m4dxbridge::ab::on_present(); // M4DX_AB: blocks over the replayed frames (every queue is idle here)
         self.frame_t0 = Instant::now();
         self.frame_excluded = 0.0;
     }

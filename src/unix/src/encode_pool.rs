@@ -26,6 +26,7 @@
 //! every job queued before the release has finished, then released normally (`handles::release_now`).
 //! D3D12 requires those objects to outlive the lists' execution, so this only matters for lists that are
 //! closed and then never executed.
+use crate::ab::Opt;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 
@@ -89,30 +90,28 @@ pub fn deferred_submit() -> bool {
 /// commit before the GPU can start it). Never inside a render pass carried across lists; the call's barrier
 /// stays at the start of the first chunk. Defaults: 8 encoders, no time budget (hzd3 replay, M5 Max: 15 -> 25
 /// command buffers per frame, GPU span -13 %, 4/8/16 within noise of each other). `M4DX_QUEUE_CHUNK=0` with
-/// `M4DX_QUEUE_CHUNK_US` unset or 0: one command buffer per call (#208). Read once.
+/// `M4DX_QUEUE_CHUNK_US` unset or 0: one command buffer per call (#208).
 pub fn queue_chunk() -> (u32, u64) {
-    static V: OnceLock<(u32, u64)> = OnceLock::new();
-    *V.get_or_init(|| {
-        let get = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(d);
-        (get("M4DX_QUEUE_CHUNK", 8).min(u32::MAX as u64) as u32, get("M4DX_QUEUE_CHUNK_US", 0))
-    })
+    (QUEUE_CHUNK.get() as u32, QUEUE_CHUNK_US.get())
 }
+pub static QUEUE_CHUNK: Opt = Opt::num("M4DX_QUEUE_CHUNK", 8, 0, u32::MAX as u64);
+pub static QUEUE_CHUNK_US: Opt = Opt::num("M4DX_QUEUE_CHUNK_US", 0, 0, u64::MAX - 1);
 
 /// `M4DX_QUEUE_THREADS=<n>` (with `M4DX_ENCODE_ASYNC=queue`): threads that encode the chunks of one
 /// ExecuteCommandLists call: the queue's thread plus `n - 1` helpers shared by all queues (`helper`).
 /// Default 2 since 2026-12-06 (unset or unparsable); `=1` (or 0): the queue's thread encodes every chunk itself
-/// (#210, the default before). At most 16. Read once.
+/// (#210, the default before). At most 16.
 pub fn queue_threads() -> usize {
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("M4DX_QUEUE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(2).clamp(1, 16))
+    QUEUE_THREADS.get() as usize
 }
+pub static QUEUE_THREADS: Opt = Opt::num("M4DX_QUEUE_THREADS", 2, 1, 16);
 
 /// `M4DX_QUEUE_PAR_CHUNKS=<k>`: a call encoded on `queue_threads` threads is cut into about k chunks per
-/// thread (default 2), at list boundaries only. Read once.
+/// thread (default 2), at list boundaries only.
 pub fn queue_par_chunks() -> usize {
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("M4DX_QUEUE_PAR_CHUNKS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(2).clamp(1, 64))
+    QUEUE_PAR_CHUNKS.get() as usize
 }
+pub static QUEUE_PAR_CHUNKS: Opt = Opt::num("M4DX_QUEUE_PAR_CHUNKS", 2, 1, 64);
 
 type HelperJob = Box<dyn FnOnce() + Send>;
 
@@ -121,14 +120,15 @@ struct Helpers {
     cv: Condvar,
 }
 
-/// Runs `job` on one of the `queue_threads() - 1` helper threads (started on first use). The caller
+/// Runs `job` on one of the `queue_threads() - 1` helper threads (started on first use; under M4DX_AB as many as
+/// its largest arm wants). The caller
 /// must not depend on a helper ever starting it: a queue thread takes back chunks no helper has started.
 pub(crate) fn helper(job: HelperJob) {
     static H: OnceLock<Helpers> = OnceLock::new();
     static START: Once = Once::new();
     let h = H.get_or_init(|| Helpers { jobs: Mutex::new(VecDeque::new()), cv: Condvar::new() });
     START.call_once(|| {
-        for i in 0..queue_threads().saturating_sub(1) {
+        for i in 0..(QUEUE_THREADS.top() as usize).saturating_sub(1) {
             let r = std::thread::Builder::new().name(format!("m4dx-chunk-{i}")).stack_size(8 << 20).spawn(move || {
                 unsafe { set_interactive_qos() };
                 let h = H.get().expect("helpers");
