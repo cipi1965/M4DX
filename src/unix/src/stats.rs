@@ -181,7 +181,14 @@ pub const GATE_YIELDED: usize = 93;
 pub const OWN_WAITS: usize = 94;
 /// Queue Waits on a value the fence already had: not encoded (count only).
 pub const WAITS_REACHED: usize = 95;
-// 96 to 102 are kept for other open pull requests (empty names below).
+// Opening pipeline archive files (M4DX_PSO_ARCHIVE; pso_archive times only the creation from one), and time
+// a pipeline creation waited for another thread making the same pipeline (counted only when it had to wait).
+pub const PSO_ARCHIVE_OPEN: usize = 96;
+pub const PSO_DEDUPE_WAIT: usize = 97;
+// Count only: conversions hard-linked over from the path-and-mtime layout (they count
+// as msc_cache_hit too).
+pub const MSC_CACHE_LINKED: usize = 98;
+// 99 to 102 are kept for other open pull requests (empty names below).
 /// Pipeline creations that ran at a raised thread priority (`M4DX_PSO_PRIO`).
 pub const PSO_PRIO: usize = 103;
 const N_SLOTS: usize = 104;
@@ -200,7 +207,8 @@ const NAMES: [&str; N_SLOTS] = [
     "gpu_event_wait_flushes", "fence_releases", "fence_release_deferred", "upscales",
     "gate_reached", "gate_encoded", "gate_released", "gate_refused_holding", "gate_refused_ahead", "gate_late_hold", "gate_yielded",
     "own_waits", "waits_reached",
-    "", "", "", "", "", "", "", // see above
+    "pso_archive_open", "pso_dedupe_wait", "msc_cache_linked",
+    "", "", "", "", // see above
     "pso_prio",
 ];
 
@@ -411,7 +419,7 @@ pub fn timed_cpu<R>(slot: usize, cpu_slot: usize, f: impl FnOnce() -> R) -> R {
 
 /// The calling thread's user + system CPU time in ns (THREAD_EXTENDED_INFO). Not
 /// clock_gettime(CLOCK_THREAD_CPUTIME_ID): under Rosetta that returns 24 MHz ticks as nanoseconds.
-fn thread_cpu_ns() -> u64 {
+pub fn thread_cpu_ns() -> u64 {
     #[repr(C)]
     struct ThreadExtendedInfo {
         user_ns: u64,
