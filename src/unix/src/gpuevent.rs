@@ -26,9 +26,10 @@
 //!   app needs A's fence value to end B's Wait, everything stands still until Metal drops B's Wait after ~4 s and the work
 //!   behind it runs early (research/queue_stall.md).
 //!   The swapchain's present queue still uses two (`ready`, `shown`, swapchain.rs), once each per frame. They can delay
-//!   feedback, and with it a fence value, but not for good: neither queue's wait there needs the app. `ready` n is signalled by the app's queue
-//!   before the present queue waits for it, and `shown` by the present queue once the display took a frame that is already handed over. An app
-//!   Wait on the app's queue can hold back both; fences signalled before it are on the GPU by then (`flush_before_wait`).
+//!   feedback, and with it a fence value. Fences signalled before an app Wait on the app's queue are on the GPU by then (`flush_before_wait`).
+//!   A circle is possible with the present thread, by reading; never seen. `shown` needs that thread, which first waits on the CPU for the
+//!   app queue's commit feedback (`present_job`), and the app queue's wait for `shown` can hold that feedback back. Metal would end it after
+//!   ~4 s. research/queue_stall.md.
 //! - A queue Wait on a value the fence already has isn't encoded at all.
 //! - A Signal right after a queue Wait (no commit between) commits an empty command buffer first, so the
 //!   forward's commit comes after the wait.
