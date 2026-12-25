@@ -1606,7 +1606,8 @@ fn new_cenc(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &'static str) -> Op
 /// M4DX_ECL_WIDE=1 (opt-in): the ExecuteCommandLists barrier names every stage on both of its sides. Without it its two
 /// barriers meet in the compute stages of an encoder that is mostly empty, and Metal doesn't combine barriers through a
 /// stage without work: on an M2 Pro the next call's vertex shaders then don't wait for the calls before
-/// (research/lost_waits.md, bench/relaybarrier.m).
+/// (research/lost_waits.md, bench/relaybarrier.m). The same for the barrier at the end of a list encoded on its own
+/// (`encode_tail_barrier`).
 fn ecl_wide() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_ECL_WIDE").is_ok_and(|v| v.trim() == "1"))
@@ -1673,7 +1674,8 @@ fn encode_tail_barrier(cb: &ProtocolObject<dyn MTL4CommandBuffer>, after: MTLSta
     let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
     let here = MTLStages::Dispatch | MTLStages::Blit;
     crate::passlog::ev(|| format!("E {:x} {:x}", after.0, before.0));
-    barrier("tail", e, after, here);
+    // M4DX_ECL_WIDE: names the later stages itself, instead of reaching them through this empty encoder.
+    barrier("tail", e, after, if ecl_wide() { here | before } else { here });
     crate::stats::count(crate::stats::BARRIERS, 1);
     crate::stats::barrier_kind("tail_end", here.bits() as u64, before.bits() as u64);
     e.barrierAfterStages_beforeQueueStages_visibilityOptions(here, before, vis);
