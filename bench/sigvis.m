@@ -12,7 +12,8 @@
 //   4096: after that wait one for the queue's own signal behind the last commit (T)   8192: the same before it   16384: ... after it, on a
 //   non-shared event   32768: an MTLFence from each commit to the next   65536: no signal behind the commits (T, U and O are off)
 //   131072: that signal is on a non-shared event   262144: the commits alternate between two queues (with 1: only the CPU's wait orders them)
-// 256, 512 and 1024 with 4: is the barrier enough when a queue wait stands between the two commits?
+// 256, 512 and 1024 with 4: is the barrier enough when a queue wait stands between the two commits? By MTL4CommandEncoder.h it should be;
+// on an M2 Pro it isn't while the event is still to come (with 65536, no signal in the chain, about 3 to 5 times less often).
 // Mode 0 is the control that may fail (nothing orders the copies), 4 the one that must not.
 // Build: clang -O2 -fobjc-arc -framework Metal -framework Foundation bench/sigvis.m -o sigvis
 // Usage: sigvis <seconds per mode> <mode>...

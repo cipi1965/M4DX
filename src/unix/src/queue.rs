@@ -584,9 +584,10 @@ impl Queue {
         self.mtl.waitForEvent_value(event, value);
     }
 
-    /// Call before a waitForEvent that may not be reached yet. Metal 4's queue barriers don't order a commit after an earlier one of
-    /// the same queue across an unresolved waitForEvent: once the event comes, both run at the same time (bench/sigvis.m,
-    /// research/queue_stall.md). So the next commit also waits for the queue's own timeline to reach the last commit before
+    /// Call before a waitForEvent that may not be reached yet. Measured on Apple8, against what MTL4CommandEncoder.h promises for queue
+    /// barriers ("all work prior" on the queue): a barrier doesn't always order a commit after an earlier one of the same queue when an
+    /// unresolved waitForEvent stands between them. The later one can run before the earlier one is done, more often with a
+    /// queue signal behind the earlier one, but also without (bench/sigvis.m, research/queue_stall.md). So the next commit also waits for the queue's own timeline to reach the last commit before
     /// the wait, unless the CPU knows by then that it is done.
     pub(crate) fn order_across_wait(&self, st: &mut QueueState) {
         if st.tl.value() < st.next_value {

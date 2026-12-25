@@ -3,6 +3,8 @@
 //! `check` says, without M4DX, whether D3D12 lets a program finish; only such programs run. Then every round must finish
 //! without a stall (Metal drops a queue wait after ~4 s, so a stall also lets work run before its Wait), and every copy
 //! must have read what its Waits promise. research/queue_stall.md.
+//! The fence calls are legal D3D12. The copies are not strictly: they go through M4DX's unix calls, from one buffer to itself (a readback
+//! heap), which several queues write at once in different places. tests/sync/waitorder.cpp shows the same faults in plain, legal D3D12.
 //!
 //! All tests are ignored (they need a GPU of their own):
 //! `cargo test --release --lib queue_fuzz -- --ignored --nocapture --test-threads=1`
@@ -550,8 +552,8 @@ fn reduced_programs() {
     // `a_forward_behind_a_shared_signal`: queue 0 signals fence 4 (another queue waits on it) and then fence 0 after one commit, and waits
     // for the CPU, which waits for fence 0. The pause has to end between the GPU's signal and the commit's feedback.
     p.extend((0..60).map(|i| format!("1w4:1 cf0 cz1000 cs5:1 0w5:1 0u0:0 0s4:1 0s0:1 0z{} 0w3:1 cb0:1 cs3:1", i * 5)));
-    // A chain of copies on queue 2, a Wait before each that the CPU ends a little later: Metal's queue barrier alone lets the copy
-    // before the Wait and the one behind it run together (Queue::order_across_wait).
+    // A chain of copies on queue 2, with a Signal behind and a Wait before each that the CPU ends a little later: Metal's queue barrier
+    // alone can let the copy before the Wait and the one behind it run together (Queue::order_across_wait).
     p.extend((0..20).map(|i| {
         let links: Vec<String> = (0..60u64).map(|k| format!("2w4:{} 2m{k}:{} 2s2:{} cz{} cs4:{}", k + 1, k + 1, k + 2, (i * 37 + k * 17) % 61, k + 1)).collect();
         format!("cf0 cs3:1 2w3:1 2u0:0 2s2:1 {}", links.join(" "))
