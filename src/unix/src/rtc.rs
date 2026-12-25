@@ -308,12 +308,20 @@ pub struct Rtc {
 /// target drawn a few times a frame; the check costs ~0.5 ms CPU per HZD frame while it runs on every draw.
 const FEEDBACK_CHECKS: u32 = 4096;
 
+/// Frame replay (bin/replay.rs): the decision for the next candidate texture, instead of the profile's.
+/// 0 none, 1 ShaderWrite, 2 compressed. Creation order differs from the live run's there, so ordinals mean nothing.
+pub static FORCE: AtomicU8 = AtomicU8::new(0);
+
 /// The decision for a texture about to be created with shape `s` (None: not a candidate or flag off).
 pub fn decide(dev: &ProtocolObject<dyn MTLDevice>, s: &TexShape) -> Option<Rtc> {
     if !active(dev) || !candidate(s) {
         return None;
     }
     let key = Key::of(s);
+    let forced = FORCE.swap(0, Ordering::Relaxed);
+    if forced != 0 {
+        return Some(Rtc { key, ord: u32::MAX, shape: *s, compressed: forced == 2, twin: OnceLock::new(), noted: AtomicU8::new(0), checks: AtomicU32::new(0) });
+    }
     let mut p = profile().lock().unwrap_or_else(|e| e.into_inner());
     let ord = {
         let n = p.ord.entry(key).or_default();
