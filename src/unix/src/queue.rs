@@ -2413,6 +2413,8 @@ impl Encoder {
                     } else {
                         it.end_encoder();
                         it.rts = Some(c);
+                        it.rtc_rts = None;
+                        it.self_last = None;
                     }
                 }
                 wire::M4DX_OP_SET_PIPELINE => {
@@ -4613,7 +4615,8 @@ impl Encoder {
             }
             let Some(t) = (unsafe { handles::texture(h) }) else { continue };
             let Some(r) = t.rtc.as_deref() else { continue };
-            if !r.feedback_check() {
+            // M4DX_RT_COMPRESS_SELF: `self_reads` has checked the compressed ones.
+            if r.compressed && crate::rtc::self_on() || !r.feedback_check() {
                 continue;
             }
             let k = keys.get_or_insert_with(|| {
@@ -4632,6 +4635,83 @@ impl Encoder {
             if any || hit {
                 r.note_feedback(any);
             }
+        }
+    }
+
+    /// M4DX_RT_COMPRESS_SELF (crate::rtc): the colour slots whose compressed texture some shader stage of this draw may
+    /// read at the mip and slices it renders to. Bindings that can't be resolved count as reading every attachment.
+    fn self_reads(it: &mut Interp, p: &Arc<Pipeline>) -> u8 {
+        let Some(rts) = it.rts.as_ref() else { return 0 };
+        let compressed = *it.rtc_rts.get_or_insert_with(|| {
+            let on = |v: &wire::m4dx_rt_view| v.texture != 0 && unsafe { handles::texture(v.texture) }.is_some_and(|t| t.rtc.as_deref().is_some_and(|r| r.compressed));
+            (0..rts.count.min(8) as usize).fold(0, |m, i| m | (on(&rts.rt[i]) as u8) << i)
+        });
+        let slots = (0..8).fold(0u8, |m, i| if p.rt_formats[i] != 0 { m | 1 << i } else { m }) & compressed;
+        let uses = [&p.rtc_ps, &p.rr_geo];
+        if slots == 0 || !uses.iter().any(|u| u.access) {
+            return 0;
+        }
+        let root = &it.root[0];
+        let (hash, data) = root.sig.as_ref().map_or((0, &[][..]), |s| (s.ir.1, &root.data[..]));
+        // The same pipeline, targets and descriptor tables as at the last check: the same answer (the descriptors
+        // don't change while a list runs).
+        let tables = || {
+            uses.iter().filter(|u| u.access).flat_map(|u| &u.slots).filter_map(|s| match s {
+                crate::uavres::UavSlot::Table(off, _) => Some(data.get(*off as usize..*off as usize + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()))),
+                crate::uavres::UavSlot::Root(_) => None,
+            })
+        };
+        if let Some(l) = it.self_last.as_ref().filter(|l| !it.rr_any_args && Arc::ptr_eq(&l.pipeline, p) && l.sig == hash) {
+            if tables().eq(l.tables.iter().copied()) {
+                return l.slots;
+            }
+        }
+        let mut k = Vec::new();
+        if it.rr_any_args {
+            k.push(crate::uavres::ANY);
+        } else {
+            for u in uses {
+                crate::uavres::resolve_ids(u, hash, data, &mut k);
+            }
+        }
+        let mut hits = 0u8;
+        for i in (0..8).filter(|i| slots & 1 << i != 0) {
+            let v = &rts.rt[i];
+            let (any, hit) = crate::rtc::feedback(&k, v.texture, v.mip, v.slice, v.slices);
+            if any || hit {
+                hits |= 1 << i;
+                if let Some(t) = unsafe { handles::texture(v.texture) } {
+                    t.rtc.as_deref().unwrap().note_feedback(any);
+                }
+            }
+        }
+        it.self_last = (!it.rr_any_args).then(|| SelfCheck { pipeline: p.clone(), sig: hash, tables: tables().collect(), slots: hits });
+        hits
+    }
+
+    /// M4DX_RT_COMPRESS_SELF: the next pass draws into the twins of the targets in `slots`, which take their contents
+    /// here; `Interp::end_render` copies them back. No pass is open.
+    fn redirect(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, slots: u8) {
+        // What is still to be cleared is cleared in the target itself: the draw may read it.
+        self.flush_clears(cb, it);
+        it.end_compute();
+        let Some(rts) = it.rts else { return };
+        let mut parts = Vec::new();
+        for i in (0..8).filter(|i| slots & 1 << i != 0) {
+            let v = &rts.rt[i];
+            let Some(t) = (unsafe { handles::texture(v.texture) }) else { continue };
+            let twin = t.rtc.as_deref().and_then(|r| r.twin(&self.device));
+            if twin.is_none_or(|w| crate::formats::mtl_format(v.format) != Some(w.pixelFormat())) {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| eprintln!("m4dx: M4DX_RT_COMPRESS_SELF: no twin to draw into (view format {}): this target may misrender", v.format));
+                continue;
+            }
+            let slices = v.slices.clamp(1, t.array.max(1).saturating_sub(v.slice).max(1));
+            parts.push(Redirect { slot: i as u8, tex: t.clone(), mip: v.mip, slice: v.slice, slices });
+        }
+        if !parts.is_empty() && twin_copies(cb, &mut it.sync, &parts, false) {
+            crate::stats::count(crate::stats::RTC_SELF_PASSES, 1);
+            it.redirected = Some((unsafe { Retained::retain(cb as *const _ as *mut ProtocolObject<dyn MTL4CommandBuffer>) }.unwrap(), parts));
         }
     }
 
@@ -4867,7 +4947,11 @@ impl Encoder {
             let Some(tex) = (unsafe { handles::texture(v.texture) }) else { continue };
             layers = layers.min(v.slices.max(1));
             let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(i) };
-            att.setTexture(Some(&tex.attachment(v.format)));
+            let twin = it.redirected.as_ref().and_then(|r| r.1.iter().find(|r| r.slot == i as u8)).and_then(|r| r.tex.rtc.as_deref()?.twin_if_created());
+            match twin {
+                Some(w) => att.setTexture(Some(w)),
+                None => att.setTexture(Some(&tex.attachment(v.format))),
+            }
             att.setLevel(v.mip as _);
             set_layer(&att, &tex, v.slice);
             att.setLoadAction(MTLLoadAction::Load);
@@ -5401,13 +5485,26 @@ impl Encoder {
                 it.end_render();
             }
         }
+        // M4DX_RT_COMPRESS_SELF: a draw that may read a compressed target it renders to draws into the target's twin.
+        if crate::rtc::on() && crate::rtc::self_on() {
+            let want = Self::self_reads(it, &p);
+            let have = it.redirected.as_ref().map_or(0, |r| r.1.iter().fold(0u8, |m, r| m | 1 << r.slot));
+            if it.enc.is_some() && want & !have != 0 {
+                it.end_render();
+            }
+            if it.enc.is_none() && want != 0 {
+                self.redirect(cb, it, want);
+            }
+        }
         if it.enc.is_none() {
             it.end_compute();
             if self.prepare_pass_visibility(cb, it, up, done, retire).is_err() {
+                it.redirected = None;
                 return false;
             }
         }
         if it.enc.is_none() && !self.begin_render(cb, it) {
+            it.redirected = None;
             return false;
         }
         it.pl_draws += 1;
@@ -5944,6 +6041,54 @@ struct Interp {
     ecl_cenc: bool,
     /// M4DX_TS_INLINE: a timestamp went into the open ExecuteCommandLists encoder, which stayed open (stamp_inline).
     ecl_stamped: bool,
+    /// M4DX_RT_COMPRESS_SELF: slots of `rts` with a compressed texture (None: not looked at yet), the last draw's check,
+    /// and the targets of the open pass that draw into their twins, with the command buffer for the copies back.
+    rtc_rts: Option<u8>,
+    self_last: Option<SelfCheck>,
+    redirected: Option<(Retained<ProtocolObject<dyn MTL4CommandBuffer>>, Vec<Redirect>)>,
+}
+
+/// `Encoder::self_reads`: what the answer depended on, and the answer.
+struct SelfCheck {
+    pipeline: Arc<Pipeline>,
+    sig: u64,
+    tables: Vec<u64>,
+    slots: u8,
+}
+
+/// A colour slot of a render pass that draws into its texture's twin (`Encoder::redirect`).
+struct Redirect {
+    slot: u8,
+    tex: Arc<crate::device::Texture>,
+    mip: u32,
+    slice: u32,
+    slices: u32,
+}
+
+/// Copies the redirected subresources texture -> twin, or `back`. Waits for everything before it, and everything after it
+/// waits for it: also work in later lists and calls, which don't know of the copy (every stage on both sides, since
+/// Metal doesn't pass a wait on through stages without work: research/lost_waits.md). False: no encoder.
+fn twin_copies(cb: &ProtocolObject<dyn MTL4CommandBuffer>, sync: &mut Sync, parts: &[Redirect], back: bool) -> bool {
+    let Some(enc) = new_cenc(cb, "twin") else {
+        eprintln!("m4dx: M4DX_RT_COMPRESS_SELF: no encoder for the copy {}", if back { "back: a target keeps old contents" } else { "into the twin" });
+        return false;
+    };
+    sync.internal(ProtocolObject::from_ref(&*enc));
+    for r in parts {
+        let Some(twin) = r.tex.rtc.as_deref().and_then(|r| r.twin_if_created()) else { continue };
+        let main: &ProtocolObject<dyn MTLTexture> = &r.tex.mtl;
+        let (src, dst) = if back { (twin, main) } else { (main, twin) };
+        crate::passlog::ev(|| format!("rtc self {} {} {}/{}+{}", if back { "out" } else { "in" }, r.slot, r.mip, r.slice, r.slices));
+        unsafe {
+            enc.copyFromTexture_sourceSlice_sourceLevel_toTexture_destinationSlice_destinationLevel_sliceCount_levelCount(
+                src, r.slice as _, r.mip as _, dst, r.slice as _, r.mip as _, r.slices as _, 1,
+            );
+        }
+        crate::stats::count(crate::stats::RTC_COPIES, 1);
+    }
+    enc.barrierAfterStages_beforeQueueStages_visibilityOptions(MTLStages::All, MTLStages::All, MTL4VisibilityOptions::Device);
+    enc.endEncoding();
+    true
 }
 
 #[derive(Default)]
@@ -6171,6 +6316,7 @@ impl Interp {
             (self.pass_vis, "vis"),
             (self.visibility.is_some(), "visibility"),
             (self.occlusion_seen, "occlusion"),
+            (self.redirected.is_some(), "twin"),
             (list_sync_full() || barrier_mode() > 1, "mode"),
         ];
         why.iter().find(|w| w.0).map(|w| w.1)
@@ -6209,6 +6355,10 @@ impl Interp {
                     enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: threads, height: 1, depth: 1 }, MTLSize { width: threads.min(64), height: 1, depth: 1 });
                     enc.endEncoding();
                 }
+            }
+            // M4DX_RT_COMPRESS_SELF: the pass drew into twins: back into the targets before anything else runs.
+            if let Some((cb, parts)) = self.redirected.take() {
+                twin_copies(&cb, &mut self.sync, &parts, true);
             }
             if let Some(t) = t {
                 crate::stats::op_time(crate::stats::OP_ENCODER_END, t.elapsed().as_nanos() as u64);
@@ -8298,6 +8448,11 @@ fn index_is_32(format: u32) -> bool {
 #[cfg(test)]
 #[path = "tail_tests.rs"]
 mod tail_tests;
+
+/// A render target that is sampled while bound (M4DX_RT_COMPRESS).
+#[cfg(test)]
+#[path = "rtc_tests.rs"]
+mod rtc_tests;
 
 /// sync_fuzz.rs: M4DX_BARRIERS=always for now.
 #[cfg(test)]

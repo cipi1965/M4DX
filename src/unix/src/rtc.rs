@@ -41,6 +41,19 @@
 //! (default `~/Library/Caches/M4DX/rtc/<exe>.txt`). `M4DX_RT_COMPRESS_LOG=1` logs each candidate's
 //! decision with the heap size and alignment of both layouts (the reliable compression signal).
 //!
+//! **`M4DX_RT_COMPRESS_SELF=1`** (opt-in, needs the queue threads: M4DX_ENCODE_ASYNC=queue, the default): a compressed
+//! target that a draw reads while rendering into it no longer misrenders, so marks don't have to keep textures
+//! uncompressed for good. D3D12 forbids such a read (RENDER_TARGET is a write-only state), but games do it.
+//! - Before every draw into a compressed target: may one of its shader stages read the bound mip and slices? Bindings that
+//!   can't be resolved count as yes. Lists are encoded after ExecuteCommandLists, so the descriptors are final.
+//! - If so, the open pass ends, the subresource is copied into the twin and the pass draws into the twin; when the pass ends
+//!   the twin is copied back before anything else runs (queue.rs `self_reads`, `redirect`). The draw's reads see the
+//!   target as it was before the pass, never half-written tiles, and nothing it reads is being written.
+//! - A profile of its own (`<exe>.self.txt`): only textures that often need their twin (UAV states or self-reads in at least one of eight
+//!   frames, EVENTS_MIN times or more) stay uncompressed, for the next HEAVY_SESSIONS sessions, then it tries again. That
+//!   decides speed only.
+//! - Not covered: a later pass or dispatch that reads the target without D3D12's barrier out of RENDER_TARGET (as today).
+//!
 //! Profiles and M4DX_DXBC_BINDINGS: feedback bits are sticky, and what the feedback check can resolve depends
 //! on that flag (sig::dxbc_decl_bindings). Without it, every pixel shader whose SM 4/5 bytecode has no RDEF
 //! (Unreal Engine 4) counts as sampling every attachment, so a profile learned without it marks nearly every
@@ -68,6 +81,19 @@ pub fn mode() -> u8 {
         Ok("2") => 2,
         Ok("3") => 3,
         _ => 1,
+    })
+}
+
+/// M4DX_RT_COMPRESS_SELF=1 (module doc). Off with lists encoded at Close: descriptors may still change after that.
+pub fn self_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| {
+        let want = std::env::var("M4DX_RT_COMPRESS_SELF").is_ok_and(|v| v.trim() == "1");
+        let on = want && mode() != 0 && crate::encode_pool::deferred_submit();
+        if want {
+            eprintln!("m4dx: M4DX_RT_COMPRESS_SELF=1: {}", if on { "on" } else { "off (needs M4DX_RT_COMPRESS and M4DX_ENCODE_ASYNC=queue)" });
+        }
+        on
     })
 }
 
@@ -199,11 +225,27 @@ impl Key {
 const SEEN: u8 = 1;
 const UAV: u8 = 2;
 const FB: u8 = 4;
+/// M4DX_RT_COMPRESS_SELF: needed its twin so often that compressing it doesn't pay.
+const HEAVY: u8 = 8;
+/// Sessions a HEAVY mark lasts after the last session that set it.
+const HEAVY_SESSIONS: u32 = 8;
+/// Frames with a UAV state or self-read before a texture can be HEAVY.
+const EVENTS_MIN: u32 = 8;
+
+/// Presents so far (`flush`).
+static FRAME: AtomicU32 = AtomicU32::new(0);
+
+/// Whether `events` frames that needed the twin out of `frames` are too many.
+fn heavy(events: u32, frames: u32) -> bool {
+    events >= EVENTS_MIN && events.saturating_mul(8) >= frames
+}
 
 struct Profile {
     path: Option<PathBuf>,
     /// (shape, ordinal) -> SEEN | UAV | FB.
     ent: HashMap<(Key, u32), u8>,
+    /// Sessions the entry's HEAVY mark has left.
+    left: HashMap<(Key, u32), u32>,
     /// Candidates of each shape created so far in this process.
     ord: HashMap<Key, u32>,
     last_write: std::time::Instant,
@@ -218,7 +260,8 @@ fn profile_path() -> Option<PathBuf> {
     let name = exe_name();
     // M4DX_DXBC_BINDINGS: its own profile (module doc, "Profiles and M4DX_DXBC_BINDINGS").
     let mode = if crate::sig::dxbc_decl_bindings() >= 1 { ".decl" } else { "" };
-    Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Caches/M4DX/rtc").join(format!("{name}{mode}.txt")))
+    let own = if self_on() { ".self" } else { "" };
+    Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Caches/M4DX/rtc").join(format!("{name}{mode}{own}.txt")))
 }
 
 /// The application's name, usable in a file name: the Windows executable when it is among the arguments (Wine), else
@@ -237,7 +280,7 @@ fn profile() -> &'static Mutex<Profile> {
     static P: OnceLock<Mutex<Profile>> = OnceLock::new();
     P.get_or_init(|| {
         let path = profile_path();
-        let mut p = Profile { path, ent: HashMap::new(), ord: HashMap::new(), last_write: std::time::Instant::now() };
+        let mut p = Profile { path, ent: HashMap::new(), left: HashMap::new(), ord: HashMap::new(), last_write: std::time::Instant::now() };
         if let Some(text) = p.path.as_ref().and_then(|f| std::fs::read_to_string(f).ok()) {
             for line in text.lines() {
                 let mut it = line.split_whitespace();
@@ -245,7 +288,10 @@ fn profile() -> &'static Mutex<Profile> {
                     Some("t") => {
                         let Some(k) = Key::parse(&mut it) else { continue };
                         let (Some(o), Some(b)) = (it.next().and_then(|v| v.parse().ok()), it.next().and_then(|v| v.parse::<u8>().ok())) else { continue };
-                        *p.ent.entry((k, o)).or_default() |= b & (SEEN | UAV | FB);
+                        *p.ent.entry((k, o)).or_default() |= b & (SEEN | UAV | FB | HEAVY);
+                        if let (true, Some(n)) = (b & HEAVY != 0, it.next().and_then(|v| v.parse().ok())) {
+                            p.left.insert((k, o), n);
+                        }
                     }
                     _ => {}
                 }
@@ -260,11 +306,12 @@ fn profile() -> &'static Mutex<Profile> {
 impl Profile {
     fn write(&mut self) {
         let Some(path) = self.path.clone() else { return };
-        let mut out = String::from("# M4DX_RT_COMPRESS profile v1 (src/unix/src/rtc.rs): t dxgi w h array mips flags ordinal bits (1 seen, 2 uav, 4 feedback)\n");
+        let mut out = String::from("# M4DX_RT_COMPRESS profile v1 (src/unix/src/rtc.rs): t dxgi w h array mips flags ordinal bits (1 seen, 2 uav, 4 feedback, 8 heavy: + sessions left)\n");
         let mut ent: Vec<_> = self.ent.iter().collect();
         ent.sort_by_key(|((k, o), _)| (k.dxgi, k.w, k.h, k.array, k.mips, k.flags, *o));
         for ((k, o), b) in ent {
-            out.push_str(&format!("t {} {o} {b}\n", k.fmt()));
+            let left = if b & HEAVY != 0 { format!(" {}", self.left.get(&(*k, *o)).copied().unwrap_or(HEAVY_SESSIONS)) } else { String::new() };
+            out.push_str(&format!("t {} {o} {b}{left}\n", k.fmt()));
         }
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -280,6 +327,9 @@ impl Profile {
 
 /// Writes the profile if it changed: now with `force`, else at most once a second (called per Present).
 pub fn flush(force: bool) {
+    if !force {
+        FRAME.fetch_add(1, Ordering::Relaxed);
+    }
     if !DIRTY.load(Ordering::Relaxed) {
         return;
     }
@@ -302,6 +352,10 @@ pub struct Rtc {
     noted: AtomicU8,
     /// Draws checked for feedback so far (FEEDBACK_CHECKS at most).
     checks: AtomicU32,
+    /// M4DX_RT_COMPRESS_SELF: FRAME at creation; frames with a UAV state or self-read; the last of them + 1.
+    born: u32,
+    events: AtomicU32,
+    last_event: AtomicU32,
 }
 
 /// Draws rendering into a texture that are checked for feedback: a few frames of a busy target, many of a
@@ -312,6 +366,12 @@ const FEEDBACK_CHECKS: u32 = 4096;
 /// 0 none, 1 ShaderWrite, 2 compressed. Creation order differs from the live run's there, so ordinals mean nothing.
 pub static FORCE: AtomicU8 = AtomicU8::new(0);
 
+/// Whether a texture with these profile bits is created compressed.
+fn compress(bits: u8, self_on: bool) -> bool {
+    let against = if self_on { HEAVY } else { UAV | FB };
+    bits & SEEN != 0 && bits & against == 0
+}
+
 /// The decision for a texture about to be created with shape `s` (None: not a candidate or flag off).
 pub fn decide(dev: &ProtocolObject<dyn MTLDevice>, s: &TexShape) -> Option<Rtc> {
     if !active(dev) || !candidate(s) {
@@ -320,7 +380,7 @@ pub fn decide(dev: &ProtocolObject<dyn MTLDevice>, s: &TexShape) -> Option<Rtc> 
     let key = Key::of(s);
     let forced = FORCE.swap(0, Ordering::Relaxed);
     if forced != 0 {
-        return Some(Rtc { key, ord: u32::MAX, shape: *s, compressed: forced == 2, twin: OnceLock::new(), noted: AtomicU8::new(0), checks: AtomicU32::new(0) });
+        return Some(Rtc { key, ord: u32::MAX, shape: *s, compressed: forced == 2, twin: OnceLock::new(), noted: AtomicU8::new(0), checks: AtomicU32::new(0), born: FRAME.load(Ordering::Relaxed), events: AtomicU32::new(0), last_event: AtomicU32::new(0) });
     }
     let mut p = profile().lock().unwrap_or_else(|e| e.into_inner());
     let ord = {
@@ -331,8 +391,17 @@ pub fn decide(dev: &ProtocolObject<dyn MTLDevice>, s: &TexShape) -> Option<Rtc> 
     let bits = p.ent.get(&(key, ord)).copied().unwrap_or(0);
     let compressed = match only() {
         Some(l) => l.iter().any(|&(f, w, h)| (f, w, h) == (s.dxgi_format, s.width, s.height)),
-        None => mode() == 3 || (bits & SEEN != 0 && bits & (UAV | FB) == 0),
+        None => mode() == 3 || compress(bits, self_on()),
     };
+    if bits & HEAVY != 0 {
+        // One session less; the mark comes back if the texture still needs its twin often.
+        let left = p.left.get(&(key, ord)).copied().unwrap_or(HEAVY_SESSIONS);
+        if left <= 1 {
+            p.ent.insert((key, ord), bits & !HEAVY);
+        }
+        p.left.insert((key, ord), left.saturating_sub(1));
+        DIRTY.store(true, Ordering::Relaxed);
+    }
     if bits & SEEN == 0 {
         p.ent.insert((key, ord), bits | SEEN);
         DIRTY.store(true, Ordering::Relaxed);
@@ -342,17 +411,18 @@ pub fn decide(dev: &ProtocolObject<dyn MTLDevice>, s: &TexShape) -> Option<Rtc> 
         let sz = |c: bool| s.descriptor_with(c).map(|(d, ..)| size_align(dev, &d)).unwrap_or_default();
         let (a, b) = (sz(true), sz(false));
         eprintln!(
-            "m4dx rtc: {}x{} dxgi {} mips {} array {} #{ord}: {} (profile {}{}{}); heap size/align without ShaderWrite {}/{}, with {}/{}{}",
+            "m4dx rtc: {}x{} dxgi {} mips {} array {} #{ord}: {} (profile {}{}{}{}); heap size/align without ShaderWrite {}/{}, with {}/{}{}",
             s.width, s.height, s.dxgi_format, s.mips.max(1), s.depth_or_array.max(1),
             if compressed { "compressed" } else { "ShaderWrite" },
             if bits & SEEN != 0 { "seen" } else { "new" },
             if bits & UAV != 0 { ", uav" } else { "" },
             if bits & FB != 0 { ", feedback" } else { "" },
+            if bits & HEAVY != 0 { ", heavy" } else { "" },
             a.0, a.1, b.0, b.1,
             if a.0 == b.0 { " (same: this GPU keeps compression with ShaderWrite)" } else { "" },
         );
     }
-    Some(Rtc { key, ord, shape: *s, compressed, twin: OnceLock::new(), noted: AtomicU8::new(0), checks: AtomicU32::new(0) })
+    Some(Rtc { key, ord, shape: *s, compressed, twin: OnceLock::new(), noted: AtomicU8::new(0), checks: AtomicU32::new(0), born: FRAME.load(Ordering::Relaxed), events: AtomicU32::new(0), last_event: AtomicU32::new(0) })
 }
 
 impl Rtc {
@@ -392,6 +462,7 @@ impl Rtc {
 
     /// The texture entered UNORDERED_ACCESS or had a UAV clear: the next session keeps ShaderWrite.
     pub fn note_uav(&self) {
+        self.note_event();
         if self.noted.fetch_or(UAV, Ordering::Relaxed) & UAV != 0 {
             return;
         }
@@ -410,7 +481,7 @@ impl Rtc {
             eprintln!(
                 "m4dx: M4DX_RT_COMPRESS: {}x{} dxgi {} #{} used as a UAV{}",
                 self.shape.width, self.shape.height, self.shape.dxgi_format, self.ord,
-                if self.compressed { " while compressed: through its twin (copies) this session, ShaderWrite from the next" } else { "" }
+                if self.compressed && self_on() { " while compressed: through its twin (copies)" } else if self.compressed { " while compressed: through its twin (copies) this session, ShaderWrite from the next" } else { "" }
             );
         }
         flush(true);
@@ -418,6 +489,7 @@ impl Rtc {
 
     /// A draw may sample this texture while rendering into it: never compressed again.
     pub fn note_feedback(&self, unresolved: bool) {
+        self.note_event();
         if self.noted.fetch_or(FB, Ordering::Relaxed) & FB != 0 {
             return;
         }
@@ -432,6 +504,17 @@ impl Rtc {
             return;
         }
         DIRTY.store(true, Ordering::Relaxed);
+        if self_on() {
+            if self.compressed || log_on() {
+                eprintln!(
+                    "m4dx: M4DX_RT_COMPRESS_SELF: a draw {} {}x{} dxgi {} #{} while rendering into it{}",
+                    if unresolved { "may sample (unresolved bindings)" } else { "samples" },
+                    self.shape.width, self.shape.height, self.shape.dxgi_format, self.ord,
+                    if self.compressed { ": such passes draw into its twin" } else { "" },
+                );
+            }
+            return;
+        }
         eprintln!(
             "m4dx: M4DX_RT_COMPRESS: a draw {} {}x{} dxgi {} #{} while rendering into it{}: kept uncompressed from the next session",
             if unresolved { "may sample (unresolved bindings)" } else { "samples" },
@@ -441,10 +524,31 @@ impl Rtc {
         flush(true);
     }
 
+    /// M4DX_RT_COMPRESS_SELF: this frame the texture needs (or, uncompressed, would have needed) its twin.
+    fn note_event(&self) {
+        if !self_on() || self.ord == u32::MAX {
+            return;
+        }
+        let f = FRAME.load(Ordering::Relaxed);
+        if self.last_event.swap(f.wrapping_add(1), Ordering::Relaxed) == f.wrapping_add(1) {
+            return;
+        }
+        let n = self.events.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.noted.load(Ordering::Relaxed) & HEAVY != 0 || !heavy(n, f.wrapping_sub(self.born) + 1) {
+            return;
+        }
+        self.noted.fetch_or(HEAVY, Ordering::Relaxed);
+        let mut p = profile().lock().unwrap_or_else(|e| e.into_inner());
+        *p.ent.entry((self.key, self.ord)).or_default() |= SEEN | HEAVY;
+        p.left.insert((self.key, self.ord), HEAVY_SESSIONS);
+        DIRTY.store(true, Ordering::Relaxed);
+    }
+
     /// Whether this draw should check the texture for feedback: not recorded yet, and within the first
     /// FEEDBACK_CHECKS draws into it.
     pub fn feedback_check(&self) -> bool {
-        self.noted.load(Ordering::Relaxed) & FB == 0 && self.checks.load(Ordering::Relaxed) < FEEDBACK_CHECKS && self.checks.fetch_add(1, Ordering::Relaxed) < FEEDBACK_CHECKS
+        // M4DX_RT_COMPRESS_SELF: how often counts, not only whether.
+        (self_on() || self.noted.load(Ordering::Relaxed) & FB == 0) && self.checks.load(Ordering::Relaxed) < FEEDBACK_CHECKS && self.checks.fetch_add(1, Ordering::Relaxed) < FEEDBACK_CHECKS
     }
 
     /// (mip, first layer, layers) of D3D12 subresource `sub` (0xffffffff: everything) of a texture with
@@ -519,6 +623,15 @@ mod tests {
         assert_eq!(feedback(&[0x1003, crate::uavres::ANY], 7, 0, 0, 1), (true, false));
         forget_view(0x1001);
         assert_eq!(feedback(&[0x1001], 7, 0, 0, 1), (false, false));
+    }
+
+    #[test]
+    fn heavy_only_when_often() {
+        // Every frame, but too few so far; then enough; one frame in eight still counts, one in nine doesn't.
+        assert!(!heavy(7, 7) && heavy(8, 8) && heavy(100, 800) && !heavy(100, 900));
+        // Without M4DX_RT_COMPRESS_SELF any mark keeps a texture uncompressed; with it only HEAVY does. Never before it was seen.
+        assert!(compress(SEEN, false) && !compress(SEEN | UAV, false) && !compress(SEEN | FB, false));
+        assert!(compress(SEEN | UAV | FB, true) && !compress(SEEN | HEAVY, true) && !compress(UAV, true));
     }
 
     #[test]
