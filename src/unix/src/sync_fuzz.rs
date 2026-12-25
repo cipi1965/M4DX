@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, HashMap};
 use wire::*;
 
 #[path = "sync_fuzz_trace.rs"]
-mod trace;
+pub(super) mod trace;
 use trace::{Access, Who};
 
 /// The tests share M4DX_BARRIERS' override and the wrapped Metal methods.

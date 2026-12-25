@@ -228,5 +228,8 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
 - `M4DX_ECL_WIDE=1` (new, found in the review): a pixel shader writes X, the next ExecuteCommandLists call's vertex shader reads it. The barrier between calls is an encoder
   with nothing in it, and Metal doesn't combine two barriers through a stage without work: 40 of 40 runs wrong, 0 of 40 with the switch (`ecl_barrier_on_the_gpu`), same machine.
 - `M4DX_PASS_WAR=1` missed two cases, fixed: a buffer that goes to COMMON and is then written by promotion, and a UAV barrier recorded while another transition is pending in the pass.
+- Use `M4DX_PASS_WAR=1` only together with `M4DX_INPASS_SPLIT=1`: it leaves passes that already wrote UAVs to that switch.
+- MetalFX's temporal scaler opens a machine learning encoder between its compute encoders (M2 Pro, macOS 27.2.1), so `Dispatch|Blit` doesn't name all its work: `M4DX_ECL_WIDE=1` also widens
+  the barriers around it (upscale.rs).
 - None of these orders is missing in six recorded captures or in part of a Returnal pass log. GPU cost none to 0.6 %. Suggested: all on by default but `SYNC_CHAIN`, after a run of each
   game. Verdict per kind, documentation, cost: research/lost_waits.md. `cargo test` runs with the shipped defaults.

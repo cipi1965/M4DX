@@ -179,6 +179,8 @@ pub fn install(device: &Arc<Device>) {
             texture_mem(d.depthAttachment().texture(), &mut v);
             Ev::Open(true, v, POS.get())
         }));
+        // M4DX opens none, MetalFX does (tail_tests.rs, scaler_barriers).
+        hook!(bc, sel!(machineLearningCommandEncoder), () -> Obj, rec(|| Ev::Open(true, Vec::new(), POS.get())));
         // Twice: the two classes may have implementations of their own.
         hook!(cc, sel!(endEncoding), (), rec(|| Ev::End));
         hook!(rc, sel!(endEncoding), (), rec(|| Ev::End));

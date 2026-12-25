@@ -1607,13 +1607,13 @@ fn new_cenc(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &'static str) -> Op
 /// barriers meet in the compute stages of an encoder that is mostly empty, and Metal doesn't combine barriers through a
 /// stage without work: on an M2 Pro the next call's vertex shaders then don't wait for the calls before
 /// (research/lost_waits.md, bench/relaybarrier.m). The same for the barrier at the end of a list encoded on its own
-/// (`encode_tail_barrier`).
+/// (`encode_tail_barrier`) and for the encoders around MetalFX's scaler (upscale.rs).
 fn ecl_wide() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_ECL_WIDE").is_ok_and(|v| v.trim() == "1"))
 }
 
-fn ecl_stages() -> MTLStages {
+pub(crate) fn ecl_stages() -> MTLStages {
     if ecl_wide() { MTLStages::All } else { MTLStages::Dispatch | MTLStages::Blit }
 }
 
@@ -7868,6 +7868,8 @@ fn uav_writable(after: u32) -> bool {
 /// M4DX_PASS_WAR=1 (opt-in): ends a render pass where one of its draws may write as a
 /// UAV what an earlier one reads (a pass continued from the previous list, or vertex shaders on both sides), and where
 /// one may read in the vertex shader what an earlier one wrote (after more than one transition, or some lists later).
+/// Incomplete on its own: a pass whose draws already wrote UAVs is left to M4DX_INPASS_SPLIT=1, which ends it at the
+/// barrier. Use the two together only.
 fn pass_war() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     test_switches() || *V.get_or_init(|| std::env::var("M4DX_PASS_WAR").is_ok_and(|v| v.trim() == "1"))

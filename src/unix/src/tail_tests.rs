@@ -32,6 +32,14 @@ fragment float4 ps_write(V v [[stage_in]], device uint *x [[buffer(0)]]) {
     return v.c;
 }
 fragment float4 ps(V v [[stage_in]]) { return v.c; }
+// The scaler's output, by the texture id behind X: 64 texels must have the new picture (green; the one before was red).
+struct Tex { texture2d<float> t; };
+vertex V vs_scaled(uint i [[vertex_id]], device const uint *x [[buffer(0)]]) {
+    device const Tex &o = *(device const Tex *)(x + 2 * N - 2);
+    uint n = 0, w = o.t.get_width(), h = o.t.get_height();
+    for (uint k = 0; k < 64; k++) { float4 c = o.t.read(uint2(w - 1 - k * w / 64, (k * 37 % 64) * h / 64)); n += c.g > 0.5 && c.r < 0.5; }
+    return { corner(i), float4(n == 64, 0, 0, 1) };
+}
 // One pass: a slow reader of X (7 everywhere: red), then a draw that writes 9 and paints nothing.
 vertex V vs_late(uint i [[vertex_id]], device const uint *x [[buffer(0)]]) {
     uint n = spin(i, 200000) == 1, at = spin(i, 200000) & 1;
@@ -107,8 +115,28 @@ fn pass_war_on_the_gpu() {
     on_the_gpu(Cases::Pass);
 }
 
+/// DLSS on Metal's scaler (upscale.rs): what was drawn before it, and what it wrote, read by a vertex shader after it. FX_TRACE=1 prints the
+/// encoders and barriers, MetalFX's encoders among them.
+///   cargo test --release --lib scaler_on_the_gpu -- --ignored --nocapture
+#[test]
+#[ignore = "commits GPU work"]
+fn scaler_on_the_gpu() {
+    on_the_gpu(Cases::Scaler);
+}
+
+/// The same lists, only encoded: what orders the scaler (upscale.rs), by Metal's documentation (research/lost_waits.md). Before it: `pre`'s first
+/// queue barrier names every stage on both sides and also holds for later encoders, so nothing depends on `pre` having work. After it:
+/// `post`'s producer barrier covers earlier encoders too, but without M4DX_ECL_WIDE=1 only their Dispatch and Blit work. MetalFX opens two compute
+/// encoders, a machine learning one and a compute one (M2 Pro, macOS 27.2.1; not documented). This test notices if the last is no longer compute.
+#[test]
+fn scaler_barriers() {
+    on_the_gpu(Cases::ScalerOffline);
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Cases {
+    Scaler,
+    ScalerOffline,
     Tail,
     Calls,
     Pass,
@@ -184,7 +212,7 @@ fn on_the_gpu(which: Cases) {
         (c.x, c.y, c.z) = (N / 64, 1, 1);
         [heap(va), cmd(M4DX_OP_SET_PIPELINE, s), cmd(M4DX_OP_DISPATCH, c)].concat()
     };
-    let draw = |p: u64| {
+    let draw_to = |p: u64, rt: u64| {
         let mut t: m4dx_cmd_set_render_targets = zero();
         t.count = 1;
         t.rt[0] = m4dx_rt_view { texture: rt, format: 28, mip: 0, slice: 0, slices: 1 };
@@ -198,6 +226,7 @@ fn on_the_gpu(which: Cases) {
         (c.vertex_count, c.instance_count) = (3, 1);
         [heap(va), cmd(M4DX_OP_SET_RENDER_TARGETS, t), cmd(M4DX_OP_SET_SCISSORS, r), cmd(M4DX_OP_SET_PIPELINE, s), cmd(M4DX_OP_DRAW, c)].concat()
     };
+    let draw = |p: u64| draw_to(p, rt);
     let clear = {
         let mut c: m4dx_cmd_clear_uav = zero();
         (c.buffer_va, c.buffer_size, c.values, c.comp) = (va, 4 * N as u64, [7; 4], M4DX_CLEAR_UINT);
@@ -225,6 +254,19 @@ fn on_the_gpu(which: Cases) {
         }
         assert!(q.wait_idle(&q.lock_now()), "GPU timeout");
     };
+    // The scaler's textures: SIZE to 2 * SIZE.
+    let tex = |size, format, flags| Arc::new(crate::device::Texture::create(&device, size, size, format, flags, 1, 1).expect("texture"));
+    let (colour, big) = (into_handle(Object::Texture(tex(SIZE, 28, M4DX_TEXTURE_RENDER_TARGET))), tex(2 * SIZE, 28, M4DX_TEXTURE_UNORDERED));
+    let big_id: [u32; 2] = unsafe { std::mem::transmute(big.mtl.gpuResourceID()) };
+    let bigh = into_handle(Object::Texture(big.clone()));
+    let scale = {
+        let mut c: m4dx_cmd_upscale = zero();
+        (c.feature, c.color, c.output) = (1, colour, bigh);
+        c.depth = into_handle(Object::Texture(tex(SIZE, 40, M4DX_TEXTURE_DEPTH_STENCIL)));
+        c.motion = into_handle(Object::Texture(tex(SIZE, 34, M4DX_TEXTURE_RENDER_TARGET)));
+        (c.mv_scale_x, c.mv_scale_y, c.pre_exposure, c.flags) = (1.0, 1.0, 1.0, M4DX_UPSCALE_RESET);
+        [barrier(colour, 4, 0x40), cmd(M4DX_OP_UPSCALE, c), barrier(colour, 0x40, 4)].concat()
+    };
     #[derive(Clone, Copy, PartialEq)]
     enum See {
         /// The reader found the slow writer's values (or the clear's) everywhere.
@@ -239,7 +281,21 @@ fn on_the_gpu(which: Cases) {
         ("pixel shader writes X, X to NON_PIXEL | next call: vertex shader reads X", vec![[draw(write), to_read.clone()].concat(), call.clone(), draw(read)], See::Red),
         ("dispatch writes X, X to NON_PIXEL | next call: vertex shader reads X", vec![[dispatch(slow), to_read.clone()].concat(), call.clone(), draw(read)], See::Red),
         ("the first in one call", vec![[draw(write), to_read.clone()].concat(), draw(read)], See::Red),
-    ] } else if which == Cases::Pass { vec![
+    ] } else if matches!(which, Cases::Scaler | Cases::ScalerOffline) {
+        let x_then_scale = [draw(write), to_read.clone(), scale.clone()].concat();
+        let scaled = [draw_to(paint_slow, colour), scale.clone()].concat();
+        let (out_read, see) = (barrier(bigh, 8, 0x40), || draw(render("vs_scaled", "ps", true)));
+        vec![
+            ("pixel shader writes X, X to NON_PIXEL, scaler, vertex shader reads X", vec![[x_then_scale.clone(), draw(read)].concat()], See::Red),
+            ("the same, vertex shader in the next list", vec![x_then_scale.clone(), draw(read)], See::Red),
+            ("the same, vertex shader in the next call", vec![x_then_scale, call.clone(), draw(read)], See::Red),
+            ("draw the colour, scaler, output to NON_PIXEL, vertex shader reads the output", vec![[scaled.clone(), out_read.clone(), see()].concat()], See::Red),
+            ("the same, vertex shader in the next list", vec![[scaled.clone(), out_read.clone()].concat(), see()], See::Red),
+            ("the same, transition and vertex shader in the next list", vec![scaled.clone(), [out_read.clone(), see()].concat()], See::Red),
+            ("the same, UAV barrier, transition and vertex shader in the next list", vec![scaled.clone(), [uav(), out_read.clone(), see()].concat()], See::Red),
+            ("the same, vertex shader in the next call", vec![[scaled, out_read].concat(), call.clone(), see()], See::Red),
+        ]
+    } else if which == Cases::Pass { vec![
         ("vertex shader reads X, X to COMMON, vertex shader writes X", vec![[draw(render("vs_late", "ps", true)), barrier(xh, 0x40, 0), draw(render("vs_over", "ps", true))].concat()], See::Red),
         ("vertex shader reads X, X to UAV, vertex shader writes X", vec![[draw(render("vs_late", "ps", true)), barrier(xh, 0x40, 8), draw(render("vs_over", "ps", true))].concat()], See::Red),
         (
@@ -261,6 +317,37 @@ fn on_the_gpu(which: Cases) {
         ("control 2", vec![[dispatch(slow), barrier(xh, 8, 0x40)].concat(), draw(read)], See::Red),
         ("control 3", vec![dispatch(slow), [uav(), dispatch(quick)].concat()], See::Behind),
     ] };
+    if which == Cases::ScalerOffline {
+        use sync_fuzz::trace::{self, Ev};
+        trace::install(&device);
+        let mut ctx = EncodeContext::create(&device).expect("encode context");
+        for (name, lists, _) in &cases {
+            for call in lists.split(|l| l.is_empty()) {
+                let call: Vec<&[u8]> = call.iter().map(|l| &l[..]).collect();
+                let ecl = crate::discard::Ecl { scan: crate::discard::Scan::build(&call), ..Default::default() };
+                trace::start();
+                let r = objc2::rc::autoreleasepool(|_| ctx.encode_lists(&call, (1, 1), Some(SyncTail::default()), Some(ecl), true));
+                let events = trace::stop();
+                assert!(r.is_ok(), "encode: {:?}", r.err());
+                if std::env::var_os("FX_TRACE").is_some() {
+                    println!("{name}\n{events:?}");
+                }
+                // The encoders of the scaler command: `pre`, MetalFX's, `post`. Its `pre` is the only one with that barrier.
+                let Some(first) = events.iter().position(|e| matches!(e, Ev::Queue(a, b) if *a == MTLStages::All && *b == MTLStages::All)) else {
+                    assert!(!call.iter().any(|l| l.windows(scale.len()).any(|w| w == &scale[..])), "{name}: no full barrier before the scaler");
+                    continue;
+                };
+                let pos = events[..first].iter().rev().find_map(|e| if let Ev::Open(_, _, p) = e { Some(*p) } else { None });
+                let opens: Vec<(usize, bool)> = events.iter().enumerate().filter_map(|(i, e)| if let Ev::Open(r, _, p) = e { (Some(*p) == pos).then_some((i, *r)) } else { None }).collect();
+                assert!(opens.len() >= 3, "{name}: MetalFX opened no encoder");
+                assert!(!opens[opens.len() - 2].1, "{name}: MetalFX's last encoder isn't a compute encoder: without M4DX_ECL_WIDE=1 later work may not wait for it");
+                let post = opens.last().unwrap().0;
+                let end = post + events[post..].iter().position(|e| matches!(e, Ev::End)).unwrap();
+                assert!(events[post..end].iter().any(|e| matches!(e, Ev::Producer(a, b) if a.contains(Sync::COMPUTE) && *b == MTLStages::All)), "{name}: nothing waits for the scaler");
+            }
+        }
+        return;
+    }
     let runs: usize = std::env::var("TAIL_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
     let mut failed = Vec::new();
     for (i, (name, lists, see)) in cases.iter().enumerate() {
@@ -269,7 +356,19 @@ fn on_the_gpu(which: Cases) {
             let words = unsafe { std::slice::from_raw_parts_mut(x.cpu_ptr as *mut u32, 2 * N as usize) };
             words[..N as usize].fill(if i == 0 && which == Cases::Tail || which == Cases::Pass { 7 } else { 0 });
             words[N as usize..].fill(0);
+            if which == Cases::Scaler {
+                (words[2 * N as usize - 2], words[2 * N as usize - 1]) = (big_id[0], big_id[1]);
+                submit(&[[draw_to(paint, colour), scale.clone()].concat()]);
+            }
+            let trace = which == Cases::Scaler && std::env::var_os("FX_TRACE").is_some();
+            if trace {
+                sync_fuzz::trace::install(&device);
+                sync_fuzz::trace::start();
+            }
             submit(lists);
+            if trace {
+                println!("{name}\n{:?}", sync_fuzz::trace::stop());
+            }
             let ok = match see {
                 See::Behind => words[N as usize..].iter().all(|v| v & 0xff == 7),
                 See::Red => {

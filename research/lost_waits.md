@@ -15,8 +15,7 @@ Machine for every number: M2 Pro, 16-core GPU, macOS 27.2.1. "Measured" = run on
 | 4 new: from one ExecuteCommandLists call to the next (`ECL_WIDE`) | yes | no | yes, 40 of 40 | no | none measurable | **default on** |
 | #356, copy at the end of a list (`COPY_TAIL`) | yes | no | yes (NOTES.md) | not looked for here | none measurable | **default on** |
 
-Before a default changes: one run of each game with the four recommended switches, because only recorded frames were tested. Those four were never measured together:
-the cost was taken one by one, for all five, and for all but `ECL_WIDE`. `SYNC_CHAIN` is the first thing to try when a game shows
+Before a default changes: one run of each game with the four recommended switches, because only recorded frames were tested. `PASS_WAR` and `INPASS_SPLIT` belong together: neither is complete without the other. `SYNC_CHAIN` is the first thing to try when a game shows
 odd pixels, and should become a default if any GPU is seen getting that case wrong.
 
 ## What the two APIs say
@@ -58,7 +57,7 @@ Metal 4
   of the pass had read as index buffer, the pass went on. Fixed here.
 - It also cost more than it had to: in HZD it put an extra barrier into the G-buffer pass, +2.07 % +- 0.16 GPU work a frame, for a pass that never had to end. That barrier
   orders nothing here (Apple: no fragment waits within a pass). Removed; now -0.07 % +- 0.09.
-- It needs `M4DX_INPASS_SPLIT=1` beside it: a pass that already wrote UAVs is left to that switch.
+- **Use it only together with `M4DX_INPASS_SPLIT=1`.** A pass whose draws already wrote UAVs is left to that switch, so `PASS_WAR` alone is incomplete.
 
 ### Two more cases of kind 2, missed by all the switches (found by the vertex UAV agent's programs)
 
@@ -121,6 +120,35 @@ a few between calls that vary from run to run with the defaults too. So the cost
   same shape and is covered too; that one never appears in the logs below.
 - The order check can't see this kind: it looks at one call at a time.
 
+### The same shape elsewhere in M4DX
+
+Metal's rules used here: a consumer barrier holds for "the current command encoder, and future command encoders on the same command queue"; a producer barrier covers the
+current encoder "(and prior encoders)"; "A fence update or a fence wait in that stage counts as work". So a barrier that names the reader's stage itself is enough, even in an empty encoder.
+
+**MetalFX's scaler (DLSS bridge, `upscale.rs`)** has an encoder before and after it with `All -> Dispatch|Blit`, `Dispatch|Blit -> All`, usually without a copy.
+- *Drawn before the scaler, read by a vertex shader after it*: already right. The encoder before the scaler begins with a full `All -> All` consumer barrier (`Sync::transfer`), which also
+  holds for the scaler and everything later. In the same list the reader gets a direct barrier as well.
+- *Written by the scaler, read after it*: the encoder after it covers the scaler's Dispatch and Blit work directly. But MetalFX also opens a machine learning encoder (compute, compute, machine
+  learning, compute; M2 Pro, macOS 27.2.1, read off its public Metal calls), and Apple doesn't say which one writes the output. In the same list a direct `All` barrier follows; if the reader is in a
+  later list, no other barrier names that stage. So there is no documented guarantee, and with `M4DX_ECL_WIDE=1` both encoders now name all stages.
+- `scaler_barriers` (in `cargo test`) checks the encoding and fails if MetalFX's last encoder is no longer a compute encoder.
+- On the GPU (`scaler_on_the_gpu`, real MetalFX, 1024x1024 to 2048x2048, measured): 8 cases (the two above, vertex shader in the same list, the next list, the next call), 40 runs each:
+  **0 wrong with main's defaults** and 0 with the four suggested switches. So this is a missing guarantee, not a seen fault.
+
+Read for the same shape, nothing to change (from the code, not run):
+
+| where | why it is right |
+|---|---|
+| copies, UAV clears (also staged), resolves, query writes and resolves, occlusion kernels, ExecuteIndirect preparation, WriteBufferImmediate, predication | `All -> All` at the start, and always a copy, dispatch or draw in the encoder |
+| their second encoders (`copy_stage2`, `copy_bc2`, `copy_fmt2`, `clear_uav_stage2`) | an `All -> All` barrier of their own |
+| render target and depth clears without a draw | the pass's own barrier names the vertex-side stages itself; also covered by the order check |
+| the call barrier left open for the first list (`M4DX_ENC_FOLD`), end-of-list barrier | covered by `M4DX_ECL_WIDE=1` |
+| present, simulated 3D, `M4DX_STEREO_COMPARE`, `M4DX_PRESENT_VERIFY` | `All -> All` at the start of every encoder that reads game contents |
+| real 3D: descriptor and texture copies (`stereo_sbs.rs`), snapshots (`stereo_cut.rs`) | `All -> Blit` or `Dispatch`, then back to `All`, but always with work in that stage |
+| timestamps | the empty encoder before a resolve updates a fence, which counts as work; the others contain a stamp, a fill or a copy |
+| clears of new textures, frame capture, debug reads | a queue of their own, ordered by events or a wait on the CPU |
+| `M4DX_SIGNAL_FLUSH=1` (experiment, off) | an empty encoder, but nothing relies on it |
+
 ## Order check (derived, offline, 3000 programs, 58,696 commands)
 
 "Measured" model: barriers as this repo measured them. "Documented" (`FUZZ_DOC=1`, new): barriers combine only through work, as Apple writes.
@@ -178,6 +206,7 @@ difference to main's defaults, in GPU cycles per frame.
 | Satisfactory megabase (31.5) | +0.06 +- 0.35 | -0.02 +- 0.29 | +0.05 +- 0.37 | 0.00 +- 0.31 | +0.04 +- 0.38 | -0.11 +- 0.32 |
 | Hellblade (13.9) | +0.01 +- 0.13 | +0.02 +- 0.09 | +0.04 +- 0.10 | -0.05 +- 0.09 | -0.18 +- 0.34 | -0.04 +- 0.09 |
 
+<!-- four suggested switches together: being measured -->
 - `PASS_WAR` alone: HZD -0.07 +- 0.09, Artisan +0.07 +- 0.15. `INPASS_SPLIT` alone: HZD +0.06 +- 0.22. In the other captures neither switch does anything (no event in the pass log),
   so their cost there is 0 by construction and wasn't measured alone.
 - HZD: `COPY_TAIL`, `SYNC_CHAIN` and `ECL_WIDE` come from a first series with 9 arms, the rest from a second one after the `PASS_WAR` change.
@@ -207,6 +236,7 @@ difference to main's defaults, in GPU cycles per frame.
 
 ## Not covered
 
+- The cost of the wider barriers around the scaler: no capture has an upscale in it.
 - No game was run. Ten still frames per game are few; a loading screen or a cut scene can do other things.
 - Copy and compute queues, partial aliasing, predication, parallel chunks (`M4DX_QUEUE_THREADS` > 1), render target compression copies.
 - Other GPUs: the kind 4 measurement should be repeated on the M4 and M5 Max (`bench/relaybarrier.m`, under a minute).

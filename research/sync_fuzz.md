@@ -46,7 +46,7 @@ switch already.
 Each transition becomes "the after state's stages wait for the before state's stages". If no work ran in the middle state, nothing carries the
 first wait on to the last state. Fix: `Unmet` keeps, for each resource, the stages not yet waited for, and the next transition repeats them.
 
-### 2. Write after read in one render pass (`M4DX_PASS_WAR`)
+### 2. Write after read in one render pass (`M4DX_PASS_WAR`, only together with `M4DX_INPASS_SPLIT`)
 
     Draw: the pixel shader reads B;  | next list:  B: PIXEL_SHADER_RESOURCE -> UNORDERED_ACCESS;  draw to the same target, writes B
 
