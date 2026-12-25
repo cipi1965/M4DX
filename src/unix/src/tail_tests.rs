@@ -51,6 +51,10 @@ fragment float4 ps_late(V v [[stage_in]], device const uint *x [[buffer(0)]]) {
     uint i = uint(v.p.y) * 1024 + uint(v.p.x), at = spin(i, 300) & 1;
     return float4((x[(N * 16 - 1 - i - at) % N] & 7) == 7, 0, 0, 1);
 }
+fragment float4 ps_see(V v [[stage_in]], device const uint *x [[buffer(0)]]) {
+    uint i = uint(v.p.y) * 1024 + uint(v.p.x);
+    return float4((x[(N * 16 - 1 - i) % N] & 7) == 7, 0, 0, 1);
+}
 fragment float4 ps_over(V v [[stage_in]], device uint *x [[buffer(0)]]) {
     uint i = uint(v.p.y) * 1024 + uint(v.p.x);
     if (i < N) x[i] = 9;
@@ -280,6 +284,14 @@ fn on_the_gpu(which: Cases) {
     let cases: Vec<(&str, Vec<Vec<u8>>, See)> = if calls { vec![
         ("pixel shader writes X, X to NON_PIXEL | next call: vertex shader reads X", vec![[draw(write), to_read.clone()].concat(), call.clone(), draw(read)], See::Red),
         ("dispatch writes X, X to NON_PIXEL | next call: vertex shader reads X", vec![[dispatch(slow), to_read.clone()].concat(), call.clone(), draw(read)], See::Red),
+        ("pixel shader writes X, X to PIXEL | next call: pixel shader reads X", vec![[draw(write), barrier(xh, 8, 0x80)].concat(), call.clone(), draw(render("vs", "ps_see", false))], See::Red),
+        ("the same, the reader draws to another target", vec![[draw_to(write, colour), barrier(xh, 8, 0x80)].concat(), call.clone(), draw(render("vs", "ps_see", false))], See::Red),
+        ("the same, X to PIXEL and NON_PIXEL", vec![[draw_to(write, colour), barrier(xh, 8, 0xc0)].concat(), call.clone(), draw(render("vs", "ps_see", false))], See::Red),
+        ("control: no barrier at all, another target", vec![draw_to(write, colour), call.clone(), draw(render("vs", "ps_see", false))], See::Red),
+        ("the same, X to PIXEL and NON_PIXEL, one call", vec![[draw_to(write, colour), barrier(xh, 8, 0xc0)].concat(), draw(render("vs", "ps_see", false))], See::Red),
+        ("the same, X to PIXEL and NON_PIXEL, one list", vec![[draw_to(write, colour), barrier(xh, 8, 0xc0), draw(render("vs", "ps_see", false))].concat()], See::Red),
+        ("dispatch writes X, X to PIXEL and NON_PIXEL | next call: pixel shader reads X", vec![[dispatch(slow), barrier(xh, 8, 0xc0)].concat(), call.clone(), draw(render("vs", "ps_see", false))], See::Red),
+        ("the same in one call", vec![[draw(write), barrier(xh, 8, 0x80)].concat(), draw(render("vs", "ps_see", false))], See::Red),
         ("the first in one call", vec![[draw(write), to_read.clone()].concat(), draw(read)], See::Red),
     ] } else if matches!(which, Cases::Scaler | Cases::ScalerOffline) {
         let x_then_scale = [draw(write), to_read.clone(), scale.clone()].concat();
