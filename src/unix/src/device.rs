@@ -608,6 +608,22 @@ impl Heap {
         !self.ranges.lock().unwrap_or_else(|e| e.into_inner()).values().any(|&(a, b)| a < off + len.max(1) && off < b)
     }
 
+    /// The memory of the live placed resources, merged where gaps are smaller than `gap` (frame capture).
+    pub fn used_ranges(&self, gap: u64) -> Vec<(u64, u64)> {
+        let mut v: Vec<(u64, u64)> = self.ranges.lock().unwrap_or_else(|e| e.into_inner()).values().copied().collect();
+        v.sort_unstable();
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for (a, b) in v {
+            let b = b.min(self.size);
+            match out.last_mut() {
+                Some(l) if a <= l.1 + gap => l.1 = l.1.max(b),
+                _ if a < b => out.push((a, b)),
+                _ => {}
+            }
+        }
+        out
+    }
+
     fn vacate(&self, key: usize) {
         self.ranges.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
     }

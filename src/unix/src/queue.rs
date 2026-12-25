@@ -154,6 +154,9 @@ const UPLOAD_CHUNK: u64 = 1 << 20;
 pub type CommitTimingHook = Box<dyn Fn(u64, f64, f64, usize) + Send + std::marker::Sync>;
 pub static COMMIT_TIMING: std::sync::OnceLock<CommitTimingHook> = std::sync::OnceLock::new();
 pub static COMMIT_TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Frame replay (--cpu-only): commits carry an empty command buffer instead of the encoded ones, so everything but
+/// the GPU work happens. Never set in a game.
+pub static NULL_GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Debug (M4DX_VERIFY_COPIES): a buffer-to-texture copy with a snapshot of its source bytes.
 /// Blit option selecting one plane of a combined depth-stencil texture (none for other formats).
@@ -775,6 +778,21 @@ impl Queue {
         self.commit_ended_span(st, cbs, None)
     }
 
+    /// NULL_GPU: a command buffer with nothing in it. The last 256 stay alive, longer than any is in flight.
+    #[allow(clippy::type_complexity)]
+    fn empty_command_buffer(&self) -> Option<Retained<ProtocolObject<dyn MTL4CommandBuffer>>> {
+        static KEEP: Mutex<std::collections::VecDeque<(Mtl<ProtocolObject<dyn MTL4CommandBuffer>>, Mtl<ProtocolObject<dyn MTL4CommandAllocator>>)>> = Mutex::new(std::collections::VecDeque::new());
+        let (cb, al) = (self.device.mtl.newCommandBuffer()?, self.device.mtl.newCommandAllocator()?);
+        cb.beginCommandBufferWithAllocator(&al);
+        cb.endCommandBuffer();
+        let mut k = KEEP.lock().unwrap_or_else(|e| e.into_inner());
+        k.push_back((Mtl(cb.clone()), Mtl(al)));
+        if k.len() > 256 {
+            k.pop_front();
+        }
+        Some(cb)
+    }
+
     fn commit_ended_span(&self, st: &mut QueueState, cbs: &[&ProtocolObject<dyn MTL4CommandBuffer>], span: Option<usize>) {
         if cbs.is_empty() {
             return;
@@ -786,6 +804,10 @@ impl Queue {
             self.mtl.waitForEvent_value(ProtocolObject::from_ref(&*ev), v);
         }
         let mut ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(*c)).collect();
+        let empty = if NULL_GPU.load(std::sync::atomic::Ordering::Relaxed) { self.empty_command_buffer() } else { None };
+        if let Some(cb) = &empty {
+            ptrs = vec![NonNull::from(&**cb)];
+        }
         // GPU-side failures (faults, invalid resources) are otherwise silent: log the first ones.
         let opts = MTL4CommitOptions::new();
         // Frame replay: GPU start/end of every commit, tagged with the frame it was committed in.
