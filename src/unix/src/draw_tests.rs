@@ -49,6 +49,7 @@ impl Rig {
         unsafe { d.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle) };
         unsafe { d.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
         let pipeline = into_handle(Object::Pipeline(Arc::new(crate::pipeline::Pipeline {
+            device: device.clone(),
             state: crate::pso_defer::Lazy::ready(device.mtl.newRenderPipelineStateWithDescriptor_error(&d).expect("pipeline")),
             depth_stencil: [None, None, None, None],
             cull: MTLCullMode::None,
