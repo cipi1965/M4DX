@@ -2,7 +2,7 @@
 //! M4DX_STATS=1: CPU time spent in the layer's entry points, printed every 2 s to stderr
 //! (`m4dx stats: <slot> n=<calls> ms=<total> max=<longest call>` per slot with calls in the window),
 //! plus `gpu busy_ms=<GPU busy time> ms_per_frame=<busy / presents>` from commit feedback (union of the
-//! commits' intervals; ` late_ms` of it came out of order; ` no_start` commits have no start time and aren't in it, at most ` no_start_ms`), and the
+//! commits' intervals; ` late_ms` of it came out of order; ` no_start` commits have no start time and aren't in it, roughly ` no_start_ms`), and the
 //! render passes ended by kind (`pass_end`). With M4DX_STATS_GPUFREQ=1 also the GPU clock over the window
 //! (`gpu_clock mhz=.. active=..% at_max=..% ctrl=..`, gpufreq.rs; research/gpu_perfstate.md).
 //! M4DX_STATS=2 (or M4DX_STATS=1 with M4DX_STATS_OPS=1) also times every encoded opcode (`op_ms`). That
@@ -359,7 +359,7 @@ struct Busy {
     late_ns: u64,
     /// Commits Metal gave no start time for (idle.rs) since the last report. They aren't in `ns`.
     no_start: u64,
-    /// The time not covered yet right before their ends: at most this much of it is missing from `ns`.
+    /// The time not covered yet right before their ends: roughly this much of it is missing (it only sees the last gap) from `ns`.
     no_start_ns: u64,
 }
 
