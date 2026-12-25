@@ -26,6 +26,11 @@ vertex V vs_read(uint i [[vertex_id]], device const uint *x [[buffer(0)]]) {
 vertex V vs(uint i [[vertex_id]]) { return { corner(i), float4(1, 0, 0, 1) }; }
 // A few tiles take long: the next pass, if it doesn't wait, gets to them while they are still being drawn.
 fragment float4 ps_slow(V v [[stage_in]]) { uint2 t = uint2(v.p.xy) / 32; uint n = spin(uint(v.p.x), (t.x * 7 + t.y * 13) % 16 == 0 ? 20000 : 1); return float4(0, 1, n == 1 ? 1 : 0, 1); }
+fragment float4 ps_write(V v [[stage_in]], device uint *x [[buffer(0)]]) {
+    uint i = uint(v.p.y) * 1024 + uint(v.p.x);
+    if (i < N) x[i] = 7 | (spin(i, 3000) & 0x100);
+    return v.c;
+}
 fragment float4 ps(V v [[stage_in]]) { return v.c; }
 ";
 const N: u32 = 65536;
@@ -65,6 +70,19 @@ fn heap(va: u64) -> Vec<u8> {
 #[test]
 #[ignore = "commits GPU work"]
 fn copy_tail_on_the_gpu() {
+    on_the_gpu(false);
+}
+
+/// The barrier between two ExecuteCommandLists calls: what a call's pixel shaders wrote, the next call's vertex shader
+/// reads (M4DX_ECL_WIDE=1: with the fix; research/lost_waits.md).
+///   cargo test --release --lib ecl_barrier_on_the_gpu -- --ignored --nocapture
+#[test]
+#[ignore = "commits GPU work"]
+fn ecl_barrier_on_the_gpu() {
+    on_the_gpu(true);
+}
+
+fn on_the_gpu(calls: bool) {
     let Some(device) = Device::create().map(Arc::new) else { return eprintln!("no Metal device") };
     let q = Arc::new(Queue::create(&device).expect("queue"));
     let lib = device.mtl.newLibraryWithSource_options_error(&objc2_foundation::NSString::from_str(SHADERS), None).expect("shaders");
@@ -82,6 +100,7 @@ fn copy_tail_on_the_gpu() {
         })))
     };
     let render = |vs: &str, ps: &str, reads: bool| {
+        let writes = ps == "ps_write";
         let d = MTLRenderPipelineDescriptor::new();
         d.setVertexFunction(Some(&f(vs)));
         d.setFragmentFunction(Some(&f(ps)));
@@ -104,10 +123,10 @@ fn copy_tail_on_the_gpu() {
             depth_variants: None,
             strip_cut: 0,
             geo_reads: reads,
-            writes_uavs: false,
+            writes_uavs: writes,
             geo_writes_uavs: false,
             geo_uav_access: false,
-            uav_access: false,
+            uav_access: writes,
             shader_hashes: [2, 2],
             rr_geo: crate::uavres::UavUse { access: true, any: true, ..Default::default() },
             rtc_ps: Default::default(),
@@ -157,9 +176,10 @@ fn copy_tail_on_the_gpu() {
         (c.src, c.dst, c.row_pitch, c.rows_per_image, c.w, c.hgt, c.d) = (outh, rt, SIZE * 4, SIZE, SIZE, SIZE, 1);
         cmd(M4DX_OP_COPY_TEXTURE_TO_BUFFER, c)
     };
-    let submit = |lists: &[Vec<u8>]| {
-        let lists: Vec<&[u8]> = lists.iter().map(|l| &l[..]).collect();
-        {
+    // A list "" is the end of an ExecuteCommandLists call.
+    let submit = |all: &[Vec<u8>]| {
+        for lists in all.split(|l| l.is_empty()) {
+            let lists: Vec<&[u8]> = lists.iter().map(|l| &l[..]).collect();
             let mut st = q.lock_now();
             device.commit_residency();
             let barrier = q.ecl_barrier_wanted(&st);
@@ -175,8 +195,14 @@ fn copy_tail_on_the_gpu() {
         /// The target is red: the second pass's colour, or the vertex shader found the writer's values.
         Red,
     }
+    let write = render("vs", "ps_write", false);
+    let (to_read, call) = (barrier(xh, 8, 0x40), Vec::new());
     // (case, lists, what is right). The last ones are controls: the same without the copy.
-    let cases: Vec<(&str, Vec<Vec<u8>>, See)> = vec![
+    let cases: Vec<(&str, Vec<Vec<u8>>, See)> = if calls { vec![
+        ("pixel shader writes X, X to NON_PIXEL | next call: vertex shader reads X", vec![[draw(write), to_read.clone()].concat(), call.clone(), draw(read)], See::Red),
+        ("dispatch writes X, X to NON_PIXEL | next call: vertex shader reads X", vec![[dispatch(slow), to_read.clone()].concat(), call.clone(), draw(read)], See::Red),
+        ("the first in one call", vec![[draw(write), to_read.clone()].concat(), draw(read)], See::Red),
+    ] } else { vec![
         ("0 barrier: copy from X, X to UAV, a copy | write X", vec![[barrier(xh, 8, 0x800), copy(xh, 4 * N as u64, xh, 4 * N as u64), barrier(xh, 0x800, 8), small()].concat(), dispatch(over)], See::Behind),
         ("1 target: draw, a copy | draw", vec![[draw(paint_slow), small()].concat(), draw(paint)], See::Red),
         ("2 geometry: write X, X to NON_PIXEL, a copy | vertex shader reads X", vec![[dispatch(slow), barrier(xh, 8, 0x40), small()].concat(), draw(read)], See::Red),
@@ -186,7 +212,7 @@ fn copy_tail_on_the_gpu() {
         ("control 1", vec![draw(paint_slow), draw(paint)], See::Red),
         ("control 2", vec![[dispatch(slow), barrier(xh, 8, 0x40)].concat(), draw(read)], See::Red),
         ("control 3", vec![dispatch(slow), [uav(), dispatch(quick)].concat()], See::Behind),
-    ];
+    ] };
     let runs: usize = std::env::var("TAIL_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
     let mut failed = Vec::new();
     for (i, (name, lists, see)) in cases.iter().enumerate() {
@@ -211,5 +237,5 @@ fn copy_tail_on_the_gpu() {
             failed.push(*name);
         }
     }
-    assert!(failed.is_empty(), "M4DX_COPY_TAIL {}: {failed:?}", copy_tail() as u8);
+    assert!(failed.is_empty(), "M4DX_COPY_TAIL {}, M4DX_ECL_WIDE {}: {failed:?}", copy_tail() as u8, ecl_wide() as u8);
 }

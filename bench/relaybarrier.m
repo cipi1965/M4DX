@@ -24,6 +24,7 @@ struct V { float4 pos [[position]]; };
 static float work(float x, uint n) { for (uint i = 0; i < n; i++) x = fract(x * 1.0001 + 0.37); return min(x, 0.0); }
 vertex V vs_full(uint i [[vertex_id]]) { float2 p = float2((i << 1) & 2, i & 2); return { float4(p * 2 - 1, 0.5, 1) }; }
 fragment float4 fs_write(V in [[stage_in]], constant P &p [[buffer(0)]]) { return float4(p.value + work(in.pos.x * 1e-4, p.iters), 0, 0, 1); }
+kernel void cs_none(device atomic_uint *bad [[buffer(1)]]) { atomic_store_explicit(bad + 1, 1u, memory_order_relaxed); }
 kernel void cs_write(uint2 c [[thread_position_in_grid]], constant P &p [[buffer(0)]], texture2d<float, access::write> t [[texture(0)]]) {
     t.write(float4(p.value + work(c.x * 1e-4, p.iters), 0, 0, 1), c);
 }
@@ -36,10 +37,15 @@ vertex V vs_check(uint i [[vertex_id]], constant P &p [[buffer(0)]], device atom
     if (t.read(c).x != float(p.value)) atomic_fetch_add_explicit(bad, 1u, memory_order_relaxed);
     return { float4(2, 2, 0.5, 1) };
 }
+vertex V vs_write(uint i [[vertex_id]], constant P &p [[buffer(0)]], texture2d<float, access::write> t [[texture(0)]]) {
+    if (i < 1048576u) t.write(float4(p.value + work(i * 1e-6, p.iters / 4), 0, 0, 1), uint2(i % 1024u, i / 1024u));
+    return { float4(2, 2, 0.5, 1) };
+}
 fragment float4 fs_none(V in [[stage_in]]) { return 0; }
 )MSL";
 
-enum { DIRECT, RELAY, WIDE, CHAIN, CHAIN_FIX };
+enum { DIRECT, RELAY, WIDE, WIDE_Q, WIDE_P, RELAY_WORK, CHAIN, CHAIN_FIX };
+enum { FS, CS, VS };   // who writes
 enum { K = 6, W = 1024, H = 1024 };
 
 int main(int argc, char **argv) {
@@ -55,8 +61,9 @@ int main(int argc, char **argv) {
             NSError *x = nil; id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d error:&x];
             if (!p) { NSLog(@"%@", x); exit(1); } return p;
         };
-        id<MTLRenderPipelineState> psW = mk(@"vs_full", @"fs_write"), psF = mk(@"vs_full", @"fs_check"), psV = mk(@"vs_check", @"fs_none");
+        id<MTLRenderPipelineState> psW = mk(@"vs_full", @"fs_write"), psF = mk(@"vs_full", @"fs_check"), psV = mk(@"vs_check", @"fs_none"), psX = mk(@"vs_write", @"fs_none");
         id<MTLComputePipelineState> csW = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"cs_write"] error:&e]; if (!csW) { NSLog(@"%@", e); return 1; }
+        id<MTLComputePipelineState> csN = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"cs_none"] error:&e]; if (!csN) { NSLog(@"%@", e); return 1; }
         id<MTL4CommandQueue> q = [dev newMTL4CommandQueue];
         id<MTL4CommandAllocator> al = [dev newCommandAllocator];
         id<MTLBuffer> bad = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared], params = [dev newBufferWithLength:64 * K options:MTLResourceStorageModeShared];
@@ -79,6 +86,9 @@ int main(int argc, char **argv) {
             { "RT -> VS, direct", DIRECT, 0, 1, 0 }, { "RT -> VS, relay (M4DX today)", RELAY, 0, 1, 0 }, { "RT -> VS, wide relay", WIDE, 0, 1, 0 },
             { "RT -> PS, direct, 2 commits", DIRECT, 0, 0, 1 }, { "RT -> PS, relay, 2 commits", RELAY, 0, 0, 1 }, { "RT -> PS, wide relay, 2 commits", WIDE, 0, 0, 1 },
             { "RT -> VS, direct, 2 commits", DIRECT, 0, 1, 1 }, { "RT -> VS, relay, 2 commits", RELAY, 0, 1, 1 }, { "RT -> VS, wide relay, 2 commits", WIDE, 0, 1, 1 },
+            { "RT -> VS, only the 1st barrier wide", WIDE_Q, 0, 1, 0 }, { "RT -> VS, only the 2nd barrier wide", WIDE_P, 0, 1, 0 },
+            { "RT -> VS, relay with a dispatch in it", RELAY_WORK, 0, 1, 0 },
+            { "VS -> VS, direct", DIRECT, VS, 1, 0 }, { "VS -> VS, relay (M4DX today)", RELAY, VS, 1, 0 }, { "VS -> VS, wide relay", WIDE, VS, 1, 0 },
             { "CS -> VS, direct", DIRECT, 1, 1, 0 }, { "CS -> VS, relay (M4DX today)", RELAY, 1, 1, 0 },
             { "CS -> VS, chain (kind 3, main)", CHAIN, 1, 1, 0 }, { "CS -> VS, chain with the fix", CHAIN_FIX, 1, 1, 0 },
         };
@@ -107,23 +117,28 @@ int main(int argc, char **argv) {
             };
             for (int i = 0; i < K; i++) {
                 // A: starts after everything before it, so that each pair is on its own.
-                if (arm[c].compute) {
+                if (arm[c].compute == CS) {
                     id<MTL4ComputeCommandEncoder> a = [cb computeCommandEncoder];
                     [a barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:vis];
                     [a setComputePipelineState:csW]; [a setArgumentTable:at[i]];
                     [a dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(32, 32, 1)]; [a endEncoding];
                 } else {
-                    id<MTL4RenderCommandEncoder> a = pass(cb, t[i]);
+                    BOOL v = arm[c].compute == VS;
+                    id<MTL4RenderCommandEncoder> a = pass(cb, v ? out : t[i]);
                     [a barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:vis];
-                    [a setRenderPipelineState:psW]; [a setArgumentTable:at[i] atStages:MTLRenderStageVertex | MTLRenderStageFragment];
-                    [a drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [a endEncoding];
+                    [a setRenderPipelineState:v ? psX : psW]; [a setArgumentTable:at[i] atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+                    [a drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:v ? 1048578 : 3]; [a endEncoding];
                 }
                 if (arm[c].split) { [cb endCommandBuffer]; commit(cb); cb = begin(); }
                 int link = arm[c].link;
-                if (link == RELAY || link == WIDE) {
+                if (link >= RELAY && link <= RELAY_WORK) {
                     id<MTL4ComputeCommandEncoder> x = [cb computeCommandEncoder];
-                    [x barrierAfterQueueStages:MTLStageAll beforeStages:link == WIDE ? MTLStageAll : comp visibilityOptions:vis];
-                    [x barrierAfterStages:link == WIDE ? MTLStageAll : comp beforeQueueStages:MTLStageAll visibilityOptions:vis];
+                    [x barrierAfterQueueStages:MTLStageAll beforeStages:link == WIDE || link == WIDE_Q ? MTLStageAll : comp visibilityOptions:vis];
+                    if (link == RELAY_WORK) {
+                        [x setComputePipelineState:csN]; [x setArgumentTable:at[i]];
+                        [x dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                    }
+                    [x barrierAfterStages:link == WIDE || link == WIDE_P ? MTLStageAll : comp beforeQueueStages:MTLStageAll visibilityOptions:vis];
                     [x endEncoding];
                 }
                 id<MTL4RenderCommandEncoder> b = pass(cb, out);
@@ -145,7 +160,7 @@ int main(int argc, char **argv) {
         printf("%s, macOS %s; %d pairs, %d repetitions, loop %u\n", dev.name.UTF8String, NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String, K, reps, iters);
         for (int c = 0; c < N; c++) {
             qsort_b(ms[c], reps, sizeof(double), ^int(const void *x, const void *y) { double d = *(double *)x - *(double *)y; return d < 0 ? -1 : d > 0; });
-            printf("%-34s wrong in %3d of %d repetitions, %8llu reads; GPU ms median %.3f [%.3f-%.3f]%s\n", arm[c].name, wrongReps[c], reps, wrong[c], ms[c][reps / 2], ms[c][reps / 4], ms[c][reps * 3 / 4], arm[c].split ? " (last commit only)" : "");
+            printf("%-38s wrong in %3d of %d repetitions, %8llu reads; GPU ms median %.3f [%.3f-%.3f]%s\n", arm[c].name, wrongReps[c], reps, wrong[c], ms[c][reps / 2], ms[c][reps / 4], ms[c][reps * 3 / 4], arm[c].split ? " (last commit only)" : "");
         }
     }
     return 0;

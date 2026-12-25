@@ -1603,11 +1603,25 @@ fn new_cenc(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &'static str) -> Op
     cb.computeCommandEncoder()
 }
 
+/// M4DX_ECL_WIDE=1 (opt-in): the ExecuteCommandLists barrier names every stage on both of its sides. Without it its two
+/// barriers meet in the compute stages of an encoder that is mostly empty, and Metal doesn't combine barriers through a
+/// stage without work: on an M2 Pro the next call's vertex shaders then don't wait for the calls before
+/// (research/lost_waits.md, bench/relaybarrier.m).
+fn ecl_wide() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_ECL_WIDE").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn ecl_stages() -> MTLStages {
+    if ecl_wide() { MTLStages::All } else { MTLStages::Dispatch | MTLStages::Blit }
+}
+
 /// The ExecuteCommandLists barrier encoder (see `Queue::ecl_barrier`), at the start of `cb`.
 fn encode_ecl_barrier(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> Option<()> {
     let enc = new_cenc(cb, "ecl")?;
-    enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Dispatch | MTLStages::Blit, MTL4VisibilityOptions::Device);
-    enc.barrierAfterStages_beforeQueueStages_visibilityOptions(MTLStages::Dispatch | MTLStages::Blit, MTLStages::All, MTL4VisibilityOptions::Device);
+    let here = ecl_stages();
+    enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, here, MTL4VisibilityOptions::Device);
+    enc.barrierAfterStages_beforeQueueStages_visibilityOptions(here, MTLStages::All, MTL4VisibilityOptions::Device);
     enc.endEncoding();
     Some(())
 }
@@ -1625,7 +1639,7 @@ thread_local! {
 /// then makes all later work wait for it (the producer barrier, Interp::ecl_cenc), as the empty encoder's did.
 fn ecl_open(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> Result<(), &'static str> {
     let enc = new_cenc(cb, "ecl").ok_or("no compute encoder")?;
-    enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Dispatch | MTLStages::Blit, MTL4VisibilityOptions::Device);
+    enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, ecl_stages(), MTL4VisibilityOptions::Device);
     let old = ECL_OPEN.with(|e| e.borrow_mut().replace((cb as *const _ as *const u8 as usize, enc)));
     debug_assert!(old.is_none());
     Ok(())
@@ -1643,7 +1657,7 @@ fn ecl_take(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> Option<Retained<Proto
 /// Ends an `ecl_open` encoder no list took (none should be left; before `cb` ends).
 fn ecl_close(cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
     if let Some(enc) = ecl_take(cb) {
-        enc.barrierAfterStages_beforeQueueStages_visibilityOptions(MTLStages::Dispatch | MTLStages::Blit, MTLStages::All, MTL4VisibilityOptions::Device);
+        enc.barrierAfterStages_beforeQueueStages_visibilityOptions(ecl_stages(), MTLStages::All, MTL4VisibilityOptions::Device);
         enc.endEncoding();
     }
 }
@@ -6084,10 +6098,14 @@ impl Interp {
 
     fn end_compute(&mut self) {
         self.ecl_stamped = false;
-        if std::mem::take(&mut self.ecl_cenc) && self.pl_cops > 0 {
+        let ecl = std::mem::take(&mut self.ecl_cenc);
+        if ecl && self.pl_cops > 0 {
             fold_noted("ecl");
         }
         if let Some(e) = self.cenc.take() {
+            if ecl && ecl_wide() {
+                e.barrierAfterStages_beforeQueueStages_visibilityOptions(MTLStages::All, MTLStages::All, MTL4VisibilityOptions::Device);
+            }
             crate::passlog::ev(|| format!("c {} {}", self.pl_cops, crate::stats::pass_end_name(self.op)));
             let t = crate::stats::ops_enabled().then(std::time::Instant::now);
             self.sync.end(ProtocolObject::from_ref(&*e), Sync::COMPUTE);
