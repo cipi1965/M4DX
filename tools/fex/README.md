@@ -81,7 +81,12 @@ emulator stack is full. The two FEX builds compared differ only in the order of 
 Regression: Wine's kernel32 and ntdll sync tests, 3 rounds each with and without `WINE_SHMSYNC`, old and new alike (kernel32's one failure, a line
 Wine marks as a known problem, came once in each). x86-64 programs with both fixes: 40 runs, no hang; one `term.exe 4 handles` run ended because
 CreateThread failed with error 998, not seen again in 60 further runs with a debug build, cause unknown (perhaps the problem below).
-**Speed not measured yet** (thread start, handles, mappings, program start), and no game has run with either fix.
+No game has run with either fix.
+
+Speed (fexbench, both fixes against neither, `WINE_SHMSYNC=1`; the old build ran twice as a control): VirtualAlloc, where 0008 adds work, 16 rounds
+on a quiet Mac: 1 thread 4030 against 4012 ns (control 4011), 4 threads 17.5 against 18.4 us (control 18.0). No difference seen; the data would
+still allow about 2.5 % with 1 thread and 9 % with 4. Events, system calls, thread start and first run of new code: 6 rounds on a busy Mac,
+nothing slower beyond the noise, which was large (thread start up to +-176 %).
 
 ### Known problem
 **Wine: a thread ended inside `malloc` can damage the heap of the macOS side.** Afterwards calls such as MapViewOfFile fail for the rest of the
