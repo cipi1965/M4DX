@@ -1449,10 +1449,11 @@ fn encoders_here() -> u32 {
 fn plan_chunks(streams: &[&[u8]]) -> Option<Vec<usize>> {
     let total: usize = streams.iter().map(|s| s.len()).sum();
     let target = (total / (crate::encode_pool::queue_threads() * crate::encode_pool::queue_par_chunks())).max(1);
+    let rules = CutRules { ts_held: crate::timestamps::merge() == crate::timestamps::Merge::Pass, ei_carry: ei_carry() };
     let mut starts = vec![0];
     let mut acc = 0;
     for (i, s) in streams.iter().enumerate() {
-        if i > 0 && acc >= target && !may_adopt_carry(s) && !may_leave_pass(streams[i - 1]) && !(clear_carry() && tail_wanted() && may_leave_clears(streams[i - 1])) {
+        if i > 0 && acc >= target && !may_adopt_carry(s, rules) && !may_leave_pass(streams[i - 1], rules) && !(clear_carry() && tail_wanted() && may_leave_clears(streams[i - 1])) {
             starts.push(i);
             acc = 0;
         }
@@ -1500,9 +1501,68 @@ fn chunk_due(start: (u32, std::time::Instant)) -> bool {
     (enc != 0 && n >= enc) || (us != 0 && start.1.elapsed().as_micros() as u64 >= us)
 }
 
+/// What `plan_chunks` has to know about the switches that keep render passes open over more commands.
+#[derive(Clone, Copy, Default)]
+struct CutRules {
+    /// M4DX_TS_MERGE=pass: a timestamp doesn't end a render pass.
+    ts_held: bool,
+    /// M4DX_EI_CARRY: a list may continue the previous one's pass with an ExecuteIndirect.
+    ei_carry: bool,
+}
+
+/// `M4DX_EI_CARRY=1` (opt-in): a list whose first draw is an ExecuteIndirect may continue the previous list's render pass, by the
+/// same rules as one that starts with a plain draw (Encoder::adopt_carry). Unreal 5 draws most of a scene with ExecuteIndirect.
+/// Only with `joining_is_safe`.
+fn ei_carry() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    joined_test() || *V.get_or_init(|| std::env::var("M4DX_EI_CARRY").is_ok_and(|v| v.trim() == "1")) && joining_is_safe()
+}
+
+/// The switches that keep render passes open for longer (M4DX_TS_MERGE=pass, M4DX_EI_CARRY=1) work only with M4DX_ECL_WIDE, M4DX_COPY_TAIL,
+/// M4DX_INPASS_SPLIT and M4DX_PASS_WAR on: a split pass happens to hide waits that are lost without them. Without M4DX_ECL_WIDE Artisan's
+/// recorded frames came out wrong in every run (research/timestamp_pass.md). Says so once if they are left off.
+pub(crate) fn joining_is_safe() -> bool {
+    let safe = ecl_wide() && copy_tail() && inpass_split() && pass_war();
+    if !safe {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| eprintln!("m4dx: M4DX_TS_MERGE=pass and M4DX_EI_CARRY need M4DX_ECL_WIDE, M4DX_COPY_TAIL, M4DX_INPASS_SPLIT and M4DX_PASS_WAR: left off"));
+    }
+    safe
+}
+
+/// The unit tests' own way to turn both on for one thread (`Joined`).
+#[cfg(test)]
+pub(crate) fn joined_test() -> bool {
+    JOINED.get()
+}
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) fn joined_test() -> bool {
+    false
+}
+
+/// The ExecuteIndirect record at the start of `bytes` draws (it doesn't dispatch).
+fn indirect_draw(bytes: &[u8]) -> bool {
+    let n = read_partial::<wire::m4dx_cmd_header>(bytes).size as usize;
+    let c = read_partial::<wire::m4dx_cmd_execute_indirect>(&bytes[..n.min(bytes.len())]);
+    c.kind == wire::M4DX_INDIRECT_DRAW || c.kind == wire::M4DX_INDIRECT_DRAW_INDEXED
+}
+
+/// `indirect_draw`, and the records are drawn as they are: no count buffer, no root arguments in them.
+fn plain_indirect_draw(bytes: &[u8]) -> bool {
+    let n = read_partial::<wire::m4dx_cmd_header>(bytes).size as usize;
+    let c = read_partial::<wire::m4dx_cmd_execute_indirect>(&bytes[..n.min(bytes.len())]);
+    indirect_draw(bytes) && c.count_buffer == 0 && c.npatch == 0
+}
+
+/// The record is an EndQuery(TIMESTAMP).
+fn is_timestamp(rec: &[u8]) -> bool {
+    read::<wire::m4dx_cmd_write_query>(rec).is_ok_and(|c| c.h.op as u32 == wire::M4DX_OP_WRITE_QUERY && c.kind == wire::M4DX_QUERY_TIMESTAMP)
+}
+
 /// The list may continue the previous list's open render pass (Interp::adopt_carry): a draw comes before
 /// any command other than state and barriers (anything else ends a carried pass, encode_stream_carry).
-fn may_adopt_carry(mut bytes: &[u8]) -> bool {
+fn may_adopt_carry(mut bytes: &[u8], rules: CutRules) -> bool {
     while bytes.len() >= size_of::<wire::m4dx_cmd_header>() {
         let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const _) };
         let size = h.size as usize;
@@ -1510,10 +1570,10 @@ fn may_adopt_carry(mut bytes: &[u8]) -> bool {
             return true;
         }
         let op = h.op as u32;
-        if op == wire::M4DX_OP_DRAW || op == wire::M4DX_OP_DRAW_INDEXED {
+        if op == wire::M4DX_OP_DRAW || op == wire::M4DX_OP_DRAW_INDEXED || rules.ei_carry && op == wire::M4DX_OP_EXECUTE_INDIRECT && plain_indirect_draw(bytes) {
             return true;
         }
-        if !(clear_neutral(op) || op == wire::M4DX_OP_BARRIER) {
+        if !(clear_neutral(op) || op == wire::M4DX_OP_BARRIER || rules.ts_held && is_timestamp(&bytes[..size])) {
             return false;
         }
         bytes = &bytes[size..];
@@ -1524,7 +1584,7 @@ fn may_adopt_carry(mut bytes: &[u8]) -> bool {
 /// The list may end with a render pass open (one the next list could continue, Carry): its last command
 /// other than state, discards and barriers is a draw. Anything else (dispatch, copy, clear, query, ...)
 /// ends or follows the pass, or keeps it from carrying (can_carry).
-fn may_leave_pass(mut bytes: &[u8]) -> bool {
+fn may_leave_pass(mut bytes: &[u8], rules: CutRules) -> bool {
     let mut draw = false;
     while bytes.len() >= size_of::<wire::m4dx_cmd_header>() {
         let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const _) };
@@ -1533,9 +1593,9 @@ fn may_leave_pass(mut bytes: &[u8]) -> bool {
             return true;
         }
         let op = h.op as u32;
-        if op == wire::M4DX_OP_DRAW || op == wire::M4DX_OP_DRAW_INDEXED {
+        if op == wire::M4DX_OP_DRAW || op == wire::M4DX_OP_DRAW_INDEXED || (rules.ts_held || rules.ei_carry) && op == wire::M4DX_OP_EXECUTE_INDIRECT && indirect_draw(bytes) {
             draw = true;
-        } else if !(clear_neutral(op) || op == wire::M4DX_OP_BARRIER) {
+        } else if !(clear_neutral(op) || op == wire::M4DX_OP_BARRIER || rules.ts_held && is_timestamp(&bytes[..size])) {
             draw = false;
         }
         bytes = &bytes[size..];
@@ -1622,6 +1682,7 @@ impl ChunkJob {
 /// A compute encoder in `cb`, counted by source for M4DX_STATS (`cenc`).
 fn new_cenc(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &'static str) -> Option<Retained<ProtocolObject<dyn MTL4ComputeCommandEncoder>>> {
     crate::stats::enc_open(cb as *const _ as *const u8 as usize, src);
+    crate::timestamps::work();
     cb.computeCommandEncoder()
 }
 
@@ -1632,7 +1693,7 @@ fn new_cenc(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &'static str) -> Op
 /// (`encode_tail_barrier`) and for the encoders around MetalFX's scaler (upscale.rs).
 fn ecl_wide() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_ECL_WIDE").is_ok_and(|v| v.trim() == "1"))
+    joined_test() || *V.get_or_init(|| std::env::var("M4DX_ECL_WIDE").is_ok_and(|v| v.trim() == "1"))
 }
 
 pub(crate) fn ecl_stages() -> MTLStages {
@@ -2267,7 +2328,14 @@ impl Encoder {
                 // Only state, barriers and draws keep the previous list's pass open (draws: prepare_draw);
                 // with M4DX_TS_INLINE, a timestamp until it is written into the pass (M4DX_OP_WRITE_QUERY).
                 let ts_inline = ts && crate::timestamps::inline() && it.pending_clears.is_empty();
-                if records >= RECORDS_PER_CB || !(clear_neutral(op) || op == wire::M4DX_OP_BARRIER || ts_inline) {
+                // M4DX_EI_CARRY: also an ExecuteIndirect of draws that goes straight into the pass (no count buffer or root
+                // arguments to rewrite, no emulated pipeline: those open an encoder first).
+                let ei = op == wire::M4DX_OP_EXECUTE_INDIRECT
+                    && ei_carry()
+                    && it.pending_clears.is_empty()
+                    && plain_indirect_draw(bytes)
+                    && it.pipeline.as_ref().is_some_and(|p| p.emu.is_none());
+                if records >= RECORDS_PER_CB || !(clear_neutral(op) || op == wire::M4DX_OP_BARRIER || ts_inline || ei) {
                     ts_carried = ts;
                     it.end_carry();
                 }
@@ -3248,6 +3316,7 @@ impl Encoder {
                         }
                     }
                     crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
+                    crate::timestamps::work();
                     let enc = cb.renderCommandEncoderWithDescriptor(&rp).ok_or("no resolve encoder")?;
                     crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Resolve);
                     crate::passlog::ev(|| "K m".to_string());
@@ -3703,6 +3772,7 @@ impl Encoder {
                     geo_again: std::mem::take(&mut it.geo_again),
                     draws: it.pl_draws,
                     dstore: std::mem::take(&mut it.dstore),
+                    held: it.held.take(),
                 });
                 crate::passlog::ev(|| "k".to_string());
             }
@@ -3780,6 +3850,7 @@ impl Encoder {
         let v = crate::formats::clear_color(att.texture().map_or(MTLPixelFormat::Invalid, |t| t.pixelFormat()), c.rgba);
         att.setClearColor(MTLClearColor { red: v[0], green: v[1], blue: v[2], alpha: v[3] });
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
+        crate::timestamps::work();
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
         crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| format!("K c {:x}:{}:{}:{} {}x{}", c.texture, c.mip, c.slice, att.texture().map_or(0, |t| t.pixelFormat().0), tex.width >> c.mip, tex.height >> c.mip));
@@ -3854,6 +3925,7 @@ impl Encoder {
         let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
+        crate::timestamps::work();
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return Ok(()) };
         crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| "K x".to_string());
@@ -4005,6 +4077,7 @@ impl Encoder {
         let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
+        crate::timestamps::work();
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return Ok(()) };
         crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| "K x".to_string());
@@ -4046,6 +4119,7 @@ impl Encoder {
             sa.setClearStencil(c.stencil);
         }
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
+        crate::timestamps::work();
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
         crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| format!("K d {:x}:{}:{}:{} {}x{} f{}", c.texture, c.mip, c.slice, tex.mtl.pixelFormat().0, tex.width >> c.mip, tex.height >> c.mip, c.flags));
@@ -4163,6 +4237,7 @@ impl Encoder {
         rp.setRenderTargetHeight(h as _);
         rp.setRenderTargetArrayLength(n as _);
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
+        crate::timestamps::work();
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
         crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| format!("K l {:x}:{}:{}:{} {w}x{h} n{n}", c.texture, c.mip, c.slice, att.texture().map_or(0, |t| t.pixelFormat().0)));
@@ -4217,6 +4292,7 @@ impl Encoder {
         rp.setRenderTargetWidth(w as _);
         rp.setRenderTargetHeight(h as _);
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
+        crate::timestamps::work();
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
         crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| {
@@ -5039,6 +5115,7 @@ impl Encoder {
         self.flush_clears(cb, it);
         let t = crate::stats::ops_enabled().then(std::time::Instant::now);
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
+        crate::timestamps::work();
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return false };
         crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Draw);
         if let Some(t) = t {
@@ -5103,13 +5180,31 @@ impl Encoder {
 
     /// M4DX_TS_INLINE: EndQuery(TIMESTAMP) inside the open encoder (the list's compute encoder or render
     /// pass, or the carried pass), which then ends as it would have; with none open, at the start of the
-    /// next encoder (timestamps::inline). False: no GPU timestamps (the caller's fallback).
+    /// next encoder (timestamps::inline). M4DX_TS_MERGE: it may share the previous stamp, or leave the render pass
+    /// open (timestamps::merge). False: no GPU timestamps (the caller's fallback).
     fn stamp_inline(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, dst: &Arc<crate::device::Buffer>, offset: u64) -> Result<bool, &'static str> {
         use crate::timestamps::InlineEnc;
         let Ok(ts) = self.device.timestamps.get_or_init(|| crate::timestamps::Timestamps::new(&self.device)) else {
             it.end_carry();
             return Ok(false);
         };
+        let merge = crate::timestamps::merge();
+        if merge != crate::timestamps::Merge::Off {
+            // (An adopted ExecuteCommandLists encoder without work counts as none open.)
+            let idle = it.enc.is_none() && it.carry.is_none() && (it.cenc.is_none() || it.ecl_cenc && it.pl_cops == 0);
+            if idle && ts.reuse(cb, dst, offset)? {
+                crate::passlog::ev(|| "J r".to_string());
+                return Ok(true);
+            }
+            let held = if it.enc.is_some() { Some(&mut it.held) } else { it.carry.as_mut().map(|k| &mut k.held) };
+            if let (crate::timestamps::Merge::Pass, None, Some(held)) = (merge, &it.cenc, held) {
+                crate::passlog::ev(|| "J h".to_string());
+                ts.hold(cb, held, dst, offset)?;
+                #[cfg(test)]
+                JOINS.set((JOINS.get().0, JOINS.get().1 + 1));
+                return Ok(true);
+            }
+        }
         let enc = if let Some(e) = &it.cenc {
             Some(InlineEnc::Compute(e))
         } else if let Some(e) = &it.enc {
@@ -5259,7 +5354,12 @@ impl Encoder {
         it.rebound = true;
         it.pl_draws = k.draws;
         it.dstore = k.dstore;
+        it.held = k.held;
         crate::stats::count(crate::stats::PASS_CARRIED, 1);
+        #[cfg(test)]
+        if it.op == wire::M4DX_OP_EXECUTE_INDIRECT {
+            JOINS.set((JOINS.get().0 + 1, JOINS.get().1));
+        }
         crate::passlog::ev(|| "K".to_string());
         true
     }
@@ -5887,6 +5987,8 @@ struct Interp {
     ecl_cenc: bool,
     /// M4DX_TS_INLINE: a timestamp went into the open ExecuteCommandLists encoder, which stayed open (stamp_inline).
     ecl_stamped: bool,
+    /// M4DX_TS_MERGE=pass: timestamps recorded while the render pass was open, written when it ends.
+    held: Option<crate::timestamps::Held>,
 }
 
 #[derive(Default)]
@@ -5951,6 +6053,8 @@ pub(crate) struct Carry {
     draws: u32,
     /// Interp::dstore.
     dstore: Vec<crate::discard::PendingStore>,
+    /// Interp::held.
+    held: Option<crate::timestamps::Held>,
 }
 
 impl Carry {
@@ -5958,6 +6062,9 @@ impl Carry {
     fn end(mut self, scan: &crate::discard::Scan, pos: u32, undef: &mut crate::discard::Undef) {
         crate::stats::pass_end(crate::stats::PASS_END_LIST);
         crate::passlog::ev(|| format!("r {} {}", self.draws, crate::stats::pass_end_name(crate::stats::PASS_END_LIST)));
+        if let Some(h) = self.held.take() {
+            h.write(&self.enc);
+        }
         resolve_stores(&self.enc, std::mem::take(&mut self.dstore), scan, pos, undef);
         self.sync.end(ProtocolObject::from_ref(&*self.enc), Sync::RENDER);
         self.enc.endEncoding();
@@ -6133,6 +6240,9 @@ impl Interp {
             crate::stats::pass_end(self.op);
             crate::passlog::ev(|| format!("r {} {}", self.pl_draws, crate::stats::pass_end_name(self.op)));
             let t = crate::stats::ops_enabled().then(std::time::Instant::now);
+            if let Some(h) = self.held.take() {
+                h.write(&e);
+            }
             if !self.dstore.is_empty() {
                 resolve_stores(&e, std::mem::take(&mut self.dstore), &self.scan, self.pos, &mut self.undef);
             }
@@ -7967,6 +8077,33 @@ thread_local! {
     static ALL_SWITCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static JOINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Render passes that went on with an ExecuteIndirect, and timestamps held in an open pass, on this thread.
+    static JOINS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Every sync switch, M4DX_ECL_WIDE too, with M4DX_TS_MERGE=pass and M4DX_EI_CARRY=1, for what this thread encodes while it lives.
+#[cfg(test)]
+struct Joined(#[allow(dead_code)] Switches);
+
+#[cfg(test)]
+impl Joined {
+    fn on() -> Joined {
+        JOINED.set(true);
+        JOINS.set((0, 0));
+        Joined(Switches::on())
+    }
+}
+
+#[cfg(test)]
+impl Drop for Joined {
+    fn drop(&mut self) {
+        JOINED.set(false);
+    }
+}
+
 /// The four switches on, for what this thread encodes while it lives.
 #[cfg(test)]
 struct Switches;
@@ -8439,13 +8576,48 @@ mod tests {
     fn chunk_cut_rules() {
         use wire::*;
         // A list whose last command other than state, discards and barriers is a draw may leave its pass open.
-        assert!(may_leave_pass(&list(&[M4DX_OP_DISPATCH, M4DX_OP_DRAW, M4DX_OP_BARRIER, M4DX_OP_SET_PIPELINE, M4DX_OP_DISCARD])));
-        assert!(!may_leave_pass(&list(&[M4DX_OP_DRAW, M4DX_OP_DISPATCH, M4DX_OP_BARRIER])));
-        assert!(!may_leave_pass(&list(&[M4DX_OP_DRAW_INDEXED, M4DX_OP_WRITE_QUERY])));
-        assert!(!may_leave_pass(&list(&[M4DX_OP_SET_PIPELINE])));
+        assert!(may_leave_pass(&list(&[M4DX_OP_DISPATCH, M4DX_OP_DRAW, M4DX_OP_BARRIER, M4DX_OP_SET_PIPELINE, M4DX_OP_DISCARD]), CutRules::default()));
+        assert!(!may_leave_pass(&list(&[M4DX_OP_DRAW, M4DX_OP_DISPATCH, M4DX_OP_BARRIER]), CutRules::default()));
+        assert!(!may_leave_pass(&list(&[M4DX_OP_DRAW_INDEXED, M4DX_OP_WRITE_QUERY]), CutRules::default()));
+        assert!(!may_leave_pass(&list(&[M4DX_OP_SET_PIPELINE]), CutRules::default()));
         // A list may continue a pass if a draw comes before anything but state and barriers.
-        assert!(may_adopt_carry(&list(&[M4DX_OP_BARRIER, M4DX_OP_SET_PIPELINE, M4DX_OP_DRAW_INDEXED])));
-        assert!(!may_adopt_carry(&list(&[M4DX_OP_BARRIER, M4DX_OP_CLEAR_RTV, M4DX_OP_DRAW])));
+        assert!(may_adopt_carry(&list(&[M4DX_OP_BARRIER, M4DX_OP_SET_PIPELINE, M4DX_OP_DRAW_INDEXED]), CutRules::default()));
+        assert!(!may_adopt_carry(&list(&[M4DX_OP_BARRIER, M4DX_OP_CLEAR_RTV, M4DX_OP_DRAW]), CutRules::default()));
+        // M4DX_TS_MERGE=pass: a timestamp neither ends a pass nor keeps the next list from continuing it.
+        let ts = |kind: u32| {
+            let size = size_of::<m4dx_cmd_write_query>();
+            let mut c: m4dx_cmd_write_query = unsafe { std::mem::zeroed() };
+            c.h.op = M4DX_OP_WRITE_QUERY as _;
+            c.h.size = size as _;
+            c.kind = kind;
+            unsafe { std::slice::from_raw_parts(&c as *const _ as *const u8, size) }.to_vec()
+        };
+        for (kind, held, want) in [(M4DX_QUERY_TIMESTAMP, true, true), (M4DX_QUERY_TIMESTAMP, false, false), (M4DX_QUERY_OCCLUSION_END, true, false)] {
+            assert_eq!(may_leave_pass(&[rec(M4DX_OP_DRAW), ts(kind)].concat(), CutRules { ts_held: held, ..Default::default() }), want);
+            assert_eq!(may_adopt_carry(&[ts(kind), rec(M4DX_OP_SET_PIPELINE), rec(M4DX_OP_DRAW)].concat(), CutRules { ts_held: held, ..Default::default() }), want);
+        }
+        // M4DX_EI_CARRY: an ExecuteIndirect of draws continues a pass, unless it needs a kernel first (count buffer, root arguments).
+        let ei = |kind: u32, count_buffer: u64, npatch: u32| {
+            let size = size_of::<m4dx_cmd_execute_indirect>();
+            let mut c: m4dx_cmd_execute_indirect = unsafe { std::mem::zeroed() };
+            c.h.op = M4DX_OP_EXECUTE_INDIRECT as _;
+            c.h.size = size as _;
+            (c.kind, c.count_buffer, c.npatch) = (kind, count_buffer, npatch);
+            unsafe { std::slice::from_raw_parts(&c as *const _ as *const u8, size) }.to_vec()
+        };
+        let on = CutRules { ei_carry: true, ..Default::default() };
+        for (kind, count, npatch, adopt, leave) in [
+            (M4DX_INDIRECT_DRAW_INDEXED, 0, 0, true, true),
+            (M4DX_INDIRECT_DRAW, 1, 0, false, true),
+            (M4DX_INDIRECT_DRAW, 0, 1, false, true),
+            (M4DX_INDIRECT_DISPATCH, 0, 0, false, false),
+        ] {
+            let r = ei(kind, count, npatch);
+            assert_eq!((may_adopt_carry(&r, on), may_leave_pass(&r, on)), (adopt, leave));
+            assert_eq!((may_adopt_carry(&r, CutRules::default()), may_leave_pass(&r, CutRules::default())), (false, false));
+            // With held timestamps a list that ends with one leaves its pass open.
+            assert_eq!(may_leave_pass(&r, CutRules { ts_held: true, ..Default::default() }), leave);
+        }
     }
 
     #[test]

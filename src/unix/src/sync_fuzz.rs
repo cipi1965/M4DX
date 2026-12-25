@@ -19,6 +19,7 @@
 //!   The two GPU tests use the shipped defaults; M4DX_COPY_TAIL=1 M4DX_SYNC_CHAIN=1 M4DX_PASS_WAR=1 M4DX_INPASS_SPLIT=1 set
 //!   the switches. `sync_fuzz_order` turns all four on (FUZZ_ENV=1: takes them from the environment too);
 //!   `sync_fuzz_order_default` holds the known failures of the defaults. FUZZ_DOC=1: Metal as documented, not as measured.
+//!   `sync_fuzz_order_joined`: with M4DX_TS_MERGE=pass and M4DX_EI_CARRY=1 (sets every switch they need itself); FUZZ_TS=1: timestamps in the other tests.
 //!   FUZZ_MISSING=1: only programs with a missing order, to see which of them go wrong on this GPU
 //!   cargo test --release --lib sync_fuzz_in_pass -- --ignored --nocapture
 //!   cargo test --release --lib sync_fuzz_power -- --nocapture           the check's own test
@@ -678,7 +679,21 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn push(&mut self, bytes: Vec<u8>, text: String, accesses: Vec<Access>) {
+    fn push(&mut self, mut bytes: Vec<u8>, text: String, accesses: Vec<Access>) {
+        // FUZZ_TS=1: a timestamp before and/or after about 3 of 4 commands (M4DX_TS_MERGE holds them over a pass).
+        if env("FUZZ_TS", 0) != 0 || joined_test() {
+            let n = self.items.len() as u64;
+            let h = (n + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(bytes.len() as u64) >> 7;
+            let mut t: m4dx_cmd_write_query = zero();
+            (t.buffer, t.offset, t.size, t.kind) = (self.w.query.0, 64 + 8 * (n % 12), 8, M4DX_QUERY_TIMESTAMP);
+            let stamp = cmd(M4DX_OP_WRITE_QUERY, 0, t);
+            if h & 1 != 0 {
+                bytes.splice(0..0, stamp.iter().copied());
+            }
+            if h & 2 != 0 {
+                bytes.extend(stamp);
+            }
+        }
         let n = self.items.len() + 1;
         for (i, r) in self.w.res.iter().enumerate() {
             if accesses.iter().any(|a| a.mem == r.mem as u32) && self.st[i].live {
@@ -1363,6 +1378,25 @@ fn sync_fuzz_order_in_pass() {
     }
 }
 
+/// All three sets with passes that go on over timestamps and ExecuteIndirects (M4DX_TS_MERGE=pass, M4DX_EI_CARRY=1, which need every sync
+/// switch) and a timestamp around most commands. Fails too when nothing was joined: then it tested nothing.
+#[test]
+fn sync_fuzz_order_joined() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if World::new().is_none() {
+        return eprintln!("no Metal device");
+    }
+    for vertex in 0..3 {
+        let _on = Joined::on();
+        let failing = order(env("FUZZ_RUNS", 3000), true, vertex);
+        let (joins, held) = JOINS.get();
+        println!("set {vertex}: {joins} passes went on with an ExecuteIndirect, {held} timestamps held in a pass");
+        assert!(failing.is_empty(), "set {vertex}: {} programs with a missing order", failing.len());
+        // The constant-buffer programs (2) have no indirect draws (Program::constant): only timestamps can join there.
+        assert!((joins > 0 || vertex == 2) && held > 0, "set {vertex}: nothing joined ({joins}) or held ({held}): the test tests nothing");
+    }
+}
+
 fn random(seed: u64, ops: u64, spin: u32, vertex: u64) -> Program {
     let p = Program::random(seed, ops as u32, spin);
     match vertex {
@@ -1375,6 +1409,11 @@ fn random(seed: u64, ops: u64, spin: u32, vertex: u64) -> Program {
 fn all_ordered(vertex: u64) {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let _on = (env("FUZZ_ENV", 0) == 0).then(Switches::on);
+    let set = |k: &str, v: &str| std::env::var(k).is_ok_and(|x| x.trim() == v);
+    assert!(
+        !(set("M4DX_EI_CARRY", "1") || set("M4DX_TS_MERGE", "pass")) || joining_is_safe(),
+        "M4DX_EI_CARRY / M4DX_TS_MERGE=pass asked for but left off: set M4DX_ECL_WIDE=1 too, or run sync_fuzz_order_joined"
+    );
     let failing = order(env("FUZZ_RUNS", 3000), true, vertex);
     assert!(failing.is_empty(), "{} programs with a missing order", failing.len());
 }
@@ -1384,7 +1423,7 @@ fn all_ordered(vertex: u64) {
 #[test]
 fn sync_fuzz_order_default() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    if env("FUZZ_ENV", 0) != 0 || copy_tail() || sync_chain() || pass_war() || inpass_split() || env("FUZZ_DOC", 0) != 0 {
+    if env("FUZZ_ENV", 0) != 0 || env("FUZZ_TS", 0) != 0 || copy_tail() || sync_chain() || pass_war() || inpass_split() || env("FUZZ_DOC", 0) != 0 {
         return println!("skipped: not the shipped defaults");
     }
     let known = order(3000, false, 0).len();

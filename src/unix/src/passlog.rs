@@ -16,7 +16,8 @@
 //! 2 aliasing), `O <attachment> <tex> <why>` (a store became DontCare: why 1 discarded
 //! later in the pass, 2 discarded after the pass with nothing in between), `J b|i|k|d` (an EndQuery
 //! timestamp: at command-buffer level, inside the open encoder, inside it with the encoder kept open (M4DX_ENC_FOLD's
-//! ExecuteCommandLists encoder), or deferred to the next encoder: M4DX_TS_INLINE),
+//! ExecuteCommandLists encoder), or deferred to the next encoder: M4DX_TS_INLINE), `J r` / `J h` (it shares the previous
+//! stamp / is held until the open render pass ends: M4DX_TS_MERGE),
 //! `J n <count>` (deferred timestamps written at the start of this encoder), `J e <count>` (in an encoder of their own),
 //! `Ra` (after `R`: each attachment texture's sample count, storage mode, compression type, usage, size), `Dp <vs> <ps>`
 //! (a draw whose shaders differ from the previous draw's in the pass), `Vr <resource>...` (before it: what the draw's vertex-side shaders
