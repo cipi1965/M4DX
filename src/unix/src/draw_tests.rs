@@ -153,3 +153,31 @@ fn small_mips() {
     }
     assert!(wrong.is_empty(), "not drawn: {wrong:?}");
 }
+
+/// Fewer or more scissor rects than viewports: a viewport without a rect of its own draws nothing (D3D12: rects that
+/// RSSetScissorRects doesn't name are disabled), and Metal gets as many rects as viewports, as it asks for.
+#[test]
+#[ignore = "commits GPU work"]
+fn scissor_counts() {
+    let Some(rig) = Rig::new() else { return eprintln!("no Metal device") };
+    let (left, right, all) = ([0.0, 0.0, 32.0, 64.0], [32.0, 0.0, 32.0, 64.0], [0, 0, 64, 64]);
+    // (viewports, rects, instances: one per viewport drawn to, whether the left and right half get drawn)
+    let cases: [(&str, &[[f32; 4]], &[[i32; 4]], u32, [bool; 2]); 4] = [
+        ("2 viewports, 2 rects", &[left, right], &[all, all], 2, [true, true]),
+        ("2 viewports, 1 rect", &[left, right], &[all], 2, [true, false]),
+        ("1 viewport, 2 rects", &[left], &[all, all], 1, [true, false]),
+        ("1 viewport, 2 rects, the first empty", &[left], &[[0; 4], all], 1, [false, false]),
+    ];
+    let mut wrong = Vec::new();
+    for (name, views, rects, instances, want) in cases {
+        let tex = into_handle(Object::Texture(Arc::new(crate::device::Texture::create(&rig.device, 64, 64, 28, 1, 1, 1).expect("texture"))));
+        let p = rig.draw(tex, 0, 0, (64, 64), views, rects, instances);
+        let half = |x: usize| p.chunks(64).flat_map(|row| &row[x..x + 32]).filter(|v| **v == RED).count();
+        let got = [half(0), half(32)];
+        println!("{name}: {} left, {} right of 2048 drawn", got[0], got[1]);
+        if got != want.map(|w| w as usize * 2048) {
+            wrong.push(name);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}

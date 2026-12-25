@@ -5333,9 +5333,11 @@ impl Encoder {
         // D3D12 always scissors; Metal rects must lie inside the render target.
         let (w, h) = (it.rt_size.0 as i64, it.rt_size.1 as i64);
         let mut rects = [MTLScissorRect { x: 0, y: 0, width: 0, height: 0 }; 16];
+        // As many as viewports, as Metal wants it. Rects that weren't set are empty in the record (D3D12: disabled).
+        let n_views = it.viewports.as_ref().map_or(1, |v| v.count.clamp(1, 16) as usize);
         let n_rects = match &it.scissors {
             Some(s) => {
-                let n = s.count.clamp(1, 16) as usize;
+                let n = n_views;
                 for (i, d) in rects.iter_mut().enumerate().take(n) {
                     let r = &s.rect[i];
                     let (mut l, mut t, mut rr, mut b) = (r.left as i64, r.top as i64, r.right as i64, r.bottom as i64);
@@ -5354,7 +5356,7 @@ impl Encoder {
                 }
                 n
             }
-            None => 1,
+            None => n_views,
         };
         let same = track && same_bytes(&mut it.rshadow.scissors, &rects[..n_rects]);
         crate::calls::set(crate::calls::K::Scissors, same);
