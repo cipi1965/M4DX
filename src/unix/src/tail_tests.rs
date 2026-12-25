@@ -222,7 +222,7 @@ fn on_the_gpu(calls: bool) {
         let mut wrong = 0;
         for _ in 0..runs {
             let words = unsafe { std::slice::from_raw_parts_mut(x.cpu_ptr as *mut u32, 2 * N as usize) };
-            words[..N as usize].fill(if i == 0 { 7 } else { 0 });
+            words[..N as usize].fill(if i == 0 && !calls { 7 } else { 0 });
             words[N as usize..].fill(0);
             submit(lists);
             let ok = match see {

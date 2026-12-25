@@ -237,6 +237,10 @@ struct Flags {
 
 impl World {
     fn new() -> Option<World> {
+        // Which render targets are compressed depends on the profile earlier runs of a program of this name left behind;
+        // the copies that go with it aren't modelled (and Metal's whole-texture copy is recorded twice).
+        // SAFETY: tests; M4DX reads its settings when the device is made.
+        unsafe { std::env::set_var("M4DX_RT_COMPRESS", "0") };
         let device = Arc::new(Device::create()?);
         let q = Arc::new(Queue::create(&device)?);
         let side = Arc::new(Queue::create(&device)?);
@@ -1280,6 +1284,9 @@ fn order(runs: u64, reduced: bool) -> Vec<u64> {
     for seed in first..first + runs {
         let p = Program::random(seed, ops as u32, 0);
         let (l, before) = (lower(&w, &p), trace::pairs());
+        if env("FUZZ_PRINT", 0) != 0 {
+            println!("seed {seed}\n{}", l.text());
+        }
         let bad = unordered_digest(&w, &mut ctx, &l, &mut digest, None);
         commands += l.items.iter().filter(|i| !i.barrier && i.split.is_none()).count();
         pairs += trace::pairs() - before;
@@ -1497,7 +1504,7 @@ fn sync_fuzz_gpu() {
         done += 1;
         if let Some(d) = w.differs(&good, &w.serial(&l)) {
             unstable += 1;
-            println!("seed {seed}: the serialised run itself isn't stable: {d}");
+            println!("seed {seed}: the serialised run itself isn't stable: {d}\n{}", l.text());
             continue;
         }
         let bad: Vec<String> = (0..repeat).filter_map(|_| w.differs(&good, &w.run(&l, queues))).collect();
