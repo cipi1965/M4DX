@@ -5284,6 +5284,12 @@ impl Encoder {
         it.pass_geo_uav |= p.geo_writes_uavs;
         it.sync.note_draw_uavs(p.geo_uav_access, p.uav_access);
         it.pass_geo_access |= p.geo_uav_access;
+        if crate::passlog::on() && p.geo_reads {
+            let (hash, data) = it.root[0].sig.as_ref().map_or((0, &[][..]), |s| (s.ir.1, &it.root[0].data[..]));
+            let mut k = Vec::new();
+            crate::uavres::resolve(&p.rr_geo, hash, data, &mut k);
+            crate::passlog::ev(|| format!("Vr {}", k.iter().map(|k| format!("{k:x}")).collect::<Vec<_>>().join(" ")));
+        }
         if crate::passlog::on() && p.uav_access {
             crate::passlog::ev(|| format!("Du {:016x} {:016x} {} {} {}", p.shader_hashes[0], p.shader_hashes[1], p.geo_uav_access as u8, p.geo_writes_uavs as u8, p.writes_uavs as u8));
         }
