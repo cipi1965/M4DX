@@ -51,7 +51,7 @@
 //!   target as it was before the pass, never half-written tiles, and nothing it reads is being written.
 //! - The twin is made together with the texture; without memory for it the texture isn't compressed.
 //! - A profile of its own (`<exe>.self.txt`): only textures that often need their twin (UAV states or self-reads in at
-//!   least one of eight frames of their life, once that is AGE_MIN frames long) stay uncompressed, for the next
+//!   least one of eight frames that draw into them, once there are AGE_MIN of those) stay uncompressed, for the next
 //!   HEAVY_SESSIONS sessions, then it tries again. That decides speed only. A frame is a Present of any swap chain
 //!   (without presents: FRAME_MS of time). Uncompressed ones are checked for self-reads in one frame of SAMPLE.
 //! - Not covered: a later pass or dispatch that reads the target without D3D12's barrier out of RENDER_TARGET (as today).
@@ -66,7 +66,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -232,13 +232,14 @@ const FB: u8 = 4;
 const HEAVY: u8 = 8;
 /// Sessions a HEAVY mark lasts after the last session that set it.
 const HEAVY_SESSIONS: u32 = 8;
-/// Frames a texture must have lived before that is decided: how it is used while a level loads says little.
-const AGE_MIN: u32 = 600;
+/// Frames a texture must have been used in before that is decided: how it is used while a level loads says little.
+/// Only frames that use it count: menus and loading screens are most of a session's presents (HZD: 80-90 %).
+const AGE_MIN: u32 = 300;
 /// Uncompressed textures are checked for self-reads in one of this many frames, which then counts for all of them.
 /// Odd: targets that swap every second frame are met in both roles.
 const SAMPLE: u32 = 17;
 /// Frames between two looks at the marks (`evaluate`).
-const LOOK: u32 = 300;
+const LOOK: u32 = 120;
 /// Without a Present for NO_PRESENT_MS, ExecuteCommandLists calls count a frame every FRAME_MS.
 const NO_PRESENT_MS: u64 = 500;
 const FRAME_MS: u64 = 16;
@@ -253,7 +254,7 @@ fn now_ms() -> u64 {
     T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
-/// Whether a texture that needed its twin in `events` of the `frames` it lived is better left uncompressed.
+/// Whether a texture that needed its twin in `events` of the `frames` that used it is better left uncompressed.
 fn heavy(events: u32, frames: u32) -> bool {
     frames >= AGE_MIN && events.saturating_mul(8) >= frames
 }
@@ -266,9 +267,8 @@ fn frame_without_present(now: u64, last_present: u64, last_frame: u64) -> bool {
 /// How often a texture needed (or, uncompressed, would have needed) its twin in this session.
 struct Use {
     events: u32,
-    /// Frames of its creation and its end (None: alive).
-    born: u32,
-    end: Option<u32>,
+    /// Frames that used it (Rtc::used).
+    frames: Arc<AtomicU32>,
     /// The profile's HEAVY bit and sessions left before this session's mark, and whether that is set.
     before: (bool, u32),
     marked: bool,
@@ -286,7 +286,7 @@ pub fn present() {
 fn frame(now: u64) {
     LAST_FRAME.store(now, Ordering::Relaxed);
     let f = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
-    if f % LOOK == 0 && on() && profile().lock().unwrap_or_else(|e| e.into_inner()).evaluate(f) {
+    if f % LOOK == 0 && on() && profile().lock().unwrap_or_else(|e| e.into_inner()).evaluate() {
         DIRTY.store(true, Ordering::Relaxed);
     }
 }
@@ -358,18 +358,18 @@ fn profile() -> &'static Mutex<Profile> {
 
 impl Profile {
     /// A frame in which the texture needed its twin (counts as `n` frames).
-    fn note_use(&mut self, id: (Key, u32), born: u32, n: u32) {
+    fn note_use(&mut self, id: (Key, u32), frames: &Arc<AtomicU32>, n: u32) {
         let before = (self.ent.get(&id).is_some_and(|b| b & HEAVY != 0), self.left.get(&id).copied().unwrap_or(0));
-        let u = self.uses.entry(id).or_insert(Use { events: 0, born, end: None, before, marked: false });
+        let u = self.uses.entry(id).or_insert(Use { events: 0, frames: frames.clone(), before, marked: false });
         u.events = u.events.saturating_add(n);
     }
 
-    /// Sets this session's HEAVY marks by what the textures did up to frame `now`, and takes back those that no longer
+    /// Sets this session's HEAVY marks by what the textures did so far, and takes back those that no longer
     /// hold. Whether something changed.
-    fn evaluate(&mut self, now: u32) -> bool {
+    fn evaluate(&mut self) -> bool {
         let mut changed = false;
         for (id, u) in &mut self.uses {
-            let frames = u.end.unwrap_or(now).wrapping_sub(u.born);
+            let frames = u.frames.load(Ordering::Relaxed);
             let mark = heavy(u.events, frames);
             if mark == u.marked {
                 continue;
@@ -451,20 +451,12 @@ pub struct Rtc {
     checks: AtomicU32,
     /// The twin seen through other formats (an sRGB render-target view).
     twin_views: Mutex<Vec<(MTLPixelFormat, Mtl<ProtocolObject<dyn MTLTexture>>)>>,
-    /// M4DX_RT_COMPRESS_SELF: FRAME at creation; the last frame with a UAV state or self-read, + 1 (0: none yet).
+    /// M4DX_RT_COMPRESS_SELF: FRAME at creation; the frames that used it (drawn into, UAV state); the last of them and
+    /// the last with a UAV state or self-read, + 1 (0: none yet).
     born: u32,
+    frames: Arc<AtomicU32>,
+    last_used: AtomicU32,
     last_event: AtomicU32,
-}
-
-impl Drop for Rtc {
-    fn drop(&mut self) {
-        // Its life ends here: later frames don't count.
-        if self.last_event.load(Ordering::Relaxed) != 0 {
-            if let Some(u) = profile().lock().unwrap_or_else(|e| e.into_inner()).uses.get_mut(&(self.key, self.ord)) {
-                u.end = Some(FRAME.load(Ordering::Relaxed));
-            }
-        }
-    }
 }
 
 /// Draws rendering into a texture that are checked for feedback: a few frames of a busy target, many of a
@@ -489,7 +481,7 @@ pub fn decide(dev: &ProtocolObject<dyn MTLDevice>, s: &TexShape) -> Option<Rtc> 
     let key = Key::of(s);
     let forced = FORCE.swap(0, Ordering::Relaxed);
     if forced != 0 {
-        return Some(Rtc { key, ord: u32::MAX, shape: *s, compressed: forced == 2, twin: OnceLock::new(), noted: AtomicU8::new(0), checks: AtomicU32::new(0), born: FRAME.load(Ordering::Relaxed), twin_views: Default::default(), last_event: AtomicU32::new(0) });
+        return Some(Rtc { key, ord: u32::MAX, shape: *s, compressed: forced == 2, twin: OnceLock::new(), noted: AtomicU8::new(0), checks: AtomicU32::new(0), born: FRAME.load(Ordering::Relaxed), twin_views: Default::default(), frames: Default::default(), last_used: AtomicU32::new(0), last_event: AtomicU32::new(0) });
     }
     let mut p = profile().lock().unwrap_or_else(|e| e.into_inner());
     let ord = {
@@ -531,7 +523,7 @@ pub fn decide(dev: &ProtocolObject<dyn MTLDevice>, s: &TexShape) -> Option<Rtc> 
             if a.0 == b.0 { " (same: this GPU keeps compression with ShaderWrite)" } else { "" },
         );
     }
-    Some(Rtc { key, ord, shape: *s, compressed, twin: OnceLock::new(), noted: AtomicU8::new(0), checks: AtomicU32::new(0), born: FRAME.load(Ordering::Relaxed), twin_views: Default::default(), last_event: AtomicU32::new(0) })
+    Some(Rtc { key, ord, shape: *s, compressed, twin: OnceLock::new(), noted: AtomicU8::new(0), checks: AtomicU32::new(0), born: FRAME.load(Ordering::Relaxed), twin_views: Default::default(), frames: Default::default(), last_used: AtomicU32::new(0), last_event: AtomicU32::new(0) })
 }
 
 impl Rtc {
@@ -658,14 +650,25 @@ impl Rtc {
         flush(true);
     }
 
+    /// M4DX_RT_COMPRESS_SELF: this frame uses the texture (a pass draws into it, or a UAV state).
+    pub fn used(&self) {
+        if self_on() {
+            let f = FRAME.load(Ordering::Relaxed).wrapping_add(1);
+            if self.last_used.swap(f, Ordering::Relaxed) != f {
+                self.frames.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// M4DX_RT_COMPRESS_SELF: this frame the texture needs (or, uncompressed, would have needed) its twin; counts as `n` frames.
     fn note_event(&self, n: u32) {
         if !self_on() || self.ord == u32::MAX {
             return;
         }
+        self.used();
         let f = FRAME.load(Ordering::Relaxed).wrapping_add(1);
         if self.last_event.swap(f, Ordering::Relaxed) != f {
-            profile().lock().unwrap_or_else(|e| e.into_inner()).note_use((self.key, self.ord), self.born, n);
+            profile().lock().unwrap_or_else(|e| e.into_inner()).note_use((self.key, self.ord), &self.frames, n);
         }
     }
 
@@ -784,46 +787,53 @@ mod tests {
     }
 
     #[test]
-    fn heavy_by_the_whole_life() {
-        // A UAV in every frame (Satisfactory's full-size targets): marked once it is old enough, and stays so.
-        let (mut p, id) = profile_of(SEEN | UAV, 0);
-        for f in 100..5000 {
-            p.note_use(id, 100, 1);
-            let changed = p.evaluate(f + 1);
-            assert_eq!(changed, f + 1 == 100 + AGE_MIN);
-            assert_eq!(p.ent[&id] & HEAVY != 0, f + 1 >= 100 + AGE_MIN);
+    fn heavy_by_the_frames_that_use_it() {
+        // `n` more frames use the texture, `event(i)` of them (as n frames) need the twin.
+        fn run(p: &mut Profile, id: (Key, u32), used: &Arc<AtomicU32>, n: u32, event: impl Fn(u32) -> u32) {
+            for i in 0..n {
+                used.fetch_add(1, Ordering::Relaxed);
+                if event(i) != 0 {
+                    p.note_use(id, used, event(i));
+                }
+            }
         }
-        assert_eq!((p.ent[&id], p.left[&id]), (SEEN | UAV | HEAVY, HEAVY_SESSIONS));
-        // Only while the level loads: never marked.
-        let (mut p, id) = profile_of(SEEN, 0);
-        (0..60).for_each(|_| p.note_use(id, 0, 1));
-        assert!((1..5000).all(|f| !p.evaluate(f)));
+        let used = || Arc::new(AtomicU32::new(0));
+        // A UAV in every frame (Satisfactory's full-size targets): marked once there are enough, and stays so.
+        let ((mut p, id), u) = (profile_of(SEEN | UAV, 0), used());
+        run(&mut p, id, &u, AGE_MIN - 1, |_| 1);
+        assert!(!p.evaluate() && p.ent[&id] == SEEN | UAV);
+        run(&mut p, id, &u, 1, |_| 1);
+        assert!(p.evaluate() && (p.ent[&id], p.left[&id]) == (SEEN | UAV | HEAVY, HEAVY_SESSIONS));
+        // Any number of frames in a menu that don't use it change nothing.
+        assert!(!p.evaluate());
+        // Only in the first 30 frames: never marked.
+        let ((mut p, id), u) = (profile_of(SEEN, 0), used());
+        run(&mut p, id, &u, 30, |_| 1);
+        for _ in 0..5000 {
+            run(&mut p, id, &u, 1, |_| 0);
+            assert!(!p.evaluate());
+        }
         // Often at first, then not: marked, then taken back.
-        let (mut p, id) = profile_of(SEEN, 0);
-        (0..600).for_each(|_| p.note_use(id, 0, 1));
-        assert!(p.evaluate(600) && !p.evaluate(4800) && p.evaluate(4801) && p.ent[&id] == SEEN);
+        let ((mut p, id), u) = (profile_of(SEEN, 0), used());
+        run(&mut p, id, &u, 600, |_| 1);
+        assert!(p.evaluate());
+        run(&mut p, id, &u, 4200, |_| 0);
+        assert!(!p.evaluate());
+        run(&mut p, id, &u, 1, |_| 0);
+        assert!(p.evaluate() && p.ent[&id] == SEEN);
         // An older session's mark survives that, with the sessions it had left.
-        let (mut p, id) = profile_of(SEEN | HEAVY, 3);
-        (0..600).for_each(|_| p.note_use(id, 0, 1));
-        assert!(p.evaluate(600) && p.left[&id] == HEAVY_SESSIONS && p.evaluate(9000));
-        assert_eq!((p.ent[&id], p.left[&id]), (SEEN | HEAVY, 3));
-        // Released: later frames don't thin it out. Released young: not decided.
-        let (mut p, id) = profile_of(SEEN, 0);
-        (0..700).for_each(|_| p.note_use(id, 0, 1));
-        p.uses.get_mut(&id).unwrap().end = Some(700);
-        assert!(p.evaluate(100_000));
-        let (mut p, id) = profile_of(SEEN, 0);
-        (0..300).for_each(|_| p.note_use(id, 0, 1));
-        p.uses.get_mut(&id).unwrap().end = Some(300);
-        assert!(!p.evaluate(100_000));
-        // Uncompressed and checked in one frame of SAMPLE: the same answer as when checked in all.
-        let (mut p, id) = profile_of(SEEN, 0);
-        (0..1600).step_by(SAMPLE as usize).for_each(|_| p.note_use(id, 0, SAMPLE));
-        assert!(p.evaluate(1600));
-        // The same for one used in every second frame.
-        let (mut p, id) = profile_of(SEEN, 0);
-        (0..1600).step_by(SAMPLE as usize).filter(|f| f % 2 == 0).for_each(|_| p.note_use(id, 0, SAMPLE));
-        assert!(p.uses[&id].events.abs_diff(800) <= SAMPLE && p.evaluate(1600));
+        let ((mut p, id), u) = (profile_of(SEEN | HEAVY, 3), used());
+        run(&mut p, id, &u, 600, |_| 1);
+        assert!(p.evaluate() && p.left[&id] == HEAVY_SESSIONS);
+        run(&mut p, id, &u, 9000, |_| 0);
+        assert!(p.evaluate() && (p.ent[&id], p.left[&id]) == (SEEN | HEAVY, 3));
+        // Uncompressed and checked in one frame of SAMPLE: the same answer as when checked in all, also when the
+        // texture is used in every second frame only (frames 0, 2, 4, ...).
+        for step in [1, 2] {
+            let ((mut p, id), u) = (profile_of(SEEN, 0), used());
+            run(&mut p, id, &u, 1600 / step, |i| if i * step % SAMPLE == 0 { SAMPLE } else { 0 });
+            assert!(p.uses[&id].events.abs_diff(1600 / step) <= SAMPLE && p.evaluate());
+        }
     }
 
     #[test]

@@ -4943,6 +4943,9 @@ impl Encoder {
             let Some(tex) = (unsafe { handles::texture(v.texture) }) else { continue };
             layers = layers.min(v.slices.max(1));
             let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(i) };
+            if let Some(r) = tex.rtc.as_deref() {
+                r.used();
+            }
             let twin = it.redirected.as_ref().and_then(|r| r.1.iter().find(|r| r.slot == i as u8)).and_then(|r| r.tex.rtc.as_deref()?.twin_attachment(v.format));
             match twin {
                 Some(w) => att.setTexture(Some(&w)),
