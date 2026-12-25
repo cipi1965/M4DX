@@ -5177,6 +5177,8 @@ impl Encoder {
             if let Some(tex) = unsafe { handles::texture(rts.depth.texture) } {
                 let da = rp.depthAttachment();
                 da.setTexture(Some(&tex.mtl));
+                let dmip = rts.depth.mip.min(tex.mips.max(1) - 1);
+                da.setLevel(dmip as _);
                 da.setSlice(rts.depth.slice as _);
                 layers = layers.min(rts.depth.slices.max(1));
                 da.setLoadAction(MTLLoadAction::Load);
@@ -5186,13 +5188,13 @@ impl Encoder {
                 if has_stencil {
                     let sa = rp.stencilAttachment();
                     sa.setTexture(Some(&tex.mtl));
+                    sa.setLevel(dmip as _);
                     sa.setSlice(rts.depth.slice as _);
                     sa.setLoadAction(MTLLoadAction::Load);
                     sa.setStoreAction(MTLStoreAction::Store);
                 }
-                // Undefined planes (DiscardResource / aliasing barrier): nothing to load. The depth
-                // attachment is always level 0 here, so only views of mip 0 qualify (and a view of
-                // another mip writes level 0 too).
+                // Undefined planes (DiscardResource / aliasing barrier): nothing to load. Only looked up
+                // for views of mip 0; the others always load.
                 let d = &rts.depth;
                 if !it.undef.is_empty() {
                     let planes = if has_stencil { 3 } else { 1 };
@@ -5207,10 +5209,7 @@ impl Encoder {
                             crate::passlog::ev(|| format!("N {plane} {:x} {} {} {}x{} 0/{}", d.texture, src, tex.mtl.pixelFormat().0, tex.width, tex.height, d.slice));
                         }
                     }
-                    it.undef.written(d.texture, 0, d.slice, d.slices, planes);
-                    if d.mip != 0 {
-                        it.undef.written(d.texture, d.mip, d.slice, d.slices, planes);
-                    }
+                    it.undef.written(d.texture, d.mip, d.slice, d.slices, planes);
                 }
                 if d.mip == 0 && !it.scan.is_empty() && crate::discard::stores() && it.scan.later(d.texture, it.pos) {
                     da.setStoreAction(MTLStoreAction::Unknown);
@@ -5238,8 +5237,8 @@ impl Encoder {
                         }
                     }
                 }
-                w = w.min(tex.width);
-                h = h.min(tex.height);
+                w = w.min((tex.width >> dmip).max(1));
+                h = h.min((tex.height >> dmip).max(1));
             }
         }
         // A Clear load action clears only the render area: a view larger than the pass (another
