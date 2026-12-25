@@ -557,6 +557,8 @@ pub struct Pipeline {
     pub depth_clip: bool,
     pub rootsig: Option<Arc<RootSig>>,
     pub needs_draw_params: bool,
+    /// Vertex-buffer slots its input layout fetches from (bit per slot; 0 for emulated pipelines).
+    pub vb_slots: u32,
     /// M4DX_SKIP_SHADERS names one of its shaders.
     pub skip: bool,
     /// DXGI formats of the colour targets (debug checks).
@@ -1492,6 +1494,7 @@ impl Pipeline {
         };
         let state = &vs.reflection["state"];
         let needs_draw_params = state["needs_draw_params"].as_bool().unwrap_or(false);
+        let mut vb_slots = 0u32;
         let (state, emu, vdesc) = if emulated {
             let stage_in_lib = vs.stage_in.as_ref().ok_or("no stage-in function")?;
             let stage_in = function(stage_in_lib, "irconverter_stage_in_shader", None)
@@ -1600,6 +1603,7 @@ impl Pipeline {
                     let ty = vs_inputs.iter().find(|s| format!("{}{}", s.name, s.index).eq_ignore_ascii_case(name)).map(|s| s.component_type);
                     let fmt = ty.map_or(fmt, |t| retype_vertex_format(fmt, t));
                     let buffer = VERTEX_BUFFER_BASE + e.slot as usize;
+                    vb_slots |= 1 << e.slot;
                     let att = unsafe { vd.attributes().objectAtIndexedSubscript(STAGE_IN_ATTRIBUTE_BASE + index) };
                     att.setFormat(fmt);
                     unsafe {
@@ -1681,6 +1685,7 @@ impl Pipeline {
             depth_clip: p.depth_clip != 0,
             rootsig,
             needs_draw_params,
+            vb_slots,
             skip,
             rt_formats: std::array::from_fn(|i| if i < p.rt_count as usize { p.rt_formats[i] } else { 0 }),
             sample_count: p.sample_count.max(1),
