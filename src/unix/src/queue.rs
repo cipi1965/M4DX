@@ -8377,6 +8377,7 @@ mod tests {
             d.setVertexDescriptor(Some(&vd));
             let state = dev.mtl.newRenderPipelineStateWithDescriptor_error(&d).unwrap();
             let p = Pipeline {
+                device: dev.clone(),
                 state: crate::pso_defer::Lazy::ready(state),
                 depth_stencil: [None, None, None, None],
                 cull: MTLCullMode::None,
