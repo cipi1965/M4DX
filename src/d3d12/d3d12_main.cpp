@@ -4120,17 +4120,22 @@ public:
             bool depth = fmt == DXGI_FORMAT_D32_FLOAT || fmt == DXGI_FORMAT_D16_UNORM || fmt == DXGI_FORMAT_D24_UNORM_S8_UINT ||
                          fmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
             bool bc = fmt >= DXGI_FORMAT_BC1_TYPELESS && fmt <= DXGI_FORMAT_BC5_SNORM || fmt >= DXGI_FORMAT_BC6H_TYPELESS && fmt <= DXGI_FORMAT_BC7_UNORM_SRGB;
+            /* Metal's only 4-bit format has the channels in another order; a sampled view can swizzle them, an attachment or a UAV can't
+             * (both optional in D3D12). */
+            bool bgra4 = fmt == DXGI_FORMAT_B4G4R4A4_UNORM;
             f->Support1 = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_TEXTURE3D | D3D12_FORMAT_SUPPORT1_TEXTURECUBE |
                           D3D12_FORMAT_SUPPORT1_SHADER_LOAD | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE | D3D12_FORMAT_SUPPORT1_MIP;
             if (depth)
                 f->Support1 = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_TEXTURECUBE | D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL |
                               D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON | D3D12_FORMAT_SUPPORT1_MIP;
-            else if (!bc)
+            else if (!bc && !bgra4)
                 f->Support1 |= D3D12_FORMAT_SUPPORT1_TEXTURE1D | D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_BLENDABLE |
                                D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET |
                                D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE |
                                D3D12_FORMAT_SUPPORT1_DISPLAY | D3D12_FORMAT_SUPPORT1_BUFFER;
-            if (!depth && !bc)
+            else if (bgra4)
+                f->Support1 |= D3D12_FORMAT_SUPPORT1_TEXTURE1D | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE;
+            if (!depth && !bc && !bgra4)
                 f->Support2 = D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
             /* Typed UAV loads are Metal read_write textures, which only exist for these formats (tier 2).
              * Claiming more (MiniEngine's R11G11B10 scene colour) makes engines read garbage instead of

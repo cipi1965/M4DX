@@ -257,3 +257,64 @@ fn depth_mips() {
     }
     assert!(wrong.is_empty(), "(view's mip, mip, texels drawn): {wrong:?}");
 }
+
+/// What a shader reads through an SRV of `format` from a 1x1 texture holding `texel`, in 8-bit steps: through the view
+/// the PE side gets (view_create), and from the texture itself.
+fn sampled(device: &Arc<Device>, format: u32, texel: &[u8]) -> [[u32; 4]; 2] {
+    use objc2_foundation::NSString;
+    let t = Arc::new(crate::device::Texture::create(device, 1, 1, format, M4DX_TEXTURE_CPU_ACCESS, 1, 1).expect("texture"));
+    let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: 1, height: 1, depth: 1 } };
+    unsafe { t.mtl.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, NonNull::new(texel.as_ptr() as *mut _).unwrap(), texel.len()) };
+    let mut p: m4dx_view_create_params = zero();
+    (p.texture, p.dxgi_format, p.mip_count, p.slice_count, p.view_type) = (into_handle(Object::Texture(t.clone())), format, 1, 1, M4DX_VIEW_2D);
+    assert_eq!(unsafe { crate::view_create(&mut p as *mut _ as *mut _) }, 0, "view");
+    let view = unsafe { crate::handles::view(p.view) };
+    let src = "#include <metal_stdlib>
+        using namespace metal;
+        kernel void k(texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]], device uint4 *o [[buffer(0)]]) {
+            constexpr sampler s(filter::nearest);
+            o[0] = uint4(round(a.sample(s, 0.5, level(0)) * 255));
+            o[1] = uint4(round(b.sample(s, 0.5, level(0)) * 255));
+        }";
+    let lib = device.mtl.newLibraryWithSource_options_error(&NSString::from_str(src), None).expect("shader");
+    let k = device.mtl.newComputePipelineStateWithFunction_error(&lib.newFunctionWithName(&NSString::from_str("k")).unwrap()).expect("pipeline");
+    let out = device.mtl.newBufferWithLength_options(32, MTLResourceOptions::StorageModeShared).expect("buffer");
+    let cb = device.mtl.newCommandQueue().expect("queue").commandBuffer().expect("command buffer");
+    let enc = cb.computeCommandEncoder().expect("encoder");
+    enc.setComputePipelineState(&k);
+    unsafe {
+        enc.setTexture_atIndex(Some(view.as_ref().map_or(&*t.mtl, |v| &*v.mtl)), 0);
+        enc.setTexture_atIndex(Some(&t.mtl), 1);
+        enc.setBuffer_offset_atIndex(Some(&out), 0, 0);
+    }
+    let one = MTLSize { width: 1, height: 1, depth: 1 };
+    enc.dispatchThreadgroups_threadsPerThreadgroup(one, one);
+    enc.endEncoding();
+    cb.commit();
+    cb.waitUntilCompleted();
+    assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "GPU error");
+    unsafe { std::ptr::read(out.contents().as_ptr() as *const [[u32; 4]; 2]) }
+}
+
+/// DXGI's B4G4R4A4 is B, G, R, A from the low bits up.
+#[test]
+#[ignore = "commits GPU work"]
+fn srv_b4g4r4a4() {
+    let Some(device) = Device::create().map(Arc::new) else { return eprintln!("no Metal device") };
+    let (r, g, b, a) = (3u16, 6, 9, 12);
+    let [srv, raw] = sampled(&device, 115, &(a << 12 | r << 8 | g << 4 | b).to_le_bytes());
+    println!("B4G4R4A4: SRV {srv:?}, Metal's ABGR4 {raw:?}");
+    assert_eq!(srv, [r, g, b, a].map(|v| v as u32 * 17));
+}
+
+/// B8G8R8X8 has no alpha: an SRV reads 1, whatever the X byte holds.
+#[test]
+#[ignore = "commits GPU work"]
+fn srv_b8g8r8x8() {
+    let Some(device) = Device::create().map(Arc::new) else { return eprintln!("no Metal device") };
+    for format in [88, 93] {
+        let [srv, raw] = sampled(&device, format, &[0, 255, 0, 0]);
+        println!("B8G8R8X8 ({format}): SRV {srv:?}, Metal's BGRA8 {raw:?}");
+        assert_eq!(srv, [0, 255, 0, 255]);
+    }
+}

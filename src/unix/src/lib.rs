@@ -632,13 +632,15 @@ unsafe extern "C" fn view_create(args: *mut c_void) -> NTSTATUS {
         // M4DX_RT_COMPRESS: a UAV of a compressed texture is a view of its ShaderWrite twin.
         let twin = if p.uav != 0 { t.rtc.as_ref().and_then(|r| r.twin(&t.device)) } else { None };
         let src = twin.unwrap_or(&t.mtl);
+        let fmt = if p.dxgi_format == 0 { t.dxgi_format } else { p.dxgi_format };
+        let swizzle = if p.uav != 0 { p.swizzle } else { formats::srv_mapping(fmt, p.swizzle, t.mtl.usage().contains(objc2_metal::MTLTextureUsage::RenderTarget)) };
         let whole = p.first_mip == 0
             && (p.mip_count == 0 || p.mip_count == t.mips)
             && p.first_slice == 0
             && (p.slice_count == 0 || p.slice_count == t.array)
             && (p.dxgi_format == 0 || formats::view_format(t.mtl.pixelFormat(), p.dxgi_format) == Some(t.mtl.pixelFormat()))
             && (p.view_type == 0 || device::view_mtl_type(p.view_type) == Some(t.ty))
-            && device::view_swizzle(p.dxgi_format, p.swizzle).is_none();
+            && device::view_swizzle(p.dxgi_format, swizzle).is_none();
         let layers = t.mtl.arrayLength() as u32 * if matches!(t.ty, objc2_metal::MTLTextureType::TypeCube | objc2_metal::MTLTextureType::TypeCubeArray) { 6 } else { 1 };
         if whole {
             p.view = 0;
@@ -649,8 +651,7 @@ unsafe extern "C" fn view_create(args: *mut c_void) -> NTSTATUS {
             }
             return STATUS_SUCCESS;
         }
-        let fmt = if p.dxgi_format == 0 { t.dxgi_format } else { p.dxgi_format };
-        let Some(v) = device::View::create_on(&t, src, fmt, p.first_mip, p.mip_count, p.first_slice, p.slice_count, p.view_type, p.swizzle) else {
+        let Some(v) = device::View::create_on(&t, src, fmt, p.first_mip, p.mip_count, p.first_slice, p.slice_count, p.view_type, swizzle) else {
             return STATUS_NOT_SUPPORTED;
         };
         p.resource_id = v.mtl.gpuResourceID().to_raw();
@@ -663,7 +664,7 @@ unsafe extern "C" fn view_create(args: *mut c_void) -> NTSTATUS {
         p.view = handles::into_handle(Object::View(Arc::new(v)));
         uavres::add_id(p.resource_id, p.texture);
         if stereo_sbs::enabled() {
-            stereo_sbs::note_view(&t, p.resource_id, fmt, p.first_mip, p.mip_count, p.first_slice, p.slice_count, p.view_type, p.swizzle);
+            stereo_sbs::note_view(&t, p.resource_id, fmt, p.first_mip, p.mip_count, p.first_slice, p.slice_count, p.view_type, swizzle);
         }
         STATUS_SUCCESS
     })
