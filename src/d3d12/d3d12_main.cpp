@@ -1770,6 +1770,10 @@ public:
                 ClearDepthStencilView(ds->cpuDescriptor, (D3D12_CLEAR_FLAGS)flags, ds->DepthBeginningAccess.Clear.ClearValue.DepthStencil.Depth,
                                       ds->StencilBeginningAccess.Clear.ClearValue.DepthStencil.Stencil, 0, nullptr);
             queue_resolve(ds->DepthEndingAccess);
+            /* The stencil plane has its own ending access (its subresources name plane 1). */
+            auto *d = reinterpret_cast<const Descriptor *>(ds->cpuDescriptor.ptr);
+            if (d && format_planes((DXGI_FORMAT)d->format) == 2)
+                queue_resolve(ds->StencilEndingAccess);
         }
     }
     void STDMETHODCALLTYPE EndRenderPass() override

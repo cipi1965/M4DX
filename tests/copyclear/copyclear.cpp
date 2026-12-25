@@ -4,6 +4,7 @@
  *   A  CopyTextureRegion without a box from a 64x64 texture into the middle of a 128x128 footprint
  *   B  ClearUnorderedAccessViewUint with a rect on a typed and on a raw buffer view
  *   C  the same on a texture, with a rect that starts left of and above it
+ *   D  a render pass whose StencilEndingAccess resolves the stencil plane
  * The texture of A lies in the middle of a large heap and its buffer has room behind the footprint, so a copy that is
  * too large stays inside mapped memory.
  */
@@ -59,13 +60,15 @@ int main()
     CHECK(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, __uuidof(ID3D12GraphicsCommandList4), (void **)&list));
 
     D3D12_DESCRIPTOR_HEAP_DESC hd = {}; hd.NumDescriptors = 4; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    ID3D12DescriptorHeap *rtvs, *uavs, *visible;
+    ID3D12DescriptorHeap *rtvs, *dsvs, *uavs, *visible;
     CHECK(dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&rtvs));
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    CHECK(dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&dsvs));
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     CHECK(dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&uavs));
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     CHECK(dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&visible));
-    const UINT du = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const UINT du = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV), dd = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
     list->SetDescriptorHeaps(1, &visible);
 
     /* A */
@@ -123,6 +126,36 @@ int main()
     dst.PlacedFootprint.Footprint = { DXGI_FORMAT_R32_UINT, 16, 16, 1, 256 };
     list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
 
+    /* D */
+    ID3D12Resource *ms = committed(tex_desc(DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 64, 4, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    ID3D12Resource *ss = committed(tex_desc(DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 64, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    if (!ms || !ss) { std::printf("FAIL: depth textures\n"); return 1; }
+    D3D12_CPU_DESCRIPTOR_HANDLE dm = dsvs->GetCPUDescriptorHandleForHeapStart(), dss = dm;
+    dss.ptr += dd;
+    dev->CreateDepthStencilView(ms, nullptr, dm);
+    dev->CreateDepthStencilView(ss, nullptr, dss);
+    const D3D12_CLEAR_FLAGS both = D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL;
+    list->ClearDepthStencilView(dss, both, 1.0f, 0x11, 0, nullptr);
+    list->ClearDepthStencilView(dm, both, 0.5f, 0x5a, 0, nullptr);
+    transition(list, ss, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+    D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS sp = {};
+    sp.SrcSubresource = 1; sp.DstSubresource = 1; sp.SrcRect = { 0, 0, 64, 64 };
+    D3D12_RENDER_PASS_DEPTH_STENCIL_DESC pd = {};
+    pd.cpuDescriptor = dm;
+    pd.DepthBeginningAccess.Type = pd.StencilBeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE;
+    pd.DepthEndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
+    pd.StencilEndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE;
+    pd.StencilEndingAccess.Resolve.pSrcResource = ms; pd.StencilEndingAccess.Resolve.pDstResource = ss;
+    pd.StencilEndingAccess.Resolve.SubresourceCount = 1; pd.StencilEndingAccess.Resolve.pSubresourceParameters = &sp;
+    pd.StencilEndingAccess.Resolve.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT; pd.StencilEndingAccess.Resolve.ResolveMode = D3D12_RESOLVE_MODE_MAX;
+    pd.StencilEndingAccess.Resolve.PreserveResolveSource = TRUE;
+    list->BeginRenderPass(0, nullptr, &pd, D3D12_RENDER_PASS_FLAG_NONE);
+    list->EndRenderPass();
+    transition(list, ss, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    src.pResource = ss; src.SubresourceIndex = 1; dst.PlacedFootprint.Offset = 8192;
+    dst.PlacedFootprint.Footprint = { DXGI_FORMAT_R8_TYPELESS, 64, 64, 1, 512 };
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+
     CHECK(list->Close());
     ID3D12CommandList *lists[] = { list };
     queue->ExecuteCommandLists(1, lists);
@@ -132,7 +165,7 @@ int main()
     fence->SetEventOnCompletion(1, ev);
     if (WaitForSingleObject(ev, 5000) != WAIT_OBJECT_0) { std::printf("FAIL: timeout\n"); return 1; }
 
-    UINT bad[4] = {};
+    UINT bad[5] = {};
     for (UINT i = 0; i < words; i++) {
         UINT x = i % 128, y = i / 128;
         UINT want = x >= 32 && x < 96 && y >= 32 && y < 96 ? 0xff0000ffu : kFill;
@@ -146,8 +179,12 @@ int main()
         UINT x = i % 16, y = i / 16, got = m[1024 + y * 64 + x], want = x < 5 && y < 4 ? 2 : 1;
         if (got != want && bad[3]++ < 3) std::printf("  C texel %u,%u = %u, expected %u\n", x, y, got, want);
     }
-    std::printf("wrong: A atlas %u, B typed %u raw %u, C texture %u\n", bad[0], bad[1], bad[2], bad[3]);
-    bool fail = bad[0] || bad[1] || bad[2] || bad[3];
+    for (UINT i = 0; i < 4096; i++) {
+        uint8_t got = reinterpret_cast<uint8_t *>(m)[8192 + i / 64 * 512 + i % 64];
+        if (got != 0x5a && bad[4]++ < 3) std::printf("  D stencil %u,%u = %02x, expected 5a\n", i % 64, i / 64, got);
+    }
+    std::printf("wrong: A atlas %u, B typed %u raw %u, C texture %u, D stencil %u\n", bad[0], bad[1], bad[2], bad[3], bad[4]);
+    bool fail = bad[0] || bad[1] || bad[2] || bad[3] || bad[4];
     std::printf("%s\n", fail ? "FAIL" : "PASS");
     return fail;
 }
