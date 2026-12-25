@@ -647,6 +647,13 @@ impl Queue {
         }
     }
 
+    /// A GPU signal of a shared event of our own (the present thread's `ready_shared`); the event lives until it lands.
+    pub(crate) fn signal_shared_locked(&self, st: &mut QueueState, ev: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+        self.mtl.signalEvent_value(ProtocolObject::from_ref(ev), value);
+        crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
+        Self::hold(st, ev, Some(value));
+    }
+
     /// The CPU's view of this queue's timeline (value N: the Nth commit has completed).
     pub(crate) fn timeline(&self, st: &QueueState) -> Arc<crate::gpuevent::Timeline> {
         st.tl.clone()

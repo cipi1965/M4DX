@@ -76,6 +76,13 @@ pub fn flush_on() -> bool {
     *V.get_or_init(|| !std::env::var("M4DX_GPU_EVENT_FLUSH").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// `M4DX_PRESENT_WAKE=event` (default off, swapchain.rs): the present thread waits for a frame on a shared event the app's queue
+/// signals, and `Timeline::gpu_signalled` wakes the threads in `Timeline::wait`. Read once.
+pub fn wake_event() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_PRESENT_WAKE").is_ok_and(|v| v.trim() == "event"))
+}
+
 /// A fence's shared state, set to a value once a queue's timeline reaches a commit (crate::device).
 pub type FenceTarget = Arc<Mutex<crate::device::FenceState>>;
 
@@ -136,6 +143,17 @@ impl Timeline {
     /// so far (`Queue::flush_before_wait`, the shared path of `Queue::signal_gpu`).
     pub fn gpu_signalled(&self, value: u64) {
         self.gpu.fetch_max(value, Ordering::AcqRel);
+        if wake_event() {
+            self.wake();
+        }
+    }
+
+    /// A thread that went to sleep in `wait` before the GPU signal was encoded waits for commit feedback, which the Wait behind
+    /// that signal may hold back: it looks again and polls the event from now on. Under the lock, or it could fall asleep between
+    /// its look and this call.
+    fn wake(&self) {
+        let _st = self.lock();
+        self.cv.notify_all();
     }
 
     /// Whether the GPU has passed `value` and with it every forward up to it (feedback may not have reported it yet).
@@ -258,5 +276,47 @@ impl Timeline {
             st = self.cv.wait_timeout(st, slice.min(deadline - now)).unwrap_or_else(|e| e.into_inner()).0;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn timeline() -> (Mtl<ProtocolObject<dyn MTLSharedEvent>>, Arc<Timeline>) {
+        let ev = MTLCreateSystemDefaultDevice().unwrap().newSharedEvent().unwrap();
+        (Mtl(ev.clone()), Timeline::new(&ev))
+    }
+
+    /// The order of the late pictures: the thread sleeps, then the GPU signal is encoded and lands; feedback never comes.
+    #[test]
+    fn a_gpu_signal_wakes_a_thread_that_already_waits() {
+        for _ in 0..50 {
+            let (ev, tl) = timeline();
+            let t = tl.clone();
+            let th = std::thread::spawn(move || {
+                let s = Instant::now();
+                (t.wait(1, 3000), s.elapsed())
+            });
+            std::thread::sleep(Duration::from_millis(3));
+            tl.gpu.fetch_max(1, Ordering::AcqRel);
+            tl.wake();
+            ev.setSignaledValue(1);
+            let (ok, d) = th.join().unwrap();
+            assert!(ok && d < Duration::from_millis(1000), "woke after {d:?}");
+        }
+    }
+
+    /// Woken before the event has the value: goes on waiting, and gives up at its deadline.
+    #[test]
+    fn a_wake_alone_ends_no_wait() {
+        let (_ev, tl) = timeline();
+        let t = tl.clone();
+        let th = std::thread::spawn(move || t.wait(1, 60));
+        std::thread::sleep(Duration::from_millis(5));
+        tl.gpu.fetch_max(1, Ordering::AcqRel);
+        tl.wake();
+        assert!(!th.join().unwrap());
     }
 }

@@ -133,7 +133,7 @@ impl PresentQueue {
             ready: Mtl(device.mtl.newEvent()?),
             shown: Mtl(device.mtl.newEvent()?),
             main_tl: main.timeline(&main.lock_now()),
-            ready_shared: if present_wake_event() { Some(Mtl(device.mtl.newSharedEvent()?)) } else { None },
+            ready_shared: if threaded && crate::gpuevent::wake_event() { Some(Mtl(device.mtl.newSharedEvent()?)) } else { None },
             frames: Default::default(),
             drawn: Default::default(),
             mail: threaded.then(Default::default),
@@ -236,13 +236,6 @@ impl Verify {
             self.last = Some(val);
         }
     }
-}
-
-/// `M4DX_PRESENT_WAKE=event` (default off): the present thread waits for a frame on a shared event the app's queue
-/// signals (`PresentQueue::ready_shared`), not on commit feedback. Read once.
-fn present_wake_event() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("M4DX_PRESENT_WAKE").is_ok_and(|v| v.trim() == "event"))
 }
 
 impl PresentQueue {
@@ -436,8 +429,7 @@ impl Swapchain {
         let tl = main.timeline_values(&st).1;
         main.mtl.signalEvent_value(&pq.ready, n);
         if let Some(ev) = &pq.ready_shared {
-            main.mtl.signalEvent_value(ProtocolObject::from_ref(&**ev), n);
-            crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
+            main.signal_shared_locked(&mut st, ev, n);
         }
         let lag = (self.back_buffers.lock().unwrap().len() as u64).saturating_sub(1);
         if n > lag {
