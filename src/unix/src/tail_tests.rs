@@ -72,6 +72,7 @@ fn copy_tail_on_the_gpu() {
     let kernel = |n: &str| {
         let any = || crate::uavres::UavUse { access: true, writes: true, any: true, ..Default::default() };
         into_handle(Object::ComputePipeline(Arc::new(crate::pipeline::ComputePipeline {
+            device: device.clone(),
             state: crate::pso_defer::Lazy::ready(device.mtl.newComputePipelineStateWithFunction_error(&f(n)).expect("kernel")),
             tg_size: MTLSize { width: 64, height: 1, depth: 1 },
             rootsig: None,
@@ -87,6 +88,7 @@ fn copy_tail_on_the_gpu() {
         d.setFragmentFunction(Some(&f(ps)));
         unsafe { d.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
         into_handle(Object::Pipeline(Arc::new(crate::pipeline::Pipeline {
+            device: device.clone(),
             state: crate::pso_defer::Lazy::ready(device.mtl.newRenderPipelineStateWithDescriptor_error(&d).expect("pipeline")),
             depth_stencil: [None, None, None, None],
             cull: MTLCullMode::None,
