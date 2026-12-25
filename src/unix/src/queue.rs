@@ -4671,8 +4671,9 @@ impl Encoder {
             set(K::TableRoot, self.tset_diet(gpu, 2)); // kIRArgumentBufferBindPoint
             // Hull and domain shaders under emulation read the same root arguments from
             // kIRArgumentBufferHullDomainBindPoint (undocumented; found by vkd3d's
-            // test_nop_tessellation_shaders reading tessellation factors from root constants).
-            if which == 0 {
+            // test_nop_tessellation_shaders reading tessellation factors from root constants). No other
+            // pipeline reads slot 3, and every draw with an emulated one writes it here.
+            if which == 0 && it.pipeline.as_ref().is_some_and(|p| p.emu.is_some()) {
                 set(K::TableRoot, self.tset_diet(gpu, 3));
             }
         }
