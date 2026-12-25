@@ -13,15 +13,18 @@
 //!   reuse, the ExecuteCommandLists idle skip, deferred releases, `wait_idle`, timestamp jobs) comes from
 //!   the commit feedback handlers instead: `Timeline` keeps the highest value below which every commit
 //!   has completed (commits may complete out of order on an MTL4 queue, so it waits for the gaps).
-//! - **Fence Signal on the GPU:** a signal of the fence's non-shared `MTLEvent` (its "GPU event", for
-//!   queue Waits), and a forward: when the queue's timeline reaches the commit the Signal follows, the
+//! - **Fence Signal on the GPU:** a forward: when the queue's timeline reaches the commit the Signal follows, the
 //!   CPU sets the fence's shared event to the value (`Timeline::forward`). Every CPU observer of the
 //!   fence (GetCompletedValue, SetEventOnCompletion, Wait, the replayer) keeps reading the shared event,
 //!   and the timestamp jobs of those commits have run by then (they run in the same feedback handlers,
 //!   before the forward).
-//! - **Fence Wait on the GPU:** on the GPU event when a GPU signal of at least the value has been issued
-//!   on it (promised: the queue's thread will encode it); otherwise on the shared event as before (a value
-//!   the CPU may signal, or one no Signal has asked for yet): the forward then releases the wait.
+//! - **Fence Wait on the GPU:** on the shared event. From the first Wait on a value not reached yet, queues signal that fence's
+//!   shared event on the GPU at every Signal (`Fence::shared_signal_wanted`), so no Wait needs a CPU round trip.
+//! - **No Wait on a non-shared `MTLEvent`** (until 2026-12-25 Waits used one per fence, free on Apple8). Metal 4 ties queues
+//!   linked by one together: when queue A has waited on an MTLEvent of queue B and B then blocks in a queue Wait, A's commit
+//!   feedback is held back until B goes on, although A's work is done (bench/fbcross.m; never with a shared event). If the
+//!   app needs A's fence value to end B's Wait, everything stands still until Metal drops B's Wait after ~4 s and the work
+//!   behind it runs early (research/queue_stall.md).
 //! - A Signal right after a queue Wait (no commit between) commits an empty command buffer first, so the
 //!   forward's commit comes after the wait.
 //! - **Before a queue Wait that may block** (`Queue::flush_before_wait`): Metal 4 holds back the commit feedback
@@ -51,6 +54,14 @@ use crate::device::Mtl;
 pub fn on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("M4DX_GPU_EVENT").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// `M4DX_GPU_EVENT_WAITS=1` (default off; only to measure what it saves): queue Waits on the fence's GPU event, as M4DX did
+/// from 2026-12-07 to 2026-12-25. Not for play: it can stall the queues for ~4 s and then let work run before its Wait
+/// (the module's comment). Read once.
+pub fn waits() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_GPU_EVENT_WAITS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// `M4DX_GPU_EVENT_FLUSH`: on unless `=0` (`Queue::flush_before_wait`). Read once.

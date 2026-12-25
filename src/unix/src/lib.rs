@@ -39,6 +39,8 @@ pub mod pipeline;
 pub mod pso_cache;
 pub mod pso_defer;
 pub mod queue;
+#[cfg(test)]
+mod queue_fuzz;
 pub mod resolve;
 pub mod rtc;
 pub mod shader_cache;

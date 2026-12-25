@@ -444,8 +444,8 @@ impl Queue {
                 });
                 let mut st = self.lock_now();
                 match go {
-                    crate::gate::Go::Gpu { ev, .. } => self.wait_gpu_event(&mut st, &ev, v),
-                    crate::gate::Go::Encoded => self.wait_shared_event(&mut st, &f, &ev, v),
+                    crate::gate::Go::Gpu { ev, .. } if crate::gpuevent::waits() => self.wait_gpu_event(&mut st, &ev, v),
+                    crate::gate::Go::Gpu { .. } | crate::gate::Go::Encoded => self.wait_shared_event(&mut st, &f, &ev, v),
                     crate::gate::Go::Reached | crate::gate::Go::Ungated => self.wait_gpu(&mut st, &f, &ev, v),
                 }
             }
@@ -484,6 +484,8 @@ impl Queue {
             }
         }
         crate::stats::count(crate::stats::SHARED_WAITS, 1);
+        #[cfg(test)]
+        crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("wait shared {:x} {value} (at {})", event as *const _ as *const u8 as usize & 0xffffff, event.signaledValue()));
         self.mtl.waitForEvent_value(ProtocolObject::from_ref(event), value);
         Self::hold(st, event, None);
         if wait_check() {
@@ -498,6 +500,8 @@ impl Queue {
         crate::stats::count(crate::stats::GPU_EVENT_WAITS, 1);
         crate::passlog::line(|| format!("Wg {value}"));
         self.flush_before_wait(st);
+        #[cfg(test)]
+        crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("wait gpuev {:x} {value}", ev as *const _ as *const u8 as usize & 0xffffff));
         self.mtl.waitForEvent_value(ev, value);
     }
 
@@ -609,10 +613,14 @@ impl Queue {
                 }
             }
             for ev in &evs {
+                #[cfg(test)]
+                crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("signal gpuev {:x} {value} after {}", &*ev.0 as *const _ as *const u8 as usize & 0xffffff, st.next_value));
                 self.mtl.signalEvent_value(ev, value);
             }
             crate::stats::count(crate::stats::GPU_EVENT_SIGNALS, evs.len() as u64);
             if !shared {
+                #[cfg(test)]
+                crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("forward {:x} {value} after {}", &*f.event() as *const _ as *const u8 as usize & 0xffffff, st.next_value));
                 st.tl.forward(st.next_value, f.forward_target(value), value);
                 return;
             }
@@ -625,6 +633,8 @@ impl Queue {
             crate::passlog::line(|| format!("Gs {value}"));
         }
         let ev = f.begin_gpu_signal(value, &st.tl, st.next_value, st.waited);
+        #[cfg(test)]
+        crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("signal shared {:x} {value} after {}", &*ev as *const _ as *const u8 as usize & 0xffffff, st.next_value));
         self.mtl.signalEvent_value(ProtocolObject::from_ref(&*ev), value);
         crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
         Self::hold(st, &ev, Some(value));
@@ -661,6 +671,8 @@ impl Queue {
         for (target, v) in st.tl.take_unsignalled_forwards(st.next_value) {
             let (ev, below) = crate::device::Fence::begin_gpu_signal_state(&target, v, &st.tl, st.next_value, false);
             if below {
+                #[cfg(test)]
+                crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("signal shared {:x} {v} (flush) after {}", &*ev as *const _ as *const u8 as usize & 0xffffff, st.next_value));
                 self.mtl.signalEvent_value(ProtocolObject::from_ref(&*ev), v);
                 crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
                 Self::hold(st, &ev, Some(v));
@@ -807,6 +819,8 @@ impl Queue {
                 crate::timestamps::completed(b);
             }
             // After the timestamp jobs: a fence forwarded here has them written.
+            #[cfg(test)]
+            crate::queue_fuzz::trace::done(who.0, who.1, unsafe { fb.as_ref() });
             if let Some((t, v)) = &tl {
                 t.complete(*v);
             }
@@ -844,6 +858,8 @@ impl Queue {
         }
         crate::stats::count(crate::stats::COMMITS, 1);
         st.next_value += 1;
+        #[cfg(test)]
+        crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("commit {}", st.next_value));
         crate::faultlog::rec(crate::faultlog::Ev::Commit, self as *const Self as u64, st.next_value, ptrs.len() as u64);
         for cb in cbs {
             crate::faultlog::cb_commit(cb, self as *const Self as u64, st.next_value);
