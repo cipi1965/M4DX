@@ -3639,7 +3639,8 @@ impl Encoder {
                             k.uav_out.push(c.texture);
                         }
                     }
-                    if it.rebound && it.rts.as_ref().is_some_and(|r| binds(r, c.texture)) {
+                    let sub = if rec.len() >= size_of::<wire::m4dx_cmd_barrier_ext>() { read::<wire::m4dx_cmd_barrier_ext>(rec)?.subresource } else { u32::MAX };
+                    if it.rts.as_ref().is_some_and(|r| binds(r, c.texture) && (it.rebound || it.enc.is_some() && leaves_attachment(r, &c, sub))) {
                         it.end_render();
                     }
                     // A UAV barrier inside a render pass none of whose draws so far accessed UAVs from
@@ -3661,7 +3662,7 @@ impl Encoder {
                         it.uav_out.push(c.texture);
                     }
                     let recent = it.sync.geo_recent;
-                    it.sync.partial = rec.len() >= size_of::<wire::m4dx_cmd_barrier_ext>() && read::<wire::m4dx_cmd_barrier_ext>(rec)?.subresource != u32::MAX;
+                    it.sync.partial = sub != u32::MAX;
                     it.sync.barrier(c.texture, c.state_before, c.state_after);
                     if hold && it.sync.geo_recent != recent {
                         it.hold_uav = true;
@@ -6017,6 +6018,31 @@ fn binds(r: &wire::m4dx_cmd_set_render_targets, texture: u64) -> bool {
     texture != 0
         && (r.rt[..r.count.min(8) as usize].iter().any(|v| v.texture == texture)
             || (r.has_depth & 1 != 0 && r.depth.texture == texture))
+}
+
+/// The transition `c` (of subresource `sub`, u32::MAX: all) takes an attachment the record binds out of its attachment-only
+/// states, or back into them: shaders or copies read it on one side. D3D12 allows that with the view still bound:
+/// DEPTH_WRITE -> DEPTH_READ | PIXEL_SHADER_RESOURCE, then draws without depth writes that test and sample the depth. What the
+/// open Metal pass drew is only in tile memory until it ends, so no barrier inside it makes that readable.
+fn leaves_attachment(r: &wire::m4dx_cmd_set_render_targets, c: &wire::m4dx_cmd_barrier, sub: u32) -> bool {
+    // RENDER_TARGET, DEPTH_WRITE, DEPTH_READ
+    let only = |s: u32| s != 0 && s & !0x34 == 0;
+    if only(c.state_before) && only(c.state_after) {
+        return false;
+    }
+    let shape = (sub != u32::MAX).then(|| unsafe { handles::texture(c.texture) }).flatten().map(|t| (t.mips.max(1), if t.ty == MTLTextureType::Type3D { 0 } else { t.array.max(1) }));
+    let depth = (r.has_depth & 1 != 0).then_some(&r.depth);
+    r.rt[..r.count.min(8) as usize].iter().chain(depth).any(|v| v.texture == c.texture && view_has(v, sub, shape))
+}
+
+/// The view covers subresource `sub` (u32::MAX: all) of a texture with (mips, layers; 0 layers: 3D), as far as known.
+fn view_has(v: &wire::m4dx_rt_view, sub: u32, shape: Option<(u32, u32)>) -> bool {
+    match shape {
+        Some((mips, layers)) if sub != u32::MAX => {
+            v.mip == sub % mips && (layers == 0 || (v.slice..v.slice.saturating_add(v.slices.max(1))).contains(&(sub / mips % layers)))
+        }
+        _ => true,
+    }
 }
 
 fn defer_clears() -> bool {
@@ -8817,6 +8843,91 @@ mod tests {
         for (b, a) in [(0x0, 0x1), (0x400, 0x0), (0x100, 0x1), (0x1, 0x100), (0x8, 0x0)] {
             assert!(!keep_states(b, a, false), "{b:#x} -> {a:#x}");
         }
+    }
+
+    #[test]
+    fn attachment_transition_rules() {
+        let view = |texture, mip, slice, slices| wire::m4dx_rt_view { texture, format: 0, mip, slice, slices };
+        let mut r: wire::m4dx_cmd_set_render_targets = unsafe { std::mem::zeroed() };
+        (r.has_depth, r.depth) = (1, view(0x10, 0, 0, 1));
+        let t = |texture, before, after| {
+            let mut c: wire::m4dx_cmd_barrier = unsafe { std::mem::zeroed() };
+            (c.texture, c.state_before, c.state_after) = (texture, before, after);
+            c
+        };
+        // Sampled after it was written, or written after it was sampled, COMMON and copies: the pass ends.
+        for (b, a) in [(0x10, 0xa0), (0x10, 0x80), (0xa0, 0x10), (0x20, 0xa0), (0x10, 0), (0, 0x10), (0x10, 0x800)] {
+            assert!(leaves_attachment(&r, &t(0x10, b, a), u32::MAX), "{b:#x} -> {a:#x}");
+        }
+        // Only tested, or another texture: it stays open.
+        assert!(!leaves_attachment(&r, &t(0x10, 0x10, 0x20), u32::MAX) && !leaves_attachment(&r, &t(0x10, 0x20, 0x10), u32::MAX));
+        assert!(!leaves_attachment(&r, &t(0x20, 0x10, 0xa0), u32::MAX));
+        // Mip 1, slices 2 and 3 of a texture with 4 mips and 6 layers; the second plane; 3D textures have no slices here.
+        let v = view(0x10, 1, 2, 2);
+        for (sub, hit) in [(u32::MAX, true), (9, true), (13, true), (5, false), (8, false), (17, false), (24 + 9, true)] {
+            assert_eq!(view_has(&v, sub, Some((4, 6))), hit, "{sub}");
+        }
+        assert!(view_has(&v, 1, Some((4, 0))) && !view_has(&v, 0, Some((4, 0))) && view_has(&v, 0, None));
+    }
+
+    /// Depth written, then DEPTH_READ | PIXEL_SHADER_RESOURCE with the view still bound, then a draw that samples it: two
+    /// passes. DEPTH_READ alone needs only one. (Encoded only, nothing is committed.)
+    #[test]
+    fn depth_sampled_after_its_transition_gets_a_new_pass() {
+        let mut r = Rig::new();
+        let t = crate::device::Texture::create(&r.dev, 64, 64, 40, wire::M4DX_TEXTURE_DEPTH_STENCIL, 1, 1).expect("texture");
+        let h = handles::into_handle(handles::Object::Texture(Arc::new(t)));
+        // A pipeline for the depth attachment that needs nothing else.
+        let src = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 vs(uint i [[vertex_id]]) { return float4(i, 0, 0, 1); }\n";
+        let lib = r.dev.mtl.newLibraryWithSource_options_error(&objc2_foundation::NSString::from_str(src), None).unwrap();
+        let d = MTLRenderPipelineDescriptor::new();
+        d.setVertexFunction(lib.newFunctionWithName(&objc2_foundation::NSString::from_str("vs")).as_deref());
+        d.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+        let state = r.dev.mtl.newRenderPipelineStateWithDescriptor_error(&d).unwrap();
+        let old = std::mem::replace(&mut r.pipeline, handles::into_handle(handles::Object::Pipeline(Arc::new(Pipeline {
+            device: r.dev.clone(),
+            state: crate::pso_defer::Lazy::ready(state),
+            depth_stencil: [None, None, None, None],
+            cull: MTLCullMode::None,
+            front_ccw: false,
+            fill: MTLTriangleFillMode::Fill,
+            depth_bias: (0.0, 0.0, 0.0),
+            depth_clip: true,
+            rootsig: None,
+            needs_draw_params: false,
+            vb_slots: 0,
+            skip: false,
+            rt_formats: [0; 8],
+            sample_count: 1,
+            emu: None,
+            so: None,
+            depth_variants: None,
+            strip_cut: 0,
+            geo_reads: false,
+            writes_uavs: false,
+            geo_writes_uavs: false,
+            geo_uav_access: false,
+            uav_access: false,
+            shader_hashes: [0; 2],
+            rr_geo: Default::default(),
+            rtc_ps: Default::default(),
+        }))));
+        unsafe { handles::release_now(old) };
+        sync_fuzz::trace::install(&r.dev);
+        let view = wire::m4dx_rt_view { texture: h, format: 40, mip: 0, slice: 0, slices: 1 };
+        for (after, passes) in [(0xa0, 2), (0x80, 2), (0x20, 1)] {
+            let l = [
+                cmd!(m4dx_cmd_set_render_targets, wire::M4DX_OP_SET_RENDER_TARGETS, has_depth: 1, depth: view),
+                Rig::draw(),
+                cmd!(m4dx_cmd_barrier, wire::M4DX_OP_BARRIER, texture: h, state_before: 0x10, state_after: after),
+                Rig::draw(),
+            ];
+            sync_fuzz::trace::start();
+            r.list(&l);
+            let n = sync_fuzz::trace::stop().iter().filter(|e| matches!(e, sync_fuzz::trace::Ev::Open(true, ..))).count();
+            assert_eq!(n, passes, "DEPTH_WRITE -> {after:#x}");
+        }
+        unsafe { handles::release_now(h) };
     }
 
     /// A list start with nothing to wait for (the first list of a call).
