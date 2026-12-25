@@ -9,7 +9,12 @@
 //!
 //! `M4DX_STEREO_COMPARE_COUNT=<k>` (default 1) dumps k presents from the n-th on, every `M4DX_STEREO_COMPARE_EVERY`
 //! (default 1): a sequence for temporal work (background history). Each dumped present also writes this eye's envelope
-//! map as raw RG16Float `<prefix>-<present>-env.f16` (eye size). Each one blocks the present until written.
+//! map as raw RG16Float `<prefix>-<present>-env.f16` (eye size). A single dump blocks the present until written. A
+//! sequence stays in memory (~70 MB per present at 1920x1200 per eye) and a thread writes it after its last present, once
+//! the GPU is done: writing takes ~200 ms per present, and a game slowed to 5 fps moves 200 ms' worth between two of its
+//! frames. `<prefix>-times.txt` then lists the ms between dumped presents. `M4DX_STEREO_COMPARE_MAX_MB` (default 4096) limits
+//! the memory: the sequence ends early there and is written. So it is when the game releases the swapchain, which waits for
+//! the files. A process that is killed, or exits without that, loses what isn't written yet: wait for "sequence written".
 //! `M4DX_STEREO_COMPARE_TRIGGER=<file>`: the sequence starts at the first present (n-th or later) at which that file
 //! exists, so a test driver can start it at a phase of its own (a camera move) whatever the load time.
 //!
@@ -55,12 +60,77 @@ struct State {
     start: Option<u64>,
     reproject: Option<crate::stereo_reproject::Reproject>,
 }
+/// A sequence's dumps, until it is over.
+struct Held<T> {
+    items: Vec<T>,
+    bytes: u64,
+    /// Over: nothing more is recorded.
+    closed: bool,
+}
+
+impl<T> Held<T> {
+    const fn new() -> Self {
+        Held { items: Vec::new(), bytes: 0, closed: false }
+    }
+
+    /// Keeps a dump of `bytes`; whether one more like it still fits into `max` bytes.
+    fn push(&mut self, item: T, bytes: u64, max: u64) -> bool {
+        self.items.push(item);
+        self.bytes += bytes;
+        self.bytes + bytes <= max
+    }
+
+    /// Ends the sequence: its dumps, if there are any. Before the first one there is nothing to end (a game may release a
+    /// swapchain long before the sequence starts).
+    fn close(&mut self) -> Option<Vec<T>> {
+        if self.items.is_empty() {
+            return None;
+        }
+        self.closed = true;
+        self.bytes = 0;
+        Some(std::mem::take(&mut self.items))
+    }
+}
+
+/// A dump, when it was presented, and the timeline and its value once the GPU is past it.
+type Dump = (Pending, std::time::Instant, Arc<crate::gpuevent::Timeline>, u64);
+static HELD: Mutex<Held<Dump>> = Mutex::new(Held::new());
+static WRITER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+/// M4DX_STEREO_COMPARE_MAX_MB (4096), in bytes.
+fn max_bytes() -> u64 {
+    let mb = std::env::var("M4DX_STEREO_COMPARE_MAX_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&v| v > 0).unwrap_or(4096);
+    mb.saturating_mul(1 << 20)
+}
+
+/// The sequence is over: a thread writes what it holds.
+fn end_sequence() {
+    let Some(held) = HELD.lock().unwrap().close() else { return };
+    *WRITER.lock().unwrap() = Some(std::thread::spawn(move || write_held(held)));
+}
+
+/// The swapchain goes: writes a sequence that isn't over yet and waits for the writer.
+pub fn flush() {
+    if frame().is_none() {
+        return;
+    }
+    end_sequence();
+    let w = WRITER.lock().unwrap().take();
+    if let Some(w) = w {
+        let _ = w.join();
+    }
+}
+
 static STATE: Mutex<State> = Mutex::new(State { presents: 0, start: None, reproject: None });
 
 /// What the compare frame's command buffer copies out, read back by `finish` once the GPU is past it.
 pub struct Pending {
     n: u64,
     out: Vec<(String, Buffer, u32, u32, MTLPixelFormat)>,
+    /// The sequence's last present.
+    last: bool,
+    /// The compose's target, resident until `write`.
+    off: Mtl<ProtocolObject<dyn MTLTexture>>,
     _keep: Vec<Mtl<ProtocolObject<dyn MTLTexture>>>,
 }
 unsafe impl Send for Pending {}
@@ -97,7 +167,14 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
         }
     };
     let k = st.presents - base;
-    if k % every != 0 || k / every >= count {
+    if k / every >= count {
+        // The last present may have been skipped below: end the sequence here too.
+        if count > 1 && k == count * every {
+            end_sequence();
+        }
+        return None;
+    }
+    if k % every != 0 || HELD.lock().unwrap().closed {
         return None;
     }
     let n = st.presents;
@@ -193,9 +270,7 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
         out.push((name, buf, tw, h, f));
     }
     ce.endEncoding();
-    let mut keep = vec![Mtl(off)];
-    keep.extend(env);
-    Some(Pending { n, out, _keep: keep })
+    Some(Pending { n, out, off: Mtl(off), last: k / every + 1 == count, _keep: env.into_iter().collect() })
 }
 
 fn half(b: u16) -> f32 {
@@ -239,19 +314,57 @@ fn rgba8(px: &[u8], f: MTLPixelFormat) -> Vec<u8> {
     o
 }
 
-/// After the commit: waits until the GPU is past `last` (`done` reads the queue's completed value), then writes the
-/// PNGs. A debug path: blocking here once is fine.
+/// After the commit: waits until the GPU is past `last` on the present's timeline `tl`, then writes the PNGs. A debug path:
+/// blocking here once is fine. A sequence's dump is kept for `write_held` instead.
 #[cold]
-pub fn finish(p: Pending, last: u64, done: impl Fn() -> u64) {
-    let t0 = std::time::Instant::now();
-    while done() < last {
-        if t0.elapsed().as_secs() > 10 {
-            eprintln!("m4dx: stereo compare: GPU not done after 10 s, nothing written");
-            return;
+pub fn finish(p: Pending, tl: &Arc<crate::gpuevent::Timeline>, last: u64) {
+    if seq().0 > 1 {
+        let (n, over, max) = (p.n, p.last, max_bytes());
+        let bytes = MTLAllocation::allocatedSize(&*p.off.0) as u64 + p.out.iter().map(|o| o.1.mtl.length() as u64).sum::<u64>();
+        let room = HELD.lock().unwrap().push((p, std::time::Instant::now(), tl.clone(), last), bytes, max);
+        if !room && !over {
+            eprintln!("m4dx: stereo compare: the sequence ends early at present {n}: {} MB per present, M4DX_STEREO_COMPARE_MAX_MB={}", bytes >> 20, max >> 20);
         }
-        std::thread::yield_now();
+        if over || !room {
+            end_sequence();
+        }
+        return;
     }
-    let prefix = std::env::var("M4DX_STEREO_COMPARE_PATH").unwrap_or_else(|_| "/tmp/m4dx-stereo-compare".into());
+    write_done(p, tl, last);
+}
+
+/// Writes a dump once the GPU is past it, then lets its textures and buffers go. Whether it did.
+fn write_done(p: Pending, tl: &crate::gpuevent::Timeline, last: u64) -> bool {
+    if !tl.wait(last, 10_000) {
+        eprintln!("m4dx: stereo compare: GPU not done after 10 s, present {} not written", p.n);
+        std::mem::forget(p); // the GPU may still use its memory
+        return false;
+    }
+    write(&p);
+    if let Some(o) = p.out.first() {
+        o.1.device.remove_resident(ProtocolObject::from_ref(&*p.off.0));
+    }
+    true
+}
+
+fn write_held(held: Vec<Dump>) {
+    let mut t = String::from("present ms_since_previous\n");
+    for (i, (p, at, ..)) in held.iter().enumerate() {
+        let ms = if i == 0 { 0.0 } else { at.duration_since(held[i - 1].1).as_secs_f64() * 1e3 };
+        t += &format!("{} {ms:.1}\n", p.n);
+    }
+    let _ = std::fs::write(format!("{}-times.txt", prefix()), t);
+    let n = held.len();
+    let written = held.into_iter().filter_map(|(p, _, tl, last)| write_done(p, &tl, last).then_some(())).count();
+    eprintln!("m4dx: stereo compare: sequence written, {written} presents{}", if written < n { format!(" of {n}") } else { String::new() });
+}
+
+fn prefix() -> String {
+    std::env::var("M4DX_STEREO_COMPARE_PATH").unwrap_or_else(|_| "/tmp/m4dx-stereo-compare".into())
+}
+
+fn write(p: &Pending) {
+    let prefix = prefix();
     for (name, buf, w, h, f) in &p.out {
         let len = (w * h * bytes_per_pixel(*f).unwrap_or(4)) as usize;
         let px = unsafe { std::slice::from_raw_parts(buf.cpu_ptr as *const u8, len) };
@@ -274,5 +387,25 @@ pub fn finish(p: Pending, last: u64, done: impl Fn() -> u64) {
             Ok(()) => eprintln!("m4dx: stereo compare: {} ({w}x{h}, {f:?})", path.display()),
             Err(e) => eprintln!("m4dx: stereo compare: {} failed: {e}", path.display()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Held;
+
+    #[test]
+    fn a_sequence_ends_at_the_memory_limit_and_is_written_once() {
+        let mut h = Held::new();
+        assert!(h.close().is_none() && !h.closed);
+        assert!(h.push(1, 40, 100));
+        // A third one would need 120.
+        assert!(!h.push(2, 40, 100));
+        assert_eq!(h.close(), Some(vec![1, 2]));
+        assert!(h.closed && h.close().is_none());
+        // One dump above the limit is still kept.
+        let mut h = Held::new();
+        assert!(!h.push(1, 200, 100));
+        assert_eq!(h.close(), Some(vec![1]));
     }
 }

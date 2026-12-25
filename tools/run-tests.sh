@@ -155,6 +155,8 @@ check misctest      "$RUN" "$T/misctest.exe" "Z:$ROOT/tests/compute"
 # Pass-through "write to slice" GS: emulated (M4DX_GS_PASSTHRU=0), and dropped for the VS (the default, gs_passthru.rs).
 check layertest     env M4DX_GS_PASSTHRU=0 "$RUN" "$T/layertest.exe" "Z:$ROOT/tests/layer"
 check layertest-passthru env M4DX_GS_PASSTHRU=1 "$RUN" "$T/layertest.exe" "Z:$ROOT/tests/layer"
+# Null and size-0 vertex/index buffer views, direct and through ExecuteIndirect, also with an emulated geometry shader.
+check nullviewtest  "$RUN" "$T/nullviewtest.exe"
 check typedtest     "$RUN" "$T/typedtest.exe" "Z:$ROOT/tests/typed"
 check typedtest-unaligned env TYPED_FIRST=7 "$RUN" "$T/typedtest.exe" "Z:$ROOT/tests/typed"
 check bctest        "$RUN" "$T/bctest.exe" "Z:$ROOT/tests/bc"
