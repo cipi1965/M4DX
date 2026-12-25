@@ -6,15 +6,15 @@ upscalers, frame generation, game settings, vendor ids or lower picture quality.
 **How this was found:** reading the code on main (9fa2ae5), Apple8 machine code from `metal-tt`, and logs and traces the M2 Pro session made
 earlier. Every idea was checked a second time by someone who hadn't proposed it. Unless a line says "measured", the milliseconds are estimates
 for the 16-core M2 Pro, and "chance" is a judgement of how likely a measurable gain is. Three small benchmarks have run on the M2 Pro since
-(results below); no idea has been measured in a game yet.
+(results below). What games have shown up to 2026-12-25 is written into the rows.
 
 ## Short version
 
 - In Returnal and HZD no single large cost is left. With each estimate multiplied by its chance, the GPU ideas are worth about 0.45 ms of a Returnal
   frame and 0.35 ms of an HZD frame, around 2 % each. `RTC_FB_IGNORE` (+1.2 % in HZD, measured) is extra.
-- **The occlusion-query kernel was far more expensive than expected** (0.46 us per step, measured). That is 0.22 ms in Returnal. If Satisfactory's menu
-  really issues about 7,800 queries per frame (#320), it would be about 7 ms there. Fixed on branch `query-ops-parallel`, not yet run in a game.
-- Being built: cheaper divisions in vertex shaders and a shorter float-to-half conversion (branch `shader-rewrites`).
+- **The occlusion-query kernel was far more expensive than expected** (0.46 us per step, measured). That is 0.22 ms in Returnal. Satisfactory's menu
+  issues about 1,850 queries per frame, not the 7,800 of #320. The fix gave it +4.9 % fps (measured) and is on main (#351).
+- Parked after review: cheaper divisions in vertex shaders (branch `shader-rewrites`, unfinished).
 - Most CPU savings don't raise fps while a game is limited by the GPU. They matter for CPU-limited scenes and for stutter.
 - The largest blocks nobody has broken down are compute in Returnal (10.6 ms) and in HZD (5.0 ms). Traces that already exist may be enough.
 
@@ -22,16 +22,16 @@ for the 16-core M2 Pro, and "chance" is a judgement of how likely a measurable g
 
 | # | Extra work today | Estimate per frame | Chance | Next step, and when to drop it |
 |---|---|---|---|---|
-| 1 | **Divisions in vertex shaders.** MSC marks position maths as exact, and Apple's exact divide takes 25-31 instructions | Returnal 0.17-0.33 ms, HZD 0.04-0.14, Hellblade 0.03-0.13 | 0.55 | Build (design below). Drop under 0.1 ms in Returnal or on new popping |
+| 1 | **Divisions in vertex shaders.** MSC marks position maths as exact, and Apple's exact divide takes 25-31 instructions | Returnal 0.17-0.33 ms, HZD 0.04-0.14, Hellblade 0.03-0.13 | 0.55 | **Parked** after review (design below) |
 | 2 | **HZD's small passes.** 81 one-draw passes in 8 chains, each a render pass of its own; five shaders make 51 of them | HZD 0.15-0.45 (ceiling 0.7), Returnal at most 0.2 | 0.35 | Benchmark one chain as passes against dispatches |
-| 3 | **HZD's G-buffer pass is split by a depth copy.** Readers of the copy could use the source while nobody writes it | HZD about 0.35 | 0.3 | Look up whether later G-buffer draws write depth or stencil. If they do, drop it |
-| 4 | **Waits held for fences only the CPU signals** (a mode of #343) | Hellblade 0.13-0.35 | 0.4 | Add as an arm to the #343 runs |
-| 5 | **Vertex data read byte by byte** because the stride is dynamic (Apple7/8 only) | Returnal about 0, HZD unknown | 0.2 | Only wide layouts pay (below). Needs HZD's vertex count and formats from a capture before anyone writes the ~200 lines |
+| 3 | **HZD's G-buffer pass is split by a depth copy.** Readers of the copy could use the source while nobody writes it | HZD about 0.35 | 0.3 | **Dropped** |
+| 4 | **Waits held for fences only the CPU signals** (a mode of #343) | Hellblade 0.13-0.35 | 0.4 | **Measured** as #343's `hold` mode: Hellblade +3.8 % fps, HZD 0, Satisfactory -10 %. Not a default as it is |
+| 5 | **Vertex data read byte by byte** because the stride is dynamic (Apple7/8 only) | Returnal about 0, HZD unknown | 0.2 | **Dropped** |
 | 6 | **Compute encoders that hold only a barrier**, 16.5 of 20.5 per Returnal frame | Returnal 0-0.2 | 0.45 | Branch boundary-idle 3ca0ca6 in Returnal |
 | 7 | **Float-to-half conversion** takes about 10 instructions more than it needs | Returnal 0.05-0.2 | 0.5 | Build: bit-exact for all 4,278,190,082 non-NaN floats. vkd3d `test_fp16_rounding_behavior_legacy` is the gate |
 | 8 | **HZD's G-buffer has a target most shaders never write**, which weakens hidden-surface removal | HZD 0.06-0.36 | 0.3 | Log the draw order first. If shaders that write it are mixed through the pass, drop it |
-| 9 | **Occlusion queries are added up on one GPU thread** while everything waits, about 487 steps | Returnal 0.15-0.22, Satisfactory's menu possibly several ms | 0.7 | Built: `query-ops-parallel`. Satisfactory first, then Returnal |
-| 10 | **Read-only depth is stored and loaded again** (ATT_TRIM, x-frag 4803be4) | Returnal 0.07-0.2 | 0.25 | Run the existing branch in Returnal |
+| 9 | **Occlusion queries are added up on one GPU thread** while everything waits, about 487 steps | Returnal 0.15-0.22, Satisfactory's menu possibly several ms | 0.7 | **Done:** on main (#351). Satisfactory's menu +4.9 % fps, measured, with about 1,850 queries per frame |
+| 10 | **Read-only depth is stored and loaded again** (ATT_TRIM, x-frag 4803be4) | Returnal 0.07-0.2 | 0.25 | The branch only drops depth that a pass neither tests nor writes, so it can't reach this whole estimate. Hellblade: no measurable change. Low priority |
 
 Only in the first session after an install or a resolution change: `RT_COMPRESS` has to learn the profile again, which costs HZD 1.2 ms per frame
 (measured). A profile that survives a size change needs a matching rule. "Within one pixel of the scaled size" fails: HZD has a 904x588 target at
