@@ -1308,7 +1308,7 @@ impl Pipeline {
         let (so_gs, so_state, rootsig) = if let Some(g) = app_gs {
             let rs = rootsig.as_ref().ok_or("stream output needs a root signature")?;
             let derived = Arc::new(rs.with_root_uavs(crate::so::EXTRA_UAVS, crate::so::SPACE)?);
-            let app = crate::so::AppGs { entries: g.entries, record_bytes: g.record_bytes, verts: g.verts };
+            let app = crate::so::AppGs { entries: g.entries, record_bytes: g.record_bytes, verts: g.verts, max_records: g.max_records };
             (Some(g.dxil), Some((crate::so::SoState { strides, verts: g.verts, app_gs: Some(app), split_instances }, rs.param_count())), Some(derived))
         } else if so_entries.is_empty() || so_unsupported {
             (None, None, rootsig)

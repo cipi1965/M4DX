@@ -117,6 +117,8 @@ pub struct AppGs {
     pub record_bytes: u32,
     /// Vertices per output primitive (1 point, 2 line strip, 3 triangle strip).
     pub verts: u32,
+    /// Records one input primitive can append.
+    pub max_records: u32,
 }
 
 /// HLSL of the pass-through GS for `sig` (the VS outputs), `topology_type` (1 point, 2 line,
@@ -396,8 +398,7 @@ pub fn gather_args(staging: u64, filled: [u64; 4], so: [u64; 4], size: [u32; 4],
         a.extend_from_slice(&v.to_le_bytes());
     }
     a.extend_from_slice(&stats.to_le_bytes());
-    debug_assert_eq!(a.len(), 120);
-    a.resize(128, 0);
+    debug_assert_eq!(a.len(), 128); // entries is a uint4 array: offset 128 in SoGather, no padding
     for e in g.entries.iter().take(64) {
         for v in [e.slot, e.offset, e.data, e.count] {
             a.extend_from_slice(&v.to_le_bytes());
@@ -405,6 +406,18 @@ pub fn gather_args(staging: u64, filled: [u64; 4], so: [u64; 4], size: [u32; 4],
     }
     a.resize(128 + 64 * 16, 0);
     a
+}
+
+/// Input primitives an application GS runs on, adjacency and patch lists included.
+pub fn gs_input_prims(topology: u32, count: u32) -> u32 {
+    match topology {
+        10 => count / 4,
+        11 => count.saturating_sub(3),
+        12 => count / 6,
+        13 => count.saturating_sub(4) / 2,
+        33..=64 => count / (topology - 32),
+        t => primitive_count(t, count, 1),
+    }
 }
 
 /// Primitives of a direct draw (D3D_PRIMITIVE_TOPOLOGY, vertex/index count, instances).
@@ -423,6 +436,26 @@ pub fn primitive_count(topology: u32, count: u32, instances: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Offsets of SoGather in the MSL above: stats at 120, entries at 128, 64 entries.
+    #[test]
+    fn gather_args_match_so_gather() {
+        let g = AppGs {
+            entries: vec![crate::sogs::EntryLayout { slot: 1, offset: 4, data: 2, count: 3 }],
+            record_bytes: 32,
+            verts: 3,
+            max_records: 3,
+        };
+        let a = gather_args(0x11, [0x20, 0x21, 0x22, 0x23], [0x30, 0x31, 0x32, 0x33], [64; 4], [16; 4], 5, &g, 0x44);
+        let u32_at = |o: usize| u32::from_le_bytes(a[o..o + 4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(a[o..o + 8].try_into().unwrap());
+        assert_eq!(a.len(), 128 + 64 * 16);
+        assert_eq!((u64_at(0), u64_at(8), u64_at(40)), (0x11, 0x20, 0x30));
+        assert_eq!((u32_at(72), u32_at(88)), (64, 16));
+        assert_eq!((u32_at(104), u32_at(108), u32_at(112), u32_at(116)), (5, 8, 3, 1));
+        assert_eq!(u64_at(120), 0x44);
+        assert_eq!((u32_at(128), u32_at(132), u32_at(136), u32_at(140)), (1, 4, 2, 3));
+    }
+
 
     #[test]
     fn generates_position_only_gs() {

@@ -2471,6 +2471,7 @@ impl Encoder {
                 }
                 wire::M4DX_OP_DRAW => {
                     let c = read::<wire::m4dx_cmd_draw>(rec)?;
+                    it.so_draw = (c.vertex_count, c.instance_count);
                     if self.prepare_draw(cb, &mut it, up, done, retire) {
                         if let Some(emu) = it.pipeline.as_ref().and_then(|p| p.emu) {
                             self.emu_draw(cb, &mut it, up, done, retire, emu, None, c.vertex_count, c.instance_count, c.start_vertex, c.start_instance)?;
@@ -2510,6 +2511,7 @@ impl Encoder {
                             }
                         }
                     }
+                    it.so_draw = (c.index_count, c.instance_count);
                     if ib.gpu_va != 0 && self.prepare_draw(cb, &mut it, up, done, retire) {
                         if let Some(emu) = it.pipeline.as_ref().and_then(|p| p.emu) {
                             let indexed = Some((index_is_32(ib.format), ib.gpu_va, c.start_index, c.base_vertex as i32));
@@ -3670,6 +3672,7 @@ impl Encoder {
                 for i in 0..n as usize {
                     let w = |k: usize| unsafe { std::ptr::read_volatile((ptr as *const u8).add(i * stride as usize + k * 4) as *const u32) };
                     let Some(emu) = emu else { break };
+                    it.so_draw = (w(0), w(1));
                     if !self.prepare_draw(&cur, &mut it, up, done, retire) {
                         break;
                     }
@@ -4605,7 +4608,12 @@ impl Encoder {
                     max_vertices = max_vertices.max(v.size / p.so.as_ref().unwrap().0.strides[k] as u64);
                 }
             }
-            let cap = crate::sogs::capacity(max_vertices);
+            // Split draws (emu_draw) stage one instance at a time.
+            let (count, instances) = it.so_draw;
+            let instances = if p.so.as_ref().unwrap().0.split_instances { 1 } else { instances.max(1) };
+            let draw_max = (!matches!(p.emu, Some(crate::pipeline::Emu::Tessellation(_))))
+                .then(|| crate::so::gs_input_prims(it.topology, count) as u64 * instances as u64 * g.max_records as u64);
+            let cap = crate::sogs::capacity(max_vertices, draw_max);
             let (scpu, sgpu) = up.alloc_any(&self.device, crate::sogs::staging_bytes(cap, g.record_bytes), done, retire).ok_or("SO staging")?;
             unsafe { std::ptr::copy_nonoverlapping([0u32, 0, cap, 0].as_ptr() as *const u8, scpu, 16) };
             addrs[10] = sgpu;
@@ -5944,6 +5952,8 @@ struct Interp {
     /// SO statistics counters of this list (u64 written, u64 needed; GPU address), from the first
     /// SO_STATISTICS BeginQuery on.
     so_stats_gpu: u64,
+    /// Vertex or index count and instances of the draw being prepared (sizes the SO staging buffer).
+    so_draw: (u32, u32),
     /// SO after an application GS: the current draw's staging buffer (GPU address; sogs.rs).
     so_staging: u64,
     so_stats: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u64)>,

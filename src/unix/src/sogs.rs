@@ -43,6 +43,8 @@ pub struct Instrumented {
     pub record_bytes: u32,
     /// Vertices per output primitive (1 point, 2 line strip, 3 triangle strip).
     pub verts: u32,
+    /// Records one input primitive can append: maxvertexcount x GS instances.
+    pub max_records: u32,
 }
 
 /// Numbered metadata nodes and named metadata of an LLVM assembly module.
@@ -205,6 +207,7 @@ pub fn instrument_text(text: &str, entries: &[wire::m4dx_so_entry], strides: &[u
         Some(5) => 3,
         t => return Err(format!("GS output topology {t:?}")),
     };
+    let max_vertices = gs_state.get(1).and_then(|s| int_operand(s)).ok_or("GS maxvertexcount")? as u32;
     let instances = gs_state.get(4).and_then(|s| int_operand(s)).unwrap_or(1);
 
     // Data words: (element id, row, column) -> word index, in declaration order.
@@ -380,7 +383,7 @@ pub fn instrument_text(text: &str, entries: &[wire::m4dx_so_entry], strides: &[u
 
     let optional: &[&str] = if instances > 1 { &["gsInstanceID"] } else { &[] };
     let result = finish(text, &out, &edit, optional);
-    Ok((result, Instrumented { dxil: Vec::new(), entries: layout, data_words, record_bytes, verts }))
+    Ok((result, Instrumented { dxil: Vec::new(), entries: layout, data_words, record_bytes, verts, max_records: max_vertices.saturating_mul(instances.max(1) as u32) }))
 }
 
 /// Metadata edits adding a raw-buffer UAV (so::SPACE, `reg`) to a module.
@@ -616,8 +619,16 @@ pub fn offset_instance_id_text(text: &str) -> Result<Option<String>, String> {
 
 /// Records the staging buffer holds for an SO draw whose bound views take at most `max_vertices`
 /// vertices: strips and cut-off primitives can need more records than SO vertices.
-pub fn capacity(max_vertices: u64) -> u32 {
-    (max_vertices.saturating_mul(2) + 1024).min(1 << 22) as u32
+/// `draw_max`: the most records the draw can append (None when unknown, after tessellation). It wins
+/// when it is small, whatever the views hold: a small draw into a 64 MiB buffer mustn't take 168 MB of
+/// staging memory, and records past the capacity are lost in any order, not from the end.
+pub fn capacity(max_vertices: u64, draw_max: Option<u64>) -> u32 {
+    let by_views = max_vertices.saturating_mul(2).saturating_add(1024).min(1 << 22);
+    match draw_max {
+        Some(d) if d <= 1 << 20 => d.max(1) as u32,
+        Some(d) => d.min(by_views) as u32,
+        None => by_views as u32,
+    }
 }
 
 /// Bytes of a staging buffer of `cap` records (plus the spare record and the sort's index arrays).
@@ -684,6 +695,7 @@ attributes #1 = { nounwind }
         assert_eq!(r.verts, 3, "triangle strip");
         assert_eq!(r.data_words, 2);
         assert_eq!(r.record_bytes, 32);
+        assert_eq!(r.max_records, 4);
         assert_eq!(r.entries, vec![EntryLayout { slot: 0, offset: 0, data: 0, count: 1 }, EntryLayout { slot: 0, offset: 8, data: 1, count: 1 }]);
         assert!(t.contains("store i32 %0, i32* %m4dx.d0"));
         assert!(t.contains("bitcast float 1.000000e+00 to i32"));
@@ -697,6 +709,18 @@ attributes #1 = { nounwind }
         assert!(!t.contains("gsInstanceID"));
         // The record store comes before the emit.
         assert!(t.find("@dx.op.bufferStore").unwrap() < t.find("@dx.op.emitStream(i32 97").unwrap());
+    }
+
+    #[test]
+    fn staging_capacity() {
+        // 100 points through a GS that emits 4 vertices, into a 64 MiB buffer of 16-byte vertices.
+        assert_eq!(capacity((64 << 20) / 16, Some(400)), 400);
+        // Many more emits than the view holds: nothing may be lost, or the first ones could be.
+        assert_eq!(capacity(16, Some(100_000)), 100_000);
+        assert_eq!(capacity(1000, Some(1 << 30)), 3024);
+        assert_eq!(capacity(1000, None), 3024);
+        assert_eq!(capacity(u64::MAX, None), 1 << 22);
+        assert_eq!(capacity(16, Some(0)), 1);
     }
 
     #[test]
