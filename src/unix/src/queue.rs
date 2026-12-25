@@ -4643,7 +4643,7 @@ impl Encoder {
     fn self_reads(it: &mut Interp, p: &Arc<Pipeline>) -> u8 {
         let Some(rts) = it.rts.as_ref() else { return 0 };
         let compressed = *it.rtc_rts.get_or_insert_with(|| {
-            let on = |v: &wire::m4dx_rt_view| v.texture != 0 && unsafe { handles::texture(v.texture) }.is_some_and(|t| t.rtc.as_deref().is_some_and(|r| r.compressed));
+            let on = |v: &wire::m4dx_rt_view| v.texture != 0 && unsafe { handles::texture(v.texture) }.is_some_and(|t| t.rtc.as_deref().is_some_and(|r| r.twin_if_created().is_some()));
             (0..rts.count.min(8) as usize).fold(0, |m, i| m | (on(&rts.rt[i]) as u8) << i)
         });
         let slots = (0..8).fold(0u8, |m, i| if p.rt_formats[i] != 0 { m | 1 << i } else { m }) & compressed;
@@ -4700,17 +4700,13 @@ impl Encoder {
         for i in (0..8).filter(|i| slots & 1 << i != 0) {
             let v = &rts.rt[i];
             let Some(t) = (unsafe { handles::texture(v.texture) }) else { continue };
-            let twin = t.rtc.as_deref().and_then(|r| r.twin(&self.device));
-            if twin.is_none_or(|w| crate::formats::mtl_format(v.format) != Some(w.pixelFormat())) {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| eprintln!("m4dx: M4DX_RT_COMPRESS_SELF: no twin to draw into (view format {}): this target may misrender", v.format));
-                continue;
-            }
             let slices = v.slices.clamp(1, t.array.max(1).saturating_sub(v.slice).max(1));
             parts.push(Redirect { slot: i as u8, tex: t.clone(), mip: v.mip, slice: v.slice, slices });
         }
         if !parts.is_empty() && twin_copies(cb, &mut it.sync, &parts, false) {
             crate::stats::count(crate::stats::RTC_SELF_PASSES, 1);
+            #[cfg(test)]
+            rtc_tests::TWIN_PASSES.set(rtc_tests::TWIN_PASSES.get() + 1);
             it.redirected = Some((unsafe { Retained::retain(cb as *const _ as *mut ProtocolObject<dyn MTL4CommandBuffer>) }.unwrap(), parts));
         }
     }
@@ -4947,9 +4943,9 @@ impl Encoder {
             let Some(tex) = (unsafe { handles::texture(v.texture) }) else { continue };
             layers = layers.min(v.slices.max(1));
             let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(i) };
-            let twin = it.redirected.as_ref().and_then(|r| r.1.iter().find(|r| r.slot == i as u8)).and_then(|r| r.tex.rtc.as_deref()?.twin_if_created());
+            let twin = it.redirected.as_ref().and_then(|r| r.1.iter().find(|r| r.slot == i as u8)).and_then(|r| r.tex.rtc.as_deref()?.twin_attachment(v.format));
             match twin {
-                Some(w) => att.setTexture(Some(w)),
+                Some(w) => att.setTexture(Some(&w)),
                 None => att.setTexture(Some(&tex.attachment(v.format))),
             }
             att.setLevel(v.mip as _);
@@ -5493,7 +5489,8 @@ impl Encoder {
                 it.end_render();
             }
             if it.enc.is_none() && want != 0 {
-                self.redirect(cb, it, want);
+                // With the slots the pass had before: draws that read one target and another in turn stay in one pass.
+                self.redirect(cb, it, want | have);
             }
         }
         if it.enc.is_none() {

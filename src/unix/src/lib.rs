@@ -358,6 +358,7 @@ unsafe extern "C" fn swapchain_colorspace(args: *mut c_void) -> NTSTATUS {
 unsafe extern "C" fn swapchain_present(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_swapchain_present_params| {
         let Some(sc) = (unsafe { handles::swapchain(p.swapchain) }) else { return STATUS_INVALID_HANDLE };
+        rtc::present();
         match stats::timed(stats::PRESENT, || sc.present(p.index, p.sync_interval)) {
             Ok(()) => STATUS_SUCCESS,
             Err(e) => {

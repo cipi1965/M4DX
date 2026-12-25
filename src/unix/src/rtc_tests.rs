@@ -66,9 +66,30 @@ fragment float4 ps_changed(V v [[stage_in]], device const Tex &x [[buffer(0)]]) 
     return float4(good, good, 0, 1);
 }
 fragment float4 ps_check(V v [[stage_in]], device const Tex &x [[buffer(0)]]) { return float4(good(uint2(v.p.xy), x), 0, 0, 1); }
+// Two targets, read in turn; any whole old or new value is right.
+struct Two { texture2d<float> a, b; };
+struct Out2 { float4 a [[color(0)]]; float4 b [[color(1)]]; float4 see [[color(2)]]; };
+static Out2 two(uint2 p, texture2d<float> t) {
+    uint2 m = 1023 - p;
+    float4 c = t.read(m);
+    bool ok = all(c == pattern(m)) || all(c == pattern(m, 1));
+    return { pattern(p, 1), pattern(p, 1), float4(ok, ok, 0, 1) };
+}
+fragment Out2 ps_two_a(V v [[stage_in]], device const Two &x [[buffer(0)]]) { return two(uint2(v.p.xy), x.a); }
+fragment Out2 ps_two_b(V v [[stage_in]], device const Two &x [[buffer(0)]]) { return two(uint2(v.p.xy), x.b); }
+fragment float4 ps_two(V v [[stage_in]], device const Two &x [[buffer(0)]]) {
+    uint2 p = uint2(v.p.xy);
+    bool good = all(x.a.read(p) == pattern(p, 1)) && all(x.b.read(p) == pattern(p, 1));
+    return float4(good, good, 0, 1);
+}
 ";
 const SIZE: u32 = 1024;
 const T_FORMAT: u32 = 10; // RGBA16_FLOAT
+
+thread_local! {
+    /// Passes that drew into a twin (Encoder::redirect).
+    pub static TWIN_PASSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 
 fn zero<T>() -> T {
     // SAFETY: only used for the wire's plain-data records.
@@ -259,7 +280,77 @@ fn rtc_self_read_on_the_gpu() {
                 failed.push(name);
             }
         }
-        assert_eq!(compressed && own, tex.rtc.as_ref().unwrap().twin_if_created().is_some(), "the twin is for compressed targets that read themselves");
+        assert_eq!(compressed && own, tex.rtc.as_ref().unwrap().twin_if_created().is_some(), "a compressed target has its twin from the start");
+    }
+    if own {
+        crate::rtc::FORCE.store(2, std::sync::atomic::Ordering::Relaxed);
+        let a = Arc::new(crate::device::Texture::create(&device, SIZE, SIZE, T_FORMAT, M4DX_TEXTURE_RENDER_TARGET | M4DX_TEXTURE_UNORDERED, 1, 1).expect("texture"));
+        crate::rtc::FORCE.store(2, std::sync::atomic::Ordering::Relaxed);
+        let b = Arc::new(crate::device::Texture::create(&device, SIZE, SIZE, T_FORMAT, M4DX_TEXTURE_RENDER_TARGET | M4DX_TEXTURE_UNORDERED, 1, 1).expect("texture"));
+        let id = [a.mtl.gpuResourceID().to_raw(), b.mtl.gpuResourceID().to_raw()];
+        unsafe { *(ids.cpu_ptr as *mut [u64; 2]) = id };
+        let (a, b) = (into_handle(Object::Texture(a)), into_handle(Object::Texture(b)));
+        crate::rtc::note_view(id[0], a, 0, 1, 0, 1);
+        crate::rtc::note_view(id[1], b, 0, 1, 0, 1);
+        let formats = [T_FORMAT, T_FORMAT, 28];
+        read_id.set(id[0]);
+        let reads_a = render("ps_two_a", &formats, false);
+        read_id.set(id[1]);
+        let reads_b = render("ps_two_b", &formats, false);
+        let (fill, check) = (render("ps_fill", &[T_FORMAT], false), render("ps_two", &[28], false));
+        let mut list = [clear(see, 28, 0.0), clear(later, 28, 0.0), draw(fill, &[(a, T_FORMAT)]), draw(fill, &[(b, T_FORMAT)])].concat();
+        list.extend(draw(reads_a, &[(a, T_FORMAT), (b, T_FORMAT), (see, 28)]));
+        // Eight bands of the picture, drawn by the two pipelines in turn.
+        let from = list.len();
+        for i in 0..8 {
+            let mut r: m4dx_cmd_set_scissors = zero();
+            r.count = 1;
+            r.rect[0] = m4dx_rect { left: 0, top: i * 128, right: SIZE as i32, bottom: (i + 1) * 128 };
+            let mut s: m4dx_cmd_set_handle = zero();
+            s.handle = if i % 2 == 0 { reads_a } else { reads_b };
+            let mut c: m4dx_cmd_draw = zero();
+            (c.vertex_count, c.instance_count) = (3, 1);
+            list.extend([cmd(M4DX_OP_SET_SCISSORS, r), cmd(M4DX_OP_SET_PIPELINE, s), cmd(M4DX_OP_DRAW, c)].concat());
+        }
+        assert!(list.len() > from);
+        list.extend([barrier(a, 4, 0xc0), barrier(b, 4, 0xc0), draw(check, &[(later, 28)]), barrier(a, 0xc0, 4), barrier(b, 0xc0, 4)].concat());
+        let mut bad = 0;
+        for _ in 0..runs {
+            TWIN_PASSES.set(0);
+            submit(&[list.clone()]);
+            // One pass for the first target alone, one from the first draw that reads the other.
+            assert_eq!(TWIN_PASSES.get(), 2, "passes for nine draws that read two targets in turn");
+            bad += (wrong(see, 0xffff) + wrong(later, 0xffff) > 0) as usize;
+        }
+        println!("compressed : two targets read in turn: {bad} of {runs} runs wrong");
+        if bad > 0 {
+            failed.push("two targets read in turn");
+        }
     }
     assert!(failed.is_empty(), "M4DX_RT_COMPRESS_SELF {}: {failed:?}", own as u8);
+}
+
+/// No memory for the second texture: the target isn't compressed (no GPU work).
+#[test]
+fn rtc_without_memory_for_the_twin() {
+    let Some(device) = Device::create().map(Arc::new) else { return eprintln!("no Metal device") };
+    let shape = crate::device::TexShape::simple_2d(256, 256, T_FORMAT, M4DX_TEXTURE_RENDER_TARGET | M4DX_TEXTURE_UNORDERED);
+    let decide = || {
+        crate::rtc::FORCE.store(2, std::sync::atomic::Ordering::Relaxed);
+        crate::rtc::decide(&device.mtl, &shape)
+    };
+    let Some(mut r) = decide().filter(|r| r.compressed) else { return eprintln!("this GPU doesn't compress render targets only without ShaderWrite: nothing to test") };
+    r.twin_or_uncompressed(&device);
+    assert!(r.compressed && r.twin_if_created().is_some());
+    device.remove_resident(ProtocolObject::from_ref(r.twin_if_created().unwrap()));
+    crate::rtc::NO_MEMORY.set(true);
+    let mut r = decide().unwrap();
+    r.twin_or_uncompressed(&device);
+    assert!(!r.compressed && r.twin_if_created().is_none() && r.twin(&device).is_none());
+    if crate::rtc::self_on() {
+        crate::rtc::FORCE.store(2, std::sync::atomic::Ordering::Relaxed);
+        let t = crate::device::Texture::create_shaped(&device, &shape, None).expect("texture");
+        assert!(t.mtl.usage().contains(MTLTextureUsage::ShaderWrite) && !t.rtc.as_ref().unwrap().compressed);
+    }
+    crate::rtc::NO_MEMORY.set(false);
 }
