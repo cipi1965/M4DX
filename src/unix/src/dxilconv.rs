@@ -181,19 +181,12 @@ pub fn typed_pad() -> bool {
 /// empty when it isn't available.
 pub fn identity() -> &'static [u8] {
     static ID: OnceLock<Vec<u8>> = OnceLock::new();
-    ID.get_or_init(|| {
-        let mut v = Vec::new();
-        if let Ok(c) = get() {
-            v.extend_from_slice(c.path.to_string_lossy().as_bytes());
-            if let Ok(md) = std::fs::metadata(&c.path) {
-                v.extend_from_slice(&md.len().to_le_bytes());
-                if let Ok(t) = md.modified().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other)) {
-                    v.extend_from_slice(&t.as_nanos().to_le_bytes());
-                }
-            }
-        }
-        v
-    })
+    ID.get_or_init(|| path().map_or(Vec::new(), crate::shader_cache::path_identity))
+}
+
+/// The loaded libdxilconv's path.
+pub fn path() -> Option<&'static std::path::Path> {
+    get().ok().map(|c| c.path.as_path())
 }
 
 /// Finds a part in a DXBC container.
