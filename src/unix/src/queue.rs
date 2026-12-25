@@ -2356,13 +2356,7 @@ impl Encoder {
                 }
                 wire::M4DX_OP_SET_TOPOLOGY => it.topology = read::<wire::m4dx_cmd_set_u32>(rec)?.value,
                 wire::M4DX_OP_SET_VERTEX_BUFFERS => {
-                    let c = read::<wire::m4dx_cmd_set_vertex_buffers>(rec)?;
-                    for i in 0..c.count.min(32) as usize {
-                        let slot = c.start as usize + i;
-                        if slot < it.vbs.len() {
-                            it.vbs[slot] = c.vb[i];
-                        }
-                    }
+                    set_vertex_buffers(&mut it.vbs, rec)?;
                 }
                 wire::M4DX_OP_DRAW => {
                     let c = read::<wire::m4dx_cmd_draw>(rec)?;
@@ -3241,6 +3235,13 @@ impl Encoder {
                     let c = read::<wire::m4dx_cmd_root_handle>(rec)?;
                     let rs = unsafe { handles::rootsig(c.handle) };
                     let r = &mut it.root[(c.compute != 0) as usize];
+                    // The signature that is set already: every argument keeps its value (below), so nothing changes.
+                    if let (Some(old), Some(new)) = (&r.sig, &rs) {
+                        if Arc::ptr_eq(old, new) {
+                            bytes = &bytes[size..];
+                            continue;
+                        }
+                    }
                     // D3D12 leaves root arguments undefined after a root signature change, but
                     // native drivers keep each argument whose parameter has the same type in both
                     // (constants: the values both hold), and apps rely on it (vkd3d-proton
@@ -3276,8 +3277,8 @@ impl Encoder {
                 wire::M4DX_OP_SET_ROOT_CONSTANTS => {
                     let c = read_partial::<wire::m4dx_cmd_root_constants>(rec);
                     let n = c.count.min(64) as usize;
-                    let bytes: Vec<u8> = c.values[..n].iter().flat_map(|v| v.to_le_bytes()).collect();
-                    it.root[(c.compute != 0) as usize].write(c.index, c.offset * 4, &bytes);
+                    let bytes = unsafe { std::slice::from_raw_parts(c.values.as_ptr() as *const u8, n * 4) };
+                    it.root[(c.compute != 0) as usize].write(c.index, c.offset * 4, bytes);
                 }
                 wire::M4DX_OP_COPY_BUFFER => {
                     let c = read::<wire::m4dx_cmd_copy_buffer>(rec)?;
@@ -3537,7 +3538,9 @@ impl Encoder {
                 (done, retire) = sink.window();
                 it.hold_counters(up, retire);
             }
-            it.undef.after_op(h.op as u32, rec);
+            if !it.undef.is_empty() {
+                it.undef.after_op(h.op as u32, rec);
+            }
             // A draw after a discard of an attachment of its pass: the pass must store it again.
             if !it.dstore.is_empty() && !crate::discard::no_texture_access(h.op as u32) {
                 it.dstore.iter_mut().for_each(|p| p.discarded = false);
@@ -6042,6 +6045,20 @@ impl Interp {
             }
         }
     }
+}
+
+/// SET_VERTEX_BUFFERS: copies the views the record sets into the slots, not all 32 it has room for.
+fn set_vertex_buffers(vbs: &mut [wire::m4dx_vertex_buffer_view; 32], rec: &[u8]) -> Result<(), &'static str> {
+    type C = wire::m4dx_cmd_set_vertex_buffers;
+    if rec.len() < size_of::<C>() {
+        return Err("short command record");
+    }
+    let c = rec.as_ptr() as *const C;
+    let (start, count) = unsafe { (std::ptr::read_unaligned(&raw const (*c).start) as usize, std::ptr::read_unaligned(&raw const (*c).count).min(32) as usize) };
+    for i in 0..count.min(vbs.len().saturating_sub(start)) {
+        vbs[start + i] = unsafe { std::ptr::read_unaligned((&raw const (*c).vb).cast::<wire::m4dx_vertex_buffer_view>().add(i)) };
+    }
+    Ok(())
 }
 
 fn read<T: Copy>(rec: &[u8]) -> Result<T, &'static str> {
