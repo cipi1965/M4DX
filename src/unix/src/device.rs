@@ -117,8 +117,8 @@ impl Device {
             .map(|b| b.0.gpuAddress())
     }
 
-    /// Zeros for vertex-buffer slots without a view, read with stride 0: D3D12 fetches 0 from a null view. Larger than any
-    /// attribute's offset (D3D12's largest vertex stride is 2048 bytes).
+    /// Zeros for vertex-buffer slots without a view, read with stride 0 (D3D12 fetches 0 from a null view), and for a missing
+    /// index buffer. Larger than any attribute's offset (D3D12's largest vertex stride is 2048 bytes).
     pub fn null_vertices(&self) -> Option<u64> {
         const SIZE: usize = 4096;
         self.null_vertices
