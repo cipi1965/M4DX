@@ -67,15 +67,27 @@ Wine's sync tests with 0005-0007: kernel32 9 runs of about 348,000 checks, the o
 runs); ntdll 12 of 12 clean on a quiet Mac. On a busy Mac a few ntdll runs failed on the order of completions, which 0005 did too (1 of 12), and one
 failed once on a keyed event's timeout, unexplained. Not tested: 32-bit programs, games.
 
-### Known problems (both also without 0006 and 0007)
-- **Wine: TerminateThread can hang the process.** A thread ended during a request to the server while it holds ntdll's `fd_cache_mutex` (in
-  `get_inproc_sync` or `NtClose`) leaves through `abort_thread` without unlocking it. After that every thread that needs a handle stops in
-  `pthread_mutex_lock`. The code is that of plain Wine 11.23. To reproduce: ARM64 program, `WINE_SHMSYNC=1`; start 4 threads that wait for an
-  object, end 2 of them after about 2 ms, repeat; hangs within seconds in some runs (old build 3 of 4 runs, new build 1 of 4 in another variant).
-  Possible fix: note in the thread's data that it holds the mutex and unlock it in `abort_thread`.
-- **FEX: TerminateThread can hang x86-64 programs.** To reproduce: an x86-64 program in which a thread takes a mutex and is ended with
-  TerminateThread while 4 others wait for the mutex, repeated for 8 s. In some runs a thread stays in Wine's `segv_handler` /
-  `setup_raise_exception` and the others wait for ever. Also without `WINE_SHMSYNC`; the same program built for ARM64 doesn't show this hang.
+### TerminateThread: two hangs fixed (Wine 0008, FEX 0005)
+M2 Pro, macOS 27.2.1, 25 Dec. Before and after ran in turn; hung runs of all runs.
+
+| Problem | Test | before | after |
+|---|---|---|---|
+| Wine: a thread ended during a request to the server kept ntdll's `fd_cache_mutex` or `virtual_mutex` locked | `tests/term.cpp` for ARM64: handles, files, maps; 3 s each, with and without `WINE_SHMSYNC` | 60 of 60 | 0 of 60 |
+| FEX: the block lookup table was freed before its overcommit mark was removed, so a new thread's table at the same address lost its mark | x86-64: a thread that owns a mutex is ended while 4 others wait for it; 8 s, Wine without 0008 | 13 of 25 | 0 of 25 |
+
+The FEX hang in detail: the first access to the unmarked table is an access violation nobody handles, raised again and again until the thread's
+emulator stack is full. The two FEX builds compared differ only in the order of these two calls.
+
+Regression: Wine's kernel32 and ntdll sync tests, 3 rounds each with and without `WINE_SHMSYNC`, old and new alike (kernel32's one failure, a line
+Wine marks as a known problem, came once in each). x86-64 programs with both fixes: 40 runs, no hang; one `term.exe 4 handles` run ended because
+CreateThread failed with error 998, not seen again in 60 further runs with a debug build, cause unknown (perhaps the problem below).
+**Speed not measured yet** (thread start, handles, mappings, program start), and no game has run with either fix.
+
+### Known problem
+**Wine: a thread ended inside `malloc` can damage the heap of the macOS side.** Afterwards calls such as MapViewOfFile fail for the rest of the
+process with STATUS_ACCESS_VIOLATION: 8 of 20 runs of `term.exe 3 maps`, where 4 threads that only map and unmap are ended about 600 times a
+second (derived from the rounds). Seen in a debug build: the fault is inside the `malloc` that `get_mapping_info` calls, and no tracked mutex was held. Before 0008 the
+same test hung every time, so it could not show. Probably fixable by ending the thread only when it leaves the system call; not tried.
 
 Whole programs, time relative to plain FEX (below 1 = faster):
 
