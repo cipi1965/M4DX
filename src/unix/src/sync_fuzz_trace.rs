@@ -10,8 +10,10 @@
 //! - not fragment work after fragment work of one pass either: at other pixels it has no effect on an M2 Pro
 //!   (sync_fuzz_in_pass; FUZZ_INPASS=1: relied on);
 //! - Apple GPUs run the vertex work of a whole render encoder before its fragment work (FUZZ_STRICT=1: not relied on);
-//! - waits are transitive, also through a stage of an encoder that did nothing (the ExecuteCommandLists
-//!   barrier's empty encoder relies on it).
+//! - waits are transitive, also through a stage of an encoder that did nothing. Apple's documentation doesn't guarantee
+//!   that. FUZZ_DOC=1 goes by the documentation instead ("A barrier orders work, not other barriers",
+//!   MTL4CommandEncoder): waits combine only through work; a queue barrier's `before` also covers later encoders, a
+//!   producer barrier's `after` also earlier ones.
 use super::*;
 use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
 use std::cell::{Cell, RefCell};
@@ -248,6 +250,11 @@ impl Bits {
 #[derive(Default)]
 struct Graph {
     before: Vec<Bits>,
+    /// FUZZ_DOC: whether the node has work (one without passes nothing on).
+    work: Vec<bool>,
+    doc: bool,
+    /// The open encoder has attachments.
+    attached: bool,
     /// Everything of the ended encoders, by stage, with what is before it.
     ended: [Bits; 4],
     /// What later encoders' stages wait for (producer barriers).
@@ -274,13 +281,15 @@ impl Graph {
             self.now[s] = self.before.len();
             self.own.push((s, self.before.len()));
             self.before.push(b);
+            // The attachments' load and store are fragment work wherever in the pass.
+            self.work.push(!self.doc || s == F && self.attached);
         }
     }
 
     fn own(&self, after: impl Iterator<Item = usize> + Clone) -> Bits {
         let mut b = Bits::default();
         for &(s, n) in &self.own {
-            if after.clone().any(|a| a == s) {
+            if self.work[n] && after.clone().any(|a| a == s) {
                 b.or(&self.before[n]);
                 b.set(n);
             }
@@ -318,7 +327,7 @@ pub struct Checked {
 /// The conflicting pairs of commands in `events` that nothing orders. `map`: record number -> item; `accesses`: an
 /// item's shader accesses; `find`: Metal resource -> memory.
 pub fn check<'a>(events: &[Ev], map: &[usize], accesses: &dyn Fn(usize) -> &'a Vec<Access>, find: &dyn Fn(usize) -> Option<u32>) -> Checked {
-    let mut g = Graph { strict: env("FUZZ_STRICT", 0) != 0, ..Default::default() };
+    let mut g = Graph { strict: env("FUZZ_STRICT", 0) != 0, doc: env("FUZZ_DOC", 0) != 0, ..Default::default() };
     let distrust = env("FUZZ_INPASS", 0) == 0;
     let mut touched: Vec<Touch> = Vec::new();
     let mut faults: Vec<Fault> = Vec::new();
@@ -346,17 +355,24 @@ pub fn check<'a>(events: &[Ev], map: &[usize], accesses: &dyn Fn(usize) -> &'a V
                 encoder += 1;
                 g.own.clear();
                 g.waits = g.later.clone();
-                g.segment_first();
                 attachments = att.iter().filter_map(|a| find(*a)).collect();
+                g.attached = !att.is_empty();
+                g.segment_first();
             }
             Ev::Queue(a, b) => {
                 let mut w = Bits::default();
                 stages(*a).for_each(|s| w.or(&g.ended[s]));
                 stages(*b).for_each(|s| g.waits[s].or(&w));
+                if g.doc {
+                    stages(*b).for_each(|s| g.later[s].or(&w));
+                }
                 g.segment();
             }
             Ev::Producer(a, b) => {
-                let w = g.own(stages(*a));
+                let mut w = g.own(stages(*a));
+                if g.doc {
+                    stages(*a).for_each(|s| w.or(&g.ended[s]));
+                }
                 stages(*b).for_each(|s| g.later[s].or(&w));
             }
             Ev::Encoder(a, b) => {
@@ -378,12 +394,21 @@ pub fn check<'a>(events: &[Ev], map: &[usize], accesses: &dyn Fn(usize) -> &'a V
                     }
                 }
                 let Ev::Cmd(_, what) = e else {
-                    for &(s, k) in &g.own {
+                    for &(s, k) in g.own.iter().filter(|o| g.work[o.1]) {
                         g.ended[s].or(&g.before[k]);
                         g.ended[s].set(k);
                     }
                     continue;
                 };
+                for s in match what {
+                    What::Copy(..) => &[B][..],
+                    What::Draw => &[V, F],
+                    What::Own if render => &[V, F],
+                    What::Dispatch | What::Own => &[D],
+                } {
+                    let k = g.now[*s];
+                    g.work[k] = true;
+                }
                 let mut one = |g: &Graph, mem, lo, hi, write, stage| add(g, Touch { mem, lo, hi, write, node: g.now[stage], stage, item, cmd: n, encoder, attachment: false });
                 match what {
                     What::Copy(s, d) => {
@@ -450,6 +475,7 @@ impl Graph {
         // `segment` looks at the current vertex node: a fresh one, so nothing of the encoder before leaks in.
         self.now[V] = self.before.len();
         self.before.push(self.waits[V].clone());
+        self.work.push(false);
         self.segment();
     }
 }

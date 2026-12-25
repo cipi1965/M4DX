@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! M4DX_COPY_TAIL on the GPU: a list ends with a copy or another pass of M4DX's own, and the next list of the call
 //! depends on work from before it. Each case has a slow writer, so a missing wait shows as old or mixed contents.
-//!   cargo test --release --lib copy_tail_on_the_gpu -- --ignored --nocapture      (M4DX_COPY_TAIL=0: without the fix)
+//!   cargo test --release --lib copy_tail_on_the_gpu -- --ignored --nocapture      (M4DX_COPY_TAIL=1: with the fix)
 //!   TAIL_RUNS=<n> runs per case (default 100)
 use super::*;
 use crate::handles::{Object, into_handle};

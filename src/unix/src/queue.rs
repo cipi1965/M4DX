@@ -3421,6 +3421,7 @@ impl Encoder {
                     // kept in the pass that opened here: the first draw that may write UAVs ends it.
                     if let Some(k) = &mut it.carry {
                         if c.state_after & 0x8 != 0 && !k.uav && (c.texture != 0 || k.uav_any) && barrier_mode() == 0 && pass_war() {
+                            crate::passlog::ev(|| format!("pw a {:x} {:x} {}", c.texture, c.state_before, k.uav_any as u8));
                             (k.keep_due, k.keep_war) = (true, true);
                         }
                         if c.state_before & 0x8 != 0 && k.uav && c.texture != 0 && pass_war() {
@@ -3449,6 +3450,7 @@ impl Encoder {
                         it.uav_out.push(c.texture);
                     }
                     let recent = it.sync.geo_recent;
+                    it.sync.partial = rec.len() >= size_of::<wire::m4dx_cmd_barrier_ext>() && read::<wire::m4dx_cmd_barrier_ext>(rec)?.subresource != u32::MAX;
                     it.sync.barrier(c.texture, c.state_before, c.state_after);
                     if hold && it.sync.geo_recent != recent {
                         it.hold_uav = true;
@@ -3468,7 +3470,7 @@ impl Encoder {
                         if it.sync.in_pass(ProtocolObject::from_ref(&**it.enc.as_ref().unwrap()), split) {
                             it.inpass_kept("b");
                             it.in_pass_due = false;
-                            it.geo_war |= pass_war() && c.texture != 0 && c.state_after & 0x8 != 0 && c.state_before & 0x41 != 0;
+                            it.geo_war |= pass_war() && c.texture != 0 && c.state_after & 0x8 != 0 && state_stages(c.state_before).intersects(MTLStages::Vertex);
                         } else if keep {
                             it.keep_due = true;
                             it.keep_war = c.state_after & 0x8 != 0;
@@ -5091,6 +5093,9 @@ impl Encoder {
             // Transitions kept in the pass at the end of the previous list: what they defer isn't in `recent`, and into
             // UNORDERED_ACCESS its next UAV-writing draw has to end it.
             let kept = k.keep_due && pass_war();
+            if kept && k.keep_war {
+                crate::passlog::ev(|| "pw c".to_string());
+            }
             if kept && k.keep_war || k.geo_uav || !it.sync.in_pass(e, inpass_split() && k.uav) {
                 crate::passlog::ev(|| format!("Kx uav geo={}", k.geo_uav));
                 return false;
@@ -5203,6 +5208,9 @@ impl Encoder {
         }
         // A UAV barrier was kept inside the pass (hold_uav): vertex-side UAV accesses can't wait in it.
         // The same for those that may read what has left UNORDERED_ACCESS since (`uav_out`).
+        if it.enc.is_some() && !(it.hold_uav && p.geo_uav_access) && p.geo_reads && !it.uav_out.is_empty() && it.sync.geo_pending() {
+            crate::passlog::ev(|| "pw out".to_string());
+        }
         if it.enc.is_some() && (it.hold_uav && p.geo_uav_access || p.geo_reads && !it.uav_out.is_empty() && it.sync.geo_pending()) {
             it.op = wire::M4DX_OP_BARRIER;
             it.end_render();
@@ -5229,6 +5237,7 @@ impl Encoder {
         // Vertex work of the pass may have read what this draw's vertex shader writes: no barrier in the pass orders those.
         if it.enc.is_some() && it.geo_war && p.geo_writes_uavs {
             let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
+            crate::passlog::ev(|| "pw geo".to_string());
             it.sync.need(geometry, geometry);
             it.op = wire::M4DX_OP_BARRIER;
             it.end_render();
@@ -6253,6 +6262,8 @@ struct Sync {
     held: Option<Box<HeldTail>>,
     /// Transitions whose waits the resource's next transition may have to repeat (Unmet).
     unmet: Vec<Unmet>,
+    /// The barrier being recorded is of one subresource: what `unmet` holds for the resource stays, for the others.
+    partial: bool,
     /// M4DX_DISPATCH_OVERLAP=1: what the dispatches of the open compute encoder access.
     dov: DispatchDeps,
     /// M4DX_RR_NARROW: `draw`'s buffer for a draw's resources, kept so draws don't allocate.
@@ -6440,7 +6451,7 @@ impl Default for Sync {
         let geo_wait = if narrow_stages() { MTLStages::All } else { MTLStages::empty() };
         let uav_access = if uav_track() { Sync::SHADERS } else { MTLStages::empty() };
         let start = Sync::slots(start.0, start.1);
-        Sync { inpass_rr: false, inpass_last: (MTLStages::empty(), MTLStages::empty()), pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_res: Vec::new(), rr: false, geo_drawn: false, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, uav_geo_deferred: true, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None, held: None, unmet: Vec::new(), dov: DispatchDeps::default(), rr_keys: Vec::new(), qcov: None, crun: None, rtf: None }
+        Sync { inpass_rr: false, inpass_last: (MTLStages::empty(), MTLStages::empty()), pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_res: Vec::new(), rr: false, geo_drawn: false, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, uav_geo_deferred: true, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None, held: None, unmet: Vec::new(), partial: false, dov: DispatchDeps::default(), rr_keys: Vec::new(), qcov: None, crun: None, rtf: None }
     }
 }
 
@@ -6663,7 +6674,7 @@ impl Sync {
         let here = state_stages(state) & (Sync::COMPUTE | MTLStages::Fragment);
         let bar = self.unmet.iter().find(|u| u.resource == 0).copied();
         self.note_unmet(resource, state, after | bar.map_or(MTLStages::empty(), |u| u.after), here);
-        if let (Some(b), Some(u), true) = (bar, self.unmet.last_mut(), after.is_empty()) {
+        if let (Some(b), Some(u), true) = (bar, self.unmet.last_mut(), after.is_empty() && !self.partial) {
             if u.resource == resource {
                 (u.taken, u.here) = (b.taken & here, b.here & here);
             }
@@ -6688,15 +6699,17 @@ impl Sync {
         if !sync_chain() {
             return;
         }
-        self.unmet.retain(|u| u.resource != resource);
+        let old = self.unmet.iter().position(|u| u.resource == resource).map(|i| self.unmet.remove(i)).filter(|_| self.partial);
         // The next transition waits for the state's own stages anyway.
-        if !state_stages(state).contains(after) || resource == 0 {
+        if !state_stages(state).contains(after) || resource == 0 || old.is_some() {
             if self.unmet.len() >= UNMET_MAX {
                 // Too many to keep: the oldest one's next transition waits for everything, as a wait of its own now.
                 let u = self.unmet.remove(0);
                 self.need_recorded(u.after | u.readers, Sync::COMPUTE | Sync::RENDER);
             }
-            self.unmet.push(Unmet { resource, after, before, taken: MTLStages::empty(), here: MTLStages::empty(), readers: MTLStages::empty() });
+            let none = MTLStages::empty();
+            let (a, b, readers) = old.map_or((none, none, none), |u| (u.after, u.before, u.readers));
+            self.unmet.push(Unmet { resource, after: after | a, before: before | b, taken: none, here: none, readers });
         }
     }
 
@@ -6705,6 +6718,7 @@ impl Sync {
         let (was, is) = (state_stages(before), state_stages(after));
         let more = was & !is;
         match self.unmet.iter_mut().find(|u| u.resource == resource) {
+            Some(u) if self.partial => u.readers |= more,
             Some(u) => {
                 if u.taken.intersects(was) {
                     // The work that took it is among the readers.
@@ -6968,6 +6982,9 @@ impl Sync {
                 // Census: transitions kept whole because a UAV barrier's geometry wait is still deferred.
                 crate::stats::barrier_kind("uav_track_keep", before as u64, after as u64);
             }
+        }
+        if !(unmet & !a).is_empty() {
+            crate::passlog::ev(|| format!("ux {resource:x} {before:x} {after:x} {:x} {:x}", a.0, (unmet & !a).0));
         }
         a |= unmet;
         if a == MTLStages::All && b == MTLStages::All {
@@ -7665,10 +7682,10 @@ fn narrow_stages() -> bool {
 /// render stages ends the pass when a draw of it may have written UAVs (Sync::in_pass `split`), instead of
 /// relying on in-pass barriers to order UAV accesses of different pixels; after draws that only read UAVs,
 /// the first later draw of the pass that may write UAVs ends it (Interp::inpass_war). Off: main's encoding
-/// exactly. On in the unit tests unless `=0` (sync_fuzz.rs).
+/// exactly.
 fn inpass_split() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_INPASS_SPLIT").map_or(cfg!(test), |v| v.trim() == "1"))
+    test_switches() || *V.get_or_init(|| std::env::var("M4DX_INPASS_SPLIT").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// M4DX_PASS_KEEP=1 (the default): a resource transition recorded while a render pass is open, that no draw
@@ -7703,14 +7720,14 @@ fn clear_fold_mode() -> u8 {
     } * defer_clears() as u8)
 }
 
-/// M4DX_COPY_TAIL=1 (opt-in; on in the unit tests unless `=0`): a copy, UAV clear or another pass of M4DX's own at the
+/// M4DX_COPY_TAIL=1 (opt-in): a copy, UAV clear or another pass of M4DX's own at the
 /// end of a list doesn't drop what the list hands on (SyncTail, Sync::tail). M4DX makes everything later wait for such
 /// a pass, but only within the list (SyncTail leaves its own waits out), and forgot what that wait covered: barriers
 /// recorded before it, render targets written, deferred geometry waits and UAV accesses (HeldTail). The encoding inside
 /// a list stays the same.
 fn copy_tail() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_COPY_TAIL").map_or(cfg!(test), |v| v.trim() == "1"))
+    test_switches() || *V.get_or_init(|| std::env::var("M4DX_COPY_TAIL").is_ok_and(|v| v.trim() == "1"))
 }
 
 fn clear_batch() -> bool {
@@ -7793,23 +7810,59 @@ fn relax(bit: u8) -> bool {
     v & bit != 0 && barrier_mode() == 0 && !list_sync_full()
 }
 
-/// M4DX_SYNC_CHAIN=1 (opt-in; on in the unit tests unless `=0`): a transition also waits for what the resource's
+/// M4DX_SYNC_CHAIN=1 (opt-in): a transition also waits for what the resource's
 /// transitions before it waited for, where no work has taken that wait yet (Unmet).
 fn sync_chain() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_SYNC_CHAIN").map_or(cfg!(test), |v| v.trim() == "1"))
+    test_switches() || *V.get_or_init(|| std::env::var("M4DX_SYNC_CHAIN").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// M4DX_PASS_WAR=1 (opt-in; on in the unit tests unless `=0`): ends a render pass where one of its draws may write as a
+/// M4DX_PASS_WAR=1 (opt-in): ends a render pass where one of its draws may write as a
 /// UAV what an earlier one reads (a pass continued from the previous list, or vertex shaders on both sides), and where
 /// one may read in the vertex shader what an earlier one wrote (after more than one transition, or some lists later).
 fn pass_war() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_PASS_WAR").map_or(cfg!(test), |v| v.trim() == "1"))
+    test_switches() || *V.get_or_init(|| std::env::var("M4DX_PASS_WAR").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Unmet entries kept at most (Sync::note_unmet).
 const UNMET_MAX: usize = 256;
+
+/// The unit tests run with the shipped defaults; one that tests the four sync switches together (M4DX_COPY_TAIL,
+/// M4DX_SYNC_CHAIN, M4DX_PASS_WAR, M4DX_INPASS_SPLIT) turns them on for its own thread (`Switches`).
+#[cfg(test)]
+fn test_switches() -> bool {
+    ALL_SWITCHES.get()
+}
+#[cfg(not(test))]
+#[inline(always)]
+fn test_switches() -> bool {
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    static ALL_SWITCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The four switches on, for what this thread encodes while it lives.
+#[cfg(test)]
+struct Switches;
+
+#[cfg(test)]
+impl Switches {
+    fn on() -> Switches {
+        ALL_SWITCHES.set(true);
+        Switches
+    }
+}
+
+#[cfg(test)]
+impl Drop for Switches {
+    fn drop(&mut self) {
+        ALL_SWITCHES.set(false);
+    }
+}
 
 const RELAX_Q: u8 = 1;
 const RELAX_C: u8 = 2;
@@ -8134,9 +8187,30 @@ mod tests {
         n
     }
 
+    /// M4DX_SYNC_CHAIN with barriers of single subresources: one's transition doesn't forget another's wait.
+    #[test]
+    fn chain_subresources() {
+        if !narrow_stages() || !uav_track() {
+            return;
+        }
+        let _on = Switches::on();
+        let mut s = first_list();
+        s.uav_access = MTLStages::Dispatch;
+        s.partial = true;
+        // Mip 0: written by a dispatch, to PIXEL_SHADER_RESOURCE; mip 1 the other way; mip 0 on to NON_PIXEL.
+        s.barrier(0x10, 0x8, 0x80);
+        s.barrier(0x10, 0x80, 0x8);
+        s.geo_wait = MTLStages::empty();
+        s.geo_res.clear();
+        s.barrier(0x10, 0x80, 0x40);
+        let geo = s.geo_res.iter().fold(s.geo_wait, |a, e| a | e.1);
+        assert!(geo.contains(MTLStages::Dispatch | MTLStages::Fragment), "{geo:?}");
+    }
+
     /// M4DX_COPY_TAIL: what M4DX's own wait (pending_all) covers goes on to the next list when no encoder took it.
     #[test]
     fn copy_tail_barriers() {
+        let _on = Switches::on();
         let has = |t: Option<(MTLStages, MTLStages)>, a, b| t.is_some_and(|t| t.0.contains(a) && t.1.contains(b));
         // Copy from T, T back to RENDER_TARGET, one or more copies.
         for copies in 1..4 {
@@ -8166,6 +8240,7 @@ mod tests {
 
     #[test]
     fn copy_tail_attachments() {
+        let _on = Switches::on();
         let mut s = first_list();
         s.attachments = vec![1, 2];
         s.pending_all();
@@ -8176,6 +8251,7 @@ mod tests {
 
     #[test]
     fn copy_tail_geometry_waits() {
+        let _on = Switches::on();
         if !narrow_stages() {
             return;
         }
@@ -8197,6 +8273,7 @@ mod tests {
 
     #[test]
     fn copy_tail_uav_accesses() {
+        let _on = Switches::on();
         if !uav_track() || !narrow_stages() {
             return;
         }
