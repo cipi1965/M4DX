@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-//! `M4DX_GPU_EVENT` (on by default since 2026-12-07, NOTES.md; `=0` restores the old path): no
-//! `MTLSharedEvent` signals on the app's queues in steady state.
+//! `M4DX_GPU_EVENT` (on by default since 2026-12-07, NOTES.md; `=0` restores the old path): the app's queues signal an
+//! `MTLSharedEvent` only for fences another queue has waited on, and before a queue Wait that is still open.
 //!
 //! On Apple8 (M2 Pro) every `MTLSharedEvent` signal a queue encodes idles the GPU for 10-23 µs, and a queue
 //! wait on a shared event whose value was signalled just before costs ~30 µs; a non-shared `MTLEvent`
@@ -9,7 +9,7 @@
 //! ID3D12CommandQueue::Signal (hzd4: ~28 + ~22 per frame).
 //!
 //! With the flag:
-//! - **Queue timeline:** not signalled. What the CPU needs from it (allocator, upload-ring and encode-context
+//! - **Queue timeline:** signalled only before a queue Wait that is still open, and before a Signal on the shared path. What the CPU needs from it (allocator, upload-ring and encode-context
 //!   reuse, the ExecuteCommandLists idle skip, deferred releases, `wait_idle`, timestamp jobs) comes from
 //!   the commit feedback handlers instead: `Timeline` keeps the highest value below which every commit
 //!   has completed (commits may complete out of order on an MTL4 queue, so it waits for the gaps).
@@ -25,6 +25,11 @@
 //!   feedback is held back until B goes on, although A's work is done (bench/fbcross.m; never with a shared event). If the
 //!   app needs A's fence value to end B's Wait, everything stands still until Metal drops B's Wait after ~4 s and the work
 //!   behind it runs early (research/queue_stall.md).
+//!   The swapchain's present queue still uses two (`ready`, `shown`, swapchain.rs), once each per frame. They can delay
+//!   feedback, and with it a fence value, but not for good: neither queue's wait there needs the app. `ready` n is signalled by the app's queue
+//!   before the present queue waits for it, and `shown` by the present queue once the display took a frame that is already handed over. An app
+//!   Wait on the app's queue can hold back both; fences signalled before it are on the GPU by then (`flush_before_wait`).
+//! - A queue Wait on a value the fence already has isn't encoded at all.
 //! - A Signal right after a queue Wait (no commit between) commits an empty command buffer first, so the
 //!   forward's commit comes after the wait.
 //! - **Before a queue Wait that may block** (`Queue::flush_before_wait`): Metal 4 holds back the commit feedback

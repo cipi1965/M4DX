@@ -593,6 +593,7 @@ impl Swapchain {
             }
             Err(e)
         };
+        q.order_across_wait(&mut st); // without a present queue `q` drew the frame the present pass reads
         q.mtl.waitForDrawable(as_drawable);
         let Some(cb) = q.begin(&mut st) else { return fail("no command buffer") };
         let r = if eyes == 2 && crate::stereo::mode() == crate::stereo::Mode::Reproject {

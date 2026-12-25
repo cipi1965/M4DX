@@ -179,7 +179,9 @@ pub const GATE_LATE_HOLD: usize = 92;
 pub const GATE_YIELDED: usize = 93;
 /// Waits for the queue's own earlier work, at the first commit after a queue Wait (count only; Queue::order_across_wait).
 pub const OWN_WAITS: usize = 94;
-const N_SLOTS: usize = 95;
+/// Queue Waits on a value the fence already had: not encoded (count only).
+pub const WAITS_REACHED: usize = 95;
+const N_SLOTS: usize = 96;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -194,7 +196,7 @@ const NAMES: [&str; N_SLOTS] = [
     "spec_dropped_encoders", "spec_dropped_barriers", "present_backpressure", "present_dropped",
     "gpu_event_wait_flushes", "fence_releases", "fence_release_deferred", "upscales",
     "gate_reached", "gate_encoded", "gate_released", "gate_refused_holding", "gate_refused_ahead", "gate_late_hold", "gate_yielded",
-    "own_waits",
+    "own_waits", "waits_reached",
 ];
 
 struct Slot {

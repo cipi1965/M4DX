@@ -10,7 +10,8 @@
 //   256: a queue wait before each commit, for an event the CPU signals 0-60 us after that commit   512: ... signals just before the wait
 //   1024: ... that another queue signals after the commit   2048: the barrier is an encoder (barrier both ways) in a command buffer of its own
 //   4096: after that wait one for the queue's own signal behind the last commit (T)   8192: the same before it   16384: ... after it, on a
-//   non-shared event   32768: an MTLFence from each commit to the next
+//   non-shared event   32768: an MTLFence from each commit to the next   65536: no signal behind the commits (T, U and O are off)
+//   131072: that signal is on a non-shared event   262144: the commits alternate between two queues (with 1: only the CPU's wait orders them)
 // 256, 512 and 1024 with 4: is the barrier enough when a queue wait stands between the two commits?
 // Mode 0 is the control that may fail (nothing orders the copies), 4 the one that must not.
 // Build: clang -O2 -fobjc-arc -framework Metal -framework Foundation bench/sigvis.m -o sigvis
@@ -65,7 +66,8 @@ int main(int argc, char **argv) {
     id<MTL4CommandQueue> q[3];
     for (int i = 0; i < 3; i++) { q[i] = [dev newMTL4CommandQueue]; [q[i] addResidencySet:rs]; }
     id<MTLSharedEvent> T = [dev newSharedEvent], U = [dev newSharedEvent], W = [dev newSharedEvent], D = [dev newSharedEvent];
-    id<MTLEvent> O = [dev newEvent];
+    id<MTLEvent> O = [dev newEvent], X = [dev newEvent];
+    uint64_t x = 0;
     static int fb, other;
     uint64_t t = 0, d = 0, wv = 0, *p = buf.contents, n = CELL / 8;
     double secs = argc > 1 ? atof(argv[1]) : 5;
@@ -91,8 +93,10 @@ int main(int argc, char **argv) {
                 if (mode & (256 | 512 | 1024)) [q[0] waitForEvent:W value:++wv];
                 if (mode & 4096) [q[0] waitForEvent:T value:t];
                 if (mode & 16384) [q[0] waitForEvent:O value:t];
-                commit(q[0], [dev newCommandAllocator], k, k + 1, barrier[k], &fb);
-                [q[0] signalEvent:T value:++t];
+                id<MTL4CommandQueue> c = q[(mode & 262144) && (k & 1) ? 1 : 0];
+                commit(c, [dev newCommandAllocator], k, k + 1, barrier[k], &fb);
+                if (mode & 131072) [c signalEvent:X value:++x];
+                else if (!(mode & 65536)) [c signalEvent:T value:++t];
                 if (mode & 32) [q[0] signalEvent:U value:t];
                 if (mode & 16384) [q[0] signalEvent:O value:t];
                 uint64_t end = now() + arc4random_uniform(60000);

@@ -477,13 +477,19 @@ impl Queue {
 
     /// `wait_gpu` on the fence's shared event.
     fn wait_shared_event(&self, st: &mut QueueState, f: &crate::device::Fence, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
-        st.waited = true;
         if crate::gpuevent::on() {
             crate::passlog::line(|| format!("Ws {value} {}", event.signaledValue()));
             f.note_shared_wait(event, value);
-            if event.signaledValue() < value {
-                self.flush_before_wait(st);
-            }
+        }
+        // Reached already: later commits may start now, so nothing goes on the Metal queue. (A shared event's value is signalled
+        // after the work before the signal. If a rewind lowers the fence later, the Wait was fulfilled before.)
+        if event.signaledValue() >= value {
+            crate::stats::count(crate::stats::WAITS_REACHED, 1);
+            return;
+        }
+        st.waited = true;
+        if crate::gpuevent::on() {
+            self.flush_before_wait(st);
         }
         self.order_across_wait(st);
         crate::stats::count(crate::stats::SHARED_WAITS, 1);
