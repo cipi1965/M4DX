@@ -9,7 +9,10 @@ Machine for everything below: M2 Pro 16-core GPU (Apple8), macOS 27.2.1, x86_64 
 
 ## Result
 
-**Less GPU time, but only as a pair, only on top of PR #360, and opt-in, not recommended as a default (a less even rhythm live, below):** `M4DX_TS_MERGE=pass` + `M4DX_EI_CARRY=1` with M4DX_COPY_TAIL, INPASS_SPLIT, PASS_WAR and ECL_WIDE on in both arms.
+**Use `M4DX_TS_MERGE=auto`** (opt-in; section "join only where a timestamp cut the pass"): Satisfactory's hub -8.0 % GPU time, first save -8.5 %, Artisan unchanged.
+It encodes the same passes in Satisfactory as the older pair `pass` + `M4DX_EI_CARRY=1`, which the rest of this page measured; those two are only for measurements now.
+
+**The pair: less GPU time, but only together, opt-in, not recommended as a default (a less even rhythm live, below):** `M4DX_TS_MERGE=pass` + `M4DX_EI_CARRY=1` with M4DX_COPY_TAIL, INPASS_SPLIT, PASS_WAR and ECL_WIDE on in both arms.
 **The times in this table and the live table below were taken with these four switches. The code now asks for a fifth, `M4DX_SYNC_CHAIN`** (below), which was off in both arms. The comparison stays fair;
 the fifth switch cost 0 to 0.4 % GPU time by itself (research/lost_waits.md). With all five there is one short live run (`satpace`, below).
 Recorded frames, 6 interleaved runs per arm, 95 % intervals (measured):
@@ -132,7 +135,7 @@ D3D12 takes a timestamp when all earlier work has finished at the bottom of the 
 
 ## The switch
 
-`M4DX_TS_MERGE=reuse` or `=pass` (which includes reuse); off by default; needs `M4DX_TS_INLINE` (default).
+`M4DX_TS_MERGE=auto` (recommended), or `=reuse` / `=pass` (which includes reuse) for measurements; off by default; needs `M4DX_TS_INLINE` (default).
 
 - `timestamps::work()` is called wherever queue.rs opens an encoder; a stamp may share the last slot only if that didn't happen since, in the same
   command buffer. No barrier of the app goes away: they stay with the encoder that takes them, as before.
@@ -177,6 +180,25 @@ One open point from the review: a join puts in a queue barrier only (`carry_in`)
 without it. The megabase replay's own noise (about 0.1 %) would hide a fault of that size. The other point is answered: a barrier in the middle of a pass does hold back the reading
 of indirect arguments, which the joins rely on (`indbar`, M2 Pro: without a barrier 60 of 60 draws missing, with any mid-pass barrier 0 of 60). With all four Hellblade, the menu and
 the first save are clean too (3 runs each, nothing above 8/255).
+
+## `M4DX_TS_MERGE=auto`: join only where a timestamp cut the pass
+
+`pass`, and a list that starts with an ExecuteIndirect continues the pass only if a timestamp stood between the two lists' draws (`Interp::stamped`, `stamp_between`);
+`M4DX_EI_CARRY` isn't needed. A timestamp makes everything after it wait, so a pass cut there costs the store, the load and the overlap of the next part's vertex work with
+this part's pixels. One cut at a bare list end keeps that overlap: in Artisan's G-buffer the second part's vertex work (1.67 ms) covers all of the first part's pixel work
+(0.75 ms), and joining the two loses more than the store and load save.
+
+Joins per frame in the recorded frames: Satisfactory hub 32.1, first save 15.6, walkway 33.8, all at a timestamp; Artisan 3, none at one; HZD and Hellblade 0. So `auto` encodes
+the unjoined passes in Artisan and those of `pass` + `M4DX_EI_CARRY=1` in Satisfactory. GPU ms, five sync switches in every arm, 6 rounds (Artisan 8), rotated order, 95 % intervals
+(M2 Pro, macOS 27.2.1, 2026-12-25):
+
+| | off | `pass` + `EI_CARRY` | `auto` |
+|---|---|---|---|
+| megabase, hub | 22.95 | -8.00 % +- 0.27 | -7.99 % +- 0.48 |
+| first save | 14.90 | -8.16 % +- 0.25 | -8.45 % +- 0.21 |
+| Artisan | 14.14 | **+1.51 % +- 0.70** | +0.08 % +- 0.16 |
+
+`sync_fuzz_order_joined_auto`: 90,000 programs, 0 missing orders, 288 joins with an ExecuteIndirect. Not run: a live game, the Wine timestamp tests.
 
 ## With the sync switches of PR #360
 
@@ -282,6 +304,6 @@ Pictures, timing and stamp order. The replayer in it is this branch + replay-loo
 
 ## Decisions for Gioele and Matteo
 
-1. Opt-in for now: a pair of timestamps around part of a pass reads 0, and the late pictures have to be settled first (`satinline`).
-2. Artisan gets about 2 % slower (two measurements: +1.3 +- 1.3 without, +2.0 +- 1.6 with the switches), cause not known. If it is ever switched on, then per game.
+1. Opt-in for now, and then only `auto`: a pair of timestamps around part of a pass reads 0, and the late pictures have to be settled first (`satinline`, `satcombo`).
+2. `pass` and `M4DX_EI_CARRY` stay as switches for measurements: together they make Artisan 1.5-2 % slower, `auto` doesn't.
 3. `M4DX_ECL_WIDE` should become a default whatever happens here: Artisan's frames show that a game can need that wait.
