@@ -628,9 +628,10 @@ impl Swapchain {
             q.mtl.signalEvent_value(ev, n);
         }
         let (done, last) = q.timeline_values(&st);
+        let tl = compare.is_some().then(|| q.timeline(&st));
         drop(st);
-        if let Some(c) = compare {
-            crate::stereo_compare::finish(c, last, || q.timeline_values(&q.lock_now()).0);
+        if let (Some(c), Some(tl)) = (compare, tl) {
+            crate::stereo_compare::finish(c, &tl, last);
         }
         verify_after(&mut ps, slot, done, last, q);
         crate::stereo::on_present(&self.back_buffers);
@@ -972,6 +973,7 @@ impl Drop for Swapchain {
         }
         // The present queue may still read back buffers and drawables.
         self.wait_present_idle();
+        crate::stereo_compare::flush();
         if let Some(mail) = self.pq.as_ref().and_then(|p| p.mail.as_ref()) {
             mail.st.lock().unwrap().stop = true;
             mail.cv.notify_all();

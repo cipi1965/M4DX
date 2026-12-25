@@ -186,6 +186,7 @@ fn on_the_gpu(which: Cases) {
             depth_clip: true,
             rootsig: None,
             needs_draw_params: false,
+            vb_slots: 0,
             skip: false,
             rt_formats: [28, 0, 0, 0, 0, 0, 0, 0],
             sample_count: 1,
