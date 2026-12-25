@@ -13,7 +13,7 @@
 //! GPU) for the clears it hasn't waited for yet. The clear queue waits for nothing, so this can't deadlock.
 //!
 //! Not covered: textures placed over a live resource (a clear would destroy its contents; D3D12 leaves the new one's
-//! undefined, and applications initialise aliased targets), textures that are neither render targets nor depth buffers, and CPU-visible ones (shared storage, not compressed).
+//! undefined, and applications initialise aliased targets), textures that are neither render targets nor depth buffers, and CPU-visible ones, placed or committed (shared storage, not compressed).
 //! `M4DX_TEX_ZERO=0` turns it off.
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -185,6 +185,35 @@ fn clear(cb: &ProtocolObject<dyn MTL4CommandBuffer>, t: &Texture) {
         }
         if let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) {
             enc.endEncoding();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Which new textures get a clear. Metal objects are made, no GPU work is committed.
+    use super::*;
+    use crate::device::{Buffer, Heap, TexShape};
+
+    fn pending(dev: &Device) -> usize {
+        dev.texinit.st.lock().unwrap().pending.len()
+    }
+
+    /// Placed target first, then a buffer over it that the CPU fills, then the first commit: the clear would run in that
+    /// commit and zero what the CPU wrote.
+    #[test]
+    fn no_clear_over_memory_the_cpu_can_write() {
+        const SIZE: u64 = 1 << 20;
+        let dev = Arc::new(Device::create().expect("Metal device"));
+        let shape = TexShape::simple_2d(64, 64, 28, wire::M4DX_TEXTURE_RENDER_TARGET);
+        for (kind, clears) in [(wire::M4DX_HEAP_READBACK, 0), (wire::M4DX_HEAP_UPLOAD, 0), (wire::M4DX_HEAP_DEFAULT, 1)] {
+            let heap = Arc::new(Heap::create(&dev, SIZE, kind).expect("heap"));
+            let t = Arc::new(Texture::create_shaped(&dev, &shape, Some((&heap, 0))).expect("texture"));
+            let before = pending(&dev);
+            created(&t, shape.flags);
+            let b = Buffer::create_placed(&heap, SIZE, 0).expect("buffer");
+            assert_eq!(b.cpu_ptr != 0, kind != wire::M4DX_HEAP_DEFAULT);
+            assert_eq!(pending(&dev) - before, clears, "heap kind {kind}");
         }
     }
 }
