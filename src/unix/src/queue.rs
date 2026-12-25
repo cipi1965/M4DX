@@ -3242,32 +3242,28 @@ impl Encoder {
                     let c = read::<wire::m4dx_cmd_root_handle>(rec)?;
                     let rs = unsafe { handles::rootsig(c.handle) };
                     let r = &mut it.root[(c.compute != 0) as usize];
-                    // The signature that is set already: every argument keeps its value (below), so nothing changes.
-                    if let (Some(old), Some(new)) = (&r.sig, &rs) {
-                        if Arc::ptr_eq(old, new) {
-                            bytes = &bytes[size..];
-                            continue;
-                        }
-                    }
                     // D3D12 leaves root arguments undefined after a root signature change, but
                     // native drivers keep each argument whose parameter has the same type in both
                     // (constants: the values both hold), and apps rely on it (vkd3d-proton
                     // test_update_descriptor_tables_after_root_signature_change,
                     // test_uninit_root_parameters).
-                    let mut data = vec![0; rs.as_ref().map_or(0, |x| x.tlab_size as usize)];
-                    if let (Some(old), Some(new)) = (&r.sig, &rs) {
-                        for i in 0..old.offsets.len().min(new.offsets.len()) {
-                            if old.param_kind(i).map(|k| k.0) != new.param_kind(i).map(|k| k.0) {
-                                continue;
-                            }
-                            let n = old.param_size(i).min(new.param_size(i));
-                            let (a, b) = (old.offsets[i] as usize, new.offsets[i] as usize);
-                            if let (Some(src), Some(dst)) = (r.data.get(a..a + n), data.get_mut(b..b + n)) {
-                                dst.copy_from_slice(src);
+                    // The signature that is set already keeps every argument: nothing to carry over.
+                    if !matches!((&r.sig, &rs), (Some(a), Some(b)) if Arc::ptr_eq(a, b)) {
+                        let mut data = vec![0; rs.as_ref().map_or(0, |x| x.tlab_size as usize)];
+                        if let (Some(old), Some(new)) = (&r.sig, &rs) {
+                            for i in 0..old.offsets.len().min(new.offsets.len()) {
+                                if old.param_kind(i).map(|k| k.0) != new.param_kind(i).map(|k| k.0) {
+                                    continue;
+                                }
+                                let n = old.param_size(i).min(new.param_size(i));
+                                let (a, b) = (old.offsets[i] as usize, new.offsets[i] as usize);
+                                if let (Some(src), Some(dst)) = (r.data.get(a..a + n), data.get_mut(b..b + n)) {
+                                    dst.copy_from_slice(src);
+                                }
                             }
                         }
+                        r.data = data;
                     }
-                    r.data = data;
                     if let Some((slot, va)) = rs.as_ref().and_then(|x| x.static_table) {
                         r.data[slot as usize..slot as usize + 8].copy_from_slice(&va.to_le_bytes());
                     }
@@ -7753,6 +7749,33 @@ mod tests {
 
     fn list(ops: &[u32]) -> Vec<u8> {
         ops.iter().flat_map(|&o| rec(o)).collect()
+    }
+
+    /// SET_VERTEX_BUFFERS sets exactly the slots of the record, never past the end, and refuses a short record.
+    #[test]
+    fn vertex_buffer_records() {
+        let mut c: wire::m4dx_cmd_set_vertex_buffers = unsafe { std::mem::zeroed() };
+        for i in 0..32 {
+            c.vb[i].gpu_va = 100 + i as u64;
+            c.vb[i].stride = i as u32;
+        }
+        let run = |start: u32, count: u32, cut: usize| {
+            let mut c = c;
+            (c.start, c.count) = (start, count);
+            let rec = unsafe { std::slice::from_raw_parts(&c as *const _ as *const u8, size_of_val(&c) - cut) };
+            let mut vbs: [wire::m4dx_vertex_buffer_view; 32] = unsafe { std::mem::zeroed() };
+            vbs.iter_mut().for_each(|v| v.gpu_va = 7);
+            set_vertex_buffers(&mut vbs, rec).map(|_| vbs.map(|v| (v.gpu_va, v.stride)))
+        };
+        for (start, count) in [(0, 0), (0, 1), (3, 5), (30, 5), (0, 32), (0, 99), (31, 1), (32, 1), (u32::MAX, 2)] {
+            let v = run(start, count, 0).unwrap();
+            for (slot, got) in v.iter().enumerate() {
+                let i = slot as i64 - start as i64;
+                let want = if i >= 0 && i < count.min(32) as i64 { (100 + i as u64, i as u32) } else { (7, 0) };
+                assert_eq!(*got, want, "start {start} count {count} slot {slot}");
+            }
+        }
+        assert!(run(0, 1, 1).is_err());
     }
 
     #[test]
