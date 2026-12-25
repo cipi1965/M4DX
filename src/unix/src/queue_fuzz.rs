@@ -8,7 +8,8 @@
 //! `cargo test --release --lib queue_fuzz -- --ignored --nocapture --test-threads=1`
 //! QF_ROUNDS, QF_SEED, QF_ONLY=<round,...>: which random rounds. QF_CALLS=serial: one thread calls for all queues (default: one
 //! thread per queue). QF_NOMIX=1: no CPU Signals on the fence the queues share. QF_FILE: programs to run instead, one per
-//! line (`Prog::parse`), QF_REPEAT times each. QF_STOP=1: end at the first stall. QF_PRINT=1: print stalled programs.
+//! line (`Prog::parse`), QF_REPEAT times each. QF_STOP=1: end at the first stall. QF_PRINT=1: print failed programs.
+//! QF_SHOW=1: only print the programs of QF_ONLY. QF_TRACE=1: also what went onto the Metal queues.
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
@@ -420,6 +421,12 @@ impl Rig {
             let got = unsafe { (((self.mid.1 + k * CELL) as *const u64).read_volatile(), ((self.mid.1 + (k + 1) * CELL - 8) as *const u64).read_volatile()) };
             if got != (want, want) {
                 bad += 1;
+                if bad == 1 {
+                    if std::env::var_os("QF_PRINT").is_some() {
+                        println!("PROG {}", prog.print());
+                    }
+                    trace::print();
+                }
                 println!("BAD round {r} cell {k}: {:x} {:x}, not {want:x}", got.0, got.1);
             }
         }
@@ -478,8 +485,7 @@ fn env(k: &str, d: u64) -> u64 {
 }
 
 /// Runs programs one after the other: (stalls, copies with wrong data).
-fn run_all(progs: impl Iterator<Item = (u64, Prog)>) -> (usize, usize) {
-    let serial = std::env::var("QF_CALLS").is_ok_and(|v| v == "serial");
+fn run_all(progs: impl Iterator<Item = (u64, Prog)>, serial: bool) -> (usize, usize) {
     let rig = Rig::new();
     let (mut n, mut stalls, mut wrong, mut worst) = (0, 0, 0, Duration::ZERO);
     for (r, p) in progs {
@@ -497,6 +503,9 @@ fn run_all(progs: impl Iterator<Item = (u64, Prog)>) -> (usize, usize) {
             }
         } else {
             worst = worst.max(t);
+            if t > STALL / 4 {
+                println!("LONG round {r}: {:.0} ms", t.as_secs_f64() * 1e3);
+            }
         }
         let errors = trace::ERRORS.load(SeqCst);
         assert_eq!(errors, 0, "GPU error in round {r}: stop");
@@ -509,17 +518,40 @@ fn run_all(progs: impl Iterator<Item = (u64, Prog)>) -> (usize, usize) {
 #[test]
 #[ignore = "needs the GPU for itself, minutes"]
 fn random_programs() {
+    let serial = std::env::var("QF_CALLS").is_ok_and(|v| v == "serial");
     let r = if let Ok(f) = std::env::var("QF_FILE") {
         let n = env("QF_REPEAT", 1);
         let l: Vec<Prog> = std::fs::read_to_string(f).unwrap().lines().filter(|l| !l.is_empty()).map(Prog::parse).collect();
-        run_all((0..n).flat_map(|i| l.iter().enumerate().map(move |(k, p)| (i * 1000 + k as u64, p.clone())).collect::<Vec<_>>()))
+        run_all((0..n).flat_map(|i| l.iter().enumerate().map(move |(k, p)| (i * 1000 + k as u64, p.clone())).collect::<Vec<_>>()), serial)
     } else {
         let (seed, mix) = (env("QF_SEED", 1), std::env::var_os("QF_NOMIX").is_none());
         let only: Vec<u64> = std::env::var("QF_ONLY").map(|l| l.split(',').map(|x| x.parse().unwrap()).collect()).unwrap_or_default();
         let n = env("QF_ROUNDS", 50);
-        run_all((0..n).map(|i| if only.is_empty() { i } else { only[i as usize % only.len()] }).map(|r| (r, random(seed, r, mix))))
+        if std::env::var_os("QF_SHOW").is_some() {
+            only.iter().for_each(|&r| println!("{}", random(seed, r, mix).print()));
+            return;
+        }
+        run_all((0..n).map(|i| if only.is_empty() { i } else { only[i as usize % only.len()] }).map(|r| (r, random(seed, r, mix))), serial)
     };
     assert_eq!(r, (0, 0), "stalls, wrong copies");
+}
+
+/// The reduced programs, each on its own, called from one thread per queue and from one thread (research/queue_stall.md).
+#[test]
+#[ignore = "needs the GPU for itself, seconds"]
+fn reduced_programs() {
+    let mut p: Vec<String> = [
+        // A Wait on the event of a queue that was asked for a higher value, and itself needs this Wait to end.
+        "0w0:2 0s0:3 1z500 1w0:1 1s0:2 cz3000 cs0:1",
+        "0w0:2 0s0:3 1z500 1w0:1 1s0:2 2z3000 2s0:1",
+        // Queue 0's work done, but not reported while queue 1, whose event it waited on, sits in a Wait.
+        "cf0 cs4:1 1w4:1 1u0:1 1s1:1 1w3:1 1u0:3 1s1:2 0w4:1 0w1:1 0u0:2 0s0:1 cb0:1 cs3:1",
+    ].map(String::from).into();
+    // `a_forward_behind_a_shared_signal`: queue 0 signals fence 4 (another queue waits on it) and then fence 0 after one commit, and waits
+    // for the CPU, which waits for fence 0. The pause has to end between the GPU's signal and the commit's feedback.
+    p.extend((0..60).map(|i| format!("1w4:1 cf0 cz1000 cs5:1 0w5:1 0u0:0 0s4:1 0s0:1 0z{} 0w3:1 cb0:1 cs3:1", i * 5)));
+    let l: Vec<(u64, Prog)> = (0..5).flat_map(|i| p.iter().enumerate().map(move |(k, p)| (i * 1000 + k as u64, Prog::parse(p))).collect::<Vec<_>>()).collect();
+    assert_eq!((run_all(l.iter().cloned(), false), run_all(l.into_iter(), true)), ((0, 0), (0, 0)), "(stalls, wrong copies) per queue and from one thread");
 }
 
 /// The checker itself, on programs whose answer is known. Needs no GPU.

@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// sigvis: once the CPU sees a queue's shared-event signal behind a commit, may the next commit read that commit's writes
+// WITHOUT a barrier? (No Wine, no M4DX. M4DX leaves its ExecuteCommandLists barrier out when the queue looks idle.) Each round is a
+// chain of 60 commits, each copying 256 KB from cell k to k + 1; the CPU then compares every cell with the first. Bits of `mode`:
+//   1: before the next commit the CPU waits for the event signalled behind this one   2: ... for its feedback   (0: neither)
+//   4: each commit starts with a queue barrier   8: two other queues copy other cells all the time
+//   16: up to 100 us pause after that wait   32: a second signal behind each commit, on another shared event
+//   64: the CPU's wait is not for this commit but only a look: barrier only if the event isn't there yet (what M4DX does)
+//   128: as 64, looking at the feedback
+// Mode 0 is the control that may fail (nothing orders the copies), 4 the one that must not.
+// Build: clang -O2 -fobjc-arc -framework Metal -framework Foundation bench/sigvis.m -o sigvis
+// Usage: sigvis <seconds per mode> <mode>...
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+enum { CELL = 256 << 10, N = 60 };
+static id<MTLDevice> dev;
+static id<MTLBuffer> buf;
+static int errors;
+
+static void commit(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> a, int from, int to, BOOL barrier, int *done) {
+    id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
+    [cb beginCommandBufferWithAllocator:a];
+    id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+    if (barrier) [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    [e copyFromBuffer:buf sourceOffset:from * CELL toBuffer:buf destinationOffset:to * CELL size:CELL];
+    [e endEncoding];
+    [cb endCommandBuffer];
+    MTL4CommitOptions *o = [MTL4CommitOptions new];
+    [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)a; if (f.error) __sync_fetch_and_add(&errors, 1); __atomic_fetch_add(done, 1, __ATOMIC_RELEASE); }];
+    id<MTL4CommandBuffer> l[1] = { cb };
+    [q commit:l count:1 options:o];
+}
+
+static uint64_t now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+int main(int argc, char **argv) {
+    dev = MTLCreateSystemDefaultDevice();
+    buf = [dev newBufferWithLength:(N + 5) * CELL options:MTLResourceStorageModeShared];
+    id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+    [rs addAllocation:buf]; [rs commit]; [rs requestResidency];
+    id<MTL4CommandQueue> q[3];
+    for (int i = 0; i < 3; i++) { q[i] = [dev newMTL4CommandQueue]; [q[i] addResidencySet:rs]; }
+    id<MTLSharedEvent> T = [dev newSharedEvent], U = [dev newSharedEvent], D = [dev newSharedEvent];
+    static int fb, other;
+    uint64_t t = 0, d = 0, *p = buf.contents, n = CELL / 8;
+    double secs = argc > 1 ? atof(argv[1]) : 5;
+    for (int m = 2; m < argc; m++) {
+        int mode = atoi(argv[m]), slow = 0, rounds = 0, bad = 0, badfree = 0, links = 0, freel = 0;
+        uint64_t stop = now() + (uint64_t)(secs * 1e9);
+        for (; now() < stop && !errors && !slow; rounds++) @autoreleasepool {
+            uint64_t v = ((uint64_t)(mode + 1) << 32) | (uint64_t)(rounds + 1);
+            for (uint64_t i = 0; i < n; i++) p[i] = v;
+            memset(p + n, 0xDD, N * CELL);
+            fb = other = 0;
+            int others = 0;
+            BOOL barrier[N];
+            for (int k = 0; k < N; k++) {
+                if ((mode & 8) && k % 4 == 0) for (int i = 1; i < 3; i++, others++) commit(q[i], [dev newCommandAllocator], N + 2 * i - 1, N + 2 * i, NO, &other);
+                BOOL seen = mode & 128 ? __atomic_load_n(&fb, __ATOMIC_ACQUIRE) >= k : T.signaledValue >= t;
+                barrier[k] = (mode & 4) || ((mode & 192) && !seen);
+                commit(q[0], [dev newCommandAllocator], k, k + 1, barrier[k], &fb);
+                [q[0] signalEvent:T value:++t];
+                if (mode & 32) [q[0] signalEvent:U value:t];
+                uint64_t end = now() + 1000000000ull;
+                while (((mode & 1) && T.signaledValue < t) || ((mode & 2) && __atomic_load_n(&fb, __ATOMIC_ACQUIRE) <= k)) if (now() > end) { slow = 1; break; }
+                if (mode & 16) { end = now() + arc4random_uniform(100000); while (now() < end); }
+            }
+            for (int i = 0; i < 3; i++) { [q[i] signalEvent:D value:++d]; if (![D waitUntilSignaledValue:d timeoutMS:3000]) slow = 1; }
+            while (__atomic_load_n(&fb, __ATOMIC_ACQUIRE) < N || __atomic_load_n(&other, __ATOMIC_ACQUIRE) < others) usleep(20);
+            // Only the first wrong cell of a chain counts: the ones behind it copied its fault.
+            for (int k = 0; k < N; k++) {
+                links++; freel += !barrier[k];
+                uint64_t w = 0, a = n, b = 0;
+                for (uint64_t i = 0; i < n; i++) if (p[(k + 1) * n + i] != v) { w++; if (i < a) a = i; b = i; }
+                if (!w) continue;
+                if (bad++ < 4) printf("  round %d link %d (barrier %d): %llu of %llu words wrong, %llu..%llu\n", rounds, k, barrier[k], w, n, a, b);
+                badfree += !barrier[k];
+                break;
+            }
+        }
+        printf("mode %3d: %d of %d chains wrong, %d at a link without a barrier; %d links, %d without a barrier; slow %d, GPU errors %d\n", mode, bad, rounds, badfree, links, freel, slow, errors);
+        fflush(stdout);
+        if (errors) return 3;
+    }
+    return 0;
+}

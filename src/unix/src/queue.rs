@@ -692,7 +692,10 @@ impl Queue {
     /// on the GPU yet (whatever else waits for held-back feedback, allocator and upload-ring reuse, deferred releases,
     /// only waits longer). M4DX_GPU_EVENT_FLUSH=0: off.
     fn flush_before_wait(&self, st: &mut QueueState) {
-        if !crate::gpuevent::flush_on() || st.tl.value() >= st.next_value || !st.tl.has_unsignalled_forwards() {
+        // Not left out when only `tl.value()` says the GPU is done: a Signal on the shared path has signalled the timeline event on
+        // the GPU then, and forwards registered after it (a second fence, the same commit) still need the feedback, which the
+        // Wait would hold back (queue_fuzz.rs, `a_forward_behind_a_shared_signal`).
+        if !crate::gpuevent::flush_on() || !st.tl.has_unsignalled_forwards() {
             return;
         }
         crate::stats::count(crate::stats::GPU_EVENT_WAIT_FLUSHES, 1);
@@ -766,7 +769,10 @@ impl Queue {
         if list_sync_full() || barrier_mode() == 2 {
             return false;
         }
-        !(ecl_idle_skip() && st.tl.value() >= st.next_value)
+        let idle = ecl_idle_skip() && st.tl.value() >= st.next_value;
+        #[cfg(test)]
+        crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("list after {}: barrier {}", st.next_value, !idle));
+        !idle
     }
 
     /// Ends and commits a command buffer started with `begin`, then advances the timeline.
