@@ -651,7 +651,7 @@ mod slot_tests {
             by_slot[n] = Some(name);
         }
         for (n, c) in by_slot.iter().enumerate() {
-            let Some(c) = c else {
+            let Some(c) = *c else {
                 assert_eq!(NAMES[n], "", "slot {n} has no constant");
                 continue;
             };
