@@ -1208,7 +1208,9 @@ fn unordered_digest(w: &World, ctx: &mut EncodeContext, l: &Lowered, digest: &mu
         let lists: Vec<&[u8]> = lists.iter().map(|l| &l[..]).collect();
         let ecl = crate::discard::Ecl { scan: crate::discard::Scan::build(&lists), ..Default::default() };
         trace::start();
-        let r = ctx.encode_lists(&lists, (0, 1), Some(SyncTail::default()), Some(ecl), true);
+        // Nothing is committed, so upload memory may be reused at once (done = retire): with a later `retire` every program
+        // would keep its megabytes until the GPU runs out of memory.
+        let r = ctx.encode_lists(&lists, (1, 1), Some(SyncTail::default()), Some(ecl), true);
         let events = trace::stop();
         assert!(r.is_ok(), "encode: {:?}", r.err());
         *digest = trace::digest(&events, *digest);

@@ -7665,10 +7665,10 @@ fn narrow_stages() -> bool {
 /// render stages ends the pass when a draw of it may have written UAVs (Sync::in_pass `split`), instead of
 /// relying on in-pass barriers to order UAV accesses of different pixels; after draws that only read UAVs,
 /// the first later draw of the pass that may write UAVs ends it (Interp::inpass_war). Off: main's encoding
-/// exactly.
+/// exactly. On in the unit tests unless `=0` (sync_fuzz.rs).
 fn inpass_split() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_INPASS_SPLIT").is_ok_and(|v| v.trim() == "1"))
+    *V.get_or_init(|| std::env::var("M4DX_INPASS_SPLIT").map_or(cfg!(test), |v| v.trim() == "1"))
 }
 
 /// M4DX_PASS_KEEP=1 (the default): a resource transition recorded while a render pass is open, that no draw

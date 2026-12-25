@@ -7,7 +7,8 @@
 //!   earlier encoders; at the encoder's start it also covers the attachments' load;
 //! - a producer barrier makes the `before` stages of all later encoders wait for the `after` stages of the encoder so far;
 //! - an encoder barrier orders commands of one encoder; not fragment work before vertex work;
-//! - FUZZ_INPASS=1: an encoder barrier between fragment work of one pass isn't relied on (sync_fuzz_in_pass);
+//! - not fragment work after fragment work of one pass either: at other pixels it has no effect on an M2 Pro
+//!   (sync_fuzz_in_pass; FUZZ_INPASS=1: relied on);
 //! - Apple GPUs run the vertex work of a whole render encoder before its fragment work (FUZZ_STRICT=1: not relied on);
 //! - waits are transitive, also through a stage of an encoder that did nothing (the ExecuteCommandLists
 //!   barrier's empty encoder relies on it).
@@ -318,7 +319,7 @@ pub struct Checked {
 /// item's shader accesses; `find`: Metal resource -> memory.
 pub fn check<'a>(events: &[Ev], map: &[usize], accesses: &dyn Fn(usize) -> &'a Vec<Access>, find: &dyn Fn(usize) -> Option<u32>) -> Checked {
     let mut g = Graph { strict: env("FUZZ_STRICT", 0) != 0, ..Default::default() };
-    let distrust = env("FUZZ_INPASS", 0) != 0;
+    let distrust = env("FUZZ_INPASS", 0) == 0;
     let mut touched: Vec<Touch> = Vec::new();
     let mut faults: Vec<Fault> = Vec::new();
     let (mut render, mut encoder, mut item) = (false, 0, 0);
