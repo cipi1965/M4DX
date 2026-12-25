@@ -184,6 +184,7 @@ fn on_the_gpu(which: Cases) {
     let kernel = |n: &str| {
         let any = || crate::uavres::UavUse { access: true, writes: true, any: true, ..Default::default() };
         into_handle(Object::ComputePipeline(Arc::new(crate::pipeline::ComputePipeline {
+            device: device.clone(),
             state: crate::pso_defer::Lazy::ready(device.mtl.newComputePipelineStateWithFunction_error(&f(n)).expect("kernel")),
             tg_size: MTLSize { width: 64, height: 1, depth: 1 },
             rootsig: None,
@@ -209,6 +210,7 @@ fn on_the_gpu(which: Cases) {
         ds.setDepthWriteEnabled(true);
         let ds = depth.then(|| Mtl(device.mtl.newDepthStencilStateWithDescriptor(&ds).expect("depth state")));
         into_handle(Object::Pipeline(Arc::new(crate::pipeline::Pipeline {
+            device: device.clone(),
             state: crate::pso_defer::Lazy::ready(device.mtl.newRenderPipelineStateWithDescriptor_error(&d).expect("pipeline")),
             depth_stencil: [ds, None, None, None],
             cull: MTLCullMode::None,
