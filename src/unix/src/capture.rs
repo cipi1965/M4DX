@@ -63,6 +63,9 @@ pub mod fmt {
     pub const K_BBID: u32 = 7; // swapchain seq u64, index u64, old resource id u64
     pub const MARK_WINDOW: u32 = 1;
     pub const MARK_END: u32 = 2;
+    /// `extra` of a texture creation (since 2026-12-24): this bit, the MTLTextureUsage it was created with (low 32
+    /// bits) and M4DX_RT_COMPRESS's decision (bit 32). The heap contents are raw, so they only fit that layout.
+    pub const EXTRA_LAYOUT: u64 = 1 << 63;
     /// K_TEX index for a plain texture (otherwise the back buffer index of a swapchain).
     pub const TEX_SELF: u32 = u32::MAX;
 
@@ -452,6 +455,8 @@ struct St {
     diff_secs: f64,
     calls: u64,
     warned_msaa: u32,
+    /// Private heap memory without a live resource, not written.
+    unused_bytes: u64,
 }
 unsafe impl Send for St {}
 
@@ -495,6 +500,7 @@ fn with_state<R>(f: impl FnOnce(&mut St) -> R) -> R {
             diff_secs: 0.0,
             calls: 0,
             warned_msaa: 0,
+            unused_bytes: 0,
         }
     });
     f(st)
@@ -578,6 +584,12 @@ fn extra_of(call: u32, params: &[u8]) -> u64 {
         let p: wire::m4dx_heap_create_params = rd(params);
         if let Some(h) = unsafe { handles::heap(p.out_heap) } {
             return h.va;
+        }
+    }
+    if call == wire::M4DX_CALL_TEXTURE_CREATE {
+        let p: wire::m4dx_texture_create_params = rd(params);
+        if let Some(t) = unsafe { handles::texture(p.texture) } {
+            return EXTRA_LAYOUT | (t.rtc.as_ref().is_some_and(|r| r.compressed) as u64) << 32 | t.mtl.usage().bits() as u64;
         }
     }
     0
@@ -845,9 +857,10 @@ fn flush_pending(st: &mut St, sg: &mut Stager, pending: &mut Vec<Pending>) {
     sg.used = 0;
 }
 
-/// Raw copy of `len` bytes of a private buffer, in staging-sized pieces.
-fn stage_buffer(st: &mut St, sg: &mut Stager, pending: &mut Vec<Pending>, kind: u32, seq: u64, buf: &ProtocolObject<dyn MTLBuffer>, len: usize) {
-    let mut off = 0;
+/// Raw copy of bytes `start..len` of a private buffer, in staging-sized pieces.
+#[allow(clippy::too_many_arguments)]
+fn stage_buffer(st: &mut St, sg: &mut Stager, pending: &mut Vec<Pending>, kind: u32, seq: u64, buf: &ProtocolObject<dyn MTLBuffer>, start: usize, len: usize) {
+    let mut off = start;
     while off < len {
         if sg.used >= STAGING {
             flush_pending(st, sg, pending);
@@ -993,7 +1006,12 @@ fn begin_window(st: &mut St) {
                     }
                 } else if h.kind == wire::M4DX_HEAP_DEFAULT {
                     if let Some(alias) = heap_alias(&h) {
-                        stage_buffer(st, &mut sg, &mut pending, h.kind, r.seq, &alias, h.size as usize);
+                        // Only memory a live resource covers: what is left in the gaps belongs to released ones.
+                        let used = h.used_ranges(1 << 20);
+                        st.unused_bytes += h.size - used.iter().map(|(a, b)| b - a).sum::<u64>();
+                        for (a, b) in used {
+                            stage_buffer(st, &mut sg, &mut pending, h.kind, r.seq, &alias, a as usize, b as usize);
+                        }
                         flush_pending(st, &mut sg, &mut pending); // the alias dies here
                     }
                 }
@@ -1008,7 +1026,7 @@ fn begin_window(st: &mut St) {
                     st.record(K_SNAP, *kind, &[&r.seq.to_le_bytes(), &0u64.to_le_bytes(), cur]);
                     st.regions.push(Region { seq: r.seq, ptr: b.cpu_ptr as *mut u8, len, shadow: cur.to_vec(), alive: RegionOwner::Buffer(Arc::downgrade(&b)), _alias: None });
                 } else {
-                    stage_buffer(st, &mut sg, &mut pending, *kind, r.seq, &b.mtl, len);
+                    stage_buffer(st, &mut sg, &mut pending, *kind, r.seq, &b.mtl, 0, len);
                 }
             }
             Obj::Texture(t) => {
@@ -1053,7 +1071,7 @@ fn end_window(st: &mut St) {
     let secs = st.t_start.map_or(0.0, |t| t.elapsed().as_secs_f64());
     let env: Vec<String> = std::env::vars().filter(|(k, _)| k.starts_with("M4DX_")).map(|(k, v)| format!("{:?}: {:?}", k, v)).collect();
     let meta = format!(
-        "{{\n  \"format\": \"M4DXCAP1\",\n  \"wire_version\": {},\n  \"build_id\": {:?},\n  \"start_present\": {},\n  \"frames\": {},\n  \"calls\": {},\n  \"bytes\": {},\n  \"snapshot_bytes\": {},\n  \"snapshot_secs\": {:.2},\n  \"window_mem_bytes\": {},\n  \"window_secs\": {:.2},\n  \"diff_secs\": {:.2},\n  \"cpu_regions\": {},\n  \"env\": {{ {} }}\n}}\n",
+        "{{\n  \"format\": \"M4DXCAP1\",\n  \"wire_version\": {},\n  \"build_id\": {:?},\n  \"start_present\": {},\n  \"frames\": {},\n  \"calls\": {},\n  \"bytes\": {},\n  \"snapshot_bytes\": {},\n  \"heap_bytes_unused\": {},\n  \"snapshot_secs\": {:.2},\n  \"window_mem_bytes\": {},\n  \"window_secs\": {:.2},\n  \"diff_secs\": {:.2},\n  \"cpu_regions\": {},\n  \"msaa_not_captured\": {},\n  \"tex_usage_narrow\": {},\n  \"rt_compress\": {},\n  \"env\": {{ {} }}\n}}\n",
         wire::M4DX_WIRE_VERSION,
         crate::BUILD_ID,
         st.presents,
@@ -1061,11 +1079,15 @@ fn end_window(st: &mut St) {
         st.calls,
         st.written,
         st.snapshot_bytes,
+        st.unused_bytes,
         st.snapshot_secs,
         st.mem_bytes,
         secs,
         st.diff_secs,
         st.regions.len(),
+        st.warned_msaa,
+        crate::formats::tex_usage_narrow(),
+        if crate::rtc::on() { crate::rtc::mode() } else { 0 },
         env.join(", ")
     );
     let _ = std::fs::write(st.dir.join("meta.json"), meta);
