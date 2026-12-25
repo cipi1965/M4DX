@@ -347,6 +347,8 @@ def main():
         print(f"  {why:10}  {n:8d} entries  {gb(b):>9} freed" + (f"  ({linked} of them stay in the content layout)" if linked else ""))
     print(f"  total       {sum(r[0] for r in reasons.values()):8d} entries  {gb(sum(r[1] for r in reasons.values())):>9} freed;  msc keeps {gb(keep)}")
     if not a.delete:
+        print("  Only converters in the folders searched count as installed. If one is elsewhere, for example inside a launcher app, name its")
+        print("  folder with --root DIR (3 levels deep), or --delete removes its entries too and they are converted again.")
         return
 
     def wipe(base, pick):

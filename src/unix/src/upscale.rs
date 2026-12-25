@@ -173,9 +173,12 @@ fn scratch_like(device: &Device, t: &ProtocolObject<dyn MTLTexture>, usage: MTLT
 type Cenc = ProtocolObject<dyn MTL4ComputeCommandEncoder>;
 
 /// The stages M4DX's own sync encoders around the scaler order: their copies (Blit) and, on the encoder's other side,
-/// everything the queue runs.
+/// everything the queue runs. They are often without a copy, and barriers don't combine through a stage without work
+/// (research/lost_waits.md). Before the scaler nothing depends on that: the caller's sync transfer names every stage. After
+/// it, `Dispatch` covers only the scaler's compute encoders. MetalFX also opens a machine learning encoder (M2 Pro, macOS
+/// 27.2.1; its last one is compute), and Apple doesn't say which one writes the output. M4DX_ECL_WIDE=1: every stage.
 fn sync_stages() -> MTLStages {
-    MTLStages::Dispatch | MTLStages::Blit
+    crate::queue::ecl_stages()
 }
 
 /// Opens a sync encoder: everything earlier in the queue before its copies.
