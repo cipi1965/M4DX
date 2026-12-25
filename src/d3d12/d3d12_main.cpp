@@ -24,6 +24,7 @@
 #include "m4dx_private.h"
 #include "rootsig.h"
 #include "null_ps.h"
+#include "input_layout.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -2668,19 +2669,6 @@ private:
 
 /* ---------------------------------------------------------------- helpers */
 
-static UINT format_size(DXGI_FORMAT f)
-{
-    switch (f) {
-    case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT: return 16;
-    case DXGI_FORMAT_R32G32B32_FLOAT: case DXGI_FORMAT_R32G32B32_UINT: case DXGI_FORMAT_R32G32B32_SINT: return 12;
-    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_SNORM:
-    case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT: return 8;
-    case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16_SNORM: case DXGI_FORMAT_R16G16_UINT:
-        return 4;
-    default: return 4;
-    }
-}
-
 /* Flattens a parsed root signature for M4DX_CALL_ROOTSIG_CREATE. */
 static bool create_unix_rootsig(uint64_t device, const RootSignatureData &rs, uint64_t *out)
 {
@@ -3579,8 +3567,8 @@ public:
                 *c = (char)std::tolower((unsigned char)*c);
             q.format = e.Format;
             q.slot = e.InputSlot < 32 ? e.InputSlot : 31;
-            q.offset = e.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT ? next_offset[q.slot] : e.AlignedByteOffset;
-            next_offset[q.slot] = q.offset + format_size(e.Format);
+            q.offset = e.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT ? input_layout::append_offset(next_offset[q.slot], e.Format) : e.AlignedByteOffset;
+            next_offset[q.slot] = q.offset + input_layout::element_size(e.Format);
             q.per_instance = e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
             q.step_rate = e.InstanceDataStepRate;
             q.semantic_index = e.SemanticIndex;
