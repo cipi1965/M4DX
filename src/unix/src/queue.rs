@@ -3990,7 +3990,8 @@ impl Encoder {
             let stencil_fmt = if has_stencil { fmt } else { MTLPixelFormat::Invalid };
             let p = rc.pipeline(&self.device, MTLPixelFormat::Invalid, fmt, stencil_fmt, samples).ok_or("rect clear pipeline")?;
             let ds = rc.depth_state(&self.device, c.flags & 1 != 0, has_stencil && c.flags & 2 != 0).ok_or("rect clear depth state")?;
-            (p, Some(ds), c.stencil, crate::clear::rect_args([0.0; 4], false, c.depth))
+            // Clamped here: a triangle outside [0, 1] would be clipped and clear nothing.
+            (p, Some(ds), c.stencil, crate::clear::rect_args([0.0; 4], false, c.depth.clamp(0.0, 1.0)))
         };
         let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
