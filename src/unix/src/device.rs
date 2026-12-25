@@ -719,6 +719,8 @@ pub struct FenceState {
     /// Values of queue Signals called but not encoded yet (M4DX_ENCODE_ASYNC=queue: on the queue's thread), one entry
     /// each, with the `epoch` of the call (`release_waiters` and `let_go` wait for them too).
     queued: Vec<(u64, u64)>,
+    /// CPU threads in `cpu_wait`: (id, value, whether the fence had the value before a rewind).
+    cpu_waits: Vec<(u64, u64, bool)>,
 }
 
 /// A GPU signal of a fence's shared event: it lands when the signalling queue's timeline reaches `at`, the last commit
@@ -924,7 +926,7 @@ impl Fence {
         let event = device.newSharedEvent()?;
         FENCES_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         event.setSignaledValue(initial);
-        let st = FenceState { event: Mtl(event), epoch: 0, pending: Vec::new(), watches: Vec::new(), gpu: None, queue_waited: false, fwd: Vec::new(), gpu_waits: Vec::new(), retired: Vec::new(), queued: Vec::new() };
+        let st = FenceState { event: Mtl(event), epoch: 0, pending: Vec::new(), watches: Vec::new(), gpu: None, queue_waited: false, fwd: Vec::new(), gpu_waits: Vec::new(), retired: Vec::new(), queued: Vec::new(), cpu_waits: Vec::new() };
         Some(Fence { state: std::sync::Arc::new(Mutex::new(st)), device: Mtl(device.clone()), drained: Default::default() })
     }
 
@@ -1225,6 +1227,32 @@ impl Fence {
         gate_wake();
     }
 
+    /// Blocks until the fence has reached `value` (a rewind right after it counts too, as in D3D12) or `ms` pass; whether it did.
+    pub fn cpu_wait(&self, value: u64, ms: u64) -> bool {
+        static ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut e = {
+            let mut st = self.lock();
+            if st.event.signaledValue() >= value {
+                return true;
+            }
+            st.cpu_waits.push((id, value, false));
+            st.event.0.clone()
+        };
+        loop {
+            let woken = e.waitUntilSignaledValue_timeoutMS(value, ms);
+            let mut st = self.lock();
+            let Some(i) = st.cpu_waits.iter().position(|w| w.0 == id) else { return false };
+            let reached = st.cpu_waits[i].2 || st.event.signaledValue() >= value;
+            // A rewind during the wait swaps the event (and releases the old one): wait again on the new one.
+            if reached || !woken || std::ptr::eq(&*e, &*st.event.0) {
+                st.cpu_waits.swap_remove(i);
+                return reached;
+            }
+            e = st.event.0.clone();
+        }
+    }
+
     fn cpu_signal_inner(&self, value: u64) {
         let mut st = self.lock();
         st.settle();
@@ -1232,11 +1260,15 @@ impl Fence {
         // Signals already asked for still signal it (they hold it), for the Waits encoded on it.
         st.gpu = None;
         st.raise_retired(value);
-        if value >= st.event.signaledValue() {
+        let had = st.event.signaledValue();
+        if value >= had {
             st.event.setSignaledValue(value);
             return;
         }
         let Some(fresh) = self.device.newSharedEvent() else { return };
+        for w in st.cpu_waits.iter_mut().filter(|w| w.1 <= had) {
+            w.2 = true;
+        }
         fresh.setSignaledValue(value);
         let old = std::mem::replace(&mut st.event, Mtl(fresh));
         let epoch = st.epoch;
@@ -1716,6 +1748,31 @@ mod fence_tests {
         });
         assert_eq!((a.event().signaledValue(), b.event().signaledValue(), c.event().signaledValue()), (1, 1, 1));
         assert!(q.tl.wait(2, 0));
+    }
+
+    /// SetEventOnCompletion(10, NULL) on one thread; another signals 10 and at once 0. The value was reached.
+    #[test]
+    fn a_cpu_wait_ends_when_its_value_was_reached_before_a_rewind() {
+        let d = mtl();
+        for _ in 0..50 {
+            let f = Fence::with_mtl(&d, 0).unwrap();
+            std::thread::scope(|s| {
+                let h = s.spawn(|| f.cpu_wait(10, 1000));
+                until("the wait is registered", || f.lock().cpu_waits.len() == 1);
+                f.cpu_signal(10);
+                f.cpu_signal(0);
+                assert!(h.join().unwrap(), "the wait missed the value");
+            });
+            assert!(f.lock().cpu_waits.is_empty());
+        }
+        // A rewind that didn't reach the value ends nothing.
+        let f = Fence::with_mtl(&d, 5).unwrap();
+        std::thread::scope(|s| {
+            let h = s.spawn(|| f.cpu_wait(10, 1000));
+            until("the wait is registered", || f.lock().cpu_waits.len() == 1);
+            f.cpu_signal(1);
+            assert!(!h.join().unwrap());
+        });
     }
 
     #[test]

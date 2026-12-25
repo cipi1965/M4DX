@@ -1407,6 +1407,8 @@ public:
             m4dx_fence_wait_params p = { c->self->fence_, c->w->value, 0xffffffffu, 0 };
             call(M4DX_CALL_FENCE_WAIT, &p);
             Fence::fire_all();
+            if (p.reached && !c->w->fired.exchange(true)) /* reached, then set back: fire_all saw the lower value */
+                SetEvent(c->w->event);
             c->self->internal_release();
             delete c;
             return 0;
