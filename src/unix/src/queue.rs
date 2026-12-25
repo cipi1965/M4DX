@@ -2354,12 +2354,10 @@ impl Encoder {
                     }
                 }
                 wire::M4DX_OP_SET_VIEWPORTS => {
-                    it.viewports = Some(read::<wire::m4dx_cmd_set_viewports>(rec)?);
-                    it.rshadow.views = false;
+                    it.record_viewports(read::<wire::m4dx_cmd_set_viewports>(rec)?);
                 }
                 wire::M4DX_OP_SET_SCISSORS => {
-                    it.scissors = Some(read::<wire::m4dx_cmd_set_scissors>(rec)?);
-                    it.rshadow.views = false;
+                    it.record_scissors(read::<wire::m4dx_cmd_set_scissors>(rec)?);
                 }
                 wire::M4DX_OP_SET_TOPOLOGY => it.topology = read::<wire::m4dx_cmd_set_u32>(rec)?.value,
                 wire::M4DX_OP_SET_VERTEX_BUFFERS => {
@@ -5861,6 +5859,18 @@ impl RootState {
 }
 
 impl Interp {
+    /// The only writers of `viewports` and `scissors`: the next draw sets both again (RenderShadow::views), as the
+    /// scissor rects are cut to the viewports.
+    fn record_viewports(&mut self, c: wire::m4dx_cmd_set_viewports) {
+        self.viewports = Some(c);
+        self.rshadow.views = false;
+    }
+
+    fn record_scissors(&mut self, c: wire::m4dx_cmd_set_scissors) {
+        self.scissors = Some(c);
+        self.rshadow.views = false;
+    }
+
     /// Sync::in_pass's `split` for the open pass (M4DX_INPASS_SPLIT): a draw of it may have written UAVs.
     fn inpass_split(&self) -> bool {
         inpass_split() && self.pass_uav
@@ -7749,6 +7759,20 @@ mod tests {
 
     fn list(ops: &[u32]) -> Vec<u8> {
         ops.iter().flat_map(|&o| rec(o)).collect()
+    }
+
+    /// Viewports and scissor rects are set again after either record, and on a new encoder.
+    #[test]
+    fn views_are_stale_after_a_record() {
+        let mut it = Interp::default();
+        assert!(!it.rshadow.views);
+        it.rshadow.views = true;
+        it.record_viewports(unsafe { std::mem::zeroed() });
+        assert!(!it.rshadow.views && it.viewports.is_some());
+        it.rshadow.views = true;
+        it.record_scissors(unsafe { std::mem::zeroed() });
+        assert!(!it.rshadow.views && it.scissors.is_some());
+        assert!(!RenderShadow::default().views);
     }
 
     /// SET_VERTEX_BUFFERS sets exactly the slots of the record, never past the end, and refuses a short record.

@@ -408,7 +408,7 @@ static SUBMIT_COUNTS: [AtomicU64; 2] = [ZERO_N; 2];
 
 /// The calling thread's (instructions, cycles) so far: libsystem_kernel's thread_selfcounts, looked up at run time; zeros
 /// where it is missing. Unlike the CPU time, the instruction count hardly depends on what else the Mac is doing.
-pub fn thread_counts() -> [u64; 2] {
+fn thread_counts() -> [u64; 2] {
     type F = unsafe extern "C" fn(i32, *mut u64, usize) -> i32;
     static SYM: OnceLock<Option<F>> = OnceLock::new();
     let f = SYM.get_or_init(|| {
