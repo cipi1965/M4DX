@@ -125,19 +125,25 @@ a few between calls that vary from run to run with the defaults too. So the cost
   The render rows give the same over two commits. One wide barrier of the two is enough there too (render -> vertex: 0 of 40 each), and so is a dispatch in the
   encoder. Two transitions with no work between them (section 3), dispatch -> vertex shader: 0 of 40 with and without the fix.
   Render -> pixel shader is the common case in games, so a clean result on an M2 Pro says nothing about newer GPUs.
-- **M4DX's own encoding loses it on the M5 Max too** (`ecl_barrier_on_the_gpu`, same Mac, main ced4609 + #359 + #360; wrong of 100 runs, `M4DX_ECL_WIDE` off / on).
-  A pixel shader writes X as a UAV, the reader is in the next call:
+- **M4DX's own encoding loses it for pixel shaders on both Macs** (`ecl_barrier_on_the_gpu`, main ced4609 + #359 + #360 on the M5 Max, this branch on the M2 Pro, both macOS 27.2.1;
+  wrong of 100 runs with today's defaults). The writer is in one call, the reader in the next:
 
-| M5 Max | off | on |
+| | M5 Max | M2 Pro |
 |---|---|---|
-| X to NON_PIXEL, a vertex shader reads | **98** | 0 |
-| X to PIXEL, a pixel shader reads | 0 | 0 |
-| X to PIXEL and NON_PIXEL, a pixel shader reads | **41** | 0 |
-| no barrier, a pixel shader reads | **44** | 0 |
-| X to PIXEL and NON_PIXEL, reader in the same call or list | 0 | 0 |
-| a dispatch writes X, a vertex or pixel shader reads | 0 | 0 |
+| **draw to a target, target to PIXEL and NON_PIXEL, a pixel shader reads** | **98** | **100** |
+| the same transition at the start of the next call | 0 | 0 |
+| target to PIXEL only, a pixel shader reads | 0 | 0 |
+| a pixel shader writes X (UAV), X to NON_PIXEL, a vertex shader reads | **98** | **100** |
+| X to PIXEL and NON_PIXEL, a pixel shader reads | **41, 18** (two runs) | **90** |
+| no barrier at all, a pixel shader reads | **44** | **95** |
+| X to PIXEL only, a pixel shader reads | 0 | 0 |
+| a dispatch writes X, a pixel shader reads | 0 | 0 |
+| writer and reader in one call or one list, X or the target to PIXEL and NON_PIXEL | 0 | 0 |
 
-  Not tested there: X written as a render target. No game is known to hit this.
+  With `M4DX_ECL_WIDE=1` all of them are 0 on both. So the plain Metal program above, which had render -> pixel shader right on the M2 Pro, doesn't show everything M4DX does.
+  One more case of the test needs `M4DX_INPASS_SPLIT` (section 1): a pixel shader writes X, X to PIXEL, and a second draw to the same target reads it in the same call: 100 of 100
+  wrong on the M2 Pro without it, 0 with it. With all four switches every case is right on the M2 Pro.
+  Whether a game does this is being counted in the recorded frames; until then no game is known to hit it.
 
 - **main loses it** (measured through M4DX's own encoding, test `ecl_barrier_on_the_gpu`): a pixel shader writes X, X goes to NON_PIXEL_SHADER_RESOURCE, next call: a vertex
   shader reads X. **40 of 40 runs wrong; 0 of 40 with `M4DX_ECL_WIDE=1`.** Written by a dispatch instead, or both in one call: 0 of 40 either way.
