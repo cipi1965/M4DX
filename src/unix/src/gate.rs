@@ -565,9 +565,9 @@ mod tests {
         f.gpu_promise(8, 7);
         let l = f.gate_look(&f.event(), 5);
         assert!(l.encoded && l.promise.is_none());
-        let l = f.gate_look(&f.event(), 6);
+        let l = f.gate_look(&f.event(), 8);
         assert!(!l.encoded && l.promise.is_some_and(|p| p.owner == 7 && p.seq != 0));
         f.gpu_signal_events(8, None, 7);
-        assert!(f.gate_look(&f.event(), 6).promise.is_some_and(|p| p.seq == 0));
+        assert!(f.gate_look(&f.event(), 8).promise.is_some_and(|p| p.seq == 0));
     }
 }

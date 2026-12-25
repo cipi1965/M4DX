@@ -47,3 +47,8 @@ executable('waitfeedbacktest', 'waitfeedback.cpp',
   install : true,
   install_dir : 'tests',
 )
+executable('waitordertest', 'waitorder.cpp',
+  link_args : ['-ld3d12'],
+  install : true,
+  install_dir : 'tests',
+)

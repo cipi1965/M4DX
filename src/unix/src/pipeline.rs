@@ -36,6 +36,11 @@ pub struct RootSig {
 }
 
 impl RootSig {
+    /// The device of its static-sampler table, if it has one: the only GPU memory a root signature owns.
+    pub fn device(&self) -> Option<Arc<Device>> {
+        self._static_buffer.as_ref().map(|b| b.device.clone())
+    }
+
     /// Descriptor-table parameter `param`: the indices (from the table's start) of its CBV descriptors, at most
     /// `max` of them; empty for any other parameter type (stereo near scan).
     pub fn table_cbvs(&self, param: usize, max: usize) -> Vec<u32> {
@@ -538,6 +543,8 @@ fn slice<'a, T>(ptr: u64, n: u32) -> &'a [T] {
 }
 
 pub struct Pipeline {
+    /// Its release waits for the GPU there (Device::release_after_gpu).
+    pub device: Arc<Device>,
     /// Ready at creation, or still compiling with M4DX_PSO_DEFER (pso_defer.rs; `get` waits).
     pub state: crate::pso_defer::Lazy<ProtocolObject<dyn MTLRenderPipelineState>>,
     /// Depth-stencil state, indexed by the bound DSV's read-only flags (bit 0 depth, bit 1
@@ -550,6 +557,8 @@ pub struct Pipeline {
     pub depth_clip: bool,
     pub rootsig: Option<Arc<RootSig>>,
     pub needs_draw_params: bool,
+    /// Vertex-buffer slots its input layout fetches from (bit per slot; 0 for emulated pipelines).
+    pub vb_slots: u32,
     /// M4DX_SKIP_SHADERS names one of its shaders.
     pub skip: bool,
     /// DXGI formats of the colour targets (debug checks).
@@ -1486,6 +1495,7 @@ impl Pipeline {
         };
         let state = &vs.reflection["state"];
         let needs_draw_params = state["needs_draw_params"].as_bool().unwrap_or(false);
+        let mut vb_slots = 0u32;
         let (state, emu, vdesc) = if emulated {
             let stage_in_lib = vs.stage_in.as_ref().ok_or("no stage-in function")?;
             let stage_in = function(stage_in_lib, "irconverter_stage_in_shader", None)
@@ -1594,6 +1604,7 @@ impl Pipeline {
                     let ty = vs_inputs.iter().find(|s| format!("{}{}", s.name, s.index).eq_ignore_ascii_case(name)).map(|s| s.component_type);
                     let fmt = ty.map_or(fmt, |t| retype_vertex_format(fmt, t));
                     let buffer = VERTEX_BUFFER_BASE + e.slot as usize;
+                    vb_slots |= 1 << e.slot;
                     let att = unsafe { vd.attributes().objectAtIndexedSubscript(STAGE_IN_ATTRIBUTE_BASE + index) };
                     att.setFormat(fmt);
                     unsafe {
@@ -1661,6 +1672,7 @@ impl Pipeline {
         let depth_variants = vdesc.map(|desc| Box::new(DepthVariants { depth_stencil: ds_states(), cache: std::sync::Mutex::new((desc, Vec::new())), key }));
 
         Ok(Pipeline {
+            device: device.clone(),
             state,
             depth_stencil,
             cull: match p.cull_mode {
@@ -1674,6 +1686,7 @@ impl Pipeline {
             depth_clip: p.depth_clip != 0,
             rootsig,
             needs_draw_params,
+            vb_slots,
             skip,
             rt_formats: std::array::from_fn(|i| if i < p.rt_count as usize { p.rt_formats[i] } else { 0 }),
             sample_count: p.sample_count.max(1),
@@ -1705,6 +1718,8 @@ fn cstr(b: &[core::ffi::c_char]) -> &str {
 
 /// A compute pipeline state (CS through MSC).
 pub struct ComputePipeline {
+    /// Its release waits for the GPU there (Device::release_after_gpu).
+    pub device: Arc<Device>,
     /// Ready at creation, or still compiling with M4DX_PSO_DEFER (pso_defer.rs; `get` waits).
     pub state: crate::pso_defer::Lazy<ProtocolObject<dyn MTLComputePipelineState>>,
     pub tg_size: MTLSize,
@@ -1760,6 +1775,7 @@ impl ComputePipeline {
         let uav = RootSig::uav_use(rootsig.as_deref(), &[(code, None)], false);
         let srv = if crate::uavres::enabled() { RootSig::srv_use(rootsig.as_deref(), &[(code, None)]) } else { Default::default() };
         Ok(ComputePipeline {
+            device: device.clone(),
             state,
             tg_size: MTLSize { width: x.max(1) as _, height: y.max(1) as _, depth: z.max(1) as _ },
             rootsig,
