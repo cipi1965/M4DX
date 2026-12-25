@@ -2417,13 +2417,23 @@ private:
             c.buffer_va = info.buffer_va;
             c.buffer_size = info.buffer_size;
         }
-        if (!info.texture || !rects) {
+        if (!rects) {
             append(M4DX_OP_CLEAR_UAV, &c, sizeof(c));
             return;
         }
         for (UINT r = 0; r < rects; r++) {
-            const D3D12_RECT &rc = rect_list[r];
-            if (rc.right <= rc.left || rc.bottom <= rc.top)
+            copy_math::Rect rc = { rect_list[r].left, rect_list[r].top, rect_list[r].right, rect_list[r].bottom };
+            if (!info.texture) {
+                /* Elements of the view; 32-bit words of raw and structured views, as they are cleared. */
+                uint64_t offset, bytes;
+                if (!copy_math::buffer_span(info.buffer_size, c.elem_bytes ? c.elem_bytes : 4, rc, &offset, &bytes))
+                    continue;
+                c.buffer_va = info.buffer_va + offset;
+                c.buffer_size = bytes;
+                append(M4DX_OP_CLEAR_UAV, &c, sizeof(c));
+                continue;
+            }
+            if (!copy_math::clip_low(rc))
                 continue;
             c.x = rc.left; c.y = rc.top;
             c.rect_w = rc.right - rc.left; c.rect_h = rc.bottom - rc.top;

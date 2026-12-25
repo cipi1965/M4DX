@@ -2,6 +2,8 @@
 /*
  * Copies and clears that cover only a part, each checked together with what must stay untouched:
  *   A  CopyTextureRegion without a box from a 64x64 texture into the middle of a 128x128 footprint
+ *   B  ClearUnorderedAccessViewUint with a rect on a typed and on a raw buffer view
+ *   C  the same on a texture, with a rect that starts left of and above it
  * The texture of A lies in the middle of a large heap and its buffer has room behind the footprint, so a copy that is
  * too large stays inside mapped memory.
  */
@@ -41,6 +43,11 @@ static void transition(ID3D12GraphicsCommandList *l, ID3D12Resource *r, D3D12_RE
     br.Transition = { r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, a, b };
     l->ResourceBarrier(1, &br);
 }
+static void uav_barrier(ID3D12GraphicsCommandList *l, ID3D12Resource *r)
+{
+    D3D12_RESOURCE_BARRIER br = {}; br.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; br.UAV.pResource = r;
+    l->ResourceBarrier(1, &br);
+}
 
 int main()
 {
@@ -52,8 +59,14 @@ int main()
     CHECK(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, __uuidof(ID3D12GraphicsCommandList4), (void **)&list));
 
     D3D12_DESCRIPTOR_HEAP_DESC hd = {}; hd.NumDescriptors = 4; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    ID3D12DescriptorHeap *rtvs;
+    ID3D12DescriptorHeap *rtvs, *uavs, *visible;
     CHECK(dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&rtvs));
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    CHECK(dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&uavs));
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    CHECK(dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&visible));
+    const UINT du = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    list->SetDescriptorHeaps(1, &visible);
 
     /* A */
     D3D12_HEAP_DESC heap_desc = {}; heap_desc.SizeInBytes = 32 << 20; heap_desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -64,10 +77,11 @@ int main()
     CHECK(dev->CreatePlacedResource(heap, 16 << 20, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, __uuidof(ID3D12Resource), (void **)&tex));
     const UINT pitch = 128 * 4, words = 1 << 18; /* 1 MiB, the footprint is 64 KiB */
     ID3D12Resource *atlas = buffer(words * 4, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
-    if (!atlas) { std::printf("FAIL: buffers\n"); return 1; }
-    uint32_t *am;
-    CHECK(atlas->Map(0, nullptr, (void **)&am));
-    std::memset(am, 0xcd, words * 4);
+    ID3D12Resource *rb = buffer(1 << 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (!atlas || !rb) { std::printf("FAIL: buffers\n"); return 1; }
+    uint32_t *am, *m;
+    CHECK(atlas->Map(0, nullptr, (void **)&am)); CHECK(rb->Map(0, nullptr, (void **)&m));
+    std::memset(am, 0xcd, words * 4); std::memset(m, 0xcd, 1 << 16);
     dev->CreateRenderTargetView(tex, nullptr, rtvs->GetCPUDescriptorHandleForHeapStart());
     const float red[4] = { 1, 0, 0, 1 };
     list->ClearRenderTargetView(rtvs->GetCPUDescriptorHandleForHeapStart(), red, 0, nullptr);
@@ -78,6 +92,37 @@ int main()
     dst.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 128, 128, 1, pitch };
     list->CopyTextureRegion(&dst, 32, 32, 0, &src, nullptr);
 
+    /* B: elements 2..4 of 64, on a typed view and on a raw one */
+    ID3D12Resource *buf = buffer(512, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12Resource *ut = committed(tex_desc(DXGI_FORMAT_R32_UINT, 16, 1, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_HEAP_TYPE_DEFAULT,
+                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (!buf || !ut) { std::printf("FAIL: UAV resources\n"); return 1; }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC ud[3] = {};
+    ud[0].Format = DXGI_FORMAT_R32_UINT; ud[0].ViewDimension = D3D12_UAV_DIMENSION_BUFFER; ud[0].Buffer.NumElements = 64;
+    ud[1].Format = DXGI_FORMAT_R32_TYPELESS; ud[1].ViewDimension = D3D12_UAV_DIMENSION_BUFFER; ud[1].Buffer.FirstElement = 64; ud[1].Buffer.NumElements = 64;
+    ud[1].Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    ud[2].Format = DXGI_FORMAT_R32_UINT; ud[2].ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    const UINT one[4] = { 1, 1, 1, 1 }, two[4] = { 2, 2, 2, 2 };
+    const D3D12_RECT part = { 2, 0, 5, 1 }, outside = { -5, -3, 5, 4 };
+    for (UINT i = 0; i < 3; i++) {
+        D3D12_CPU_DESCRIPTOR_HANDLE c = uavs->GetCPUDescriptorHandleForHeapStart(), v = visible->GetCPUDescriptorHandleForHeapStart();
+        D3D12_GPU_DESCRIPTOR_HANDLE g = visible->GetGPUDescriptorHandleForHeapStart();
+        c.ptr += i * du; v.ptr += i * du; g.ptr += i * du;
+        ID3D12Resource *r = i == 2 ? ut : buf;
+        dev->CreateUnorderedAccessView(r, nullptr, &ud[i], c);
+        dev->CreateUnorderedAccessView(r, nullptr, &ud[i], v);
+        list->ClearUnorderedAccessViewUint(g, c, r, one, 0, nullptr);
+        uav_barrier(list, r);
+        list->ClearUnorderedAccessViewUint(g, c, r, two, 1, i == 2 ? &outside : &part);
+        uav_barrier(list, r);
+    }
+    transition(list, buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    transition(list, ut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->CopyBufferRegion(rb, 0, buf, 0, 512);
+    src.pResource = ut; dst.pResource = rb; dst.PlacedFootprint.Offset = 4096;
+    dst.PlacedFootprint.Footprint = { DXGI_FORMAT_R32_UINT, 16, 16, 1, 256 };
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+
     CHECK(list->Close());
     ID3D12CommandList *lists[] = { list };
     queue->ExecuteCommandLists(1, lists);
@@ -87,14 +132,22 @@ int main()
     fence->SetEventOnCompletion(1, ev);
     if (WaitForSingleObject(ev, 5000) != WAIT_OBJECT_0) { std::printf("FAIL: timeout\n"); return 1; }
 
-    UINT bad[1] = {};
+    UINT bad[4] = {};
     for (UINT i = 0; i < words; i++) {
         UINT x = i % 128, y = i / 128;
         UINT want = x >= 32 && x < 96 && y >= 32 && y < 96 ? 0xff0000ffu : kFill;
         if (am[i] != want && bad[0]++ < 3) std::printf("  A texel %u,%u = %08x, expected %08x\n", x, y, am[i], want);
     }
-    std::printf("wrong: A atlas %u\n", bad[0]);
-    bool fail = bad[0];
+    for (UINT i = 0; i < 128; i++) {
+        UINT want = i % 64 >= 2 && i % 64 < 5 ? 2 : 1;
+        if (m[i] != want && bad[1 + i / 64]++ < 3) std::printf("  B %s element %u = %u, expected %u\n", i < 64 ? "typed" : "raw", i % 64, m[i], want);
+    }
+    for (UINT i = 0; i < 256; i++) {
+        UINT x = i % 16, y = i / 16, got = m[1024 + y * 64 + x], want = x < 5 && y < 4 ? 2 : 1;
+        if (got != want && bad[3]++ < 3) std::printf("  C texel %u,%u = %u, expected %u\n", x, y, got, want);
+    }
+    std::printf("wrong: A atlas %u, B typed %u raw %u, C texture %u\n", bad[0], bad[1], bad[2], bad[3]);
+    bool fail = bad[0] || bad[1] || bad[2] || bad[3];
     std::printf("%s\n", fail ? "FAIL" : "PASS");
     return fail;
 }

@@ -18,6 +18,18 @@ int main()
     CHECK(whole_extent(8, 6, 0, 4) == 8);
     CHECK(whole_extent(1, 1, 5, 1) == 1);
 
+    Rect r = { -5, -2, 5, 3 };
+    CHECK(clip_low(r) && r.left == 0 && r.top == 0 && r.right == 5 && r.bottom == 3);
+    r = { -5, 0, 0, 4 };
+    CHECK(!clip_low(r));
+
+    uint64_t o = 0, n = 0;
+    CHECK(buffer_span(64, 4, { 2, 0, 5, 1 }, &o, &n) && o == 8 && n == 12);
+    CHECK(buffer_span(64, 16, { 1, 0, 100, 1 }, &o, &n) && o == 16 && n == 48);
+    CHECK(buffer_span(64, 4, { -3, -1, 2, 1 }, &o, &n) && o == 0 && n == 8);
+    CHECK(!buffer_span(64, 4, { 16, 0, 20, 1 }, &o, &n)); /* past the view */
+    CHECK(!buffer_span(64, 4, { 0, 1, 4, 2 }, &o, &n));   /* row 1 */
+    CHECK(!buffer_span(64, 4, { 3, 0, 3, 1 }, &o, &n));
     std::puts(failed ? "copymath: FAILED" : "copymath: ok");
     return failed != 0;
 }
