@@ -3436,7 +3436,7 @@ impl Encoder {
                     // what the open pass's draws read at other pixels or in the vertex shader. As for a transition
                     // kept in the pass that opened here: the first draw that may write UAVs ends it.
                     if let Some(k) = &mut it.carry {
-                        if c.state_after & 0x8 != 0 && !k.uav && (c.texture != 0 || k.uav_any) && barrier_mode() == 0 && pass_war() {
+                        if uav_writable(c.state_after) && !k.uav && (c.texture != 0 || k.uav_any) && barrier_mode() == 0 && pass_war() {
                             crate::passlog::ev(|| format!("pw a {:x} {:x} {}", c.texture, c.state_before, k.uav_any as u8));
                             k.war_due = true;
                         }
@@ -3472,6 +3472,9 @@ impl Encoder {
                         it.hold_uav = true;
                         it.in_pass_due = true;
                         it.sync.geo_recent = recent;
+                        // With a kept transition pending, both go into the pass together (keep_in_pass): the UAV barrier's own
+                        // rule then has to come along, a later draw that writes what an earlier one read ends the pass.
+                        it.keep_war |= it.keep_due && it.pass_uav_any && (inpass_split() || pass_war());
                         crate::passlog::ev(|| "h".to_string());
                     } else if it.enc.is_some() && it.keep_due && keep {
                         // More kept transitions after one already pending.
@@ -3486,7 +3489,7 @@ impl Encoder {
                         if it.sync.in_pass(ProtocolObject::from_ref(&**it.enc.as_ref().unwrap()), split) {
                             it.inpass_kept("b");
                             it.in_pass_due = false;
-                            it.geo_war |= pass_war() && c.texture != 0 && c.state_after & 0x8 != 0 && state_stages(c.state_before).intersects(MTLStages::Vertex);
+                            it.geo_war |= pass_war() && c.texture != 0 && uav_writable(c.state_after) && state_stages(c.state_before).intersects(MTLStages::Vertex);
                         } else if keep {
                             it.keep_due = true;
                             it.keep_war = c.state_after & 0x8 != 0;
@@ -7854,6 +7857,12 @@ fn relax(bit: u8) -> bool {
 fn sync_chain() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     test_switches() || *V.get_or_init(|| std::env::var("M4DX_SYNC_CHAIN").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Draws after a transition to `after` may write the resource from their shaders or as stream output. COMMON: a buffer is
+/// promoted from it to any state, UNORDERED_ACCESS too, without another barrier.
+fn uav_writable(after: u32) -> bool {
+    after == 0 || after & (0x8 | 0x100) != 0
 }
 
 /// M4DX_PASS_WAR=1 (opt-in): ends a render pass where one of its draws may write as a

@@ -231,6 +231,9 @@ struct Flags {
     geo_srv: Option<u64>,
     geo_uav: Option<u64>,
     ps_uav: bool,
+    /// UAVs only read.
+    geo_uav_read: Option<u64>,
+    ps_uav_read: bool,
     /// The vertex shader's resources are known (M4DX_RR_NARROW), not "any".
     known: bool,
 }
@@ -353,7 +356,7 @@ impl World {
             let mut rt_formats = [0; 8];
             rt_formats[..colours as usize].fill(28);
             let ds = || depth.then(|| Mtl(self.depth_state.clone()));
-            let keys: Vec<u64> = f.geo_srv.iter().chain(&f.geo_uav).copied().collect();
+            let keys: Vec<u64> = f.geo_srv.iter().chain(&f.geo_uav).chain(&f.geo_uav_read).copied().collect();
             into_handle(Object::Pipeline(Arc::new(crate::pipeline::Pipeline {
                 state: crate::pso_defer::Lazy::ready(self.states[&(colours, depth, samples, f.ps_uav)].clone()),
                 depth_stencil: [ds(), None, None, None],
@@ -374,8 +377,8 @@ impl World {
                 geo_reads: !keys.is_empty(),
                 writes_uavs: f.ps_uav || f.geo_uav.is_some(),
                 geo_writes_uavs: f.geo_uav.is_some(),
-                geo_uav_access: f.geo_uav.is_some(),
-                uav_access: f.ps_uav || f.geo_uav.is_some(),
+                geo_uav_access: f.geo_uav.is_some() || f.geo_uav_read.is_some(),
+                uav_access: f.ps_uav || f.ps_uav_read || f.geo_uav.is_some() || f.geo_uav_read.is_some(),
                 shader_hashes: [2, 2],
                 rr_geo: crate::uavres::UavUse { access: !keys.is_empty(), any: !f.known, test_keys: f.known.then_some(keys), ..Default::default() },
                 rtc_ps: Default::default(),
@@ -432,6 +435,11 @@ struct Pool {
     via: u32,
     /// Shader loop lengths are up to this.
     spin: u32,
+    /// Most draws use UAVs, mainly in the vertex shader, reading or writing them (Program::vertex).
+    vertex: bool,
+    /// What vertex shaders write is read as a constant buffer, after UAV barriers and passes in between that don't
+    /// touch it (Program::constant).
+    constant: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -461,7 +469,7 @@ impl Program {
                 (a, if a == b || r.one_in(2) { usize::MAX } else { b }, r.one_in(3))
             })
             .collect();
-        let pool = Pool { buffers, textures, targets, via: r.pick(&[2, 4, 1000]), spin };
+        let pool = Pool { buffers, textures, targets, via: r.pick(&[2, 4, 1000]), spin, vertex: false, constant: false };
         use K::*;
         let all = [
             Dispatch, Dispatch, Dispatch, Draw, Draw, Draw, Draw, Draw, Draw, QueryDraw, ClearTarget, ClearTarget, ClearDepth, ClearUav, ClearUav, CopyBuffer, CopyBuffer, CopyTexture,
@@ -480,6 +488,29 @@ impl Program {
             v.push(Op { k: r.pick(&kinds), seed: r.raw() });
         }
         Program { pool, ops: v }
+    }
+
+    /// The same program, mostly draws, dispatches and UAV barriers: vertex shaders write UAVs and read constant buffers,
+    /// or use nothing.
+    fn constant(mut self) -> Program {
+        (self.pool.vertex, self.pool.constant) = (true, true);
+        for o in &mut self.ops {
+            if !matches!(o.k, K::List | K::Call | K::Dispatch | K::Draw) {
+                o.k = if o.seed >> 40 & 1 == 0 { K::Draw } else { K::Noise };
+            }
+        }
+        self
+    }
+
+    /// The same program with more draws, and UAVs in most vertex shaders (M4DX_UAV_STAGE).
+    fn vertex(mut self) -> Program {
+        self.pool.vertex = true;
+        for o in &mut self.ops {
+            if matches!(o.k, K::QueryDraw | K::ClearTarget | K::ClearDepth | K::Resolve | K::CopyTexture) && o.seed >> 40 & 1 == 0 {
+                o.k = K::Draw;
+            }
+        }
+        self
     }
 }
 
@@ -772,9 +803,48 @@ impl<'a> Lower<'a> {
                 if indirect {
                     self.need(r, ARGS, 0x200, true, false);
                 }
-                let uses_uavs = r.one_in(4);
+                let geo = self.p.pool.vertex;
+                let constant = self.p.pool.constant;
+                if geo && r.next(4) >= if constant { 3 } else { 1 } && !buffers.is_empty() {
+                    let i = r.pick(&buffers);
+                    // The indirect arguments too, but only where the program doesn't run: the shader writes 16 KB.
+                    if !constant && !indirect && self.p.pool.spin == 0 && r.one_in(6) {
+                        self.need(r, ARGS, 8, false, true);
+                        f.geo_uav = Some(handle(ARGS));
+                        self.args = 1 + r.next(2);
+                        text += " VS writes ARGS";
+                        acc.push(self.acc(ARGS, Who::Vertex, true));
+                    } else if !constant && r.one_in(3) {
+                        self.need(r, i, 8, true, false);
+                        used.push(i);
+                        (p.vbn, p.vb, f.geo_uav_read) = (1, w.res[i].va, Some(handle(i)));
+                        text += &format!(" VS reads UAV {}", name(i));
+                        acc.push(self.acc(i, Who::Vertex, false));
+                    } else {
+                        self.need(r, i, 8, false, true);
+                        used.push(i);
+                        (p.von, p.vo, f.geo_uav) = (1, w.res[i].va, Some(handle(i)));
+                        text += &format!(" VS writes {}", name(i));
+                        acc.push(self.acc(i, Who::Vertex, true));
+                    }
+                }
+                if geo && r.one_in(5) && !colours.is_empty() {
+                    // The pixel shader only reads a UAV.
+                    let all: Vec<usize> = buffers.iter().copied().filter(|i| !used.contains(i)).collect();
+                    if !all.is_empty() {
+                        let i = r.pick(&all);
+                        self.need(r, i, 8, true, false);
+                        used.push(i);
+                        p.ib[0] = w.res[i].va;
+                        p.ibn = 1;
+                        f.ps_uav_read = true;
+                        text += &format!(" PS reads UAV {}", name(i));
+                        acc.push(self.acc(i, Who::Fragment, false));
+                    }
+                }
+                let uses_uavs = r.one_in(if geo { 6 } else { 4 });
                 if uses_uavs {
-                    if r.one_in(3) && !buffers.is_empty() {
+                    if !geo && r.one_in(3) && !buffers.is_empty() {
                         let i = r.pick(&buffers);
                         self.need(r, i, 8, false, true);
                         used.push(i);
@@ -788,14 +858,14 @@ impl<'a> Lower<'a> {
                     }
                 }
                 // What the vertex and the pixel shader read: maybe the same resource, then in one state.
-                let vertex = if r.one_in(3) {
+                let vertex = if p.vbn == 0 && r.one_in(if geo { 2 } else { 3 }) {
                     let all: Vec<usize> = buffers.iter().chain(&textures).copied().filter(|i| !used.contains(i)).collect();
                     (!all.is_empty()).then(|| r.pick(&all))
                 } else {
                     None
                 };
                 if let Some(i) = vertex {
-                    let cb = w.res[i].kind == Kind::Buffer && r.one_in(3);
+                    let cb = w.res[i].kind == Kind::Buffer && (r.one_in(3) || constant);
                     self.need(r, i, if cb { 0x1 } else { 0x40 }, true, false);
                     used.push(i);
                     if w.res[i].kind == Kind::Buffer {
@@ -1003,7 +1073,7 @@ impl<'a> Lower<'a> {
             }
             K::Noise => {
                 let at = self.items.len();
-                match r.next(3) {
+                match if self.p.pool.constant { 0 } else { r.next(3) } {
                     0 => {
                         self.barrier(at, transition(0, 8, 8, 0), "  UAV barrier (extra)".into());
                         self.st.iter_mut().for_each(|s| s.uav = (false, false));
@@ -1098,7 +1168,8 @@ impl<'a> Lower<'a> {
     #[allow(clippy::too_many_arguments)]
     fn inputs(&mut self, r: &mut Rng, p: &mut Params, used: &mut Vec<usize>, who: Who, state: u32, acc: &mut Vec<Access>, text: &mut String, buffers: &[usize], textures: &[usize]) {
         for _ in 0..2 {
-            let all: Vec<usize> = buffers.iter().chain(textures).copied().chain([DEPTH]).filter(|i| !used.contains(i)).collect();
+            let full = p.ibn == 2;
+            let all: Vec<usize> = buffers.iter().filter(|_| !full).chain(textures).copied().chain([DEPTH]).filter(|i| !used.contains(i)).collect();
             if all.is_empty() || r.one_in(3) {
                 continue;
             }
@@ -1224,6 +1295,16 @@ fn unordered_digest(w: &World, ctx: &mut EncodeContext, l: &Lowered, digest: &mu
         let find = |mtl: usize| w.res.iter().find(|r| r.mtl == mtl).map(|r| r.mem as u32).or((mtl == &*w.query.1.mtl.0 as *const _ as *const u8 as usize).then_some(QUERIES));
         let accesses = |i: usize| &l.items[i].accesses;
         let checked = trace::check(&events, &map, &accesses, &find);
+        // The check follows the vertex stage; emulated pipelines run the same work in the object and mesh stages, so every
+        // barrier must name all three or none.
+        for e in &events {
+            if let trace::Ev::Queue(a, b) | trace::Ev::Producer(a, b) | trace::Ev::Encoder(a, b) = e {
+                for s in [a, b] {
+                    let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
+                    assert!(s.contains(geometry) || !s.intersects(geometry), "{s:?} splits the vertex-side stages");
+                }
+            }
+        }
         // The check is blind to a Metal call `trace` doesn't wrap: everything a command touches must have been seen
         // (attachments always count as written; clears of targets may be merged or deferred).
         for &i in call.iter().flatten() {
@@ -1248,9 +1329,52 @@ fn unordered_digest(w: &World, ctx: &mut EncodeContext, l: &Lowered, digest: &mu
 /// All four switches on: every order must be there.
 #[test]
 fn sync_fuzz_order() {
+    all_ordered(env("FUZZ_VERTEX", 0));
+}
+
+/// Programs whose vertex shaders read and write UAVs (Program::vertex).
+#[test]
+fn sync_fuzz_order_vertex() {
+    all_ordered(1);
+}
+
+/// The same for what vertex shaders write and later ones read as constant buffers (Program::constant).
+#[test]
+fn sync_fuzz_order_constant() {
+    all_ordered(2);
+}
+
+/// Two programs of these kinds, rare finds of the random check: without the fix each lacks an order inside a pass, with every switch on.
+/// - a vertex shader reads B, B goes to COMMON (from which a buffer is promoted to UNORDERED_ACCESS), a vertex shader writes B;
+/// - a pixel shader reads a UAV, another resource's transition stays pending in the pass, UAV barrier, a pixel shader writes the UAV.
+/// If the generator changes, the same seeds are other programs: find some again with the fix taken out (`uav_writable`, `keep_war` at `hold`).
+#[test]
+fn sync_fuzz_order_in_pass() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _on = Switches::on();
+    let Some(w) = World::new() else { return eprintln!("no Metal device") };
+    let mut ctx = EncodeContext::create(&w.device).unwrap();
+    trace::install(&w.device);
+    for (vertex, seed) in [(1, 130010), (2, 8945)] {
+        let l = lower(&w, &random(seed, 24, 0, vertex));
+        let bad = unordered(&w, &mut ctx, &l);
+        assert!(bad.is_empty(), "seed {seed}: {}\n{}", bad[0].0, l.text());
+    }
+}
+
+fn random(seed: u64, ops: u64, spin: u32, vertex: u64) -> Program {
+    let p = Program::random(seed, ops as u32, spin);
+    match vertex {
+        0 => p,
+        1 => p.vertex(),
+        _ => p.constant(),
+    }
+}
+
+fn all_ordered(vertex: u64) {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let _on = (env("FUZZ_ENV", 0) == 0).then(Switches::on);
-    let failing = order(env("FUZZ_RUNS", 3000), true);
+    let failing = order(env("FUZZ_RUNS", 3000), true, vertex);
     assert!(failing.is_empty(), "{} programs with a missing order", failing.len());
 }
 
@@ -1262,7 +1386,7 @@ fn sync_fuzz_order_default() {
     if env("FUZZ_ENV", 0) != 0 || copy_tail() || sync_chain() || pass_war() || inpass_split() || env("FUZZ_DOC", 0) != 0 {
         return println!("skipped: not the shipped defaults");
     }
-    let known = order(3000, false).len();
+    let known = order(3000, false, 0).len();
     println!("expected failures: {known} of 3000 programs lack an order with the defaults (known: {KNOWN_DEFAULT})");
     assert_eq!(known, KNOWN_DEFAULT, "a wait was lost or gained in the default encoding: if gained, lower KNOWN_DEFAULT");
 }
@@ -1270,7 +1394,7 @@ fn sync_fuzz_order_default() {
 const KNOWN_DEFAULT: usize = 353;
 
 /// The seeds of the programs with a missing order.
-fn order(runs: u64, reduced: bool) -> Vec<u64> {
+fn order(runs: u64, reduced: bool, vertex: u64) -> Vec<u64> {
     let Some(w) = World::new() else {
         eprintln!("no Metal device");
         return Vec::new();
@@ -1278,11 +1402,12 @@ fn order(runs: u64, reduced: bool) -> Vec<u64> {
     let mut ctx = EncodeContext::create(&w.device).unwrap();
     trace::install(&w.device);
     let (first, ops) = if reduced { (env("FUZZ_SEED", 1), env("FUZZ_OPS", 24)) } else { (1, 24) };
+    let spin = env("FUZZ_SPIN", 0) as u32;
     let (mut commands, mut pairs, mut failing, mut digest) = (0, 0, Vec::new(), 0);
     // By signature: (programs, the shortest one, its first missing order).
     let mut found: BTreeMap<String, (u32, Program, String)> = BTreeMap::new();
     for seed in first..first + runs {
-        let p = Program::random(seed, ops as u32, 0);
+        let p = random(seed, ops, if reduced { spin } else { 0 }, vertex);
         let (l, before) = (lower(&w, &p), trace::pairs());
         if env("FUZZ_PRINT", 0) != 0 {
             println!("seed {seed}\n{}", l.text());
@@ -1294,6 +1419,10 @@ fn order(runs: u64, reduced: bool) -> Vec<u64> {
             continue;
         }
         failing.push(seed);
+        if env("FUZZ_LIST", 0) != 0 {
+            println!("failing seed {seed}: {} missing", bad.len());
+            bad.iter().for_each(|b| println!("  {seed} {}", b.0));
+        }
         if reduced && found.values().map(|f| f.0).sum::<u32>() < env("FUZZ_REDUCE", 200) as u32 {
             let p = reduce(&p, &mut |q| !unordered(&w, &mut ctx, &lower(&w, q)).is_empty());
             let (text, sig) = unordered(&w, &mut ctx, &lower(&w, &p)).remove(0);
@@ -1325,7 +1454,7 @@ fn sync_fuzz_power() {
     let mut power = trace::Power::new();
     let first = env("FUZZ_SEED", 1);
     for seed in first..first + env("FUZZ_RUNS", 300) {
-        let l = lower(&w, &Program::random(seed, env("FUZZ_OPS", 24) as u32, 0));
+        let l = lower(&w, &random(seed, env("FUZZ_OPS", 24), 0, env("FUZZ_VERTEX", 0)));
         unordered_digest(&w, &mut ctx, &l, &mut 0, Some(&mut power));
     }
     for ((kind, after, before), (n, all)) in &power {
@@ -1491,7 +1620,7 @@ fn sync_fuzz_gpu() {
         // Everything the test uses is made once or reused after each program: growth is a mistake of the test.
         let mb = w.device.mtl.currentAllocatedSize() >> 20;
         assert!(mb < 512, "seed {seed}: {mb} MB allocated, stopped before the GPU runs out of memory");
-        let p = Program::random(seed, ops as u32, spin);
+        let p = random(seed, ops, spin, env("FUZZ_VERTEX", 0));
         let queues = seed % 4 == 0;
         let l = lower(&w, &p);
         let ordered = unordered(&w, &mut ctx, &l).is_empty();

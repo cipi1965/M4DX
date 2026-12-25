@@ -32,6 +32,23 @@ fragment float4 ps_write(V v [[stage_in]], device uint *x [[buffer(0)]]) {
     return v.c;
 }
 fragment float4 ps(V v [[stage_in]]) { return v.c; }
+// One pass: a slow reader of X (7 everywhere: red), then a draw that writes 9 and paints nothing.
+vertex V vs_late(uint i [[vertex_id]], device const uint *x [[buffer(0)]]) {
+    uint n = spin(i, 200000) == 1, at = spin(i, 200000) & 1;
+    for (uint k = 0; k < 64; k++) n += (x[N - 1 - k * 1000 - at] & 7) == 7;
+    return { corner(i), float4(n >= 64, 0, 0, 1) };
+}
+vertex V vs_over(uint i [[vertex_id]], device uint *x [[buffer(0)]]) { for (uint k = i; k < N; k += 3) x[k] = 9; return { float4(2, 2, 0, 1), float4(0) }; }
+fragment float4 ps_late(V v [[stage_in]], device const uint *x [[buffer(0)]]) {
+    uint i = uint(v.p.y) * 1024 + uint(v.p.x), at = spin(i, 300) & 1;
+    return float4((x[(N * 16 - 1 - i - at) % N] & 7) == 7, 0, 0, 1);
+}
+fragment float4 ps_over(V v [[stage_in]], device uint *x [[buffer(0)]]) {
+    uint i = uint(v.p.y) * 1024 + uint(v.p.x);
+    if (i < N) x[i] = 9;
+    discard_fragment();
+    return 0;
+}
 ";
 const N: u32 = 65536;
 const SIZE: u32 = 1024;
@@ -70,7 +87,7 @@ fn heap(va: u64) -> Vec<u8> {
 #[test]
 #[ignore = "commits GPU work"]
 fn copy_tail_on_the_gpu() {
-    on_the_gpu(false);
+    on_the_gpu(Cases::Tail);
 }
 
 /// The barrier between two ExecuteCommandLists calls: what a call's pixel shaders wrote, the next call's vertex shader
@@ -79,10 +96,26 @@ fn copy_tail_on_the_gpu() {
 #[test]
 #[ignore = "commits GPU work"]
 fn ecl_barrier_on_the_gpu() {
-    on_the_gpu(true);
+    on_the_gpu(Cases::Calls);
 }
 
-fn on_the_gpu(calls: bool) {
+/// Two draws of one pass, the first reads what the second writes (M4DX_PASS_WAR=1, M4DX_INPASS_SPLIT=1: with the fix).
+///   cargo test --release --lib pass_war_on_the_gpu -- --ignored --nocapture
+#[test]
+#[ignore = "commits GPU work"]
+fn pass_war_on_the_gpu() {
+    on_the_gpu(Cases::Pass);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Cases {
+    Tail,
+    Calls,
+    Pass,
+}
+
+fn on_the_gpu(which: Cases) {
+    let calls = which == Cases::Calls;
     let Some(device) = Device::create().map(Arc::new) else { return eprintln!("no Metal device") };
     let q = Arc::new(Queue::create(&device).expect("queue"));
     let lib = device.mtl.newLibraryWithSource_options_error(&objc2_foundation::NSString::from_str(SHADERS), None).expect("shaders");
@@ -100,7 +133,8 @@ fn on_the_gpu(calls: bool) {
         })))
     };
     let render = |vs: &str, ps: &str, reads: bool| {
-        let writes = ps == "ps_write";
+        let geo_writes = vs == "vs_over";
+        let writes = geo_writes || ps == "ps_write" || ps == "ps_over";
         let d = MTLRenderPipelineDescriptor::new();
         d.setVertexFunction(Some(&f(vs)));
         d.setFragmentFunction(Some(&f(ps)));
@@ -124,9 +158,9 @@ fn on_the_gpu(calls: bool) {
             strip_cut: 0,
             geo_reads: reads,
             writes_uavs: writes,
-            geo_writes_uavs: false,
-            geo_uav_access: false,
-            uav_access: writes,
+            geo_writes_uavs: geo_writes,
+            geo_uav_access: geo_writes,
+            uav_access: writes || ps == "ps_late",
             shader_hashes: [2, 2],
             rr_geo: crate::uavres::UavUse { access: true, any: true, ..Default::default() },
             rtc_ps: Default::default(),
@@ -205,6 +239,17 @@ fn on_the_gpu(calls: bool) {
         ("pixel shader writes X, X to NON_PIXEL | next call: vertex shader reads X", vec![[draw(write), to_read.clone()].concat(), call.clone(), draw(read)], See::Red),
         ("dispatch writes X, X to NON_PIXEL | next call: vertex shader reads X", vec![[dispatch(slow), to_read.clone()].concat(), call.clone(), draw(read)], See::Red),
         ("the first in one call", vec![[draw(write), to_read.clone()].concat(), draw(read)], See::Red),
+    ] } else if which == Cases::Pass { vec![
+        ("vertex shader reads X, X to COMMON, vertex shader writes X", vec![[draw(render("vs_late", "ps", true)), barrier(xh, 0x40, 0), draw(render("vs_over", "ps", true))].concat()], See::Red),
+        ("vertex shader reads X, X to UAV, vertex shader writes X", vec![[draw(render("vs_late", "ps", true)), barrier(xh, 0x40, 8), draw(render("vs_over", "ps", true))].concat()], See::Red),
+        (
+            "pixel shader reads UAV X, Y from UAV to constant buffer, UAV barrier, pixel shader writes X",
+            vec![[draw(render("vs", "ps_late", false)), barrier(other[0], 8, 1), uav(), draw(render("vs", "ps_over", false))].concat()],
+            See::Red,
+        ),
+        ("pixel shader reads UAV X, UAV barrier, pixel shader writes X", vec![[draw(render("vs", "ps_late", false)), uav(), draw(render("vs", "ps_over", false))].concat()], See::Red),
+        ("control: only the vertex reader", vec![draw(render("vs_late", "ps", true))], See::Red),
+        ("control: only the pixel reader", vec![draw(render("vs", "ps_late", false))], See::Red),
     ] } else { vec![
         ("0 barrier: copy from X, X to UAV, a copy | write X", vec![[barrier(xh, 8, 0x800), copy(xh, 4 * N as u64, xh, 4 * N as u64), barrier(xh, 0x800, 8), small()].concat(), dispatch(over)], See::Behind),
         ("1 target: draw, a copy | draw", vec![[draw(paint_slow), small()].concat(), draw(paint)], See::Red),
@@ -222,7 +267,7 @@ fn on_the_gpu(calls: bool) {
         let mut wrong = 0;
         for _ in 0..runs {
             let words = unsafe { std::slice::from_raw_parts_mut(x.cpu_ptr as *mut u32, 2 * N as usize) };
-            words[..N as usize].fill(if i == 0 && !calls { 7 } else { 0 });
+            words[..N as usize].fill(if i == 0 && which == Cases::Tail || which == Cases::Pass { 7 } else { 0 });
             words[N as usize..].fill(0);
             submit(lists);
             let ok = match see {
@@ -240,5 +285,5 @@ fn on_the_gpu(calls: bool) {
             failed.push(*name);
         }
     }
-    assert!(failed.is_empty(), "M4DX_COPY_TAIL {}, M4DX_ECL_WIDE {}: {failed:?}", copy_tail() as u8, ecl_wide() as u8);
+    assert!(failed.is_empty(), "M4DX_COPY_TAIL {}, M4DX_ECL_WIDE {}, M4DX_PASS_WAR {}, M4DX_INPASS_SPLIT {}: {failed:?}", copy_tail() as u8, ecl_wide() as u8, pass_war() as u8, inpass_split() as u8);
 }
