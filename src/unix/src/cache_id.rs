@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! Content identity of a converter dylib (MSC, libdxilconv) for the shader cache's keys
-//! (`M4DX_CACHE_ID=content`, shader_cache.rs): the file's size, every slice's LC_UUID (the linker derives
+//! (shader_cache.rs): the file's size, every slice's LC_UUID (the linker derives
 //! it from the output's content) and, for libdxilconv, the patch stamp tools/dxilconv/build.sh leaves next
 //! to it (`<dylib>.patch-sha256`). Copies have the same identity wherever they are and whatever their
 //! mtime; reading it takes a few small reads. tools/shader-cache.py computes the same string.

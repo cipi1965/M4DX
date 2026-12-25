@@ -84,7 +84,7 @@ fn main() {
     let warm = pass(&|code, s| s.hits += cpu(&mut s.hit, || shader_cache::key_pre(code, 0, flags, &[], &opts()).and_then(|k| shader_cache::load(&k))).is_some() as u64);
     let t = *total.lock().unwrap();
     let ms = |ns: u64| ns as f64 / 1e6 / t.n as f64;
-    println!("{} {}: {} shaders ({} failed), {} threads", std::env::consts::ARCH, if std::env::var("M4DX_CACHE_ID").is_ok_and(|v| v == "content") { "content keys" } else { "path keys" }, t.n, t.failed, num(3));
+    println!("{} {}: {} shaders ({} failed), {} threads", std::env::consts::ARCH, if shader_cache::by_content() { "content keys" } else { "path keys" }, t.n, t.failed, num(3));
     println!("full conversion: {:.3} ms CPU per shader (dxbc {:.3}, rewrites {:.3}, msc {:.3}, store {:.3}), wall {cold:.1} s", ms(t.dxbc + t.rewrite + t.msc + t.store), ms(t.dxbc), ms(t.rewrite), ms(t.msc), ms(t.store));
     println!("cache hit: {:.3} ms CPU per shader, {} hits, wall {warm:.2} s", ms(t.hit), t.hits);
     println!("digests: dxil {:032x} metallib {:032x}", t.dxil, t.metallib);
