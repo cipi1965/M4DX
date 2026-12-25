@@ -201,3 +201,10 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
 - Fix: `UploadRing::hold` keeps those chunks until the later command buffer is done. Test: `occlusiontest`, "list split by a predicate"
   (occlusion counters only; the SO counters and the indirect arguments were checked in a CPU model, not by a test).
 - With M4DX_BIND_DIET=1 (opt-in), a list could also start with a stale descriptor heap slot after query work at the end of the list before.
+
+## Submit thread: state the encoder has is not set again, by default (2026-12-25)
+- `M4DX_STATE_DIET` is on by default and so is `M4DX_TABLE_DIET`, the argument-table part of `M4DX_BIND_DIET` (`=0` turns either off). Viewports and
+  scissor rects are computed only after one of their records or on a new or continued encoder. Argument slot 3 is written only for emulated pipelines.
+- M2 Pro, macOS 27.2.1, recorded frames without GPU work: submit thread -10 to -27 % instructions; cycles -16 % +-11 in Satisfactory's large save,
+  -8 % +-3 in HZD. No live run yet. Details: research/metal_call_diet.md, section 10.
+- `M4DX_STATS` prints `submit_kinstr` and `submit_kcyc`: thousands of instructions and cycles of the queue thread in the window.

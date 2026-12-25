@@ -4641,7 +4641,7 @@ impl Encoder {
     }
 
     /// Binds descriptor heaps and a fresh copy of the root arguments (`which`: 0 graphics, 1 compute).
-    /// M4DX_BIND_DIET: slots that hold these values already aren't written again, and root arguments
+    /// M4DX_TABLE_DIET: slots that hold these values already aren't written again. M4DX_BIND_DIET: root arguments
     /// with the bytes of the previous upload in the same command buffer reuse that upload.
     fn bind_root(&self, it: &mut Interp, which: usize, up: &mut UploadRing, done: u64, retire: u64) -> Result<(), &'static str> {
         use crate::calls::{set, K};
@@ -5257,7 +5257,7 @@ impl Encoder {
             let f = unsafe { handles::texture(r.depth.texture) }?.mtl.pixelFormat();
             Some((v.state(&self.device, f)?, v.depth_stencil[ro].as_ref()))
         });
-        // Render state, in the same order as always. M4DX_STATE_DIET=1 leaves out what the open render
+        // Render state, in the same order as always. M4DX_STATE_DIET leaves out what the open render
         // encoder has already (`rshadow`, reset when an encoder opens or a pass is continued); off, every
         // call is made. M4DX_STATS_CALLS counts the sets of what is already set.
         let sd = state_diet();
