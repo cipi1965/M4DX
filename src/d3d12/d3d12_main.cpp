@@ -1064,7 +1064,10 @@ public:
         AcquireSRWLockExclusive(&g_pso_lock);
         ULONG r = --public_;
         bool dead = !r && !libraries_;
-        if (!r)
+        /* Not when it goes now: the destructor releases the handle first, then device_. The other way round the
+         * device may be gone from the app's side when the unix side parks the pipeline for the GPU, and the two
+         * would keep each other alive. */
+        if (!r && !dead)
             device_.reset();
         ReleaseSRWLockExclusive(&g_pso_lock);
         if (dead)
