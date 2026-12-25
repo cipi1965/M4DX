@@ -17,6 +17,8 @@
 //! `Ha <address> <size> <kind>` / `Hr <address>` / `Hf <address> <size>`: a heap, or a committed buffer's own;
 //! `Ba` / `Br` / `Bf`: a buffer (`Br` alone: a placed one, or a committed one whose heap follows as `Hf`);
 //! `Ta <id> <size>` / `Tr` / `Tf`: a committed texture (Metal gives it no address: its resource ID);
+//! `Pz <pipeline> <queues> <0 graphics, 1 compute>`: a pipeline the app released while that many queues had work running
+//! (freed once they are past it; an identifier, not a GPU address);
 //! `Cm <queue> <value> <command buffers>`: a commit; `!E <queue> <value> <code>`: the failed one;
 //! `!H <queue> <reached> <wanted>`: a stall: every commit of the queue up to value `reached` has completed, and the frame
 //! waits for `wanted`.
@@ -51,6 +53,7 @@ pub enum Ev {
     TexNew,
     TexRelease,
     TexFree,
+    PsoRelease,
     Commit,
     Error,
     Stall,
@@ -60,7 +63,7 @@ pub enum Ev {
     Dispatch,
     CbCommit,
 }
-const TAGS: [&str; 17] = ["Ha", "Hr", "Hf", "Ba", "Br", "Bf", "Ta", "Tr", "Tf", "Cm", "!E", "!H", "Pb", "Pr", "Pg", "Pd", "Cb"];
+const TAGS: [&str; 18] = ["Ha", "Hr", "Hf", "Ba", "Br", "Bf", "Ta", "Tr", "Tf", "Pz", "Cm", "!E", "!H", "Pb", "Pr", "Pg", "Pd", "Cb"];
 
 /// What a render pass is for (`pass`).
 #[derive(Clone, Copy)]
@@ -370,6 +373,7 @@ mod tests {
     #[test]
     fn lines() {
         assert_eq!(text(Ev::HeapFree as u64, 0x11e18e0000, 0x20000, 0), "Hf 11e18e0000 20000 0");
+        assert_eq!(text(Ev::PsoRelease as u64, 0xab, 2, 1), "Pz ab 2 1");
         assert_eq!(text(Ev::Commit as u64, 0xab, 11288, 1), "Cm ab 11288 1");
         assert_eq!(text(Ev::Stall as u64, 0xab, 11288, 11290), "!H ab 11288 11290");
         assert_eq!(text(Ev::CbBegin as u64, 0xcb, 0, 0), "Pb cb");

@@ -123,6 +123,10 @@ pub(crate) unsafe fn release_now(h: u64) {
         Object::Heap(hp) => Some(hp.device.clone()),
         Object::View(v) => Some(v.texture.device.clone()),
         Object::BufferView(v) => Some(v.buffer.device.clone()),
+        // Nothing else keeps a pipeline state, or a root signature's static-sampler table, for work already committed.
+        Object::Pipeline(p) => Some(p.device.clone()),
+        Object::ComputePipeline(p) => Some(p.device.clone()),
+        Object::RootSig(r) => r.device(),
         // The app's device reference: free what it parked, which would otherwise keep it alive.
         Object::Device(d) => {
             d.drain_released();
