@@ -428,10 +428,10 @@ index 0000000..fd0f3f8
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
 new file mode 100644
-index 0000000..f25421f
+index 0000000..90ee2f4
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
-@@ -0,0 +1,2102 @@
+@@ -0,0 +1,2226 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -553,6 +553,19 @@ index 0000000..f25421f
 +//                            index, rows, columns and registers): MSC then reads them like any
 +//                            other attribute. Runs last: it edits the signature metadata directly,
 +//                            which an earlier DxilModule::ReEmitDxilResources would undo.
++//   M4DX_REWRITE_UAV_READS   MSC puts a texture fence before every load of a typed-buffer UAV
++//                            (RWBuffer<T>), also in shaders that write nothing (HZD's post composite
++//                            shader: 4 fences, a third of its GPU time on an M2 Pro). The fence makes a
++//                            thread's own texture writes visible to its later reads (Metal Shading
++//                            Language specification, fence()), so without a write there is nothing to
++//                            order. In a shader without any UAV write, atomic, counter, coherent or
++//                            rasterizer-ordered UAV, such a buffer that is only loaded from is read as
++//                            an SRV instead (Buffer<T>, no fence): through an SRV range in space +
++//                            M4DX_UAV_READS_SPACE that M4DX adds to the root signature's tables over the
++//                            same descriptors (pipeline.rs), or the same heap entry (SM 6.6). M4DX's
++//                            typed views and descriptors are the same for both. Waits between draws and
++//                            dispatches don't change: M4DX takes a shader's UAV use from the
++//                            application's bytecode.
 +
 +#include "m4dx_rewrite.h"
 +
@@ -1897,6 +1910,113 @@ index 0000000..f25421f
 +    return changed;
 +  }
 +
++  // ---- typed-buffer UAVs that are only read ----------------------------------------------------
++  // Whether the shader may write memory other threads (or its own later reads) see, or reads some that needs order.
++  bool writesUavs() {
++    for (auto &R : DM.GetUAVs())
++      if (R->IsROV() || R->IsGloballyCoherent() || R->IsReorderCoherent() || R->HasCounter())
++        return true;
++    for (Function &F : M.functions()) {
++      if (F.use_empty() || !F.isDeclaration() || F.isIntrinsic())
++        continue;
++      if (!OP::IsDxilOpFunc(&F))
++        return true; // a call this pass can't see into
++      std::string n = F.getName().lower();
++      for (const char *w : {"bufferstore", "buffervectorstore", "texturestore", "atomic", "updatecounter", "samplerfeedback"})
++        if (n.find(w) != std::string::npos)
++          return true;
++    }
++    for (CallInst *CI : callsOf(M, DXIL::OpCode::AnnotateHandle)) {
++      Constant *pc = dyn_cast<Constant>(DxilInst_AnnotateHandle(CI).get_props());
++      if (!pc)
++        return true;
++      DxilResourceProperties P = resource_helper::loadPropsFromConstant(*pc);
++      if (P.getResourceClass() == DXIL::ResourceClass::UAV &&
++          (P.Basic.IsROV || P.Basic.IsGloballyCoherent || P.Basic.IsReorderCoherent))
++        return true;
++    }
++    return false;
++  }
++  // Typed loads and size queries only.
++  bool onlyLoaded(Value *h) {
++    for (User *U : h->users())
++      if (!isOp(U, DXIL::OpCode::BufferLoad) && !isOp(U, DXIL::OpCode::GetDimensions))
++        return false;
++    return !h->use_empty();
++  }
++  std::map<unsigned, unsigned> readUav; // UAV range id -> SRV range id
++  unsigned srvForUav(unsigned id) {
++    auto it = readUav.find(id);
++    if (it != readUav.end())
++      return it->second;
++    const DxilResource &R = DM.GetUAV(id);
++    auto S = std::make_unique<DxilResource>();
++    S->SetKind(R.GetKind());
++    S->SetRW(false);
++    S->SetCompType(R.GetCompType());
++    S->SetSpaceID(R.GetSpaceID() + M4DX_UAV_READS_SPACE);
++    S->SetLowerBound(R.GetLowerBound());
++    S->SetRangeSize(R.GetRangeSize());
++    GlobalVariable *GV = hiddenSymbol("struct.m4dx_uav_read", "m4dx_uav_read" + std::to_string(id));
++    S->SetGlobalSymbol(GV);
++    S->SetGlobalName(GV->getName());
++    S->SetHLSLType(GV->getType());
++    S->SetID((unsigned)DM.GetSRVs().size());
++    return readUav[id] = DM.AddSRV(std::move(S));
++  }
++  bool uavReads() {
++    if (writesUavs())
++      return false;
++    bool changed = false;
++    const ShaderModel &SM = *DM.GetShaderModel();
++    for (CallInst *CH : callsOf(M, DXIL::OpCode::CreateHandle)) {
++      DxilInst_CreateHandle ch(CH);
++      ConstantInt *cls = dyn_cast<ConstantInt>(ch.get_resourceClass());
++      ConstantInt *rid = dyn_cast<ConstantInt>(ch.get_rangeId());
++      if (!cls || !rid || cls->getZExtValue() != (unsigned)DXIL::ResourceClass::UAV || rid->getZExtValue() >= DM.GetUAVs().size())
++        continue;
++      unsigned id = (unsigned)rid->getZExtValue();
++      const DxilResource &R = DM.GetUAV(id);
++      if (R.GetKind() != DXIL::ResourceKind::TypedBuffer || R.GetSpaceID() >= M4DX_BORDER_SPACE || !onlyLoaded(CH))
++        continue;
++      CH->setArgOperand(1, ConstantInt::get(Type::getInt8Ty(C), (unsigned)DXIL::ResourceClass::SRV));
++      CH->setArgOperand(2, k((int)srvForUav(id)));
++      changed = true;
++    }
++    for (CallInst *AH : callsOf(M, DXIL::OpCode::AnnotateHandle)) {
++      DxilInst_AnnotateHandle ah(AH);
++      DxilResourceProperties P = resource_helper::loadPropsFromConstant(*cast<Constant>(ah.get_props()));
++      if (P.getResourceKind() != DXIL::ResourceKind::TypedBuffer || P.getResourceClass() != DXIL::ResourceClass::UAV || !onlyLoaded(AH))
++        continue;
++      Value *src = ah.get_res();
++      if (isOp(src, DXIL::OpCode::CreateHandleFromBinding)) {
++        CallInst *CB = cast<CallInst>(src);
++        DxilInst_CreateHandleFromBinding cb(CB);
++        Constant *bc = dyn_cast<Constant>(cb.get_bind());
++        DxilResourceBinding Bd = bc ? resource_helper::loadBindingFromConstant(*bc) : DxilResourceBinding{};
++        int id = bc ? resourceByBinding(DM.GetUAVs(), Bd) : -1;
++        if (id < 0 || Bd.spaceID >= M4DX_BORDER_SPACE)
++          continue;
++        srvForUav((unsigned)id);
++        Bd.spaceID += M4DX_UAV_READS_SPACE;
++        Bd.resourceClass = (uint8_t)DXIL::ResourceClass::SRV;
++        IRBuilder<> B(CB->getNextNode());
++        Value *bargs[] = {CB->getArgOperand(0),
++                          resource_helper::getAsConstant(Bd, op->GetResourceBindingType(), SM),
++                          CB->getArgOperand(2), CB->getArgOperand(3)};
++        AH->setArgOperand(1, B.CreateCall(CB->getCalledFunction(), bargs, "m4dx.read.b"));
++      } else if (!isOp(src, DXIL::OpCode::CreateHandleFromHeap)) {
++        continue;
++      }
++      P.Basic.IsUAV = 0;
++      AH->setArgOperand(2, resource_helper::getAsConstant(P, op->GetResourcePropertiesType(), SM));
++      changed = true;
++    }
++    if (!readUav.empty())
++      DM.ReEmitDxilResources();
++    return changed;
++  }
++
 +  // ---- custom border colours ----------------------------------------------------------------
 +  // Hidden resources live in space + M4DX_BORDER_SPACE (M4DX adds the matching root-signature
 +  // ranges, pipeline.rs). Per original resource range id: the hidden ones.
@@ -2389,7 +2509,8 @@ index 0000000..f25421f
 +         M4DX_REWRITE_CULL_TO_CLIP | M4DX_REWRITE_F16_RTZ | M4DX_REWRITE_MIN_LOD |
 +         M4DX_REWRITE_CUSTOM_BORDER | M4DX_REWRITE_TYPED_BOUNDS | M4DX_REWRITE_TYPED_UNTYPED |
 +         M4DX_REWRITE_HOIST_DERIVS | M4DX_REWRITE_STAGE_IO_SV | M4DX_REWRITE_STEREO_SHIFT |
-+         M4DX_REWRITE_STEREO_PREV | M4DX_REWRITE_RAW_LITE | M4DX_REWRITE_STEREO_REL;
++         M4DX_REWRITE_STEREO_PREV | M4DX_REWRITE_RAW_LITE | M4DX_REWRITE_STEREO_REL |
++         M4DX_REWRITE_UAV_READS;
 +}
 +
 +/// Runs the rewrites selected by `flags` (M4DX_REWRITE_*) on a DXIL container.
@@ -2470,6 +2591,9 @@ index 0000000..f25421f
 +    done |= M4DX_REWRITE_RAW_BOUNDS;
 +  if ((flags & M4DX_REWRITE_HOIST_DERIVS) && X.hoistDerivs())
 +    done |= M4DX_REWRITE_HOIST_DERIVS;
++  // Before the typed pad, which then reads the pad through an SRV alias.
++  if ((flags & M4DX_REWRITE_UAV_READS) && X.uavReads())
++    done |= M4DX_REWRITE_UAV_READS;
 +  unsup += X.unsupported;
 +  // TYPED_BOUNDS and TYPED_UNTYPED ride on the typed-pad pass (they need the same raw alias).
 +  if ((flags & M4DX_REWRITE_TYPED_PAD) &&
@@ -2536,10 +2660,10 @@ index 0000000..f25421f
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
 new file mode 100644
-index 0000000..7fa098d
+index 0000000..e9713b0
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,63 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3 (see m4dx_rewrite.cpp).
 +#pragma once
@@ -2577,9 +2701,12 @@ index 0000000..7fa098d
 +                                        // stores dropped whole (exact for matching strides)
 +  M4DX_REWRITE_STEREO_REL = 1u << 28,   // caps only: STEREO_SHIFT takes zpd < 0 as depth-relative (zpd times the
 +                                        // near plane, from the vertex's clip z; pop < 0 flags standard depth)
++  M4DX_REWRITE_UAV_READS = 1u << 18,    // typed-buffer UAVs of shaders that write no UAV: read as SRVs
 +};
 +// Register-space offset of the hidden resources of M4DX_REWRITE_CUSTOM_BORDER.
 +#define M4DX_BORDER_SPACE 0x20000000u
++// The same for M4DX_REWRITE_UAV_READS: UAV range u in space s is also SRV range t in space s + this.
++#define M4DX_UAV_READS_SPACE 0x40000000u
 +// With M4DX_REWRITE_RT_SAMPLES: the pipeline's sample count in flag bits 8-15 (not an applied bit).
 +#define M4DX_REWRITE_RT_SAMPLES_SHIFT 8u
 +#define M4DX_REWRITE_RT_SAMPLES_MASK 0xff00u

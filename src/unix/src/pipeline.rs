@@ -379,6 +379,27 @@ fn border_ranges(r: &[wire::m4dx_root_range], v: &mut Vec<IRDescriptorRange1>) {
     }
 }
 
+/// The hidden ranges of the UAV_READS rewrite (dxilconv::rw::UAV_READS): each UAV range of a table again as an SRV range in
+/// register space + UAV_READS_SPACE, over the same descriptors. Flags: without a data flag a UAV range is DATA_VOLATILE
+/// but an SRV range is static while set, so that one is spelled out.
+fn uav_read_ranges(r: &[wire::m4dx_root_range], v: &mut Vec<IRDescriptorRange1>) {
+    let mut next = 0u32; // resolves D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND
+    for d in r {
+        let off = if d.offset == u32::MAX { next } else { d.offset };
+        next = if d.count == u32::MAX { u32::MAX } else { off.saturating_add(d.count) };
+        if d.type_ == 1 && d.space < crate::dxilconv::rw::BORDER_SPACE {
+            v.push(IRDescriptorRange1 {
+                RangeType: IRDescriptorRangeTypeSRV,
+                NumDescriptors: msc::range_count(d.base_register, d.count),
+                BaseShaderRegister: d.base_register,
+                RegisterSpace: d.space + crate::dxilconv::rw::UAV_READS_SPACE,
+                Flags: if d.flags & 0xe == 0 { d.flags | 2 } else { d.flags } as _,
+                OffsetInDescriptorsFromTableStart: off,
+            });
+        }
+    }
+}
+
 /// Creates the sampler states of a root signature's static samplers and the descriptor table MSC
 /// reads them from: per sampler { gpuResourceID, 0, MipLODBias bits }.
 fn static_sampler_table(device: &Arc<Device>, samplers: &[wire::m4dx_static_sampler]) -> Result<(crate::device::Buffer, Vec<crate::device::Sampler>), String> {
@@ -418,6 +439,7 @@ impl RootSig {
         let samplers: &[wire::m4dx_static_sampler] = slice(p.samplers, p.sampler_count);
         let mut ir_ranges: Vec<Vec<IRDescriptorRange1>> = Vec::new();
         let border = crate::dxilconv::rewrite_flags() & crate::dxilconv::rw::CUSTOM_BORDER != 0;
+        let uav_reads = crate::dxilconv::rewrite_flags() & crate::dxilconv::rw::UAV_READS != 0;
         for rp in params {
             let mut v = Vec::new();
             if rp.type_ == 0 {
@@ -434,6 +456,9 @@ impl RootSig {
                 }
                 if border {
                     border_ranges(r, &mut v);
+                }
+                if uav_reads {
+                    uav_read_ranges(r, &mut v);
                 }
             }
             ir_ranges.push(v);
@@ -849,9 +874,9 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     let roots = match rootsig {
         Some(r) => r.root_descriptors(),
         None => {
-            // Both need the root signature: raw bounds its root descriptors, custom borders its
-            // hidden table ranges.
-            flags &= !(crate::dxilconv::rw::RAW_BOUNDS | crate::dxilconv::rw::RAW_LITE | crate::dxilconv::rw::CUSTOM_BORDER);
+            // These need the root signature: raw bounds its root descriptors, custom borders and UAV reads
+            // their hidden table ranges.
+            flags &= !(crate::dxilconv::rw::RAW_BOUNDS | crate::dxilconv::rw::RAW_LITE | crate::dxilconv::rw::CUSTOM_BORDER | crate::dxilconv::rw::UAV_READS);
             Vec::new()
         }
     };

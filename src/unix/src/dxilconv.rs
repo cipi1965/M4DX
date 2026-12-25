@@ -271,6 +271,10 @@ pub mod rw {
     /// Needs the hidden root-signature ranges (`pipeline::border_ranges`) and M4DX's sampler-heap
     /// shadow entries (d3d12_main.cpp, CreateSampler).
     pub const CUSTOM_BORDER: u32 = 1 << 17;
+    /// Shaders that write no UAV read their typed-buffer UAVs (`RWBuffer<T>`) as SRVs: MSC puts a texture fence before
+    /// every load of one, which without a write in the shader orders nothing (research/uav_reads.md). Needs the hidden
+    /// root-signature ranges (`pipeline::uav_read_ranges`).
+    pub const UAV_READS: u32 = 1 << 18;
     /// With TYPED_PAD: a typed descriptor may name a view shared with other descriptors, its
     /// element offset and count in the size field; the shader adds the offset and checks the
     /// index against the count (MSC only bounds by the Metal view's width).
@@ -319,20 +323,24 @@ pub mod rw {
         | TYPED_BOUNDS
         | TYPED_UNTYPED
         | HOIST_DERIVS
-        | STAGE_IO_SV;
+        | STAGE_IO_SV
+        | UAV_READS;
     /// Rewrites that cost GPU time in every shader using the feature they fix, for behaviour few
-    /// games rely on: off unless their switch (`OPT_IN_ENV`) is `1`, or an explicit
+    /// games rely on, and UAV_READS (new): off unless their switch (`OPT_IN_ENV`) is `1`, or an explicit
     /// `M4DX_DXIL_REWRITE` mask names them.
-    pub const OPT_IN: u32 = MIN_LOD | CUSTOM_BORDER | TYPED_BOUNDS | TYPED_UNTYPED;
+    pub const OPT_IN: u32 = MIN_LOD | CUSTOM_BORDER | TYPED_BOUNDS | TYPED_UNTYPED | UAV_READS;
     /// The environment switch of each OPT_IN rewrite.
     pub const OPT_IN_ENV: &[(u32, &str)] = &[
         (MIN_LOD, "M4DX_MIN_LOD"),
         (CUSTOM_BORDER, "M4DX_CUSTOM_BORDER"),
         (TYPED_BOUNDS, "M4DX_TYPED_BOUNDS"),
         (TYPED_UNTYPED, "M4DX_TYPED_UNTYPED"),
+        (UAV_READS, "M4DX_UAV_READS"),
     ];
     /// Register-space offset of CUSTOM_BORDER's hidden resources (M4DX_BORDER_SPACE).
     pub const BORDER_SPACE: u32 = 0x2000_0000;
+    /// Register-space offset of UAV_READS' SRV ranges (M4DX_UAV_READS_SPACE).
+    pub const UAV_READS_SPACE: u32 = 0x4000_0000;
     /// The sample-count field of the flags for RT_SAMPLES.
     pub fn rt_samples(count: u32) -> u32 {
         (count.clamp(1, 255)) << 8
