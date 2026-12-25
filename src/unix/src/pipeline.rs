@@ -36,6 +36,11 @@ pub struct RootSig {
 }
 
 impl RootSig {
+    /// The device of its static-sampler table, if it has one: the only GPU memory a root signature owns.
+    pub fn device(&self) -> Option<Arc<Device>> {
+        self._static_buffer.as_ref().map(|b| b.device.clone())
+    }
+
     /// Descriptor-table parameter `param`: the indices (from the table's start) of its CBV descriptors, at most
     /// `max` of them; empty for any other parameter type (stereo near scan).
     pub fn table_cbvs(&self, param: usize, max: usize) -> Vec<u32> {
@@ -538,6 +543,8 @@ fn slice<'a, T>(ptr: u64, n: u32) -> &'a [T] {
 }
 
 pub struct Pipeline {
+    /// Its release waits for the GPU there (Device::release_after_gpu).
+    pub device: Arc<Device>,
     /// Ready at creation, or still compiling with M4DX_PSO_DEFER (pso_defer.rs; `get` waits).
     pub state: crate::pso_defer::Lazy<ProtocolObject<dyn MTLRenderPipelineState>>,
     /// Depth-stencil state, indexed by the bound DSV's read-only flags (bit 0 depth, bit 1
@@ -1664,6 +1671,7 @@ impl Pipeline {
         let depth_variants = vdesc.map(|desc| Box::new(DepthVariants { depth_stencil: ds_states(), cache: std::sync::Mutex::new((desc, Vec::new())), key }));
 
         Ok(Pipeline {
+            device: device.clone(),
             state,
             depth_stencil,
             cull: match p.cull_mode {
@@ -1709,6 +1717,8 @@ fn cstr(b: &[core::ffi::c_char]) -> &str {
 
 /// A compute pipeline state (CS through MSC).
 pub struct ComputePipeline {
+    /// Its release waits for the GPU there (Device::release_after_gpu).
+    pub device: Arc<Device>,
     /// Ready at creation, or still compiling with M4DX_PSO_DEFER (pso_defer.rs; `get` waits).
     pub state: crate::pso_defer::Lazy<ProtocolObject<dyn MTLComputePipelineState>>,
     pub tg_size: MTLSize,
@@ -1764,6 +1774,7 @@ impl ComputePipeline {
         let uav = RootSig::uav_use(rootsig.as_deref(), &[(code, None)], false);
         let srv = if crate::uavres::enabled() { RootSig::srv_use(rootsig.as_deref(), &[(code, None)]) } else { Default::default() };
         Ok(ComputePipeline {
+            device: device.clone(),
             state,
             tg_size: MTLSize { width: x.max(1) as _, height: y.max(1) as _, depth: z.max(1) as _ },
             rootsig,
