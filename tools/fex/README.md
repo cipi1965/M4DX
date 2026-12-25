@@ -16,6 +16,7 @@ LGPL-2.1-or-later like Wine, the FEX patches MIT like FEX.
 | Variable | Effect |
 |---|---|
 | `WINE_SHMSYNC=1` (set it before the first program starts: it is read by the server) | events, semaphores and mutexes in shared memory, without requests to the server |
+| `WINE_SHMSYNC_SPIN=<ns>` (with `WINE_SHMSYNC=1`; at most 20000) | a thread looks at its object for this long before it sleeps; at most 2 threads at a time on the whole Mac |
 | `FEX_MACOS_HWTSO=1` | the CPU's own x86 memory ordering on every thread, instead of FEX's extra instructions |
 | `WINE_USER_QPC=1` | QueryPerformanceCounter without a system call |
 | `FEX_ECFASTTRANSITIONS=1` | cheaper calls from ARM64EC into x86-64 code |
@@ -32,7 +33,49 @@ Synchronisation, against CrossOver 26 on Rosetta with msync:
 | wake another thread, semaphore | 26032 | 7378-7830 | 7077 |
 | wake another thread, WaitForMultipleObjects | 27067 | 7976-8092 | 3148 |
 
-Wine's own sync tests (kernel32, ntdll) pass with it: 6 runs, about 350,000 checks each in kernel32. Not yet tried in a game.
+Wine's own sync tests (kernel32, ntdll) pass with it: 6 runs, about 350,000 checks each in kernel32. This table is patch 0005 alone.
+
+In Horizon Zero Dawn it made no visible difference (54.2 and 51.2 fps with it, 53.9 and 50.6 without, 2 runs each, 24 Dec).
+
+### Patches 0006 and 0007: cheaper signals, optional spin, two lost wake-ups fixed
+Same Mac, 25 Dec. All columns with `WINE_SHMSYNC=1`; ns, median +- half the range.
+
+| Test | 0005 | 0005-0007 | with `WINE_SHMSYNC_SPIN=2000` | rounds |
+|---|---|---|---|---|
+| set and reset an event | 117 +- 8 | 121 +- 4 | 119 +- 6 | 7 |
+| signal a semaphore, then wait for it | 138 +- 5 | 135 +- 5 | 135 +- 6 | 7 |
+| signal, then WaitForMultipleObjects on 2 objects | 640 +- 3 | 152 +- 4 | 151 +- 3 | 7 |
+| the same with 16 objects | 744 +- 4 | 270 +- 4 | 273 +- 4 | 7 |
+| the same with 64 objects | 1069 +- 3 | 583 +- 3 | 576 +- 5 | 7 |
+| ping-pong of two threads, event | 7397 | 7143 | 388 | 6 |
+| ping-pong, semaphore | 7398 | 7263 | 393 | 6 |
+| ping-pong, WaitForMultipleObjects | 7909 | 7811 | 445 | 6 |
+
+The ping-pong rows are from a build without 0007. The spin helps only when the answer comes within 1-2 us; under load a few rounds with it took
+15-22 us. It is off by default and has not been measured in a game.
+
+What a game can gain from the cheaper signals is small. In Horizon Zero Dawn, sampled under plain Wine at 52 fps (19 ms per frame), all threads
+together make about 130 SetEvent and 1200 ReleaseSemaphore calls per frame (derived from time spent, good to about a factor of 2). Only audio
+threads wait with WaitForMultipleObjects there. At 0.49 us per signal that is at most about 0.06 ms of CPU time per frame, on threads that don't
+hold up the picture. Artisan has not been sampled.
+
+0007 fixes two ways to hang when a thread is ended with TerminateThread: a wake-up it had received but not used, and a mutex it took just before it
+was ended. With the thread killed at that point on purpose, 0005 lost 18 of 18 semaphore and 24 of 24 mutex wake-ups, 0007 none of 637 and 704;
+for the mutex taken last, 9 of 347 against none of 539. Not covered: a whole process killed at that point (SIGKILL) that shares the object.
+
+Wine's sync tests with 0005-0007: kernel32 9 runs of about 348,000 checks, the only failure being a line that Wine marks as a known problem (2
+runs); ntdll 12 of 12 clean on a quiet Mac. On a busy Mac a few ntdll runs failed on the order of completions, which 0005 did too (1 of 12), and one
+failed once on a keyed event's timeout, unexplained. Not tested: 32-bit programs, games.
+
+### Known problems (both also without 0006 and 0007)
+- **Wine: TerminateThread can hang the process.** A thread ended during a request to the server while it holds ntdll's `fd_cache_mutex` (in
+  `get_inproc_sync` or `NtClose`) leaves through `abort_thread` without unlocking it. After that every thread that needs a handle stops in
+  `pthread_mutex_lock`. The code is that of plain Wine 11.23. To reproduce: ARM64 program, `WINE_SHMSYNC=1`; start 4 threads that wait for an
+  object, end 2 of them after about 2 ms, repeat; hangs within seconds in some runs (old build 3 of 4 runs, new build 1 of 4 in another variant).
+  Possible fix: note in the thread's data that it holds the mutex and unlock it in `abort_thread`.
+- **FEX: TerminateThread can hang x86-64 programs.** To reproduce: an x86-64 program in which a thread takes a mutex and is ended with
+  TerminateThread while 4 others wait for the mutex, repeated for 8 s. In some runs a thread stays in Wine's `segv_handler` /
+  `setup_raise_exception` and the others wait for ever. Also without `WINE_SHMSYNC`; the same program built for ARM64 doesn't show this hang.
 
 Whole programs, time relative to plain FEX (below 1 = faster):
 

@@ -1,0 +1,313 @@
+From b5f3e0287df7d536571c7a9bc5cbb6b6a94a1db3 Mon Sep 17 00:00:00 2001
+From: Shadowless422 <54172631+Shadowless422@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 01:53:55 +0100
+Subject: [PATCH 1/2] ntdll, server: no wake call when nobody sleeps on a
+ counter, optional spin before sleeping
+
+Only with WINE_SHMSYNC=1. A wait on several objects sleeps on a counter in shared memory, and signalling one of the objects always made
+the system call that wakes sleepers, even if there were none. Now "sleepers" of the counter tells: a thread increments it and then reads
+the counter again before it sleeps, the signaller increments the counter and then reads "sleepers", all sequentially consistent.
+
+WINE_SHMSYNC_SPIN=<ns> (unset or 0 = off) makes a wait watch its address for that long before it sleeps. At most two threads of all
+processes do so at a time, and a thread whose spinning was in vain leaves it out in its next waits.
+
+ntdll and the server must be installed together.
+---
+ dlls/ntdll/unix/sync.c |  15 +++-
+ include/wine/shmsync.h | 164 +++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 171 insertions(+), 8 deletions(-)
+
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 482b9ac..002a485 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -467,7 +467,20 @@ void init_shmsync(void)
+     if (__builtin_available( macOS 14.4, * ))
+     {
+         shmsync = mmap( NULL, sizeof(*shmsync), PROT_READ | PROT_WRITE, MAP_SHARED, inproc_device_fd, 0 );
+-        if (shmsync != MAP_FAILED) return;
++        if (shmsync != MAP_FAILED)
++        {
++            /* WINE_SHMSYNC_SPIN: how long a wait spins before it sleeps, in ns; 0 or unset = not at all */
++            const char *env = getenv( "WINE_SHMSYNC_SPIN" );
++            int ns = env ? atoi( env ) : 0;
++
++            if (ns > 0)
++            {
++                mach_timebase_info_data_t timebase;
++                mach_timebase_info( &timebase );
++                shmsync_spin_ticks = (uint64_t)min( ns, 20000 ) * timebase.denom / timebase.numer;
++            }
++            return;
++        }
+     }
+     fprintf( stderr, "wine: cannot map the shared memory of WINE_SHMSYNC: %s\n", strerror( errno ));
+     exit(1);
+diff --git a/include/wine/shmsync.h b/include/wine/shmsync.h
+index fd0c395..789391a 100644
+--- a/include/wine/shmsync.h
++++ b/include/wine/shmsync.h
+@@ -30,7 +30,11 @@
+  *   when nobody waits.
+  * - A wait on several objects (or an alertable one, which also waits on the thread's alert event) sleeps on one of 64 counters
+  *   that belong to threads by their number, and sets the bit of that counter in "buckets" of each object. Signalling an object
+- *   takes its bits, increments those counters and wakes their sleepers, which look at their objects again.
++ *   takes its bits, increments those counters and wakes their sleepers, which look at their objects again. "sleepers" of a counter
++ *   tells whether there may be any. The sleeper increments it, then reads the counter again; the signaller increments the counter,
++ *   then reads "sleepers". All four are sequentially consistent, so at least one of the two sees the other. A thread that is killed
++ *   while it sleeps leaves the number too high, which costs needless wakeups of that counter but never loses one.
++ * - Optionally (WINE_SHMSYNC_SPIN) a wait watches its address for a moment before it announces itself and sleeps.
+  * There are no lists and no locks in shared memory, so a process that is killed at any point leaves nothing behind.
+  *
+  * Differences from Windows, the same as in other implementations of this kind (esync, fsync, msync):
+@@ -50,6 +54,7 @@
+ #include <os/os_sync_wait_on_address.h>
+ 
+ #define SHMSYNC_BUCKETS     64
++#define SHMSYNC_SPINNERS    2   /* threads that may spin at the same time */
+ #define SHMSYNC_INDEX_BITS  18
+ #define SHMSYNC_GEN_BITS    11  /* an id has 29 bits */
+ #define SHMSYNC_MAX_OBJECTS (1u << SHMSYNC_INDEX_BITS)
+@@ -69,13 +74,24 @@ struct shmsync_object
+ struct shmsync_bucket
+ {
+     _Atomic(uint32_t) counter;
+-    uint32_t          pad[31];
++    _Atomic(uint32_t) sleepers;    /* threads that may be sleeping on the counter, never too low */
++    _Atomic(uint32_t) spin_skip;   /* the threads of this number don't spin in their next waits; only a hint */
++    _Atomic(uint32_t) spin_fails;  /* how often in a row spinning was in vain, only a hint */
++    uint32_t          pad[28];
++};
++
++/* the right to spin, for all processes together: the time when the spinning thread stops. It ends by itself if the thread is killed. */
++struct shmsync_spin_slot
++{
++    _Atomic(uint64_t) until;
++    uint64_t          pad[15];
+ };
+ 
+ struct shmsync_memory
+ {
+     struct shmsync_bucket buckets[SHMSYNC_BUCKETS];
+     struct shmsync_object objects[SHMSYNC_MAX_OBJECTS];
++    struct shmsync_spin_slot spinners[SHMSYNC_SPINNERS];
+ };
+ 
+ /* state: bits 0-31 value (event: signaled, semaphore: count, mutex: thread id of the owner), 32-42 generation, then flags */
+@@ -114,8 +130,10 @@ static inline void shmsync_wake( struct shmsync_memory *mem, struct shmsync_obje
+     while (buckets)
+     {
+         struct shmsync_bucket *bucket = &mem->buckets[__builtin_ctzll( buckets )];
++        /* first the counter, then "sleepers": the opposite order of shmsync_sleep_bucket */
+         atomic_fetch_add( &bucket->counter, 1 );
+-        os_sync_wake_by_address_all( &bucket->counter, 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED );
++        if (atomic_load( &bucket->sleepers ))
++            os_sync_wake_by_address_all( &bucket->counter, 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED );
+         buckets &= buckets - 1;
+     }
+ }
+@@ -305,6 +323,109 @@ static inline int shmsync_sleep( void *addr, uint64_t value, size_t size, uint64
+     return ret < 0 && errno == ETIMEDOUT ? ETIMEDOUT : 0;
+ }
+ 
++/* sleep until the counter is no longer "value", see shmsync_sleep */
++static inline int shmsync_sleep_bucket( struct shmsync_bucket *bucket, uint32_t value, uint64_t deadline )
++{
++    int ret = 0;
++
++    /* announce first, then look at the counter again. A signaller that this load doesn't see yet will see "sleepers", and the
++     * kernel compares the value once more before it lets the thread sleep. */
++    atomic_fetch_add( &bucket->sleepers, 1 );
++    if (atomic_load( &bucket->counter ) == value) ret = shmsync_sleep( &bucket->counter, value, 4, deadline );
++    atomic_fetch_sub( &bucket->sleepers, 1 );
++    return ret;
++}
++
++/* Spinning before the first sleep of a wait. At most SHMSYNC_SPINNERS threads do it at a time, and after n failures in a row a
++ * thread leaves it out in its next 2^n - 1 waits, so that idle workers hardly ever spin. */
++
++static uint64_t shmsync_spin_ticks;  /* how long, in mach_absolute_time() units; 0 = never */
++
++struct shmsync_spin
++{
++    struct shmsync_bucket    *bucket;
++    struct shmsync_spin_slot *slot;   /* NULL = not spinning */
++    uint64_t                  until;
++    int                       tried;
++};
++
++static inline void shmsync_spin_begin( struct shmsync_memory *mem, struct shmsync_spin *spin, uint64_t deadline )
++{
++    uint32_t skip = atomic_load_explicit( &spin->bucket->spin_skip, memory_order_relaxed );
++    uint64_t now, old;
++    int i;
++
++    spin->tried = 1;
++    if (!shmsync_spin_ticks) return;
++    if (skip)
++    {
++        atomic_store_explicit( &spin->bucket->spin_skip, skip - 1, memory_order_relaxed );
++        return;
++    }
++    now = mach_absolute_time();
++    spin->until = now + shmsync_spin_ticks;
++    if (deadline && deadline < spin->until) spin->until = deadline;
++    if (spin->until <= now) return;
++    for (i = 0; i < SHMSYNC_SPINNERS; i++)
++    {
++        old = atomic_load_explicit( &mem->spinners[i].until, memory_order_relaxed );
++        if (old > now || !atomic_compare_exchange_strong( &mem->spinners[i].until, &old, spin->until )) continue;
++        spin->slot = &mem->spinners[i];
++        return;
++    }
++}
++
++static inline void shmsync_spin_end( struct shmsync_spin *spin, int success )
++{
++    uint64_t until = spin->until;
++    uint32_t fails = 0;
++
++    if (!spin->slot) return;
++    /* not if another thread has taken the slot since the time ran out */
++    atomic_compare_exchange_strong( &spin->slot->until, &until, 0 );
++    spin->slot = NULL;
++    if (!success)
++    {
++        fails = atomic_load_explicit( &spin->bucket->spin_fails, memory_order_relaxed ) + 1;
++        if (fails > 6) fails = 6;
++    }
++    atomic_store_explicit( &spin->bucket->spin_fails, fails, memory_order_relaxed );
++    atomic_store_explicit( &spin->bucket->spin_skip, (1u << fails) - 1, memory_order_relaxed );
++}
++
++/* watch an address: 1 = no longer "value", 0 = the time is over. On arm64 the core rests in wfe until another one writes to the
++ * cache line; a periodic event (every 1.3 us on an M2 Pro) ends it too, so the end can be late by that much. */
++#ifdef __aarch64__
++#define SHMSYNC_SPIN_FUNC(name,type,ldaxr) \
++static inline int name( _Atomic(type) *addr, type value, uint64_t until ) \
++{ \
++    type cur; \
++    for (;;) \
++    { \
++        __asm__ __volatile__( ldaxr : "=r" (cur) : "r" (addr) : "memory" ); \
++        if (cur != value || mach_absolute_time() >= until) break; \
++        __asm__ __volatile__( "wfe" : : : "memory" ); \
++    } \
++    __asm__ __volatile__( "clrex" : : : "memory" ); \
++    return cur != value; \
++}
++SHMSYNC_SPIN_FUNC( shmsync_spin32, uint32_t, "ldaxr %w0, [%1]" )
++SHMSYNC_SPIN_FUNC( shmsync_spin64, uint64_t, "ldaxr %x0, [%1]" )
++#else
++#define SHMSYNC_SPIN_FUNC(name,type) \
++static inline int name( _Atomic(type) *addr, type value, uint64_t until ) \
++{ \
++    while (atomic_load( addr ) == value) \
++    { \
++        if (mach_absolute_time() >= until) return 0; \
++        __asm__ __volatile__( "pause" ); \
++    } \
++    return 1; \
++}
++SHMSYNC_SPIN_FUNC( shmsync_spin32, uint32_t )
++SHMSYNC_SPIN_FUNC( shmsync_spin64, uint64_t )
++#endif
++
+ /* has a manual event been pulsed since the wait began? */
+ static inline int shmsync_was_pulsed( struct shmsync_object *obj, uint64_t start )
+ {
+@@ -322,12 +443,21 @@ static inline int shmsync_wait_one( struct shmsync_memory *mem, int id, uint32_t
+     uint64_t gen, state, slept = 0;
+     struct shmsync_object *obj = shmsync_get( mem, id, &gen );
+     uint64_t start = atomic_load( &obj->state );
++    struct shmsync_spin spin = { &mem->buckets[(tid >> 2) % SHMSYNC_BUCKETS] };
+     int ret, timed_out = poll;
+ 
+     for (;;)
+     {
+-        if (slept && shmsync_was_pulsed( obj, start )) return 0;
+-        if ((ret = shmsync_acquire( obj, gen, tid, slept ))) return ret < 0 ? EOWNERDEAD : 0;
++        if ((slept || spin.tried) && shmsync_was_pulsed( obj, start ))
++        {
++            shmsync_spin_end( &spin, 1 );
++            return 0;
++        }
++        if ((ret = shmsync_acquire( obj, gen, tid, slept )))
++        {
++            shmsync_spin_end( &spin, 1 );
++            return ret < 0 ? EOWNERDEAD : 0;
++        }
+         if (timed_out) return ETIMEDOUT;
+ 
+         state = atomic_load( &obj->state );
+@@ -335,10 +465,18 @@ static inline int shmsync_wait_one( struct shmsync_memory *mem, int id, uint32_t
+         {
+             /* the object is gone, nobody can signal it any more */
+             uint32_t never = 0;
++            shmsync_spin_end( &spin, 0 );
+             timed_out = shmsync_sleep( &never, 0, sizeof(never), deadline ) == ETIMEDOUT;
+             continue;
+         }
+         if (shmsync_is_signaled( obj, gen, state, tid )) continue;
++        if (!spin.tried) shmsync_spin_begin( mem, &spin, deadline );
++        if (spin.slot)
++        {
++            /* STATE_WAITERS isn't set by this thread yet, so signalling needs no system call for it */
++            if (mach_absolute_time() < spin.until && shmsync_spin64( &obj->state, state, spin.until )) continue;
++            shmsync_spin_end( &spin, 0 );
++        }
+         if (!(state & STATE_WAITERS))
+         {
+             if (!atomic_compare_exchange_strong( &obj->state, &state, state | STATE_WAITERS )) continue;
+@@ -361,6 +499,7 @@ static inline int shmsync_wait_many( struct shmsync_memory *mem, unsigned int co
+     uint64_t start[64];
+     struct shmsync_object *obj;
+     uint32_t counter = 0;
++    struct shmsync_spin spin = { bucket };
+ 
+     if (!poll && !all) for (i = 0; i < count; i++) start[i] = atomic_load( &shmsync_get( mem, ids[i], &gen )->state );
+ 
+@@ -386,7 +525,9 @@ static inline int shmsync_wait_many( struct shmsync_memory *mem, unsigned int co
+             for (i = 0; i < count; i++)
+             {
+                 obj = shmsync_get( mem, ids[i], &gen );
+-                if (!(ret = shmsync_acquire( obj, gen, tid, 0 )) && !(slept && shmsync_was_pulsed( obj, start[i] ))) continue;
++                if (!(ret = shmsync_acquire( obj, gen, tid, 0 )) &&
++                    !((slept || spin.tried) && shmsync_was_pulsed( obj, start[i] ))) continue;
++                shmsync_spin_end( &spin, 1 );
+                 *index = i;
+                 return ret < 0 ? EOWNERDEAD : 0;
+             }
+@@ -409,6 +550,7 @@ static inline int shmsync_wait_many( struct shmsync_memory *mem, unsigned int co
+                 }
+                 if (i == count)
+                 {
++                    shmsync_spin_end( &spin, 1 );
+                     *index = 0;
+                     return abandoned ? EOWNERDEAD : 0;
+                 }
+@@ -422,12 +564,20 @@ static inline int shmsync_wait_many( struct shmsync_memory *mem, unsigned int co
+             obj = shmsync_get( mem, alert, &gen );
+             if (shmsync_is_signaled( obj, gen, atomic_load( &obj->state ), tid ))
+             {
++                shmsync_spin_end( &spin, 1 );
+                 *index = count;
+                 return 0;
+             }
+         }
+         if (timed_out) return ETIMEDOUT;
+-        timed_out = shmsync_sleep( &bucket->counter, counter, 4, deadline ) == ETIMEDOUT;
++        if (!spin.tried) shmsync_spin_begin( mem, &spin, deadline );
++        if (spin.slot)
++        {
++            /* the objects have the bit of the counter, but "sleepers" doesn't include this thread yet */
++            if (mach_absolute_time() < spin.until && shmsync_spin32( &bucket->counter, counter, spin.until )) continue;
++            shmsync_spin_end( &spin, 0 );
++        }
++        timed_out = shmsync_sleep_bucket( bucket, counter, deadline ) == ETIMEDOUT;
+         slept = 1;
+     }
+ }
+-- 
+2.54.0 (Apple Git-157)
+
