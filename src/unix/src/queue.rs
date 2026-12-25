@@ -2061,12 +2061,12 @@ const TABLE_SLOTS: usize = 31;
 const UNKNOWN: u64 = u64::MAX;
 const NO_STRIDE: u64 = u64::MAX;
 
-/// M4DX_STATE_DIET=1 (opt-in; supersedes #129): render state the open render encoder already has
+/// M4DX_STATE_DIET (default on; `=0` turns it off): render state the open render encoder already has
 /// (pipeline, depth-stencil, raster, depth bias, blend colour, stencil reference, viewports, scissors) is
-/// not set again (research/metal_call_diet.md). Off, prepare_draw makes every call as before.
+/// not set again (research/metal_call_diet.md). Off, prepare_draw makes every call.
 pub(crate) fn state_diet() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_STATE_DIET").is_ok_and(|v| v == "1"))
+    *V.get_or_init(|| std::env::var("M4DX_STATE_DIET").map_or(true, |v| v != "0"))
 }
 
 /// M4DX_BIND_DIET=1 (opt-in): argument-table writes of the value a slot already holds, re-binding
@@ -2346,8 +2346,14 @@ impl Encoder {
                         }
                     }
                 }
-                wire::M4DX_OP_SET_VIEWPORTS => it.viewports = Some(read::<wire::m4dx_cmd_set_viewports>(rec)?),
-                wire::M4DX_OP_SET_SCISSORS => it.scissors = Some(read::<wire::m4dx_cmd_set_scissors>(rec)?),
+                wire::M4DX_OP_SET_VIEWPORTS => {
+                    it.viewports = Some(read::<wire::m4dx_cmd_set_viewports>(rec)?);
+                    it.rshadow.views = false;
+                }
+                wire::M4DX_OP_SET_SCISSORS => {
+                    it.scissors = Some(read::<wire::m4dx_cmd_set_scissors>(rec)?);
+                    it.rshadow.views = false;
+                }
                 wire::M4DX_OP_SET_TOPOLOGY => it.topology = read::<wire::m4dx_cmd_set_u32>(rec)?.value,
                 wire::M4DX_OP_SET_VERTEX_BUFFERS => {
                     let c = read::<wire::m4dx_cmd_set_vertex_buffers>(rec)?;
@@ -5309,11 +5315,54 @@ impl Encoder {
                 enc.setStencilFrontReferenceValue_backReferenceValue(it.stencil_ref.0, it.stencil_ref.1);
             }
             (sh.pso, sh.raster, sh.bias, sh.clip, sh.blend, sh.stencil) = (a, raster, bb, clip, bl, Some(it.stencil_ref));
-            if sd {
+            if sd && !sh.keep.as_ref().is_some_and(|k| Arc::ptr_eq(k, &p)) {
                 // Keeps the pipeline (and its variants) alive, so `pso`/`dss` can't come back as another's.
                 sh.keep = Some(p.clone());
             }
         }
+        // Neither viewports nor scissors were recorded since this encoder's last draw: nothing to compute.
+        if !(sd && it.rshadow.views) {
+            self.set_views(it, track, sd);
+        } else {
+            crate::calls::set(crate::calls::K::Viewports, true);
+            crate::calls::set(crate::calls::K::Scissors, true);
+        }
+        crate::stats::lap(t_state, crate::stats::OP_DRAW_STATE);
+        let t_bind = crate::stats::ops_enabled().then(std::time::Instant::now);
+        let stages = if p.emu.is_some() {
+            // Emulated pipelines fetch vertices in software: an IRRuntimeVertexBuffers array
+            // ({ address, length, stride } per input slot) at kIRVertexBufferBindPoint.
+            let Some((cpu, gpu)) = up.alloc(&self.device, 31 * 16, done, retire) else { return false };
+            for (i, vb) in it.vbs.iter().enumerate().take(31) {
+                let e: [u64; 2] = [vb.gpu_va, vb.size as u64 | (vb.stride as u64) << 32];
+                unsafe { std::ptr::write_unaligned((cpu as *mut [u64; 2]).add(i), e) };
+            }
+            self.tset(gpu, VERTEX_BUFFER_BASE);
+            MTLRenderStages::Object | MTLRenderStages::Mesh | MTLRenderStages::Fragment
+        } else {
+            for (i, vb) in it.vbs.iter().enumerate().take(MAX_VERTEX_BUFFERS) {
+                if vb.gpu_va != 0 {
+                    crate::calls::set(crate::calls::K::TableVb, self.tset_stride_diet(vb.gpu_va, vb.stride as u64, VERTEX_BUFFER_BASE + i));
+                }
+            }
+            MTLRenderStages::Vertex | MTLRenderStages::Fragment
+        };
+        if self.bind_root(it, 0, up, done, retire).is_err() {
+            return false;
+        }
+        if p.so.is_some() && self.so_bind(it, &p, up, done, retire).is_err() {
+            return false;
+        }
+        self.bind_render_table(it, stages);
+        crate::stats::lap(t_bind, crate::stats::OP_DRAW_BIND);
+        it.sync.geo_drawn = true;
+        true
+    }
+
+    /// Sets the recorded viewports and scissor rects on the open render encoder. Their inputs are the two records and the
+    /// size of the render targets, which is fixed while an encoder is open (`RenderShadow::views`).
+    fn set_views(&self, it: &mut Interp, track: bool, sd: bool) {
+        let enc = it.enc.as_ref().unwrap();
         // Viewports and scissor rects in stack arrays (no allocation per draw).
         if let Some(v) = &it.viewports {
             let n = v.count.clamp(1, 16) as usize;
@@ -5359,36 +5408,7 @@ impl Encoder {
         if !(same && sd) {
             unsafe { enc.setScissorRects_count(std::ptr::NonNull::new(rects.as_mut_ptr()).unwrap(), n_rects) };
         }
-        crate::stats::lap(t_state, crate::stats::OP_DRAW_STATE);
-        let t_bind = crate::stats::ops_enabled().then(std::time::Instant::now);
-        let stages = if p.emu.is_some() {
-            // Emulated pipelines fetch vertices in software: an IRRuntimeVertexBuffers array
-            // ({ address, length, stride } per input slot) at kIRVertexBufferBindPoint.
-            let Some((cpu, gpu)) = up.alloc(&self.device, 31 * 16, done, retire) else { return false };
-            for (i, vb) in it.vbs.iter().enumerate().take(31) {
-                let e: [u64; 2] = [vb.gpu_va, vb.size as u64 | (vb.stride as u64) << 32];
-                unsafe { std::ptr::write_unaligned((cpu as *mut [u64; 2]).add(i), e) };
-            }
-            self.tset(gpu, VERTEX_BUFFER_BASE);
-            MTLRenderStages::Object | MTLRenderStages::Mesh | MTLRenderStages::Fragment
-        } else {
-            for (i, vb) in it.vbs.iter().enumerate().take(MAX_VERTEX_BUFFERS) {
-                if vb.gpu_va != 0 {
-                    crate::calls::set(crate::calls::K::TableVb, self.tset_stride_diet(vb.gpu_va, vb.stride as u64, VERTEX_BUFFER_BASE + i));
-                }
-            }
-            MTLRenderStages::Vertex | MTLRenderStages::Fragment
-        };
-        if self.bind_root(it, 0, up, done, retire).is_err() {
-            return false;
-        }
-        if p.so.is_some() && self.so_bind(it, &p, up, done, retire).is_err() {
-            return false;
-        }
-        self.bind_render_table(it, stages);
-        crate::stats::lap(t_bind, crate::stats::OP_DRAW_BIND);
-        it.sync.geo_drawn = true;
-        true
+        it.rshadow.views = true;
     }
 
     /// Shaders that read SV_VertexID/SV_InstanceID bases get MSC's draw parameters: the draw
@@ -5702,7 +5722,7 @@ struct Interp {
     /// The last root-argument upload per kind (M4DX_BIND_DIET reuses it for the same bytes in the
     /// same command buffer; M4DX_STATS_CALLS counts such uploads).
     root_up: [RootUpload; 2],
-    /// M4DX_STATS_CALLS: render state set on the open render encoder, to count redundant sets.
+    /// Render state set on the open render encoder (M4DX_STATE_DIET, M4DX_STATS_CALLS).
     rshadow: RenderShadow,
     /// The pipeline whose state the open compute encoder has set by encode_dispatch (None after any
     /// other compute pipeline state was set on it).
@@ -5734,6 +5754,9 @@ struct RenderShadow {
     stencil: Option<(u32, u32)>,
     viewports: Vec<u8>,
     scissors: Vec<u8>,
+    /// The encoder has the viewports and scissor rects of the last records (Encoder::set_views). False for a new or
+    /// continued encoder and after either record.
+    views: bool,
 }
 
 /// Records `v` in `last`; true if it was there already.
