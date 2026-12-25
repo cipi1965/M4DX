@@ -181,7 +181,14 @@ pub const GATE_YIELDED: usize = 93;
 pub const OWN_WAITS: usize = 94;
 /// Queue Waits on a value the fence already had: not encoded (count only).
 pub const WAITS_REACHED: usize = 95;
-// 96 to 100 are kept for other open pull requests (empty names below).
+// Opening pipeline archive files (M4DX_PSO_ARCHIVE; pso_archive times only the creation from one), and time
+// a pipeline creation waited for another thread making the same pipeline (counted only when it had to wait).
+pub const PSO_ARCHIVE_OPEN: usize = 96;
+pub const PSO_DEDUPE_WAIT: usize = 97;
+// Count only: conversions hard-linked over from the path-and-mtime layout (they count
+// as msc_cache_hit too).
+pub const MSC_CACHE_LINKED: usize = 98;
+// 99 to 100 are kept for other open pull requests (empty names below).
 // M4DX_TUNE=1: chunks the queue thread kept from the helper (count only), by what became of the start state the helper would
 // have got: right = work the helper could have done, wrong = work it would have done for nothing.
 pub const TUNE_KEPT_RIGHT: usize = 101;
@@ -202,7 +209,8 @@ const NAMES: [&str; N_SLOTS] = [
     "gpu_event_wait_flushes", "fence_releases", "fence_release_deferred", "upscales",
     "gate_reached", "gate_encoded", "gate_released", "gate_refused_holding", "gate_refused_ahead", "gate_late_hold", "gate_yielded",
     "own_waits", "waits_reached",
-    "", "", "", "", "", // see above
+    "pso_archive_open", "pso_dedupe_wait", "msc_cache_linked",
+    "", "", // see above
     "tune_kept_right", "tune_kept_wrong",
 ];
 
@@ -413,7 +421,7 @@ pub fn timed_cpu<R>(slot: usize, cpu_slot: usize, f: impl FnOnce() -> R) -> R {
 
 /// The calling thread's user + system CPU time in ns (THREAD_EXTENDED_INFO). Not
 /// clock_gettime(CLOCK_THREAD_CPUTIME_ID): under Rosetta that returns 24 MHz ticks as nanoseconds.
-fn thread_cpu_ns() -> u64 {
+pub fn thread_cpu_ns() -> u64 {
     #[repr(C)]
     struct ThreadExtendedInfo {
         user_ns: u64,
@@ -632,4 +640,33 @@ pub fn pass_end_name(op: u32) -> String {
         _ => return format!("op{op}"),
     };
     n.to_string()
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+
+    /// The slot constants and NAMES are two lists: two branches that each add a counter can merge into code that compiles
+    /// but uses a slot twice or prints a counter under another's name.
+    #[test]
+    fn every_slot_has_one_constant_and_its_name() {
+        let src = include_str!("stats.rs");
+        let slots = src.split("\nconst N_SLOTS").next().unwrap();
+        let mut by_slot: Vec<Option<&str>> = vec![None; N_SLOTS];
+        for l in slots.lines().filter_map(|l| l.strip_prefix("pub const ")) {
+            let Some((name, n)) = l.split_once(": usize = ") else { continue };
+            let n: usize = n.split(';').next().unwrap().parse().unwrap();
+            assert!(n < N_SLOTS, "{name} = {n}, but N_SLOTS is {N_SLOTS}");
+            assert!(by_slot[n].is_none(), "slot {n} is used by {} and {name}", by_slot[n].unwrap());
+            by_slot[n] = Some(name);
+        }
+        for (n, c) in by_slot.iter().enumerate() {
+            let Some(c) = *c else {
+                assert_eq!(NAMES[n], "", "slot {n} has no constant");
+                continue;
+            };
+            let want = if c == "RESIDENCY" { "residency_commit".into() } else { c.to_lowercase() };
+            assert_eq!(NAMES[n], want, "NAMES[{n}] is not {c}'s name");
+        }
+    }
 }
