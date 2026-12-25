@@ -74,6 +74,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 | `M4DX_ECL_IDLE` | 1, 0 | 1 | No barrier at the start of a submission if the queue is idle | 0 always sends it | #187, 2026-12-05 |
 | `M4DX_GPU_EVENT` | 1, 0 | 1 | Fences signal other queues without Metal's shared events | 0 is the older, slower way | #272, 2026-12-07 |
 | `M4DX_GPU_EVENT_FLUSH` | 1, 0 | 1 | Sends outstanding fence signals before a wait that may block | **UNSAFE:** 0, waits can be dropped | #315, 2026-12-13 |
+| `M4DX_GPU_EVENT_WAITS` | 1 | off | Queue waits go back to non-shared events, as before #367. For measuring only | **UNSAFE:** the game can stand still for 4 s, and work behind the wait then runs too early | #367, 2026-12-25 |
 | `M4DX_FORWARD_ORDER` | 1, 0 | 1 | A fence signal goes out only after the queue's older ones | **UNSAFE:** 0 | #291, 2026-12-08 |
 | `M4DX_LIST_SYNC` | 0, 1 | 0 | Every command list waits for all earlier work | 1 is slow; shows whether a fault is missing synchronisation | #169, 2026-12-05 |
 | `M4DX_SYNC` | any value | not set | Waits for the GPU after every submission | Very slow; for the same question | #26, 2026-12-04 |

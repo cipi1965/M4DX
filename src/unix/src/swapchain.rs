@@ -508,7 +508,7 @@ impl Swapchain {
             return;
         };
         let as_drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
-        q.mtl.waitForEvent_value(&pq.ready, job.n);
+        q.wait_event_locked(&mut st, &pq.ready, job.n);
         q.mtl.waitForDrawable(as_drawable);
         let Some(cb) = q.begin(&mut st) else {
             release(&mut st);
@@ -580,7 +580,7 @@ impl Swapchain {
             }
             drop(st);
             st = pq.queue.lock_now();
-            pq.queue.mtl.waitForEvent_value(&pq.ready, n);
+            pq.queue.wait_event_locked(&mut st, &pq.ready, n);
             shown = Some((&pq.shown, n));
             &pq.queue
         } else {
@@ -593,6 +593,7 @@ impl Swapchain {
             }
             Err(e)
         };
+        q.order_across_wait(&mut st); // without a present queue `q` drew the frame the present pass reads
         q.mtl.waitForDrawable(as_drawable);
         let Some(cb) = q.begin(&mut st) else { return fail("no command buffer") };
         let r = if eyes == 2 && crate::stereo::mode() == crate::stereo::Mode::Reproject {
