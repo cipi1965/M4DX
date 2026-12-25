@@ -1449,8 +1449,8 @@ fn all_ordered(vertex: u64) {
     let _on = (env("FUZZ_ENV", 0) == 0).then(Switches::on);
     let set = |k: &str, v: &str| std::env::var(k).is_ok_and(|x| x.trim() == v);
     assert!(
-        !(set("M4DX_EI_CARRY", "1") || set("M4DX_TS_MERGE", "pass")) || joining_is_safe(),
-        "M4DX_EI_CARRY / M4DX_TS_MERGE=pass asked for but left off: set every switch in JOIN_NEEDS too, or run sync_fuzz_order_joined"
+        !(set("M4DX_EI_CARRY", "1") || set("M4DX_TS_MERGE", "pass") || set("M4DX_TS_MERGE", "auto")) || joining_is_safe(),
+        "M4DX_EI_CARRY / M4DX_TS_MERGE=pass or auto asked for but left off: set every switch in JOIN_NEEDS too, or run sync_fuzz_order_joined"
     );
     let failing = order(env("FUZZ_RUNS", 3000), true, vertex);
     assert!(failing.is_empty(), "{} programs with a missing order", failing.len());

@@ -1513,12 +1513,13 @@ struct CutRules {
     ei_carry: bool,
 }
 
-/// `M4DX_EI_CARRY=1` (opt-in): a list whose first draw is an ExecuteIndirect may continue the previous list's render pass, by the
+/// `M4DX_EI_CARRY=1` (for measurements; M4DX_TS_MERGE=auto has its own rule and ignores it): a list whose first draw is an ExecuteIndirect may continue the previous list's render pass, by the
 /// same rules as one that starts with a plain draw (Encoder::adopt_carry). Unreal 5 draws most of a scene with ExecuteIndirect.
 /// Only with `joining_is_safe`.
 fn ei_carry() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    joined_test() && !joined_auto() || *V.get_or_init(|| std::env::var("M4DX_EI_CARRY").is_ok_and(|v| v.trim() == "1")) && joining_is_safe()
+    crate::timestamps::merge() != crate::timestamps::Merge::Auto
+        && (joined_test() || *V.get_or_init(|| std::env::var("M4DX_EI_CARRY").is_ok_and(|v| v.trim() == "1")) && joining_is_safe())
 }
 
 /// What the switches that keep render passes open for longer (M4DX_TS_MERGE=pass, M4DX_EI_CARRY=1) need: a split pass happens to hide waits
@@ -8137,7 +8138,7 @@ thread_local! {
     static JOINS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-/// M4DX_TS_MERGE=pass and M4DX_EI_CARRY=1 with the switches of JOIN_NEEDS and no others, for what this thread encodes while it lives.
+/// M4DX_TS_MERGE=pass and M4DX_EI_CARRY=1 (or =auto, `Joined::auto`) with the switches of JOIN_NEEDS and no others, for what this thread encodes while it lives.
 #[cfg(test)]
 struct Joined;
 

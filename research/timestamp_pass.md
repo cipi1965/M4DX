@@ -38,19 +38,22 @@ M = #360's four switches, E = the same + both switches; 4 starts per arm; V-sync
 | | megabase M | E | first save M | E |
 |---|---|---|---|---|
 | GPU ms per frame (Metal HUD, mean of the starts' medians) | 19.3 | **16.8** | 15.16 | **14.04** |
-| fps | 47.5 | **50.4** | 64.7 | **69.0** |
+| frames M4DX presented per second | 47.4 | **50.3** (+6.3 % +- 2.7) | 68.3 | **74.3** (+8.8 % +- 1.4) |
+| of these shown on the display, per second (estimated) | - | - | about 64.8 | about 68.8 (+6 %) |
 | pace error, ms (rms distance from an even rhythm) | 9.6 | 10.2 | 12.7 | **17.7** |
-| pictures put up late or never shown, per minute | 2.7 | **43** | 97 | **151** |
+| pictures put up late or never shown, per minute | 2.7 | **43** | about 210 (estimated) | **about 330** (estimated) |
 | standing longer than 33.4 ms, ms per s | 3.9 +- 3.8 | 7.7 +- 2.9 | 4.1 +- 0.9 | 4.3 +- 1.2 |
 
-So the average is better in both scenes and the rhythm is less even. (Megabase frames over 33.4 ms by the HUD's list: 21 -> 39 per minute.) The last three rows are from
-local/claude/native60/pacing-1225.md, section 7. By that evaluation nearly the whole difference in the megabase is finished pictures that are put up late. **Likely cause, not proven:** M4DX's present thread hears late
+The Metal HUD's own fps leave out dropped pictures, so they are not used here. The first save's estimates come from the difference of the two rates; an earlier count gave 97 and 151.
+
+So the average is better in both scenes and the rhythm is less even. (Megabase frames over 33.4 ms by the HUD's list: 21 -> 39 per minute.) The rows on evenness, but for
+the first save's estimate, are from local/claude/native60/pacing-1225.md, section 7. By that evaluation nearly the whole difference in the megabase is finished pictures that are put up late. **Likely cause, not proven:** M4DX's present thread hears late
 that a frame is done, because it waits for Metal's commit feedback. M probably has the same fault, hidden by its longer frames. Until it is settled this should not become a default.
 
 `satpace` tested that in the megabase, with **all five** sync switches in every arm, 2 starts of 45 s per arm (run-satisfactory-20261225-132714, build 037b27b). By its limits, fixed beforehand, it is
 **undecided**: E's late pictures were under the 20 per minute it asked for in one of the two starts.
 
-| | late per minute | standing over 33.4 ms, ms/s | pace error ms | fps | GPU busy ms |
+| | late per minute | standing over 33.4 ms, ms/s | pace error ms | fps (HUD: dropped pictures left out) | GPU busy ms |
 |---|---|---|---|---|---|
 | M | 3.9, 4.0 | 4.8, 4.5 | 10.5, 10.7 | 47.3, 48.5 | 16.48, 16.39 |
 | E, joined | 14.8, 32.5 | 5.3, 5.8 | 9.6, 9.3 | 49.7, 48.8 | 14.17, 15.54 |

@@ -233,3 +233,12 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
   the barriers around it (upscale.rs).
 - None of these orders is missing in six recorded captures or in part of a Returnal pass log. GPU cost none to 0.6 %. Suggested: all on by default but `SYNC_CHAIN`, after a run of each
   game. Verdict per kind, documentation, cost: research/lost_waits.md. `cargo test` runs with the shipped defaults.
+
+## 2026-12-25: render passes that go on over timestamps (`M4DX_TS_MERGE=auto`, opt-in)
+- Satisfactory writes two timestamps per command list, and M4DX ended the open render pass at each. With `auto` the timestamps wait for the end of the pass and share one
+  value there, and the next list continues the pass, also when it starts with an ExecuteIndirect.
+- Rule: join only where a timestamp stood between the two lists' draws. It made the later work wait anyway, so no overlap is lost. At a bare list end the next part's vertex
+  work can run during this part's pixel work; joining there made Artisan 1.5 % slower.
+- Recorded frames, M2 Pro 16-core GPU, macOS 27.2.1, GPU time: Satisfactory hub -8.0 % +- 0.5, first save -8.5 % +- 0.2, Artisan +0.1 % +- 0.2. HZD and Hellblade: nothing to join.
+- Needs the five sync switches of #360, otherwise it stays off with one line in the log. Two timestamps inside one joined pass read the same value (difference 0).
+- Not a default: live, more finished pictures were put up late. Details: research/timestamp_pass.md.

@@ -179,10 +179,10 @@ pub fn inline() -> bool {
 ///   before. Where the pass now goes on, the value is later: the end of the merged pass. Order stays monotonic and all work
 ///   before the timestamp is done by then (on a tile-based GPU the draws of a pass finish tile by tile, together),
 ///   but the time between two timestamps in one pass reads 0 and the first interval gets the whole pass.
-/// - `auto`: `pass`, and a list that starts with an ExecuteIndirect continues the pass (queue.rs `ei_carry`) only where a timestamp
+/// - `auto` (the one to use; the others are for measurements): `pass`, and a list that starts with an ExecuteIndirect continues the pass (queue.rs `ei_carry`) only where a timestamp
 ///   stood between the two lists' draws. A timestamp makes everything after it wait, so a pass cut there costs the store, the
 ///   load and the overlap of the next pass's vertex work with this one's pixels; one cut at a bare list end keeps the overlap,
-///   and joining it can cost more than the store and load (Artisan). M4DX_EI_CARRY isn't needed.
+///   and joining it can cost more than the store and load (Artisan). M4DX_EI_CARRY is ignored.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Merge {
     Off,
