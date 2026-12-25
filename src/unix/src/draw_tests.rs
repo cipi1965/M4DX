@@ -71,6 +71,7 @@ impl Rig {
             geo_uav_access: false,
             uav_access: false,
             shader_hashes: [3, 3],
+            vb_slots: 0,
             rr_geo: Default::default(),
             rtc_ps: Default::default(),
         })));
