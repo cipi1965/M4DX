@@ -22,6 +22,7 @@
 
 #include "com.h"
 #include "m4dx_private.h"
+#include "copy_math.h"
 #include "rootsig.h"
 #include "null_ps.h"
 #include "input_layout.h"
@@ -2273,7 +2274,18 @@ public:
         } else {
             /* texture box -> buffer footprint at (x, y, z) */
             c.src_offset += (uint64_t)z * c.row_pitch * c.rows_per_image + (uint64_t)(y / ti.block) * c.row_pitch + (uint64_t)(x / ti.block) * ti.bytes;
-            if (box) {
+            if (!box) {
+                /* The whole subresource, which can be smaller than the footprint (an atlas in the buffer). */
+                D3D12_RESOURCE_DESC td = t->desc();
+                if (t->video()) {
+                    uint32_t mip, slice, plane;
+                    subresource(td, tl->SubresourceIndex, &mip, &slice, &plane);
+                    td = video_plane_desc(td, plane);
+                }
+                c.w = copy_math::whole_extent(c.w, td.Width, c.mip, tti.block);
+                c.hgt = copy_math::whole_extent(c.hgt, td.Height, c.mip, tti.block);
+                c.d = td.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? copy_math::whole_extent(c.d, td.DepthOrArraySize, c.mip, 1) : 1;
+            } else {
                 c.x = box->left; c.y = box->top; c.z = box->front;
                 c.w = box->right - box->left; c.hgt = box->bottom - box->top; c.d = box->back - box->front;
             }
