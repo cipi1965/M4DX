@@ -3110,7 +3110,18 @@ impl Encoder {
                         let n = c.max_count.min(4096);
                         let bytes_n = (n as u64 * stride).max(4);
                         let roots_n = tlabs.map_or(0, |(_, ts)| n as u64 * ts);
-                        if n > 0 && bytes_n <= UPLOAD_CHUNK && roots_n <= UPLOAD_CHUNK {
+                        let fits = bytes_n <= UPLOAD_CHUNK && roots_n <= UPLOAD_CHUNK;
+                        if !fits || c.max_count > n {
+                            let hashes = it.pipeline.as_ref().map_or([0; 2], |p| p.shader_hashes);
+                            if first_drop(hashes) {
+                                let read = if fits { n } else { 0 };
+                                eprintln!(
+                                    "m4dx: ExecuteIndirect with GS/tessellation pipeline {:016x}/{:016x}: {read} of at most {} commands are drawn, any others are dropped",
+                                    hashes[0], hashes[1], c.max_count
+                                );
+                            }
+                        }
+                        if n > 0 && fits {
                             let (cpu, gpu) = up.alloc(&self.device, bytes_n, done, retire).ok_or("upload ring")?;
                             let (chunk, off) = up.last();
                             let enc = new_cenc(cb, "ei_emu").ok_or("no compute encoder")?;
@@ -3758,9 +3769,9 @@ impl Encoder {
                     if let Some((roots, _, ts, patches)) = &emu_roots {
                         let args = unsafe { std::slice::from_raw_parts(roots.add(i * *ts as usize), *ts as usize) };
                         patch_root(&mut it.root[0].data, args, patches);
-                        #[cfg(test)]
-                        tests::EMU_ROOTS.lock().unwrap().push(it.root[0].data.clone());
                     }
+                    #[cfg(test)]
+                    tests::EMU_ROOTS.lock().unwrap().push(it.root[0].data.clone());
                     if !self.prepare_draw(&cur, &mut it, up, done, retire) {
                         break;
                     }
@@ -6335,6 +6346,12 @@ fn resolve_stores(
     }
 }
 
+/// Whether this is the first ExecuteIndirect of the pipeline with these shaders that may lose draws (logged once each).
+fn first_drop(hashes: [u64; 2]) -> bool {
+    static SEEN: Mutex<std::collections::BTreeSet<[u64; 2]>> = Mutex::new(std::collections::BTreeSet::new());
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(hashes)
+}
+
 /// Bytes of a top-level argument buffer an ExecuteIndirect patch (source word, destination word, words) sets.
 fn patched((_, dst, words): (u32, u32, u32)) -> std::ops::Range<usize> {
     dst as usize * 4..(dst + words) as usize * 4
@@ -8678,7 +8695,13 @@ mod tests {
         pub(super) static INDEX_BUFFERS: std::cell::RefCell<Vec<(u64, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    /// The root arguments of each emulated indirect draw whose signature sets some (written on the queue's thread).
+    #[test]
+    fn dropped_draws_are_logged_once_per_pipeline() {
+        assert!(first_drop([0xd0, 1]) && first_drop([0xd0, 2]));
+        assert!(!first_drop([0xd0, 1]) && !first_drop([0xd0, 2]));
+    }
+
+    /// The root arguments of each emulated indirect draw (written on the queue's thread).
     pub(super) static EMU_ROOTS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
     #[test]
