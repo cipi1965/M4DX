@@ -1692,6 +1692,32 @@ mod fence_tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
+    /// Two Signals of one queue after the same commit, on two fences: the second must not be visible while the feedback
+    /// handler is still landing the first.
+    #[test]
+    fn a_signal_doesnt_overtake_a_forward_being_landed() {
+        let d = mtl();
+        let (a, b, c, q) = (Fence::with_mtl(&d, 0).unwrap(), Fence::with_mtl(&d, 0).unwrap(), Fence::with_mtl(&d, 0).unwrap(), queue(&d));
+        q.tl.forward(1, a.forward_target(1), 1);
+        q.tl.forward(2, c.forward_target(1), 1);
+        let (tb, held) = (b.forward_target(1), a.lock());
+        std::thread::scope(|s| {
+            let h = s.spawn(|| q.tl.complete(1)); // blocks on fence a's lock
+            until("commit 1 is done", || q.tl.value() == 1);
+            quiet();
+            q.tl.forward(1, tb, 1);
+            let early_b = b.event().signaledValue();
+            // Another commit's report meanwhile.
+            q.tl.complete(2);
+            let early_c = c.event().signaledValue();
+            drop(held);
+            h.join().unwrap();
+            assert_eq!((early_b, early_c), (0, 0), "later Signals were visible before the first");
+        });
+        assert_eq!((a.event().signaledValue(), b.event().signaledValue(), c.event().signaledValue()), (1, 1, 1));
+        assert!(q.tl.wait(2, 0));
+    }
+
     #[test]
     fn cpu_signal_releases_waits_on_a_replaced_event() {
         let d = mtl();
