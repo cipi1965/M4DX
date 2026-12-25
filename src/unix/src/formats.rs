@@ -235,6 +235,21 @@ pub fn srgb_only(a: F, b: F) -> bool {
     lin(a) == lin(b)
 }
 
+/// The BC block encoding of a format (0: not block compressed). A texture view can't change it: D3D12 doesn't allow
+/// that either, and Metal ends the process on it.
+pub fn block_encoding(f: F) -> u8 {
+    match f {
+        F::BC1_RGBA | F::BC1_RGBA_sRGB => 1,
+        F::BC2_RGBA | F::BC2_RGBA_sRGB => 2,
+        F::BC3_RGBA | F::BC3_RGBA_sRGB => 3,
+        F::BC4_RUnorm | F::BC4_RSnorm => 4,
+        F::BC5_RGUnorm | F::BC5_RGSnorm => 5,
+        F::BC6H_RGBUfloat | F::BC6H_RGBFloat => 6,
+        F::BC7_RGBAUnorm | F::BC7_RGBAUnorm_sRGB => 7,
+        _ => 0,
+    }
+}
+
 /// CAMetalLayer only accepts a few formats; pick the drawable format for a DXGI back buffer format.
 pub fn drawable_format(dxgi: u32) -> F {
     match dxgi {
@@ -324,6 +339,15 @@ pub fn component_kind(f: F) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn views_keep_the_block_encoding() {
+        let same = |base, dxgi| block_encoding(view_format(base, dxgi).unwrap()) == block_encoding(base);
+        // sRGB and signed members of one family; colour formats among themselves.
+        assert!(same(F::BC1_RGBA_sRGB, 71) && same(F::BC7_RGBAUnorm, 99) && same(F::BC4_RUnorm, 81) && same(F::RGBA8Unorm, 42));
+        // HZD under CPU load: a BC7 view of a BC1 texture; also block compressed against plain.
+        assert!(!same(F::BC1_RGBA_sRGB, 99) && !same(F::RGBA8Unorm, 98) && !same(F::BC1_RGBA, 28));
+    }
 
     #[test]
     fn family_views() {

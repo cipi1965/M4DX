@@ -1283,6 +1283,15 @@ impl View {
         view_type: u32, swizzle: u32,
     ) -> Option<View> {
         let fmt = crate::formats::view_format(src.pixelFormat(), dxgi_format)?;
+        if crate::formats::block_encoding(fmt) != crate::formats::block_encoding(src.pixelFormat()) {
+            // Metal would end the process ("not compatible with texture view pixelFormat"); the app gets a null descriptor instead.
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                eprintln!("m4dx: refused a {fmt:?} view of a {:?} texture (#{n}, {}x{}; not valid D3D12)", src.pixelFormat(), src.width(), src.height());
+            }
+            return None;
+        }
         let layers = src.arrayLength() as u32 * if matches!(tex.ty, MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray) { 6 } else { 1 };
         if first_mip >= tex.mips || first_slice >= layers.max(1) {
             return None;
