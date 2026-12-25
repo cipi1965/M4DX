@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
-# Queue stalls of 4 s with M4DX_GPU_EVENT (2026-12-25)
+# Queue Waits: 4 s stalls and overlapping work (2026-12-25)
 
 All numbers: M2 Pro 16-core GPU (Apple8), macOS 27.2.1. No game was run for this.
 
@@ -7,12 +7,16 @@ All numbers: M2 Pro 16-core GPU (Apple8), macOS 27.2.1. No game was run for this
 
 - Since 2026-12-07 a queue Wait went on a non-shared `MTLEvent` (one per fence) when it could. Legal D3D12 programs could then stand
   still for ~4 s. Metal 4 drops a Wait after that time, and the work behind it ran without it.
-- Two faults, both on main with default settings:
+- Three faults, all in main's code with default settings (1 and 2 stalled there; 3 stalled only in runs with the fix for 1 and 2):
   1. **Wrong event** (M4DX's choice). A Wait for v was put on that event as soon as the fence's owner queue had been asked for *any* value >= v.
      If the CPU or another queue gives v first, that only shows on the shared event.
   2. **Held-back completion** (Metal's behaviour). When queue A has waited on an `MTLEvent` of queue B, and B then blocks in a Wait, Metal reports A's
      commits as done only when B goes on, although A's work is finished. With `MTLSharedEvent` this never happened.
-- Fix: Waits between queues use shared events only. `M4DX_GPU_EVENT_WAITS=1` brings the old way back, to measure it; not for play.
+  3. **Forgotten flush** (M4DX). Before a Wait, fence values still to be forwarded are signalled on the GPU, because Metal holds the
+     feedback back. That step was left out when the timeline looked finished. But a shared-event signal of the same commit also moves the
+     timeline, so a second fence of that commit stayed unsignalled.
+- Separately, **a queue barrier doesn't reach across a Wait** (Metal's behaviour): see "Overlapping work" below. No stall, wrong data.
+- Fix for 1 and 2: Waits between queues use shared events only. `M4DX_GPU_EVENT_WAITS=1` brings the old way back, to measure it; not for play.
 
 ## The two smallest programs
 
@@ -28,6 +32,25 @@ Notation: Wait/Signal(fence, value).
 
 `bench/fbcross.m` shows the second one without M4DX: modes 5, 7, 13, 15, 21-55 are late (each stopped at its third late round, within 100), the
 same modes with a shared event (69-87) 0 of 100, and in modes 21, 23, 31, 55 a shared event signalled behind the commit was there every time.
+
+## Overlapping work
+
+One queue: `copy a to b; Wait(F,1); copy b to c`, F signalled later. Both commits start with a queue barrier, and still the second copy
+sometimes read b before the first had written it. `bench/sigvis.m`, no M4DX, copies that came too early:
+
+| Between two dependent commits of one queue | too early |
+|---|---|
+| barrier, no wait (mode 4) | 0 of 83,820 |
+| barrier, wait for an event that already had its value (516) | 0 of 77,820 |
+| barrier, wait for an event the CPU signals later (260) | 82 of 64,359 |
+| barrier, wait for an event another queue signals later (1028) | 255 of 72,954 |
+| the last one plus an MTLFence (33796) | 114 of 55,076 |
+| the last one plus a wait for the queue's own shared event (5124) | 0 of 47,580 |
+
+The counts are first faults: a chain of 60 copies ends counting at its first wrong one. Fix: `Queue::order_across_wait`. The first commit
+after an unreached Wait also waits for the queue's own timeline, unless the CPU already knows that the earlier work is done. In M4DX's own copy
+chain main was wrong in 76 of 1200 rounds; it doesn't depend on M4DX_GPU_EVENT or M4DX_ECL_IDLE, and M4DX_COPY_TAIL, INPASS_SPLIT, PASS_WAR and
+ECL_WIDE don't cure it.
 
 ## What the 4 s limit does
 
