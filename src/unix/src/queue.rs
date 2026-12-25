@@ -4706,7 +4706,7 @@ impl Encoder {
         if !parts.is_empty() && twin_copies(cb, &mut it.sync, &parts, false) {
             crate::stats::count(crate::stats::RTC_SELF_PASSES, 1);
             #[cfg(test)]
-            rtc_tests::TWIN_PASSES.set(rtc_tests::TWIN_PASSES.get() + 1);
+            rtc_tests::TWIN_PASSES.fetch_add(1, Relaxed);
             it.redirected = Some((unsafe { Retained::retain(cb as *const _ as *mut ProtocolObject<dyn MTL4CommandBuffer>) }.unwrap(), parts));
         }
     }

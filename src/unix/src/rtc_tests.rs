@@ -86,10 +86,8 @@ fragment float4 ps_two(V v [[stage_in]], device const Two &x [[buffer(0)]]) {
 const SIZE: u32 = 1024;
 const T_FORMAT: u32 = 10; // RGBA16_FLOAT
 
-thread_local! {
-    /// Passes that drew into a twin (Encoder::redirect).
-    pub static TWIN_PASSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
+/// Passes that drew into a twin (Encoder::redirect), on any thread.
+pub static TWIN_PASSES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn zero<T>() -> T {
     // SAFETY: only used for the wire's plain-data records.
@@ -316,10 +314,10 @@ fn rtc_self_read_on_the_gpu() {
         list.extend([barrier(a, 4, 0xc0), barrier(b, 4, 0xc0), draw(check, &[(later, 28)]), barrier(a, 0xc0, 4), barrier(b, 0xc0, 4)].concat());
         let mut bad = 0;
         for _ in 0..runs {
-            TWIN_PASSES.set(0);
+            TWIN_PASSES.store(0, std::sync::atomic::Ordering::Relaxed);
             submit(&[list.clone()]);
             // One pass for the first target alone, one from the first draw that reads the other.
-            assert_eq!(TWIN_PASSES.get(), 2, "passes for nine draws that read two targets in turn");
+            assert_eq!(TWIN_PASSES.load(std::sync::atomic::Ordering::Relaxed), 2, "passes for nine draws that read two targets in turn");
             bad += (wrong(see, 0xffff) + wrong(later, 0xffff) > 0) as usize;
         }
         println!("compressed : two targets read in turn: {bad} of {runs} runs wrong");
