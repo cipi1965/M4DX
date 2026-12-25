@@ -69,7 +69,7 @@ M2 Pro 16-core GPU, macOS 27.2.1. The contents are compared with a run of one co
 | all but `M4DX_INPASS_SPLIT` | 1 of 781 programs wrong (case 3) |
 | `M4DX_COPY_TAIL` and `M4DX_INPASS_SPLIT` only, just the programs with a missing order | at least 4 programs wrong; stopped by a GPU error, see below |
 
-Those 4 are all write after read (case 2). Reduced, each was wrong in 50 of 50 runs, the shortest being
+All 4 have a write after read of case 2; in seed 5675 other missing orders may play a part. Reduced, each was wrong in 50 of 50 runs, the shortest being
 
     Draw to T reads P;  | next list:  P: PIXEL_SHADER_RESOURCE -> UNORDERED_ACCESS;  draw to T, the vertex shader writes P
 
