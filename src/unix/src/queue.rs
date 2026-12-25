@@ -5285,6 +5285,9 @@ impl Encoder {
                     enc.setDepthStencilState(Some(d));
                 }
                 sh.dss = a;
+            } else {
+                // This pipeline doesn't keep the older depth state alive: its address may come back as another's.
+                sh.dss = 0;
             }
             let raster = Some((p.cull.0, p.front_ccw, p.fill.0));
             let same_raster = track && sh.raster == raster;
