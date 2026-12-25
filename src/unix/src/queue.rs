@@ -2050,7 +2050,7 @@ pub struct Encoder {
     pub device: Arc<Device>,
     table: Mtl<ProtocolObject<dyn MTL4ArgumentTable>>,
     /// What `table` holds per slot (address, attribute stride or NO_STRIDE; UNKNOWN when not known):
-    /// every write to it goes through `tset`/`tset_stride`, so M4DX_BIND_DIET can leave out rewrites
+    /// every write to it goes through `tset`/`tset_stride`, so M4DX_TABLE_DIET can leave out rewrites
     /// of the value a slot already holds. Atomics only to keep `Encoder` Sync; one thread uses it.
     tab: [AtomicU64; TABLE_SLOTS],
     tab_stride: [AtomicU64; TABLE_SLOTS],
@@ -2069,10 +2069,17 @@ pub(crate) fn state_diet() -> bool {
     *V.get_or_init(|| std::env::var("M4DX_STATE_DIET").map_or(true, |v| v != "0"))
 }
 
-/// M4DX_BIND_DIET=1 (opt-in): argument-table writes of the value a slot already holds, re-binding
-/// the table to an encoder it is bound to, and root-argument uploads of the bytes the previous upload
-/// in the same command buffer had are left out (research/metal_call_diet.md). Metal reads the table's
-/// contents at each draw and dispatch, so a table bound once per encoder sees every later write.
+/// M4DX_TABLE_DIET (default on; `=0` turns it off): argument-table writes of the value a slot already holds and
+/// re-binding the table to an encoder it is bound to are left out (research/metal_call_diet.md). Metal reads the
+/// table's contents at each draw and dispatch, so a table bound once per encoder sees every later write.
+pub(crate) fn table_diet() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_TABLE_DIET").map_or(true, |v| v != "0"))
+}
+
+/// M4DX_BIND_DIET=1 (opt-in, on top of M4DX_TABLE_DIET): setting the compute pipeline a compute encoder has already, and
+/// root-argument uploads of the bytes the previous upload in the same command buffer had, are left out
+/// (research/metal_call_diet.md).
 pub(crate) fn bind_diet() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_BIND_DIET").is_ok_and(|v| v == "1"))
@@ -2099,19 +2106,19 @@ impl Encoder {
         unsafe { self.table.setAddress_atIndex(addr, i) };
     }
 
-    /// `tset` that leaves out a write of the value the slot holds (M4DX_BIND_DIET). True if it held it.
+    /// `tset` that leaves out a write of the value the slot holds (M4DX_TABLE_DIET). True if it held it.
     fn tset_diet(&self, addr: u64, i: usize) -> bool {
         let same = self.tab[i].load(Relaxed) == addr && self.tab_stride[i].load(Relaxed) == NO_STRIDE;
-        if !(same && bind_diet()) {
+        if !(same && table_diet()) {
             self.tset(addr, i);
         }
         same
     }
 
-    /// A vertex-buffer slot with its attribute stride; leaves out a write of what it holds (M4DX_BIND_DIET).
+    /// A vertex-buffer slot with its attribute stride; leaves out a write of what it holds (M4DX_TABLE_DIET).
     fn tset_stride_diet(&self, addr: u64, stride: u64, i: usize) -> bool {
         let same = self.tab[i].load(Relaxed) == addr && self.tab_stride[i].load(Relaxed) == stride;
-        if !(same && bind_diet()) {
+        if !(same && table_diet()) {
             self.tab[i].store(addr, Relaxed);
             self.tab_stride[i].store(stride, Relaxed);
             unsafe { self.table.setAddress_attributeStride_atIndex(addr, stride as _, i) };
@@ -5434,21 +5441,21 @@ impl Encoder {
         self.bind_render_table(it, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
     }
 
-    /// Binds `table` to the open render encoder at `stages`; M4DX_BIND_DIET leaves out a bind the
+    /// Binds `table` to the open render encoder at `stages`; M4DX_TABLE_DIET leaves out a bind the
     /// encoder has already (Metal reads the table's contents at each draw).
     fn bind_render_table(&self, it: &mut Interp, stages: MTLRenderStages) {
         let same = it.tab_bound & stages.0 == stages.0;
         crate::calls::set(crate::calls::K::BindRender, same);
-        if !(same && bind_diet()) {
+        if !(same && table_diet()) {
             it.enc.as_ref().unwrap().setArgumentTable_atStages(&self.table, stages);
             it.tab_bound |= stages.0;
         }
     }
 
-    /// Binds `table` to the open compute encoder (`it.cenc`), unless it is bound already (M4DX_BIND_DIET).
+    /// Binds `table` to the open compute encoder (`it.cenc`), unless it is bound already (M4DX_TABLE_DIET).
     fn bind_compute_table(&self, it: &mut Interp, enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>) {
         crate::calls::set(crate::calls::K::BindCompute, it.ctab_bound);
-        if !(it.ctab_bound && bind_diet()) {
+        if !(it.ctab_bound && table_diet()) {
             enc.setArgumentTable(Some(&self.table));
             it.ctab_bound = true;
         }
@@ -5718,7 +5725,7 @@ struct Interp {
     keep_due: bool,
     keep_war: bool,
     /// Render stages (MTLRenderStages bits) the open render encoder has `Encoder::table` bound at, and
-    /// whether the open compute encoder has it (M4DX_BIND_DIET; reset when an encoder opens).
+    /// whether the open compute encoder has it (M4DX_TABLE_DIET; reset when an encoder opens).
     tab_bound: usize,
     ctab_bound: bool,
     /// QueryOps wrote slot 0 of the same table behind `Encoder::tset`'s back.
