@@ -4768,8 +4768,8 @@ impl Encoder {
                     }
                 }
             }
-            w = w.min(tex.width >> v.mip);
-            h = h.min(tex.height >> v.mip);
+            w = w.min((tex.width >> v.mip).max(1));
+            h = h.min((tex.height >> v.mip).max(1));
         }
         if rts.has_depth != 0 {
             if let Some(tex) = unsafe { handles::texture(rts.depth.texture) } {
@@ -7811,6 +7811,10 @@ fn index_is_32(format: u32) -> bool {
 #[cfg(test)]
 #[path = "tail_tests.rs"]
 mod tail_tests;
+
+#[cfg(test)]
+#[path = "draw_tests.rs"]
+mod draw_tests;
 
 #[cfg(test)]
 mod tests {
