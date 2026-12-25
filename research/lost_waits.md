@@ -206,7 +206,19 @@ difference to main's defaults, in GPU cycles per frame.
 | Satisfactory megabase (31.5) | +0.06 +- 0.35 | -0.02 +- 0.29 | +0.05 +- 0.37 | 0.00 +- 0.31 | +0.04 +- 0.38 | -0.11 +- 0.32 |
 | Hellblade (13.9) | +0.01 +- 0.13 | +0.02 +- 0.09 | +0.04 +- 0.10 | -0.05 +- 0.09 | -0.18 +- 0.34 | -0.04 +- 0.09 |
 
-<!-- four suggested switches together: being measured -->
+
+The four suggested defaults together (`COPY_TAIL`, `INPASS_SPLIT`, `PASS_WAR`, `ECL_WIDE`, without `SYNC_CHAIN`), a series of their own, 8 runs per arm (measured, 25 Dec 2026). Noisier than the
+table above for HZD, Artisan and the megabase (other jobs on the Mac), so it says "no more than about", not "zero":
+
+| capture | off again, GPU cycles | the four, GPU cycles | the four, CPU instructions |
+|---|---|---|---|
+| HZD | +0.03 +- 0.85 % | +0.10 +- 0.41 % | +0.56 +- 0.28 % |
+| Hellblade | +0.05 +- 0.11 % | +0.08 +- 0.21 % | +1.22 +- 0.09 % (cycles +1.33 +- 0.91 %) |
+| Artisan | +0.27 +- 0.53 % | +0.47 +- 0.59 % | +0.05 +- 0.25 % |
+| Satisfactory megabase | +0.05 +- 0.91 % | +0.19 +- 0.73 % | +0.16 +- 0.37 % |
+
+Pictures differ from main's no more than between two runs of main (megabase 0.085 against 0.081 % of the pixels), encoders a frame are unchanged. Outside Hellblade the CPU cycles are too noisy to use.
+
 - `PASS_WAR` alone: HZD -0.07 +- 0.09, Artisan +0.07 +- 0.15. `INPASS_SPLIT` alone: HZD +0.06 +- 0.22. In the other captures neither switch does anything (no event in the pass log),
   so their cost there is 0 by construction and wasn't measured alone.
 - HZD: `COPY_TAIL`, `SYNC_CHAIN` and `ECL_WIDE` come from a first series with 9 arms, the rest from a second one after the `PASS_WAR` change.
