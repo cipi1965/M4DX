@@ -28,7 +28,7 @@ vertex V vs(uint i [[vertex_id]]) { return { corner(i), float4(1, 0, 0, 1) }; }
 fragment float4 ps_slow(V v [[stage_in]]) { uint2 t = uint2(v.p.xy) / 32; uint n = spin(uint(v.p.x), (t.x * 7 + t.y * 13) % 16 == 0 ? 20000 : 1); return float4(0, 1, n == 1 ? 1 : 0, 1); }
 fragment float4 ps_write(V v [[stage_in]], device uint *x [[buffer(0)]]) {
     uint i = uint(v.p.y) * 1024 + uint(v.p.x);
-    if (i < N) x[i] = 7 | (spin(i, 3000) & 0x100);
+    if (i < N) x[i] = 7 | (spin(i, 100000) & 0x100);   // some ms: the next call is committed long before it ends
     return v.c;
 }
 fragment float4 ps(V v [[stage_in]]) { return v.c; }
@@ -176,6 +176,8 @@ fn on_the_gpu(calls: bool) {
         (c.src, c.dst, c.row_pitch, c.rows_per_image, c.w, c.hgt, c.d) = (outh, rt, SIZE * 4, SIZE, SIZE, SIZE, 1);
         cmd(M4DX_OP_COPY_TEXTURE_TO_BUFFER, c)
     };
+    // Calls that found the queue still busy, and so got the barrier between calls.
+    let busy = std::cell::Cell::new(0u32);
     // A list "" is the end of an ExecuteCommandLists call.
     let submit = |all: &[Vec<u8>]| {
         for lists in all.split(|l| l.is_empty()) {
@@ -183,6 +185,7 @@ fn on_the_gpu(calls: bool) {
             let mut st = q.lock_now();
             device.commit_residency();
             let barrier = q.ecl_barrier_wanted(&st);
+            busy.set(busy.get() + barrier as u32);
             let ecl = crate::discard::Ecl { scan: crate::discard::Scan::build(&lists), ..Default::default() };
             q.encode_chunk_here(&mut st, &lists, barrier, Some(SyncTail::default()), Some(ecl), true).expect("submit");
         }
@@ -232,7 +235,7 @@ fn on_the_gpu(calls: bool) {
             };
             wrong += !ok as usize;
         }
-        println!("{wrong:4} of {runs} wrong: {name}");
+        println!("{wrong:4} of {runs} wrong: {name}{}", if calls { format!(" ({} call barriers)", busy.take()) } else { String::new() });
         if wrong > 0 {
             failed.push(*name);
         }
