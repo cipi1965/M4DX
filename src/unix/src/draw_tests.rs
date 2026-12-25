@@ -29,7 +29,7 @@ fn cmd<T>(op: u32, mut v: T) -> Vec<u8> {
 }
 
 /// A pipeline handle around `state`, with one depth-stencil state for every kind of DSV.
-fn pipeline(device: &Arc<Device>, d: &MTLRenderPipelineDescriptor, ds: Option<&ProtocolObject<dyn MTLDepthStencilState>>, rt: u32) -> u64 {
+fn pipeline(device: &Arc<Device>, d: &MTLRenderPipelineDescriptor, ds: Option<&ProtocolObject<dyn MTLDepthStencilState>>, rt: u32, emu: Option<crate::pipeline::Emu>) -> u64 {
     into_handle(Object::Pipeline(Arc::new(crate::pipeline::Pipeline {
         device: device.clone(),
         state: crate::pso_defer::Lazy::ready(device.mtl.newRenderPipelineStateWithDescriptor_error(d).expect("pipeline")),
@@ -44,7 +44,7 @@ fn pipeline(device: &Arc<Device>, d: &MTLRenderPipelineDescriptor, ds: Option<&P
         skip: false,
         rt_formats: [rt, 0, 0, 0, 0, 0, 0, 0],
         sample_count: 1,
-        emu: None,
+        emu,
         so: None,
         depth_variants: None,
         strip_cut: 0,
@@ -70,6 +70,10 @@ struct Rig {
 
 impl Rig {
     fn new() -> Option<Rig> {
+        Rig::with(None)
+    }
+
+    fn with(emu: Option<crate::pipeline::Emu>) -> Option<Rig> {
         let device = Arc::new(Device::create()?);
         let q = Arc::new(Queue::create(&device).expect("queue"));
         let lib = device.mtl.newLibraryWithSource_options_error(&objc2_foundation::NSString::from_str(SHADERS), None).expect("shaders");
@@ -80,7 +84,7 @@ impl Rig {
         // Needed for viewport_array_index.
         unsafe { d.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle) };
         unsafe { d.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
-        let pipeline = pipeline(&device, &d, None, 28);
+        let pipeline = pipeline(&device, &d, None, 28, emu);
         let out = Arc::new(Buffer::create(&device, 1 << 16, M4DX_HEAP_READBACK).expect("buffer"));
         let out_handle = into_handle(Object::Buffer(out.clone()));
         Some(Rig { device, q, pipeline, out, out_handle })
@@ -204,7 +208,7 @@ fn depth_mips() {
     ds.setDepthWriteEnabled(true);
     let ds = rig.device.mtl.newDepthStencilStateWithDescriptor(&ds).expect("depth state");
     let mut p: m4dx_cmd_set_handle = zero();
-    p.handle = pipeline(&rig.device, &d, Some(&ds), 0);
+    p.handle = pipeline(&rig.device, &d, Some(&ds), 0, None);
     let (size, mips) = (32u32, 6u32);
     let mut wrong = Vec::new();
     for mip in 0..mips {
@@ -317,4 +321,55 @@ fn srv_b8g8r8x8() {
         println!("B8G8R8X8 ({format}): SRV {srv:?}, Metal's BGRA8 {raw:?}");
         assert_eq!(srv, [0, 255, 0, 255]);
     }
+}
+
+/// ExecuteIndirect whose signature sets root constants, with a geometry-shader pipeline: each command's draw gets its own
+/// constants (they were all zero), the constant the signature doesn't name keeps its value, and a command past the
+/// count buffer's count draws nothing. The topology is undefined, so no draw is encoded: only the arguments count here.
+#[test]
+#[ignore = "commits GPU work"]
+fn emulated_indirect_root_constants() {
+    let emu = crate::pipeline::Emu::Geometry(crate::gsemu::GeometryConfig { gs_vertex_size_in_bytes: 16, gs_max_input_primitives_per_mesh_threadgroup: 1, gs_instance_count: 1 });
+    let Some(rig) = Rig::with(Some(emu)) else { return eprintln!("no Metal device") };
+    let mut param: m4dx_root_param = zero();
+    (param.type_, param.num_values) = (1, 3);
+    let mut p: m4dx_rootsig_create_params = zero();
+    (p.params, p.param_count) = (&param as *const _ as u64 as _, 1);
+    let rs = into_handle(Object::RootSig(Arc::new(crate::pipeline::RootSig::create(&p).expect("root signature"))));
+    // Records of two constants and a draw, 24 bytes; the count behind them.
+    let records = [[11u32, 12, 3, 1, 0, 0], [21, 22, 3, 1, 0, 0], [31, 32, 3, 1, 0, 0]];
+    unsafe {
+        std::ptr::copy_nonoverlapping(records.as_ptr() as *const u8, rig.out.cpu_ptr as *mut u8, size_of_val(&records));
+        std::ptr::write((rig.out.cpu_ptr + 256) as *mut u32, 2);
+    }
+    let mut sig: m4dx_cmd_root_handle = zero();
+    sig.handle = rs;
+    let mut k: m4dx_cmd_root_constants = zero();
+    k.count = 3;
+    k.values[..3].copy_from_slice(&[1, 2, 3]);
+    let mut pso: m4dx_cmd_set_handle = zero();
+    pso.handle = rig.pipeline;
+    let mut topo: m4dx_cmd_set_u32 = zero();
+    topo.value = 0;
+    let mut t: m4dx_cmd_set_render_targets = zero();
+    t.count = 1;
+    let tex = into_handle(Object::Texture(Arc::new(crate::device::Texture::create(&rig.device, 64, 64, 28, 1, 1, 1).expect("texture"))));
+    t.rt[0] = m4dx_rt_view { texture: tex, format: 28, mip: 0, slice: 0, slices: 1 };
+    let mut c: m4dx_cmd_execute_indirect = zero();
+    (c.args, c.kind, c.stride, c.max_count, c.draw_offset, c.npatch) = (rig.out_handle, M4DX_INDIRECT_DRAW, 24, 3, 8, 1);
+    (c.count_buffer, c.count_offset) = (rig.out_handle, 256);
+    // Constants 1 and 2 of parameter 0.
+    c.patch[0] = m4dx_indirect_patch { root_index: 0, dest_word: 1, words: 2, src_offset: 0 };
+    tests::EMU_ROOTS.lock().unwrap().clear();
+    rig.submit(&[[
+        cmd(M4DX_OP_SET_RENDER_TARGETS, t),
+        cmd(M4DX_OP_SET_TOPOLOGY, topo),
+        cmd(M4DX_OP_SET_PIPELINE, pso),
+        cmd(M4DX_OP_SET_ROOT_SIGNATURE, sig),
+        cmd(M4DX_OP_SET_ROOT_CONSTANTS, k),
+        cmd(M4DX_OP_EXECUTE_INDIRECT, c),
+    ]
+    .concat()]);
+    let got: Vec<Vec<u32>> = tests::EMU_ROOTS.lock().unwrap().iter().map(|d| d.chunks(4).take(3).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()).collect();
+    assert_eq!(got, [[1, 11, 12], [1, 21, 22], [1, 2, 3]]);
 }
