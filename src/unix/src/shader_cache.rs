@@ -2,14 +2,14 @@
 //! On-disk cache of MSC conversions. HZD converts ~71k shaders while loading a save (1,649 s of CPU on
 //! an M2 Pro); with the cache, later loads only read files.
 //!
-//! Key: FNV-1a 128 over a format tag, the MSC dylib's identity (path, size, mtime), the compatibility
+//! Key: FNV-1a 128 over a format tag, the converters' identity, the compatibility
 //! flags, the conversion options, the root signature's hash and the DXIL. Value: one file per key under
 //! `M4DX_SHADER_CACHE` (default `~/Library/Caches/M4DX/msc`; `0` disables), written atomically.
 //! Conversions that synthesize a stage-in function (vertex shaders of emulated pipelines) are not cached.
 //!
-//! `M4DX_CACHE_ID=content` (off by default) names the converters by their content (cache_id.rs) instead of
-//! path and mtime, so copies of the same dylibs (another worktree, a launcher update, a staged FEX build)
-//! share their entries, and stores them under `<cache>/<identity>/xx/`, one directory per converter pair:
+//! The converters are named by their content (cache_id.rs), so copies of the same dylibs (another worktree,
+//! a launcher update, a staged FEX build) share their entries; `M4DX_CACHE_ID=path` goes back to path, size and
+//! mtime. Entries are stored under `<cache>/<identity>/xx/`, one directory per converter pair:
 //! `<msc>-<dxilconv>` for keys over application bytecode, `<msc>-dxil` for keys over DXIL. The directory's
 //! `identity` file says which converters those are; its mtime is the last start that used it.
 //! An entry missing there but present under its old key (this process's converter paths, plus those of the
@@ -100,6 +100,11 @@ struct Content {
     legacy: Vec<u128>,
 }
 
+/// M4DX_CACHE_ID: `content` (default) or `path`.
+pub fn by_content() -> bool {
+    std::env::var("M4DX_CACHE_ID").map_or(true, |v| v != "path")
+}
+
 /// The FNV state every key starts from.
 fn start(format: &[u8], pre: bool, msc: &[u8], dxilconv: &[u8]) -> u128 {
     let mut h = Fnv128::new();
@@ -112,12 +117,12 @@ fn start(format: &[u8], pre: bool, msc: &[u8], dxilconv: &[u8]) -> u128 {
     h.finish()
 }
 
-/// M4DX_CACHE_ID=content: the converters' content identities; None = the path-and-mtime layout.
+/// The converters' content identities; None = the path-and-mtime layout (M4DX_CACHE_ID=path).
 fn content(pre: bool) -> Option<&'static Content> {
     static C: [OnceLock<Option<Content>>; 2] = [const { OnceLock::new() }; 2];
     C[pre as usize]
         .get_or_init(|| {
-            let base = std::env::var("M4DX_CACHE_ID").is_ok_and(|v| v == "content").then(dir)??;
+            let base = by_content().then(dir)??;
             let msc = &crate::msc::get().ok()?.path;
             let msc_id = crate::cache_id::of(msc);
             let conv = if pre { crate::dxilconv::path() } else { None };

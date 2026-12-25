@@ -185,7 +185,7 @@ pub const WAITS_REACHED: usize = 95;
 // a pipeline creation waited for another thread making the same pipeline (counted only when it had to wait).
 pub const PSO_ARCHIVE_OPEN: usize = 96;
 pub const PSO_DEDUPE_WAIT: usize = 97;
-// M4DX_CACHE_ID=content (count only): conversions hard-linked over from the path-and-mtime layout (they count
+// Count only: conversions hard-linked over from the path-and-mtime layout (they count
 // as msc_cache_hit too).
 pub const MSC_CACHE_LINKED: usize = 98;
 const N_SLOTS: usize = 99;

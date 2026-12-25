@@ -8,15 +8,15 @@
 
 Entries are only ever read under a key that names their converters, so deleting one costs at most a new conversion.
 prune picks:
-  identity   content layout (M4DX_CACHE_ID=content): a directory whose converters aren't installed any more
+  identity   content layout (the default): a directory whose converters aren't installed any more
   old        path-and-mtime layout: written before the oldest installed libdxilconv/MSC pair existed. The key
              holds both mtimes, so none of them can have written it (exception: keys over DXIL, which hold only
              MSC's; builds before 2026-12-05 and M4DX_PSO_CACHE=0 wrote those)
   gone-run   path-and-mtime layout, with --gone-runs: written during a launch that ran its own copy of
              libdxilconv made at launch time. A later copy has another mtime, so nothing finds them again
   os         pso: written before the installed macOS (its version is in the key)
-  old-layout with --old-layout: the whole path-and-mtime layout. For when M4DX_CACHE_ID=content is the default and
-             every game has been started with it once (what was needed is hard-linked into the content layout)
+  old-layout with --old-layout: the whole path-and-mtime layout. For when every game
+             has been started once with the content layout (what was needed is hard-linked into the content layout)
   size       with --max-gb: the least recently used of the rest, until the msc cache fits
 
 Options:
