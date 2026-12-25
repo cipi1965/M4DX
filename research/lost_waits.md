@@ -143,7 +143,7 @@ a few between calls that vary from run to run with the defaults too. So the cost
   With `M4DX_ECL_WIDE=1` all of them are 0 on both. So the plain Metal program above, which had render -> pixel shader right on the M2 Pro, doesn't show everything M4DX does.
   One more case of the test needs `M4DX_INPASS_SPLIT` (section 1): a pixel shader writes X, X to PIXEL, and a second draw to the same target reads it in the same call: 100 of 100
   wrong on the M2 Pro without it, 0 with it. With all four switches every case is right on the M2 Pro.
-  Whether a game does this is being counted in the recorded frames; until then no game is known to hit it.
+  In the recorded frames of five games no read is lost this way ("Kind 4 with pixel shader readers" below).
 
 - **main loses it** (measured through M4DX's own encoding, test `ecl_barrier_on_the_gpu`): a pixel shader writes X, X goes to NON_PIXEL_SHADER_RESOURCE, next call: a vertex
   shader reads X. **40 of 40 runs wrong; 0 of 40 with `M4DX_ECL_WIDE=1`.** Written by a dispatch instead, or both in one call: 0 of 40 either way.
@@ -278,6 +278,25 @@ Pictures differ from main's no more than between two runs of main (megabase 0.08
   between commands (47 of 48 repeats; two control programs 0 of 20). All five have a multisampled draw whose pixel shader reads, changes and writes a UAV, as only 3 % of
   the programs do. Why the GPU does that wasn't looked into. Because of them the test ends as failed.
 - Main's defaults were not run through `sync_fuzz_gpu`.
+
+### Kind 4 with pixel shader readers
+
+Counted on the M2 Pro (derived on the CPU, 25 Dec 2026): the seven captures replayed with a pass log that names what each draw's shaders may read and write, against a model in which barriers combine only through work.
+The 15 cases of `ecl_barrier_on_the_gpu` are the control: exactly the four that lose the wait between calls on the GPU count as lost (the fifth failing one is kind 1, inside one pass).
+
+| capture | drawn, moved to a state with NON_PIXEL in an earlier call, read by a later call's draw (a frame) | no barrier at all (a frame) | lost |
+|---|---|---|---|
+| HZD | 12.0 | 0.9 | 0 |
+| Hellblade | 20.3 | 9.0 | 0 |
+| Artisan | 59.0 | 15.0 | 0 |
+| Satisfactory menu / first save / megabase hub / walkway | 1.2 / 7.0 / 28.8 / 24.3 | 0 | 0 |
+
+- Games do use the pattern; none of them loses the wait. Another resource's barrier, usually in the reading call, or a copy covers it. `PIXEL` alone is right because that transition stays in the writer's pass, which
+  then ends with a producer barrier; with `NON_PIXEL` the pass ends without one.
+- Two reads a frame in Satisfactory's saves, one of them, by its size, the final picture on its way to the window, have a single barrier between writer and reader: the writer's own end barrier. A change that removes barriers can open them.
+- Returnal's log: no pixel shader read is lost by Apple's rules (0 of 63,556 possible pairs). For 25,806 pairs with a vertex shader the log can't tell whether the shader reads the texture.
+- Limits: ten still frames per game, whole resources, no waits between queues. So this shows that these scenes are right, not that no game is wrong. `M4DX_ECL_WIDE=1` as the default is a
+  correctness fix without a known visible fault behind it.
 
 ## Not covered
 
