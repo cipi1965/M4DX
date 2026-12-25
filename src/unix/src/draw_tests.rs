@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//! Draws on the GPU whose render area or scissor rects need care. They commit GPU work, so only on request:
+//!   cargo test --release --lib draw_tests -- --ignored --nocapture
+use super::*;
+use crate::handles::{Object, into_handle};
+use wire::*;
+
+const SHADERS: &str = "
+#include <metal_stdlib>
+using namespace metal;
+struct V { float4 p [[position]]; uint vp [[viewport_array_index]]; };
+// Covers the viewport of its instance's number.
+vertex V vs(uint i [[vertex_id]], uint n [[instance_id]]) { return { float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1), n }; }
+fragment float4 ps() { return float4(1, 0, 0, 1); }
+";
+const RED: u32 = 0xff00_00ff;
+
+fn zero<T>() -> T {
+    // SAFETY: only used for the wire's plain-data records.
+    unsafe { std::mem::zeroed() }
+}
+
+fn cmd<T>(op: u32, mut v: T) -> Vec<u8> {
+    let h = m4dx_cmd_header { op: op as _, flags: 0, size: size_of::<T>() as _ };
+    unsafe {
+        std::ptr::write_unaligned(&mut v as *mut T as *mut m4dx_cmd_header, h);
+        std::slice::from_raw_parts(&v as *const T as *const u8, size_of::<T>()).to_vec()
+    }
+}
+
+struct Rig {
+    device: Arc<Device>,
+    q: Arc<Queue>,
+    pipeline: u64,
+    out: Arc<Buffer>,
+    out_handle: u64,
+}
+
+impl Rig {
+    fn new() -> Option<Rig> {
+        let device = Arc::new(Device::create()?);
+        let q = Arc::new(Queue::create(&device).expect("queue"));
+        let lib = device.mtl.newLibraryWithSource_options_error(&objc2_foundation::NSString::from_str(SHADERS), None).expect("shaders");
+        let f = |n: &str| lib.newFunctionWithName(&objc2_foundation::NSString::from_str(n)).expect("function");
+        let d = MTLRenderPipelineDescriptor::new();
+        d.setVertexFunction(Some(&f("vs")));
+        d.setFragmentFunction(Some(&f("ps")));
+        // Needed for viewport_array_index.
+        unsafe { d.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle) };
+        unsafe { d.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        let pipeline = into_handle(Object::Pipeline(Arc::new(crate::pipeline::Pipeline {
+            state: crate::pso_defer::Lazy::ready(device.mtl.newRenderPipelineStateWithDescriptor_error(&d).expect("pipeline")),
+            depth_stencil: [None, None, None, None],
+            cull: MTLCullMode::None,
+            front_ccw: false,
+            fill: MTLTriangleFillMode::Fill,
+            depth_bias: (0.0, 0.0, 0.0),
+            depth_clip: true,
+            rootsig: None,
+            needs_draw_params: false,
+            skip: false,
+            rt_formats: [28, 0, 0, 0, 0, 0, 0, 0],
+            sample_count: 1,
+            emu: None,
+            so: None,
+            depth_variants: None,
+            strip_cut: 0,
+            geo_reads: false,
+            writes_uavs: false,
+            geo_writes_uavs: false,
+            geo_uav_access: false,
+            uav_access: false,
+            shader_hashes: [3, 3],
+            vb_slots: 0,
+            rr_geo: Default::default(),
+            rtc_ps: Default::default(),
+        })));
+        let out = Arc::new(Buffer::create(&device, 1 << 16, M4DX_HEAP_READBACK).expect("buffer"));
+        let out_handle = into_handle(Object::Buffer(out.clone()));
+        Some(Rig { device, q, pipeline, out, out_handle })
+    }
+
+    /// Clears nothing: a new texture is black (transparent). One draw of `instances` covering `views`; the mip's pixels.
+    #[allow(clippy::too_many_arguments)]
+    fn draw(&self, tex: u64, mip: u32, slice: u32, (w, h): (u32, u32), views: &[[f32; 4]], rects: &[[i32; 4]], instances: u32) -> Vec<u32> {
+        let mut t: m4dx_cmd_set_render_targets = zero();
+        t.count = 1;
+        t.rt[0] = m4dx_rt_view { texture: tex, format: 28, mip, slice, slices: 1 };
+        let mut v: m4dx_cmd_set_viewports = zero();
+        v.count = views.len() as u32;
+        for (d, s) in v.vp.iter_mut().zip(views) {
+            *d = m4dx_viewport { x: s[0], y: s[1], w: s[2], h: s[3], min_depth: 0.0, max_depth: 1.0 };
+        }
+        let mut r: m4dx_cmd_set_scissors = zero();
+        r.count = rects.len() as u32;
+        for (d, s) in r.rect.iter_mut().zip(rects) {
+            *d = m4dx_rect { left: s[0], top: s[1], right: s[2], bottom: s[3] };
+        }
+        let mut p: m4dx_cmd_set_handle = zero();
+        p.handle = self.pipeline;
+        let mut c: m4dx_cmd_draw = zero();
+        (c.vertex_count, c.instance_count) = (3, instances);
+        let mut topo: m4dx_cmd_set_u32 = zero();
+        topo.value = 4;
+        let mut b: m4dx_cmd_copy_buffer_to_texture = zero();
+        (b.src, b.dst, b.row_pitch, b.rows_per_image, b.w, b.hgt, b.d, b.mip, b.slice) = (self.out_handle, tex, 256, h, w, h, 1, mip, slice);
+        self.submit(&[
+            [
+                cmd(M4DX_OP_SET_RENDER_TARGETS, t),
+                cmd(M4DX_OP_SET_VIEWPORTS, v),
+                cmd(M4DX_OP_SET_SCISSORS, r),
+                cmd(M4DX_OP_SET_TOPOLOGY, topo),
+                cmd(M4DX_OP_SET_PIPELINE, p),
+                cmd(M4DX_OP_DRAW, c),
+            ]
+            .concat(),
+            cmd(M4DX_OP_COPY_TEXTURE_TO_BUFFER, b),
+        ]);
+        let all = unsafe { std::slice::from_raw_parts(self.out.cpu_ptr as *const u32, (64 * h) as usize) };
+        all.chunks(64).flat_map(|row| &row[..w as usize]).copied().collect()
+    }
+
+    fn submit(&self, lists: &[Vec<u8>]) {
+        for l in lists {
+            {
+                let mut st = self.q.lock_now();
+                self.device.commit_residency();
+                let barrier = self.q.ecl_barrier_wanted(&st);
+                let ecl = crate::discard::Ecl { scan: crate::discard::Scan::build(&[&l[..]]), ..Default::default() };
+                self.q.encode_chunk_here(&mut st, &[&l[..]], barrier, Some(SyncTail::default()), Some(ecl), true).expect("submit");
+            }
+            assert!(self.q.wait_idle(&self.q.lock_now()), "GPU timeout");
+        }
+    }
+}
+
+/// A draw into every mip of flat and tall textures fills it, also where one side is down to 1 pixel.
+#[test]
+#[ignore = "commits GPU work"]
+fn small_mips() {
+    let Some(rig) = Rig::new() else { return eprintln!("no Metal device") };
+    let mut wrong = Vec::new();
+    for (w, h, mips) in [(64u32, 16u32, 7u32), (16, 64, 7), (64, 1, 7), (32, 32, 6)] {
+        let tex = into_handle(Object::Texture(Arc::new(crate::device::Texture::create(&rig.device, w, h, 28, 1, mips, 1).expect("texture"))));
+        for mip in 0..mips {
+            let (mw, mh) = ((w >> mip).max(1), (h >> mip).max(1));
+            let p = rig.draw(tex, mip, 0, (mw, mh), &[[0.0, 0.0, mw as f32, mh as f32]], &[[0, 0, 4096, 4096]], 1);
+            let red = p.iter().filter(|v| **v == RED).count();
+            println!("{w}x{h} mip {mip} ({mw}x{mh}): {red} of {} pixels drawn", p.len());
+            if red != p.len() {
+                wrong.push((w, h, mip));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "not drawn: {wrong:?}");
+}
+
+/// Fewer or more scissor rects than viewports: a viewport without a rect of its own draws nothing (D3D12: rects that
+/// RSSetScissorRects doesn't name are disabled), and Metal gets as many rects as viewports, as it asks for.
+#[test]
+#[ignore = "commits GPU work"]
+fn scissor_counts() {
+    let Some(rig) = Rig::new() else { return eprintln!("no Metal device") };
+    let (left, right, all) = ([0.0, 0.0, 32.0, 64.0], [32.0, 0.0, 32.0, 64.0], [0, 0, 64, 64]);
+    // (viewports, rects, instances: one per viewport drawn to, whether the left and right half get drawn)
+    let cases: [(&str, &[[f32; 4]], &[[i32; 4]], u32, [bool; 2]); 4] = [
+        ("2 viewports, 2 rects", &[left, right], &[all, all], 2, [true, true]),
+        ("2 viewports, 1 rect", &[left, right], &[all], 2, [true, false]),
+        ("1 viewport, 2 rects", &[left], &[all, all], 1, [true, false]),
+        ("1 viewport, 2 rects, the first empty", &[left], &[[0; 4], all], 1, [false, false]),
+    ];
+    let mut wrong = Vec::new();
+    for (name, views, rects, instances, want) in cases {
+        let tex = into_handle(Object::Texture(Arc::new(crate::device::Texture::create(&rig.device, 64, 64, 28, 1, 1, 1).expect("texture"))));
+        let p = rig.draw(tex, 0, 0, (64, 64), views, rects, instances);
+        let half = |x: usize| p.chunks(64).flat_map(|row| &row[x..x + 32]).filter(|v| **v == RED).count();
+        let got = [half(0), half(32)];
+        println!("{name}: {} left, {} right of 2048 drawn", got[0], got[1]);
+        if got != want.map(|w| w as usize * 2048) {
+            wrong.push(name);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
