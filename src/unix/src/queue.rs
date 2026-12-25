@@ -3438,7 +3438,7 @@ impl Encoder {
                     if let Some(k) = &mut it.carry {
                         if c.state_after & 0x8 != 0 && !k.uav && (c.texture != 0 || k.uav_any) && barrier_mode() == 0 && pass_war() {
                             crate::passlog::ev(|| format!("pw a {:x} {:x} {}", c.texture, c.state_before, k.uav_any as u8));
-                            (k.keep_due, k.keep_war) = (true, true);
+                            k.war_due = true;
                         }
                         if c.state_before & 0x8 != 0 && k.uav && c.texture != 0 && pass_war() {
                             k.uav_out.push(c.texture);
@@ -3632,6 +3632,7 @@ impl Encoder {
                     hold_uav: std::mem::take(&mut it.hold_uav),
                     keep_due: std::mem::take(&mut it.keep_due),
                     keep_war: std::mem::take(&mut it.keep_war),
+                    war_due: false,
                     geo_war: std::mem::take(&mut it.geo_war),
                     uav_out: std::mem::take(&mut it.uav_out),
                     geo_again: std::mem::take(&mut it.geo_again),
@@ -5108,11 +5109,12 @@ impl Encoder {
             let uav_only = !std::mem::take(&mut it.sync.recent_other);
             // Transitions kept in the pass at the end of the previous list: what they defer isn't in `recent`, and into
             // UNORDERED_ACCESS its next UAV-writing draw has to end it.
-            let kept = k.keep_due && pass_war();
-            if kept && k.keep_war {
+            let kept = (k.keep_due || k.war_due) && pass_war();
+            let keep_war = k.keep_war || k.war_due;
+            if kept && keep_war {
                 crate::passlog::ev(|| "pw c".to_string());
             }
-            if kept && k.keep_war || k.geo_uav || !it.sync.in_pass(e, inpass_split() && k.uav) {
+            if kept && keep_war || k.geo_uav || !it.sync.in_pass(e, inpass_split() && k.uav) {
                 crate::passlog::ev(|| format!("Kx uav geo={}", k.geo_uav));
                 return false;
             }
@@ -5136,6 +5138,15 @@ impl Encoder {
                     if inpass_split() {
                         war = Some(war_or(war, (after, before)));
                     }
+                }
+            }
+            // M4DX_PASS_WAR: this list's barriers go in as without the switch (no encoder barrier: that cost HZD's G-buffer
+            // pass 2 % of the frame's GPU time and orders nothing here); only a draw that may write UAVs ends the pass.
+            if k.war_due {
+                if let Some((after, before)) = it.sync.view(1).filter(|t| t.1.intersects(Sync::RENDER)) {
+                    let t = (after, before & Sync::RENDER);
+                    war = Some(war_or(war, t));
+                    crate::passlog::ev(|| format!("kw {:x} {:x}", t.0 .0, t.1 .0));
                 }
             }
             if k.keep_due {
@@ -5857,6 +5868,8 @@ pub(crate) struct Carry {
     /// the pass, adopt_carry).
     keep_due: bool,
     keep_war: bool,
+    /// M4DX_PASS_WAR: a barrier of a later list, into UNORDERED_ACCESS, is pending: the first draw that may write UAVs ends the pass.
+    war_due: bool,
     geo_war: bool,
     uav_out: Vec<u64>,
     geo_again: Vec<(u64, MTLStages)>,
