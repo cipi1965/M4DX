@@ -281,6 +281,8 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 | `M4DX_DXILCONV_PATH` | file or folder | searched for | Converter for older shaders (`libdxilconv.dylib`). Searched for beside M4DX's library, then in `~/Developer/toolchains` | For testing another build | #22, 2026-12-04 |
 | `M4DX_DXC_PATH` | file or folder | searched for | Microsoft's shader compiler (`libdxcompiler.dylib`). Searched for in `~/Developer/toolchains` | Used for some geometry and stream-output work | #68, 2026-12-04 |
 | `M4DX_SHADER_CACHE` | folder, 0 | on | Where converted shaders are kept (`~/Library/Caches/M4DX/msc`) | 0 converts them again at every start: long loading | #75, 2026-12-04 |
+| `M4DX_CACHE_ID` | content, path | content | How the shader cache tells converters apart. `content`: a new copy of the same converter keeps the cache | `path`, as before #353, converts every shader again after each new build | #374, 2026-12-25 |
+| `M4DX_CACHE_LEGACY` | files, separated by `:` | none | Other copies of the same converters, such as an older build's, whose shaders from before #353 are taken over | Only with `M4DX_CACHE_ID=content` | #353, 2026-12-25 |
 | `M4DX_RT_COMPRESS_PROFILE` | file | one per game | What `M4DX_RT_COMPRESS` has learned (`~/Library/Caches/M4DX/rtc`) | For comparisons | #292, 2026-12-08 |
 | `M4DX_RT_COMPRESS_ONLY` | format:WxH, ... | not set | Limits `M4DX_RT_COMPRESS` to these textures | To narrow down a fault | #338, 2026-12-23 |
 | `M4DX_CAPTURE_PATH` | file | /tmp/m4dx-capture.bmp | Picture from `M4DX_CAPTURE_FRAME` |  | #21, 2026-12-04 |
