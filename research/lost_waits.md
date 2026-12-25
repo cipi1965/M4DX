@@ -124,8 +124,20 @@ a few between calls that vary from run to run with the defaults too. So the cost
 
   The render rows give the same over two commits. One wide barrier of the two is enough there too (render -> vertex: 0 of 40 each), and so is a dispatch in the
   encoder. Two transitions with no work between them (section 3), dispatch -> vertex shader: 0 of 40 with and without the fix.
-  Render -> pixel shader is the common case in games, so a clean result on an M2 Pro says nothing about newer GPUs. That M4DX's own encoding loses it there,
-  or that a game hits it, is not shown yet.
+  Render -> pixel shader is the common case in games, so a clean result on an M2 Pro says nothing about newer GPUs.
+- **M4DX's own encoding loses it on the M5 Max too** (`ecl_barrier_on_the_gpu`, same Mac, main ced4609 + #359 + #360; wrong of 100 runs, `M4DX_ECL_WIDE` off / on).
+  A pixel shader writes X as a UAV, the reader is in the next call:
+
+| M5 Max | off | on |
+|---|---|---|
+| X to NON_PIXEL, a vertex shader reads | **98** | 0 |
+| X to PIXEL, a pixel shader reads | 0 | 0 |
+| X to PIXEL and NON_PIXEL, a pixel shader reads | **41** | 0 |
+| no barrier, a pixel shader reads | **44** | 0 |
+| X to PIXEL and NON_PIXEL, reader in the same call or list | 0 | 0 |
+| a dispatch writes X, a vertex or pixel shader reads | 0 | 0 |
+
+  Not tested there: X written as a render target. No game is known to hit this.
 
 - **main loses it** (measured through M4DX's own encoding, test `ecl_barrier_on_the_gpu`): a pixel shader writes X, X goes to NON_PIXEL_SHADER_RESOURCE, next call: a vertex
   shader reads X. **40 of 40 runs wrong; 0 of 40 with `M4DX_ECL_WIDE=1`.** Written by a dispatch instead, or both in one call: 0 of 40 either way.
