@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//! M4DX_COPY_TAIL on the GPU: a list ends with a copy or another pass of M4DX's own, and the next list of the call
+//! depends on work from before it. Each case has a slow writer, so a missing wait shows as old or mixed contents.
+//!   cargo test --release --lib copy_tail_on_the_gpu -- --ignored --nocapture      (M4DX_COPY_TAIL=0: without the fix)
+//!   TAIL_RUNS=<n> runs per case (default 100)
+use super::*;
+use crate::handles::{Object, into_handle};
+use wire::*;
+
+const SHADERS: &str = "
+#include <metal_stdlib>
+using namespace metal;
+static uint spin(uint v, uint n) { for (uint i = 0; i < n; i++) v = v * 1664525 + 1013904223; return v; }
+struct V { float4 p [[position]]; float4 c [[flat]]; };
+static float4 corner(uint i) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }
+// X: 0..N. Copies and readers put what they saw behind it.
+constant uint N = 65536;
+kernel void slow(device uint *x [[buffer(0)]], uint i [[thread_position_in_grid]]) { uint v = spin(i, 3000); x[i] = 7 | (v & 0x100); }
+kernel void quick(device uint *x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[N + i] = x[N - 1 - i]; }
+kernel void over(device uint *x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[N - 1 - i] = 9; }
+vertex V vs_read(uint i [[vertex_id]], device const uint *x [[buffer(0)]]) {
+    uint n = 0;
+    for (uint k = 0; k < 64; k++) n += (x[N - 1 - k * 1000] & 7) == 7;
+    return { corner(i), float4(n == 64, 0, 0, 1) };
+}
+vertex V vs(uint i [[vertex_id]]) { return { corner(i), float4(1, 0, 0, 1) }; }
+// A few tiles take long: the next pass, if it doesn't wait, gets to them while they are still being drawn.
+fragment float4 ps_slow(V v [[stage_in]]) { uint2 t = uint2(v.p.xy) / 32; uint n = spin(uint(v.p.x), (t.x * 7 + t.y * 13) % 16 == 0 ? 20000 : 1); return float4(0, 1, n == 1 ? 1 : 0, 1); }
+fragment float4 ps(V v [[stage_in]]) { return v.c; }
+";
+const N: u32 = 65536;
+const SIZE: u32 = 1024;
+
+fn zero<T>() -> T {
+    // SAFETY: only used for the wire's plain-data records.
+    unsafe { std::mem::zeroed() }
+}
+
+fn cmd<T>(op: u32, mut v: T) -> Vec<u8> {
+    let h = m4dx_cmd_header { op: op as _, flags: 0, size: size_of::<T>() as _ };
+    unsafe {
+        std::ptr::write_unaligned(&mut v as *mut T as *mut m4dx_cmd_header, h);
+        std::slice::from_raw_parts(&v as *const T as *const u8, size_of::<T>()).to_vec()
+    }
+}
+
+fn barrier(resource: u64, before: u32, after: u32) -> Vec<u8> {
+    let mut c: m4dx_cmd_barrier = zero();
+    (c.texture, c.state_before, c.state_after) = (resource, before, after);
+    cmd(M4DX_OP_BARRIER, c)
+}
+
+fn copy(dst: u64, dst_offset: u64, src: u64, size: u64) -> Vec<u8> {
+    let mut c: m4dx_cmd_copy_buffer = zero();
+    (c.dst, c.dst_offset, c.src, c.size) = (dst, dst_offset, src, size);
+    cmd(M4DX_OP_COPY_BUFFER, c)
+}
+
+fn heap(va: u64) -> Vec<u8> {
+    let mut c: m4dx_cmd_descriptor_heaps = zero();
+    c.resource_heap_va = va;
+    cmd(M4DX_OP_SET_DESCRIPTOR_HEAPS, c)
+}
+
+#[test]
+#[ignore = "commits GPU work"]
+fn copy_tail_on_the_gpu() {
+    let Some(device) = Device::create().map(Arc::new) else { return eprintln!("no Metal device") };
+    let q = Arc::new(Queue::create(&device).expect("queue"));
+    let lib = device.mtl.newLibraryWithSource_options_error(&objc2_foundation::NSString::from_str(SHADERS), None).expect("shaders");
+    let f = |n: &str| lib.newFunctionWithName(&objc2_foundation::NSString::from_str(n)).expect("function");
+    let kernel = |n: &str| {
+        let any = || crate::uavres::UavUse { access: true, writes: true, any: true, ..Default::default() };
+        into_handle(Object::ComputePipeline(Arc::new(crate::pipeline::ComputePipeline {
+            state: crate::pso_defer::Lazy::ready(device.mtl.newComputePipelineStateWithFunction_error(&f(n)).expect("kernel")),
+            tg_size: MTLSize { width: 64, height: 1, depth: 1 },
+            rootsig: None,
+            hash: 1,
+            skip: false,
+            uav: any(),
+            srv: any(),
+        })))
+    };
+    let render = |vs: &str, ps: &str, reads: bool| {
+        let d = MTLRenderPipelineDescriptor::new();
+        d.setVertexFunction(Some(&f(vs)));
+        d.setFragmentFunction(Some(&f(ps)));
+        unsafe { d.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        into_handle(Object::Pipeline(Arc::new(crate::pipeline::Pipeline {
+            state: crate::pso_defer::Lazy::ready(device.mtl.newRenderPipelineStateWithDescriptor_error(&d).expect("pipeline")),
+            depth_stencil: [None, None, None, None],
+            cull: MTLCullMode::None,
+            front_ccw: false,
+            fill: MTLTriangleFillMode::Fill,
+            depth_bias: (0.0, 0.0, 0.0),
+            depth_clip: true,
+            rootsig: None,
+            needs_draw_params: false,
+            skip: false,
+            rt_formats: [28, 0, 0, 0, 0, 0, 0, 0],
+            sample_count: 1,
+            emu: None,
+            so: None,
+            depth_variants: None,
+            strip_cut: 0,
+            geo_reads: reads,
+            writes_uavs: false,
+            geo_writes_uavs: false,
+            geo_uav_access: false,
+            uav_access: false,
+            shader_hashes: [2, 2],
+            rr_geo: crate::uavres::UavUse { access: true, any: true, ..Default::default() },
+            rtc_ps: Default::default(),
+        })))
+    };
+    let (slow, quick, over) = (kernel("slow"), kernel("quick"), kernel("over"));
+    let (read, paint_slow, paint) = (render("vs_read", "ps", true), render("vs", "ps_slow", false), render("vs", "ps", false));
+    let buf = |kind, size| Arc::new(Buffer::create(&device, size, kind).expect("buffer"));
+    // X, readable by the CPU; two buffers nobody else uses; the target's pixels.
+    let x = buf(M4DX_HEAP_READBACK, 8 * N as u64);
+    let (xh, out) = (into_handle(Object::Buffer(x.clone())), buf(M4DX_HEAP_READBACK, (SIZE * SIZE * 4) as u64));
+    let outh = into_handle(Object::Buffer(out.clone()));
+    let other = [0; 2].map(|_| into_handle(Object::Buffer(buf(M4DX_HEAP_DEFAULT, 4096))));
+    let rt = into_handle(Object::Texture(Arc::new(crate::device::Texture::create(&device, SIZE, SIZE, 28, 1, 1, 1).expect("texture"))));
+    let va = x.gpu_va;
+
+    let dispatch = |p: u64| {
+        let mut s: m4dx_cmd_set_handle = zero();
+        s.handle = p;
+        let mut c: m4dx_cmd_dispatch = zero();
+        (c.x, c.y, c.z) = (N / 64, 1, 1);
+        [heap(va), cmd(M4DX_OP_SET_PIPELINE, s), cmd(M4DX_OP_DISPATCH, c)].concat()
+    };
+    let draw = |p: u64| {
+        let mut t: m4dx_cmd_set_render_targets = zero();
+        t.count = 1;
+        t.rt[0] = m4dx_rt_view { texture: rt, format: 28, mip: 0, slice: 0, slices: 1 };
+        // Without a scissor rect D3D12 draws nothing.
+        let mut r: m4dx_cmd_set_scissors = zero();
+        r.count = 1;
+        r.rect[0] = m4dx_rect { left: 0, top: 0, right: SIZE as i32, bottom: SIZE as i32 };
+        let mut s: m4dx_cmd_set_handle = zero();
+        s.handle = p;
+        let mut c: m4dx_cmd_draw = zero();
+        (c.vertex_count, c.instance_count) = (3, 1);
+        [heap(va), cmd(M4DX_OP_SET_RENDER_TARGETS, t), cmd(M4DX_OP_SET_SCISSORS, r), cmd(M4DX_OP_SET_PIPELINE, s), cmd(M4DX_OP_DRAW, c)].concat()
+    };
+    let clear = {
+        let mut c: m4dx_cmd_clear_uav = zero();
+        (c.buffer_va, c.buffer_size, c.values, c.comp) = (va, 4 * N as u64, [7; 4], M4DX_CLEAR_UINT);
+        cmd(M4DX_OP_CLEAR_UAV, c)
+    };
+    let small = || copy(other[0], 0, other[1], 256);
+    let uav = || barrier(0, 8, 8);
+    let pixels = {
+        let mut c: m4dx_cmd_copy_buffer_to_texture = zero();
+        (c.src, c.dst, c.row_pitch, c.rows_per_image, c.w, c.hgt, c.d) = (outh, rt, SIZE * 4, SIZE, SIZE, SIZE, 1);
+        cmd(M4DX_OP_COPY_TEXTURE_TO_BUFFER, c)
+    };
+    let submit = |lists: &[Vec<u8>]| {
+        let lists: Vec<&[u8]> = lists.iter().map(|l| &l[..]).collect();
+        {
+            let mut st = q.lock_now();
+            device.commit_residency();
+            let barrier = q.ecl_barrier_wanted(&st);
+            let ecl = crate::discard::Ecl { scan: crate::discard::Scan::build(&lists), ..Default::default() };
+            q.encode_chunk_here(&mut st, &lists, barrier, Some(SyncTail::default()), Some(ecl), true).expect("submit");
+        }
+        assert!(q.wait_idle(&q.lock_now()), "GPU timeout");
+    };
+    #[derive(Clone, Copy, PartialEq)]
+    enum See {
+        /// The reader found the slow writer's values (or the clear's) everywhere.
+        Behind,
+        /// The target is red: the second pass's colour, or the vertex shader found the writer's values.
+        Red,
+    }
+    // (case, lists, what is right). The last ones are controls: the same without the copy.
+    let cases: Vec<(&str, Vec<Vec<u8>>, See)> = vec![
+        ("0 barrier: copy from X, X to UAV, a copy | write X", vec![[barrier(xh, 8, 0x800), copy(xh, 4 * N as u64, xh, 4 * N as u64), barrier(xh, 0x800, 8), small()].concat(), dispatch(over)], See::Behind),
+        ("1 target: draw, a copy | draw", vec![[draw(paint_slow), small()].concat(), draw(paint)], See::Red),
+        ("2 geometry: write X, X to NON_PIXEL, a copy | vertex shader reads X", vec![[dispatch(slow), barrier(xh, 8, 0x40), small()].concat(), draw(read)], See::Red),
+        ("3 UAV: write X, a copy | UAV barrier, read X", vec![[dispatch(slow), small()].concat(), [uav(), dispatch(quick)].concat()], See::Behind),
+        ("3b UAV: write X, a copy, UAV barrier | read X", vec![[dispatch(slow), small(), uav()].concat(), dispatch(quick)], See::Behind),
+        ("3c UAV: clear X | UAV barrier, read X", vec![clear.clone(), [uav(), dispatch(quick)].concat()], See::Behind),
+        ("control 1", vec![draw(paint_slow), draw(paint)], See::Red),
+        ("control 2", vec![[dispatch(slow), barrier(xh, 8, 0x40)].concat(), draw(read)], See::Red),
+        ("control 3", vec![dispatch(slow), [uav(), dispatch(quick)].concat()], See::Behind),
+    ];
+    let runs: usize = std::env::var("TAIL_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let mut failed = Vec::new();
+    for (i, (name, lists, see)) in cases.iter().enumerate() {
+        let mut wrong = 0;
+        for _ in 0..runs {
+            let words = unsafe { std::slice::from_raw_parts_mut(x.cpu_ptr as *mut u32, 2 * N as usize) };
+            words[..N as usize].fill(if i == 0 { 7 } else { 0 });
+            words[N as usize..].fill(0);
+            submit(lists);
+            let ok = match see {
+                See::Behind => words[N as usize..].iter().all(|v| v & 0xff == 7),
+                See::Red => {
+                    submit(std::slice::from_ref(&pixels));
+                    let p = unsafe { std::slice::from_raw_parts(out.cpu_ptr as *const u32, (SIZE * SIZE) as usize) };
+                    p.iter().all(|v| *v == 0xff00_00ff)
+                }
+            };
+            wrong += !ok as usize;
+        }
+        println!("{wrong:4} of {runs} wrong: {name}");
+        if wrong > 0 {
+            failed.push(*name);
+        }
+    }
+    assert!(failed.is_empty(), "M4DX_COPY_TAIL {}: {failed:?}", copy_tail() as u8);
+}
