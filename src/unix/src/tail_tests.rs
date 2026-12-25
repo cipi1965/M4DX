@@ -40,6 +40,11 @@ vertex V vs_scaled(uint i [[vertex_id]], device const uint *x [[buffer(0)]]) {
     for (uint k = 0; k < 64; k++) { float4 c = o.t.read(uint2(w - 1 - k * w / 64, (k * 37 % 64) * h / 64)); n += c.g > 0.5 && c.r < 0.5; }
     return { corner(i), float4(n == 64, 0, 0, 1) };
 }
+// The colour target of the call before, by the texture id behind X: red where it has the new picture (green; the one before was red).
+fragment float4 ps_tex(V v [[stage_in]], device const uint *x [[buffer(0)]]) {
+    float4 c = (*(device const Tex *)(x + 2 * N - 2)).t.read(1023 - uint2(v.p.xy));
+    return float4(c.g > 0.5 && c.r < 0.5, 0, 0, 1);
+}
 // One pass: a slow reader of X (7 everywhere: red), then a draw that writes 9 and paints nothing.
 vertex V vs_late(uint i [[vertex_id]], device const uint *x [[buffer(0)]]) {
     uint n = spin(i, 200000) == 1, at = spin(i, 200000) & 1;
@@ -260,7 +265,9 @@ fn on_the_gpu(which: Cases) {
     };
     // The scaler's textures: SIZE to 2 * SIZE.
     let tex = |size, format, flags| Arc::new(crate::device::Texture::create(&device, size, size, format, flags, 1, 1).expect("texture"));
-    let (colour, big) = (into_handle(Object::Texture(tex(SIZE, 28, M4DX_TEXTURE_RENDER_TARGET))), tex(2 * SIZE, 28, M4DX_TEXTURE_UNORDERED));
+    let colour_tex = tex(SIZE, 28, M4DX_TEXTURE_RENDER_TARGET);
+    let colour_id: [u32; 2] = unsafe { std::mem::transmute(colour_tex.mtl.gpuResourceID()) };
+    let (colour, big) = (into_handle(Object::Texture(colour_tex)), tex(2 * SIZE, 28, M4DX_TEXTURE_UNORDERED));
     let big_id: [u32; 2] = unsafe { std::mem::transmute(big.mtl.gpuResourceID()) };
     let bigh = into_handle(Object::Texture(big.clone()));
     let scale = {
@@ -291,6 +298,10 @@ fn on_the_gpu(which: Cases) {
         ("the same, X to PIXEL and NON_PIXEL, one call", vec![[draw_to(write, colour), barrier(xh, 8, 0xc0)].concat(), draw(render("vs", "ps_see", false))], See::Red),
         ("the same, X to PIXEL and NON_PIXEL, one list", vec![[draw_to(write, colour), barrier(xh, 8, 0xc0), draw(render("vs", "ps_see", false))].concat()], See::Red),
         ("dispatch writes X, X to PIXEL and NON_PIXEL | next call: pixel shader reads X", vec![[dispatch(slow), barrier(xh, 8, 0xc0)].concat(), call.clone(), draw(render("vs", "ps_see", false))], See::Red),
+        ("draw to a target, target to PIXEL | next call: pixel shader reads it", vec![[draw_to(paint_slow, colour), barrier(colour, 4, 0x80)].concat(), call.clone(), draw(render("vs", "ps_tex", false))], See::Red),
+        ("draw to a target, target to PIXEL and NON_PIXEL | next call: pixel shader reads it", vec![[draw_to(paint_slow, colour), barrier(colour, 4, 0xc0)].concat(), call.clone(), draw(render("vs", "ps_tex", false))], See::Red),
+        ("the target, one call", vec![[draw_to(paint_slow, colour), barrier(colour, 4, 0xc0)].concat(), draw(render("vs", "ps_tex", false))], See::Red),
+        ("draw to a target, target to PIXEL and NON_PIXEL at the start of the next call, pixel shader reads it", vec![draw_to(paint_slow, colour), call.clone(), [barrier(colour, 4, 0xc0), draw(render("vs", "ps_tex", false))].concat()], See::Red),
         ("the same in one call", vec![[draw(write), barrier(xh, 8, 0x80)].concat(), draw(render("vs", "ps_see", false))], See::Red),
         ("the first in one call", vec![[draw(write), to_read.clone()].concat(), draw(read)], See::Red),
     ] } else if matches!(which, Cases::Scaler | Cases::ScalerOffline) {
@@ -371,6 +382,12 @@ fn on_the_gpu(which: Cases) {
             if which == Cases::Scaler {
                 (words[2 * N as usize - 2], words[2 * N as usize - 1]) = (big_id[0], big_id[1]);
                 submit(&[[draw_to(paint, colour), scale.clone()].concat()]);
+            }
+            if calls {
+                (words[2 * N as usize - 2], words[2 * N as usize - 1]) = (colour_id[0], colour_id[1]);
+                let before = busy.get();
+                submit(&[draw_to(paint, colour)]);
+                busy.set(before);
             }
             let trace = which == Cases::Scaler && std::env::var_os("FX_TRACE").is_some();
             if trace {
