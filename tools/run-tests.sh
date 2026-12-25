@@ -124,6 +124,13 @@ check fenceevents-gate env M4DX_WAIT_GATE=1 M4DX_WAIT_CHECK=1 "$RUN" "$T/fenceev
 # A queue Wait unresolved for 6 s: Metal 4 drops queue waits after ~4 s, so it needs M4DX_WAIT_GATE
 # (research/gpu_wait_contention.md); without it the test fails.
 check longwait-gate env M4DX_WAIT_GATE=1 "$RUN" "$T/longwait.exe" 6
+# The Wait patterns of Hellblade (cpu) and Satisfactory (cross), and a Present that drains a queue holding a Wait the same
+# thread signals next, with the gate off and on.
+for m in cpu cross present; do
+  n=200; [ $m = present ] && n=30
+  check "gatepatterns-$m"      "$RUN" "$T/gatepatterns.exe" $m $n
+  check "gatepatterns-$m-gate" env M4DX_WAIT_GATE=1 "$RUN" "$T/gatepatterns.exe" $m $n
+done
 check fencelat      "$RUN" "$T/fencelat.exe" 8 20
 check latencytest-presentasync env M4DX_PRESENT_ASYNC=1 "$RUN" "$T/latencytest.exe" "Z:$ROOT/tests/sync"
 # Presented frames in order (M4DX_PRESENT_VERIFY reads back what each present shows): plain and waitable
@@ -182,6 +189,18 @@ check discardtest-queue env M4DX_ENCODE_ASYNC=queue "$RUN" "$T/discardtest.exe" 
 check discardtest-off env M4DX_DISCARD=0 "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
 check discardtest-store env M4DX_DISCARD_STORE=1 "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
 check discardtest-store-queue env M4DX_DISCARD_STORE=1 M4DX_ENCODE_ASYNC=queue "$RUN" "$T/discardtest.exe" "Z:$ROOT/tests/triangle"
+# Occlusion queries with exact counts, summed by one GPU thread per query (occlusion.rs); again by the old one-thread
+# kernel, with few query records per pass, with few counters per region, and with all query work outside the pass. The
+# counts are also right if queries end their render pass, only slowly, so the first run's passes are counted: thousands then.
+OCCLOG="${TMPDIR:-/tmp}/m4dx-occlusion.passlog"
+rm -f "$OCCLOG"
+check occlusiontest env M4DX_PASSLOG="$OCCLOG" "$RUN" "$T/occlusiontest.exe" "Z:$ROOT/tests/triangle"
+check occlusiontest-passes sh -c "n=\$(grep -c '^R ' \"$OCCLOG\"); echo \"\$n render passes\"; [ \"\$n\" -gt 0 ] && [ \"\$n\" -lt 500 ] && echo PASS"
+rm -f "$OCCLOG"
+check occlusiontest-serial env M4DX_QOPS=serial "$RUN" "$T/occlusiontest.exe" "Z:$ROOT/tests/triangle"
+check occlusiontest-split env M4DX_VIS_SLOTS=16 M4DX_QOPS_CAP=5 "$RUN" "$T/occlusiontest.exe" "Z:$ROOT/tests/triangle" 300
+check occlusiontest-region env M4DX_VIS_SLOTS=17 "$RUN" "$T/occlusiontest.exe" "Z:$ROOT/tests/triangle" 300
+check occlusiontest-outside env M4DX_QUERY_IN_PASS=0 "$RUN" "$T/occlusiontest.exe" "Z:$ROOT/tests/triangle" 100
 check d3d11probe    "$RUN" "$T/d3d11probe.exe"
 # M4DX_ENC_FOLD, M4DX_TS_INLINE, M4DX_GPU_EVENT and M4DX_TEX_USAGE_NARROW=1 are on by default (2026-12-07); the
 # sync, copy, clear, fence and texture tests again with all four off (the paths from before that date).

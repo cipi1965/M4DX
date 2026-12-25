@@ -144,15 +144,29 @@ static void sampler_shadows(uintptr_t dst, size_t n)
     }
 }
 
-/* What ClearUnorderedAccessView* needs beyond the 24-byte descriptor, keyed by the CPU descriptor
- * address that CreateUnorderedAccessView wrote (the API passes that CPU handle to the clear). */
+/* What ClearUnorderedAccessView* needs beyond the 24-byte descriptor. The resource keeps it, keyed by the
+ * descriptor's contents: the clear gets both the resource and a CPU handle, which may be a copy
+ * (CopyDescriptors) of the one CreateUnorderedAccessView wrote. Raw and structured buffer UAVs store nothing (their
+ * descriptor says it all), shared typed views (shared_typed_view) one entry per Metal view: apps write millions of
+ * distinct descriptors of one buffer. */
 struct UavInfo {
     uint64_t texture;   /* unix texture handle, 0 for buffers */
     uint32_t format, view_type, mip, first_slice, slices;
     uint64_t buffer_va, buffer_size; /* buffers: the view's bytes (a typed descriptor's size field also carries its pad) */
 };
-static std::unordered_map<uintptr_t, UavInfo> g_uavs;
-static SRWLOCK g_uav_lock = SRWLOCK_INIT;
+struct DescriptorEqual {
+    bool operator()(const GpuDescriptor &a, const GpuDescriptor &b) const
+    {
+        return a.gpu_va == b.gpu_va && a.texture_view_id == b.texture_view_id && a.metadata == b.metadata;
+    }
+};
+struct DescriptorHash {
+    size_t operator()(const GpuDescriptor &d) const
+    {
+        uint64_t h = (d.gpu_va ^ d.texture_view_id * 0xff51afd7ed558ccdull) * 0x9e3779b97f4a7c15ull;
+        return (size_t)(h ^ (h >> 32) ^ d.metadata * 0xc2b2ae3d27d4eb4full);
+    }
+};
 
 static uint32_t clear_comp(DXGI_FORMAT f)
 {
@@ -737,6 +751,35 @@ public:
         ReleaseSRWLockExclusive(&lock_);
         return ok;
     }
+    /* The UAV behind descriptor `d`, for ClearUnorderedAccessView* (UavInfo above). `shared`: `d` names a shared typed view. */
+    void set_uav_info(const GpuDescriptor &d, const UavInfo &info, bool shared = false)
+    {
+        AcquireSRWLockExclusive(&uav_lock_);
+        uavs_[shared ? GpuDescriptor{ 0, d.texture_view_id, 0 } : d] = info;
+        ReleaseSRWLockExclusive(&uav_lock_);
+    }
+    bool uav_info(const GpuDescriptor &d, UavInfo *info)
+    {
+        const bool typed = d.metadata >> 63, in_buffer = is_buffer() && d.gpu_va - GetGPUVirtualAddress() < desc_.Width;
+        AcquireSRWLockShared(&uav_lock_);
+        auto it = uavs_.find(d);
+        bool found = it != uavs_.end();
+        if (!found && in_buffer && typed && (d.metadata & 0x80000000u)) {
+            it = uavs_.find({ 0, d.texture_view_id, 0 });
+            if ((found = it != uavs_.end())) {
+                *info = it->second;
+                info->buffer_va = d.gpu_va;
+                info->buffer_size = (d.metadata & 0xffff) * texel_info((DXGI_FORMAT)info->format).bytes;
+            }
+        } else if (found) {
+            *info = it->second;
+        } else if (in_buffer && !typed) { /* raw or structured, with or without a counter */
+            *info = { 0, DXGI_FORMAT_UNKNOWN, 0, 0, 0, 0, d.gpu_va, d.metadata & 0xffffffffu };
+            found = true;
+        }
+        ReleaseSRWLockShared(&uav_lock_);
+        return found;
+    }
     /* Distinct texture-buffer views of this buffer so far. */
     size_t buffer_view_count()
     {
@@ -886,6 +929,8 @@ private:
     std::unordered_map<BufferViewKey, BufferView, BufferViewKeyHash> bviews_;
     std::vector<View> views_;
     SRWLOCK lock_ = SRWLOCK_INIT;
+    std::unordered_map<GpuDescriptor, UavInfo, DescriptorHash, DescriptorEqual> uavs_;
+    SRWLOCK uav_lock_ = SRWLOCK_INIT;
 };
 
 /* ---------------------------------------------------------------- blob, root signature, PSO */
@@ -1019,7 +1064,10 @@ public:
         AcquireSRWLockExclusive(&g_pso_lock);
         ULONG r = --public_;
         bool dead = !r && !libraries_;
-        if (!r)
+        /* Not when it goes now: the destructor releases the handle first, then device_. The other way round the
+         * device may be gone from the app's side when the unix side parks the pipeline for the GPU, and the two
+         * would keep each other alive. */
+        if (!r && !dead)
             device_.reset();
         ReleaseSRWLockExclusive(&g_pso_lock);
         if (dead)
@@ -2293,14 +2341,15 @@ private:
             rects = 0;
         const auto *e = reinterpret_cast<const GpuDescriptor *>(cpu.ptr);
         UavInfo info = {};
-        AcquireSRWLockShared(&g_uav_lock);
-        auto it = g_uavs.find(cpu.ptr);
-        bool known = it != g_uavs.end();
-        if (known)
-            info = it->second;
-        ReleaseSRWLockShared(&g_uav_lock);
-        if (!known || !e)
+        if (!e || !res)
             return;
+        if (!static_cast<Resource *>(res)->uav_info(*e, &info)) {
+            /* A null descriptor clears nothing; anything else is not a UAV of this resource. */
+            static std::atomic<bool> logged;
+            if ((e->gpu_va || e->texture_view_id) && !logged.exchange(true))
+                M4DX_LOG("ClearUnorderedAccessView: the CPU descriptor isn't a UAV of the resource (skipped; logged once)");
+            return;
+        }
         m4dx_cmd_clear_uav c = {};
         uint32_t probe[4] = {}, scratch[4];
         bool typed_buffer = !info.texture && buffer_clear_element((DXGI_FORMAT)info.format, false, probe, scratch);
@@ -2349,7 +2398,6 @@ private:
             c.buffer_va = info.buffer_va;
             c.buffer_size = info.buffer_size;
         }
-        (void)res;
         if (!info.texture || !rects) {
             append(M4DX_OP_CLEAR_UAV, &c, sizeof(c));
             return;
@@ -3111,12 +3159,13 @@ public:
             buffer_descriptor(e, r, desc->Format, desc->Buffer.FirstElement, desc->Buffer.NumElements, desc->Buffer.StructureByteStride,
                               desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW, true, static_cast<Resource *>(counter),
                               desc->Buffer.CounterOffsetInBytes);
-            uint64_t size = e->metadata & 0xffffffffu;
-            if (e->gpu_va && (e->metadata >> 63))
-                size = (uint64_t)desc->Buffer.NumElements * texel_info(desc->Format).bytes;
-            AcquireSRWLockExclusive(&g_uav_lock);
-            g_uavs[handle.ptr] = { 0, (uint32_t)desc->Format, 0, 0, 0, 0, e->gpu_va, size };
-            ReleaseSRWLockExclusive(&g_uav_lock);
+            /* Raw and structured views are cleared from the descriptor alone (Resource::uav_info). A typed one without a
+             * Metal format has a raw view's descriptor, so it needs its entry too. */
+            if (!e->gpu_va || desc->Format == DXGI_FORMAT_UNKNOWN || (desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW))
+                return;
+            uint64_t size = (uint64_t)desc->Buffer.NumElements * texel_info(desc->Format).bytes;
+            bool shared = typed_bounds_ && (e->metadata >> 63) && (e->metadata & 0x80000000u);
+            r->set_uav_info(*e, { 0, (uint32_t)desc->Format, 0, 0, 0, 0, e->gpu_va, size }, shared);
             return;
         }
         uint32_t fmt = desc && desc->Format ? desc->Format : r->desc().Format;
@@ -3150,9 +3199,7 @@ public:
                : (d.DepthOrArraySize > 1 ? M4DX_VIEW_2D_ARRAY : M4DX_VIEW_2D);
             slices = 0;
         }
-        AcquireSRWLockExclusive(&g_uav_lock);
-        g_uavs[handle.ptr] = { r->texture(plane), fmt, vt, mip, first_slice, slices, 0, 0 };
-        ReleaseSRWLockExclusive(&g_uav_lock);
+        r->set_uav_info(*e, { r->texture(plane), fmt, vt, mip, first_slice, slices, 0, 0 });
     }
     void STDMETHODCALLTYPE CreateSampler(const D3D12_SAMPLER_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
     {

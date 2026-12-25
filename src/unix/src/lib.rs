@@ -22,6 +22,7 @@ pub mod dxilconv;
 pub mod encode_pool;
 pub mod formats;
 pub mod gpufreq;
+mod gate;
 pub mod gpuevent;
 pub mod gs_passthru;
 pub mod gsemu;
@@ -31,6 +32,7 @@ pub mod idle;
 pub mod macview;
 pub mod msc;
 pub mod msc_dump;
+pub mod occlusion;
 pub mod pacing;
 pub mod passlog;
 pub mod pipeline;
@@ -410,9 +412,17 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
         // here once the queue's earlier operations have.
         if encode_pool::deferred_submit() && !capture::on() && p.value >= f.event().signaledValue() {
             // M4DX_GPU_EVENT: promised on the fence's GPU event now, so a Wait on another queue can wait there.
-            let promised = if gpuevent::on() { f.gpu_promise(p.value, Arc::as_ptr(&q) as usize) } else { None };
-            f.queued(p.value);
-            q.enqueue(queue::DeferredOp::Signal(f, p.value, promised));
+            let qa = Arc::as_ptr(&q) as usize;
+            let op = move || {
+                let promised = if gpuevent::on() { f.gpu_promise(p.value, qa) } else { None };
+                f.queued(p.value);
+                queue::DeferredOp::Signal(f, p.value, promised)
+            };
+            if gate::on() {
+                q.enqueue_with(op);
+            } else {
+                q.enqueue(op());
+            }
             return STATUS_SUCCESS;
         }
         let mut st = q.lock(); // keep ordering with submissions
@@ -447,11 +457,16 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
             passlog::line(|| format!("W- {:x} {:x} {}", p.queue, p.fence, p.value));
             return STATUS_SUCCESS;
         }
-        // M4DX_WAIT_GATE=1: queued like Signal; the queue's thread holds it until the value is signalled or
-        // promised by an encoded GPU signal (Metal 4 drops queue waits left unresolved for ~4 s).
-        if queue::wait_gate() && encode_pool::deferred_submit() && !capture::on() {
+        // M4DX_WAIT_GATE: queued like Signal; the queue's thread holds it until the GPU can get past it (gate.rs).
+        if gate::on() && encode_pool::deferred_submit() && !capture::on() {
             let ev = device::Mtl(f.event());
-            stats::timed(stats::QUEUE_WAIT, || q.enqueue(queue::DeferredOp::Wait(f, ev, p.value)));
+            let qa = Arc::as_ptr(&q) as usize;
+            stats::timed(stats::QUEUE_WAIT, || {
+                q.enqueue_with(|| {
+                    gate::queued(qa, &f, &ev, p.value);
+                    queue::DeferredOp::Wait(f, ev, p.value)
+                })
+            });
             return STATUS_SUCCESS;
         }
         stats::timed(stats::QUEUE_WAIT, || {
