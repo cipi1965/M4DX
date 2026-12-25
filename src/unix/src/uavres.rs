@@ -68,6 +68,9 @@ pub struct UavUse {
     pub slots: Vec<UavSlot>,
     /// Hash of the root signature the slots belong to (msc::RootSignature's).
     pub sig_hash: u64,
+    /// The resources themselves (sync_fuzz.rs, whose pipelines have no root signature).
+    #[cfg(test)]
+    pub test_keys: Option<Vec<u64>>,
 }
 
 /// Bindings beyond this many descriptors count as "any".
@@ -167,6 +170,11 @@ pub fn resolve_ids(u: &UavUse, sig_hash: u64, data: &[u8], out: &mut Vec<u64>) {
 
 fn resolve_with(u: &UavUse, sig_hash: u64, data: &[u8], out: &mut Vec<u64>, raw: bool) {
     if !u.access {
+        return;
+    }
+    #[cfg(test)]
+    if let Some(k) = &u.test_keys {
+        out.extend(k);
         return;
     }
     let push = |out: &mut Vec<u64>, k: u64| {

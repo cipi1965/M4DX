@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! M4DX_COPY_TAIL on the GPU: a list ends with a copy or another pass of M4DX's own, and the next list of the call
 //! depends on work from before it. Each case has a slow writer, so a missing wait shows as old or mixed contents.
-//!   cargo test --release --lib copy_tail_on_the_gpu -- --ignored --nocapture      (M4DX_COPY_TAIL=0: without the fix)
+//!   cargo test --release --lib copy_tail_on_the_gpu -- --ignored --nocapture      (M4DX_COPY_TAIL=1: with the fix)
 //!   TAIL_RUNS=<n> runs per case (default 100)
 use super::*;
 use crate::handles::{Object, into_handle};
@@ -26,7 +26,46 @@ vertex V vs_read(uint i [[vertex_id]], device const uint *x [[buffer(0)]]) {
 vertex V vs(uint i [[vertex_id]]) { return { corner(i), float4(1, 0, 0, 1) }; }
 // A few tiles take long: the next pass, if it doesn't wait, gets to them while they are still being drawn.
 fragment float4 ps_slow(V v [[stage_in]]) { uint2 t = uint2(v.p.xy) / 32; uint n = spin(uint(v.p.x), (t.x * 7 + t.y * 13) % 16 == 0 ? 20000 : 1); return float4(0, 1, n == 1 ? 1 : 0, 1); }
+fragment float4 ps_write(V v [[stage_in]], device uint *x [[buffer(0)]]) {
+    uint i = uint(v.p.y) * 1024 + uint(v.p.x);
+    if (i < N) x[i] = 7 | (spin(i, 100000) & 0x100);   // some ms: the next call is committed long before it ends
+    return v.c;
+}
 fragment float4 ps(V v [[stage_in]]) { return v.c; }
+// The scaler's output, by the texture id behind X: 64 texels must have the new picture (green; the one before was red).
+struct Tex { texture2d<float> t; };
+vertex V vs_scaled(uint i [[vertex_id]], device const uint *x [[buffer(0)]]) {
+    device const Tex &o = *(device const Tex *)(x + 2 * N - 2);
+    uint n = 0, w = o.t.get_width(), h = o.t.get_height();
+    for (uint k = 0; k < 64; k++) { float4 c = o.t.read(uint2(w - 1 - k * w / 64, (k * 37 % 64) * h / 64)); n += c.g > 0.5 && c.r < 0.5; }
+    return { corner(i), float4(n == 64, 0, 0, 1) };
+}
+// The colour target of the call before, by the texture id behind X: red where it has the new picture (green; the one before was red).
+fragment float4 ps_tex(V v [[stage_in]], device const uint *x [[buffer(0)]]) {
+    float4 c = (*(device const Tex *)(x + 2 * N - 2)).t.read(1023 - uint2(v.p.xy));
+    return float4(c.g > 0.5 && c.r < 0.5, 0, 0, 1);
+}
+// One pass: a slow reader of X (7 everywhere: red), then a draw that writes 9 and paints nothing.
+vertex V vs_late(uint i [[vertex_id]], device const uint *x [[buffer(0)]]) {
+    uint n = spin(i, 200000) == 1, at = spin(i, 200000) & 1;
+    for (uint k = 0; k < 64; k++) n += (x[N - 1 - k * 1000 - at] & 7) == 7;
+    return { corner(i), float4(n >= 64, 0, 0, 1) };
+}
+vertex V vs_over(uint i [[vertex_id]], device uint *x [[buffer(0)]]) { for (uint k = i; k < N; k += 3) x[k] = 9; return { float4(2, 2, 0, 1), float4(0) }; }
+fragment float4 ps_late(V v [[stage_in]], device const uint *x [[buffer(0)]]) {
+    uint i = uint(v.p.y) * 1024 + uint(v.p.x), at = spin(i, 300) & 1;
+    return float4((x[(N * 16 - 1 - i - at) % N] & 7) == 7, 0, 0, 1);
+}
+fragment float4 ps_see(V v [[stage_in]], device const uint *x [[buffer(0)]]) {
+    uint i = uint(v.p.y) * 1024 + uint(v.p.x);
+    return float4((x[(N * 16 - 1 - i) % N] & 7) == 7, 0, 0, 1);
+}
+fragment float4 ps_over(V v [[stage_in]], device uint *x [[buffer(0)]]) {
+    uint i = uint(v.p.y) * 1024 + uint(v.p.x);
+    if (i < N) x[i] = 9;
+    discard_fragment();
+    return 0;
+}
 ";
 const N: u32 = 65536;
 const SIZE: u32 = 1024;
@@ -65,6 +104,55 @@ fn heap(va: u64) -> Vec<u8> {
 #[test]
 #[ignore = "commits GPU work"]
 fn copy_tail_on_the_gpu() {
+    on_the_gpu(Cases::Tail);
+}
+
+/// The barrier between two ExecuteCommandLists calls: what a call's pixel shaders wrote, the next call's vertex shader
+/// reads (M4DX_ECL_WIDE=1: with the fix; research/lost_waits.md).
+///   cargo test --release --lib ecl_barrier_on_the_gpu -- --ignored --nocapture
+#[test]
+#[ignore = "commits GPU work"]
+fn ecl_barrier_on_the_gpu() {
+    on_the_gpu(Cases::Calls);
+}
+
+/// Two draws of one pass, the first reads what the second writes (M4DX_PASS_WAR=1, M4DX_INPASS_SPLIT=1: with the fix).
+///   cargo test --release --lib pass_war_on_the_gpu -- --ignored --nocapture
+#[test]
+#[ignore = "commits GPU work"]
+fn pass_war_on_the_gpu() {
+    on_the_gpu(Cases::Pass);
+}
+
+/// DLSS on Metal's scaler (upscale.rs): what was drawn before it, and what it wrote, read by a vertex shader after it. FX_TRACE=1 prints the
+/// encoders and barriers, MetalFX's encoders among them.
+///   cargo test --release --lib scaler_on_the_gpu -- --ignored --nocapture
+#[test]
+#[ignore = "commits GPU work"]
+fn scaler_on_the_gpu() {
+    on_the_gpu(Cases::Scaler);
+}
+
+/// The same lists, only encoded: what orders the scaler (upscale.rs), by Metal's documentation (research/lost_waits.md). Before it: `pre`'s first
+/// queue barrier names every stage on both sides and also holds for later encoders, so nothing depends on `pre` having work. After it:
+/// `post`'s producer barrier covers earlier encoders too, but without M4DX_ECL_WIDE=1 only their Dispatch and Blit work. MetalFX opens two compute
+/// encoders, a machine learning one and a compute one (M2 Pro, macOS 27.2.1; not documented). This test notices if the last is no longer compute.
+#[test]
+fn scaler_barriers() {
+    on_the_gpu(Cases::ScalerOffline);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Cases {
+    Scaler,
+    ScalerOffline,
+    Tail,
+    Calls,
+    Pass,
+}
+
+fn on_the_gpu(which: Cases) {
+    let calls = which == Cases::Calls;
     let Some(device) = Device::create().map(Arc::new) else { return eprintln!("no Metal device") };
     let q = Arc::new(Queue::create(&device).expect("queue"));
     let lib = device.mtl.newLibraryWithSource_options_error(&objc2_foundation::NSString::from_str(SHADERS), None).expect("shaders");
@@ -82,6 +170,8 @@ fn copy_tail_on_the_gpu() {
         })))
     };
     let render = |vs: &str, ps: &str, reads: bool| {
+        let geo_writes = vs == "vs_over";
+        let writes = geo_writes || ps == "ps_write" || ps == "ps_over";
         let d = MTLRenderPipelineDescriptor::new();
         d.setVertexFunction(Some(&f(vs)));
         d.setFragmentFunction(Some(&f(ps)));
@@ -105,10 +195,10 @@ fn copy_tail_on_the_gpu() {
             depth_variants: None,
             strip_cut: 0,
             geo_reads: reads,
-            writes_uavs: false,
-            geo_writes_uavs: false,
-            geo_uav_access: false,
-            uav_access: false,
+            writes_uavs: writes,
+            geo_writes_uavs: geo_writes,
+            geo_uav_access: geo_writes,
+            uav_access: writes || ps == "ps_late",
             shader_hashes: [2, 2],
             rr_geo: crate::uavres::UavUse { access: true, any: true, ..Default::default() },
             rtc_ps: Default::default(),
@@ -132,7 +222,7 @@ fn copy_tail_on_the_gpu() {
         (c.x, c.y, c.z) = (N / 64, 1, 1);
         [heap(va), cmd(M4DX_OP_SET_PIPELINE, s), cmd(M4DX_OP_DISPATCH, c)].concat()
     };
-    let draw = |p: u64| {
+    let draw_to = |p: u64, rt: u64| {
         let mut t: m4dx_cmd_set_render_targets = zero();
         t.count = 1;
         t.rt[0] = m4dx_rt_view { texture: rt, format: 28, mip: 0, slice: 0, slices: 1 };
@@ -146,6 +236,7 @@ fn copy_tail_on_the_gpu() {
         (c.vertex_count, c.instance_count) = (3, 1);
         [heap(va), cmd(M4DX_OP_SET_RENDER_TARGETS, t), cmd(M4DX_OP_SET_SCISSORS, r), cmd(M4DX_OP_SET_PIPELINE, s), cmd(M4DX_OP_DRAW, c)].concat()
     };
+    let draw = |p: u64| draw_to(p, rt);
     let clear = {
         let mut c: m4dx_cmd_clear_uav = zero();
         (c.buffer_va, c.buffer_size, c.values, c.comp) = (va, 4 * N as u64, [7; 4], M4DX_CLEAR_UINT);
@@ -158,16 +249,35 @@ fn copy_tail_on_the_gpu() {
         (c.src, c.dst, c.row_pitch, c.rows_per_image, c.w, c.hgt, c.d) = (outh, rt, SIZE * 4, SIZE, SIZE, SIZE, 1);
         cmd(M4DX_OP_COPY_TEXTURE_TO_BUFFER, c)
     };
-    let submit = |lists: &[Vec<u8>]| {
-        let lists: Vec<&[u8]> = lists.iter().map(|l| &l[..]).collect();
-        {
+    // Calls that found the queue still busy, and so got the barrier between calls.
+    let busy = std::cell::Cell::new(0u32);
+    // A list "" is the end of an ExecuteCommandLists call.
+    let submit = |all: &[Vec<u8>]| {
+        for lists in all.split(|l| l.is_empty()) {
+            let lists: Vec<&[u8]> = lists.iter().map(|l| &l[..]).collect();
             let mut st = q.lock_now();
             device.commit_residency();
             let barrier = q.ecl_barrier_wanted(&st);
+            busy.set(busy.get() + barrier as u32);
             let ecl = crate::discard::Ecl { scan: crate::discard::Scan::build(&lists), ..Default::default() };
             q.encode_chunk_here(&mut st, &lists, barrier, Some(SyncTail::default()), Some(ecl), true).expect("submit");
         }
         assert!(q.wait_idle(&q.lock_now()), "GPU timeout");
+    };
+    // The scaler's textures: SIZE to 2 * SIZE.
+    let tex = |size, format, flags| Arc::new(crate::device::Texture::create(&device, size, size, format, flags, 1, 1).expect("texture"));
+    let colour_tex = tex(SIZE, 28, M4DX_TEXTURE_RENDER_TARGET);
+    let colour_id: [u32; 2] = unsafe { std::mem::transmute(colour_tex.mtl.gpuResourceID()) };
+    let (colour, big) = (into_handle(Object::Texture(colour_tex)), tex(2 * SIZE, 28, M4DX_TEXTURE_UNORDERED));
+    let big_id: [u32; 2] = unsafe { std::mem::transmute(big.mtl.gpuResourceID()) };
+    let bigh = into_handle(Object::Texture(big.clone()));
+    let scale = {
+        let mut c: m4dx_cmd_upscale = zero();
+        (c.feature, c.color, c.output) = (1, colour, bigh);
+        c.depth = into_handle(Object::Texture(tex(SIZE, 40, M4DX_TEXTURE_DEPTH_STENCIL)));
+        c.motion = into_handle(Object::Texture(tex(SIZE, 34, M4DX_TEXTURE_RENDER_TARGET)));
+        (c.mv_scale_x, c.mv_scale_y, c.pre_exposure, c.flags) = (1.0, 1.0, 1.0, M4DX_UPSCALE_RESET);
+        [barrier(colour, 4, 0x40), cmd(M4DX_OP_UPSCALE, c), barrier(colour, 0x40, 4)].concat()
     };
     #[derive(Clone, Copy, PartialEq)]
     enum See {
@@ -176,8 +286,51 @@ fn copy_tail_on_the_gpu() {
         /// The target is red: the second pass's colour, or the vertex shader found the writer's values.
         Red,
     }
+    let write = render("vs", "ps_write", false);
+    let (to_read, call) = (barrier(xh, 8, 0x40), Vec::new());
     // (case, lists, what is right). The last ones are controls: the same without the copy.
-    let cases: Vec<(&str, Vec<Vec<u8>>, See)> = vec![
+    let cases: Vec<(&str, Vec<Vec<u8>>, See)> = if calls { vec![
+        ("pixel shader writes X, X to NON_PIXEL | next call: vertex shader reads X", vec![[draw(write), to_read.clone()].concat(), call.clone(), draw(read)], See::Red),
+        ("dispatch writes X, X to NON_PIXEL | next call: vertex shader reads X", vec![[dispatch(slow), to_read.clone()].concat(), call.clone(), draw(read)], See::Red),
+        ("pixel shader writes X, X to PIXEL | next call: pixel shader reads X", vec![[draw(write), barrier(xh, 8, 0x80)].concat(), call.clone(), draw(render("vs", "ps_see", false))], See::Red),
+        ("the same, the reader draws to another target", vec![[draw_to(write, colour), barrier(xh, 8, 0x80)].concat(), call.clone(), draw(render("vs", "ps_see", false))], See::Red),
+        ("the same, X to PIXEL and NON_PIXEL", vec![[draw_to(write, colour), barrier(xh, 8, 0xc0)].concat(), call.clone(), draw(render("vs", "ps_see", false))], See::Red),
+        ("control: no barrier at all, another target", vec![draw_to(write, colour), call.clone(), draw(render("vs", "ps_see", false))], See::Red),
+        ("the same, X to PIXEL and NON_PIXEL, one call", vec![[draw_to(write, colour), barrier(xh, 8, 0xc0)].concat(), draw(render("vs", "ps_see", false))], See::Red),
+        ("the same, X to PIXEL and NON_PIXEL, one list", vec![[draw_to(write, colour), barrier(xh, 8, 0xc0), draw(render("vs", "ps_see", false))].concat()], See::Red),
+        ("dispatch writes X, X to PIXEL and NON_PIXEL | next call: pixel shader reads X", vec![[dispatch(slow), barrier(xh, 8, 0xc0)].concat(), call.clone(), draw(render("vs", "ps_see", false))], See::Red),
+        ("draw to a target, target to PIXEL | next call: pixel shader reads it", vec![[draw_to(paint_slow, colour), barrier(colour, 4, 0x80)].concat(), call.clone(), draw(render("vs", "ps_tex", false))], See::Red),
+        ("draw to a target, target to PIXEL and NON_PIXEL | next call: pixel shader reads it", vec![[draw_to(paint_slow, colour), barrier(colour, 4, 0xc0)].concat(), call.clone(), draw(render("vs", "ps_tex", false))], See::Red),
+        ("the target, one call", vec![[draw_to(paint_slow, colour), barrier(colour, 4, 0xc0)].concat(), draw(render("vs", "ps_tex", false))], See::Red),
+        ("draw to a target, target to PIXEL and NON_PIXEL at the start of the next call, pixel shader reads it", vec![draw_to(paint_slow, colour), call.clone(), [barrier(colour, 4, 0xc0), draw(render("vs", "ps_tex", false))].concat()], See::Red),
+        ("the same in one call", vec![[draw(write), barrier(xh, 8, 0x80)].concat(), draw(render("vs", "ps_see", false))], See::Red),
+        ("the first in one call", vec![[draw(write), to_read.clone()].concat(), draw(read)], See::Red),
+    ] } else if matches!(which, Cases::Scaler | Cases::ScalerOffline) {
+        let x_then_scale = [draw(write), to_read.clone(), scale.clone()].concat();
+        let scaled = [draw_to(paint_slow, colour), scale.clone()].concat();
+        let (out_read, see) = (barrier(bigh, 8, 0x40), || draw(render("vs_scaled", "ps", true)));
+        vec![
+            ("pixel shader writes X, X to NON_PIXEL, scaler, vertex shader reads X", vec![[x_then_scale.clone(), draw(read)].concat()], See::Red),
+            ("the same, vertex shader in the next list", vec![x_then_scale.clone(), draw(read)], See::Red),
+            ("the same, vertex shader in the next call", vec![x_then_scale, call.clone(), draw(read)], See::Red),
+            ("draw the colour, scaler, output to NON_PIXEL, vertex shader reads the output", vec![[scaled.clone(), out_read.clone(), see()].concat()], See::Red),
+            ("the same, vertex shader in the next list", vec![[scaled.clone(), out_read.clone()].concat(), see()], See::Red),
+            ("the same, transition and vertex shader in the next list", vec![scaled.clone(), [out_read.clone(), see()].concat()], See::Red),
+            ("the same, UAV barrier, transition and vertex shader in the next list", vec![scaled.clone(), [uav(), out_read.clone(), see()].concat()], See::Red),
+            ("the same, vertex shader in the next call", vec![[scaled, out_read].concat(), call.clone(), see()], See::Red),
+        ]
+    } else if which == Cases::Pass { vec![
+        ("vertex shader reads X, X to COMMON, vertex shader writes X", vec![[draw(render("vs_late", "ps", true)), barrier(xh, 0x40, 0), draw(render("vs_over", "ps", true))].concat()], See::Red),
+        ("vertex shader reads X, X to UAV, vertex shader writes X", vec![[draw(render("vs_late", "ps", true)), barrier(xh, 0x40, 8), draw(render("vs_over", "ps", true))].concat()], See::Red),
+        (
+            "pixel shader reads UAV X, Y from UAV to constant buffer, UAV barrier, pixel shader writes X",
+            vec![[draw(render("vs", "ps_late", false)), barrier(other[0], 8, 1), uav(), draw(render("vs", "ps_over", false))].concat()],
+            See::Red,
+        ),
+        ("pixel shader reads UAV X, UAV barrier, pixel shader writes X", vec![[draw(render("vs", "ps_late", false)), uav(), draw(render("vs", "ps_over", false))].concat()], See::Red),
+        ("control: only the vertex reader", vec![draw(render("vs_late", "ps", true))], See::Red),
+        ("control: only the pixel reader", vec![draw(render("vs", "ps_late", false))], See::Red),
+    ] } else { vec![
         ("0 barrier: copy from X, X to UAV, a copy | write X", vec![[barrier(xh, 8, 0x800), copy(xh, 4 * N as u64, xh, 4 * N as u64), barrier(xh, 0x800, 8), small()].concat(), dispatch(over)], See::Behind),
         ("1 target: draw, a copy | draw", vec![[draw(paint_slow), small()].concat(), draw(paint)], See::Red),
         ("2 geometry: write X, X to NON_PIXEL, a copy | vertex shader reads X", vec![[dispatch(slow), barrier(xh, 8, 0x40), small()].concat(), draw(read)], See::Red),
@@ -187,16 +340,65 @@ fn copy_tail_on_the_gpu() {
         ("control 1", vec![draw(paint_slow), draw(paint)], See::Red),
         ("control 2", vec![[dispatch(slow), barrier(xh, 8, 0x40)].concat(), draw(read)], See::Red),
         ("control 3", vec![dispatch(slow), [uav(), dispatch(quick)].concat()], See::Behind),
-    ];
+    ] };
+    if which == Cases::ScalerOffline {
+        use sync_fuzz::trace::{self, Ev};
+        trace::install(&device);
+        let mut ctx = EncodeContext::create(&device).expect("encode context");
+        for (name, lists, _) in &cases {
+            for call in lists.split(|l| l.is_empty()) {
+                let call: Vec<&[u8]> = call.iter().map(|l| &l[..]).collect();
+                let ecl = crate::discard::Ecl { scan: crate::discard::Scan::build(&call), ..Default::default() };
+                trace::start();
+                let r = objc2::rc::autoreleasepool(|_| ctx.encode_lists(&call, (1, 1), Some(SyncTail::default()), Some(ecl), true));
+                let events = trace::stop();
+                assert!(r.is_ok(), "encode: {:?}", r.err());
+                if std::env::var_os("FX_TRACE").is_some() {
+                    println!("{name}\n{events:?}");
+                }
+                // The encoders of the scaler command: `pre`, MetalFX's, `post`. Its `pre` is the only one with that barrier.
+                let Some(first) = events.iter().position(|e| matches!(e, Ev::Queue(a, b) if *a == MTLStages::All && *b == MTLStages::All)) else {
+                    assert!(!call.iter().any(|l| l.windows(scale.len()).any(|w| w == &scale[..])), "{name}: no full barrier before the scaler");
+                    continue;
+                };
+                let pos = events[..first].iter().rev().find_map(|e| if let Ev::Open(_, _, p) = e { Some(*p) } else { None });
+                let opens: Vec<(usize, bool)> = events.iter().enumerate().filter_map(|(i, e)| if let Ev::Open(r, _, p) = e { (Some(*p) == pos).then_some((i, *r)) } else { None }).collect();
+                assert!(opens.len() >= 3, "{name}: MetalFX opened no encoder");
+                assert!(!opens[opens.len() - 2].1, "{name}: MetalFX's last encoder isn't a compute encoder: without M4DX_ECL_WIDE=1 later work may not wait for it");
+                let post = opens.last().unwrap().0;
+                let end = post + events[post..].iter().position(|e| matches!(e, Ev::End)).unwrap();
+                assert!(events[post..end].iter().any(|e| matches!(e, Ev::Producer(a, b) if a.contains(Sync::COMPUTE) && *b == MTLStages::All)), "{name}: nothing waits for the scaler");
+            }
+        }
+        return;
+    }
     let runs: usize = std::env::var("TAIL_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
     let mut failed = Vec::new();
     for (i, (name, lists, see)) in cases.iter().enumerate() {
         let mut wrong = 0;
         for _ in 0..runs {
             let words = unsafe { std::slice::from_raw_parts_mut(x.cpu_ptr as *mut u32, 2 * N as usize) };
-            words[..N as usize].fill(if i == 0 { 7 } else { 0 });
+            words[..N as usize].fill(if i == 0 && which == Cases::Tail || which == Cases::Pass { 7 } else { 0 });
             words[N as usize..].fill(0);
+            if which == Cases::Scaler {
+                (words[2 * N as usize - 2], words[2 * N as usize - 1]) = (big_id[0], big_id[1]);
+                submit(&[[draw_to(paint, colour), scale.clone()].concat()]);
+            }
+            if calls {
+                (words[2 * N as usize - 2], words[2 * N as usize - 1]) = (colour_id[0], colour_id[1]);
+                let before = busy.get();
+                submit(&[draw_to(paint, colour)]);
+                busy.set(before);
+            }
+            let trace = which == Cases::Scaler && std::env::var_os("FX_TRACE").is_some();
+            if trace {
+                sync_fuzz::trace::install(&device);
+                sync_fuzz::trace::start();
+            }
             submit(lists);
+            if trace {
+                println!("{name}\n{:?}", sync_fuzz::trace::stop());
+            }
             let ok = match see {
                 See::Behind => words[N as usize..].iter().all(|v| v & 0xff == 7),
                 See::Red => {
@@ -207,10 +409,10 @@ fn copy_tail_on_the_gpu() {
             };
             wrong += !ok as usize;
         }
-        println!("{wrong:4} of {runs} wrong: {name}");
+        println!("{wrong:4} of {runs} wrong: {name}{}", if calls { format!(" ({} call barriers)", busy.take()) } else { String::new() });
         if wrong > 0 {
             failed.push(*name);
         }
     }
-    assert!(failed.is_empty(), "M4DX_COPY_TAIL {}: {failed:?}", copy_tail() as u8);
+    assert!(failed.is_empty(), "M4DX_COPY_TAIL {}, M4DX_ECL_WIDE {}, M4DX_PASS_WAR {}, M4DX_INPASS_SPLIT {}: {failed:?}", copy_tail() as u8, ecl_wide() as u8, pass_war() as u8, inpass_split() as u8);
 }
