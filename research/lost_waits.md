@@ -112,6 +112,21 @@ a few between calls that vary from run to run with the defaults too. So the cost
 | M4DX's barrier with one dispatch in the encoder | 0 of 40 | 4.285 |
 | render -> pixel shader, dispatch -> vertex shader, vertex -> vertex, M4DX's barrier | 0 of 40 | |
 
+- **The M5 Max loses more cases** (same program, measured by the M5 Max session; Apple M5 Max 40-core GPU, macOS 27.2.1, 6 pairs, 40 repetitions, loop 300;
+  wrong repetitions, median GPU ms):
+
+| M5 Max | direct barrier | M4DX's barrier between calls | both barriers wide |
+|---|---|---|---|
+| render -> pixel shader | 0, 1.486 | **37 of 40**, 1.430 | 0, 1.472 |
+| render -> vertex shader | 0, 1.442 | **40 of 40**, 1.417 | 0, 1.448 |
+| vertex -> vertex shader | 0, 0.578 | **37 of 40**, 0.564 | 0, 0.578 |
+| dispatch -> vertex shader | 0, 1.550 | 0, 1.508 | not run |
+
+  The render rows give the same over two commits. One wide barrier of the two is enough there too (render -> vertex: 0 of 40 each), and so is a dispatch in the
+  encoder. Two transitions with no work between them (section 3), dispatch -> vertex shader: 0 of 40 with and without the fix.
+  Render -> pixel shader is the common case in games, so a clean result on an M2 Pro says nothing about newer GPUs. That M4DX's own encoding loses it there,
+  or that a game hits it, is not shown yet.
+
 - **main loses it** (measured through M4DX's own encoding, test `ecl_barrier_on_the_gpu`): a pixel shader writes X, X goes to NON_PIXEL_SHADER_RESOURCE, next call: a vertex
   shader reads X. **40 of 40 runs wrong; 0 of 40 with `M4DX_ECL_WIDE=1`.** Written by a dispatch instead, or both in one call: 0 of 40 either way.
 - **When it matters**: only if the transition is in the earlier call and the first vertex shader read in a later one, with the GPU still busy. A transition at the
@@ -251,4 +266,4 @@ Pictures differ from main's no more than between two runs of main (megabase 0.08
 - The cost of the wider barriers around the scaler: no capture has an upscale in it.
 - No game was run. Ten still frames per game are few; a loading screen or a cut scene can do other things.
 - Copy and compute queues, partial aliasing, predication, parallel chunks (`M4DX_QUEUE_THREADS` > 1), render target compression copies.
-- Other GPUs: the kind 4 measurement should be repeated on the M4 and M5 Max (`bench/relaybarrier.m`, under a minute).
+- Other GPUs: kind 4 is measured on the M2 Pro and the M5 Max (section 4), not on an M4 (`bench/relaybarrier.m`, under a minute).
