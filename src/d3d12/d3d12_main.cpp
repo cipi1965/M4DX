@@ -2506,7 +2506,9 @@ private:
             const auto &p = r.pSubresourceParameters[i];
             D3D12_RESOURCE_DESC sd;
             r.pSrcResource->GetDesc(&sd);
-            bool full = !p.SrcRect.left && !p.SrcRect.top && (UINT64)p.SrcRect.right >= sd.Width && (UINT)p.SrcRect.bottom >= sd.Height;
+            /* An all-zero rect means the whole subresource (as in vkd3d-proton). */
+            bool zero = !p.SrcRect.left && !p.SrcRect.top && !p.SrcRect.right && !p.SrcRect.bottom;
+            bool full = zero || (!p.SrcRect.left && !p.SrcRect.top && (UINT64)p.SrcRect.right >= sd.Width && (UINT)p.SrcRect.bottom >= sd.Height);
             pass_resolves_.push_back({ r.pSrcResource, r.pDstResource, p.SrcSubresource, p.DstSubresource, p.DstX, p.DstY, p.SrcRect, full,
                                        r.Format, r.ResolveMode });
         }

@@ -5,6 +5,7 @@
  *   B  ClearUnorderedAccessViewUint with a rect on a typed and on a raw buffer view
  *   C  the same on a texture, with a rect that starts left of and above it
  *   D  a render pass whose StencilEndingAccess resolves the stencil plane
+ *   E  a render pass that resolves a colour target with an all-zero SrcRect (the whole subresource)
  * The texture of A lies in the middle of a large heap and its buffer has room behind the footprint, so a copy that is
  * too large stays inside mapped memory.
  */
@@ -156,6 +157,35 @@ int main()
     dst.PlacedFootprint.Footprint = { DXGI_FORMAT_R8_TYPELESS, 64, 64, 1, 512 };
     list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
 
+    /* E */
+    ID3D12Resource *mc = committed(tex_desc(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 4, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    ID3D12Resource *sc = committed(tex_desc(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (!mc || !sc) { std::printf("FAIL: colour textures\n"); return 1; }
+    const UINT dr = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    D3D12_CPU_DESCRIPTOR_HANDLE cm = rtvs->GetCPUDescriptorHandleForHeapStart(), cs = cm;
+    cm.ptr += dr; cs.ptr += 2 * dr;
+    dev->CreateRenderTargetView(mc, nullptr, cm);
+    dev->CreateRenderTargetView(sc, nullptr, cs);
+    const float green[4] = { 0, 1, 0, 1 };
+    list->ClearRenderTargetView(cs, red, 0, nullptr);
+    list->ClearRenderTargetView(cm, green, 0, nullptr);
+    transition(list, sc, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+    D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS cp = {}; /* SrcRect stays 0, 0, 0, 0 */
+    D3D12_RENDER_PASS_RENDER_TARGET_DESC pc = {};
+    pc.cpuDescriptor = cm;
+    pc.BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE;
+    pc.EndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE;
+    pc.EndingAccess.Resolve.pSrcResource = mc; pc.EndingAccess.Resolve.pDstResource = sc;
+    pc.EndingAccess.Resolve.SubresourceCount = 1; pc.EndingAccess.Resolve.pSubresourceParameters = &cp;
+    pc.EndingAccess.Resolve.Format = DXGI_FORMAT_R8G8B8A8_UNORM; pc.EndingAccess.Resolve.ResolveMode = D3D12_RESOLVE_MODE_AVERAGE;
+    pc.EndingAccess.Resolve.PreserveResolveSource = TRUE;
+    list->BeginRenderPass(1, &pc, nullptr, D3D12_RENDER_PASS_FLAG_NONE);
+    list->EndRenderPass();
+    transition(list, sc, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    src.pResource = sc; src.SubresourceIndex = 0; dst.PlacedFootprint.Offset = 40960; /* behind D's 64 rows of 512 */
+    dst.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 256 };
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+
     CHECK(list->Close());
     ID3D12CommandList *lists[] = { list };
     queue->ExecuteCommandLists(1, lists);
@@ -165,7 +195,7 @@ int main()
     fence->SetEventOnCompletion(1, ev);
     if (WaitForSingleObject(ev, 5000) != WAIT_OBJECT_0) { std::printf("FAIL: timeout\n"); return 1; }
 
-    UINT bad[5] = {};
+    UINT bad[6] = {};
     for (UINT i = 0; i < words; i++) {
         UINT x = i % 128, y = i / 128;
         UINT want = x >= 32 && x < 96 && y >= 32 && y < 96 ? 0xff0000ffu : kFill;
@@ -183,8 +213,12 @@ int main()
         uint8_t got = reinterpret_cast<uint8_t *>(m)[8192 + i / 64 * 512 + i % 64];
         if (got != 0x5a && bad[4]++ < 3) std::printf("  D stencil %u,%u = %02x, expected 5a\n", i % 64, i / 64, got);
     }
-    std::printf("wrong: A atlas %u, B typed %u raw %u, C texture %u, D stencil %u\n", bad[0], bad[1], bad[2], bad[3], bad[4]);
-    bool fail = bad[0] || bad[1] || bad[2] || bad[3] || bad[4];
+    for (UINT i = 0; i < 4096; i++) {
+        UINT got = m[10240 + i];
+        if (got != 0xff00ff00u && bad[5]++ < 3) std::printf("  E colour %u,%u = %08x, expected ff00ff00\n", i % 64, i / 64, got);
+    }
+    std::printf("wrong: A atlas %u, B typed %u raw %u, C texture %u, D stencil %u, E colour %u\n", bad[0], bad[1], bad[2], bad[3], bad[4], bad[5]);
+    bool fail = bad[0] || bad[1] || bad[2] || bad[3] || bad[4] || bad[5];
     std::printf("%s\n", fail ? "FAIL" : "PASS");
     return fail;
 }
