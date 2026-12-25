@@ -71,6 +71,8 @@ pub struct QueueState {
     tl: Arc<crate::gpuevent::Timeline>,
     /// A queue Wait was encoded after the last commit.
     waited: bool,
+    /// The next commit waits for `timeline` to reach this too (`Queue::order_across_wait`); 0: nothing to wait for.
+    own_wait: u64,
     /// M4DX_GPU_EVENT: the last value `timeline` was signalled with (only for Signals that signal a fence's shared event).
     tl_signalled: u64,
     next_value: u64,
@@ -316,7 +318,7 @@ impl Queue {
             enc: Encoder::create(device)?,
             deferred: Arc::new(Deferred::default()),
             idle: Default::default(),
-            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, tl_signalled: 0, next_value: 0, texinit: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new(), wait_probe: None, held: Vec::new() }),
+            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, own_wait: 0, tl_signalled: 0, next_value: 0, texinit: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new(), wait_probe: None, held: Vec::new() }),
         })
     }
 
@@ -483,6 +485,7 @@ impl Queue {
                 self.flush_before_wait(st);
             }
         }
+        self.order_across_wait(st);
         crate::stats::count(crate::stats::SHARED_WAITS, 1);
         #[cfg(test)]
         crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("wait shared {:x} {value} (at {})", event as *const _ as *const u8 as usize & 0xffffff, event.signaledValue()));
@@ -500,6 +503,7 @@ impl Queue {
         crate::stats::count(crate::stats::GPU_EVENT_WAITS, 1);
         crate::passlog::line(|| format!("Wg {value}"));
         self.flush_before_wait(st);
+        self.order_across_wait(st);
         #[cfg(test)]
         crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("wait gpuev {:x} {value}", ev as *const _ as *const u8 as usize & 0xffffff));
         self.mtl.waitForEvent_value(ev, value);
@@ -569,8 +573,22 @@ impl Queue {
     /// Unlike an ID3D12CommandQueue::Wait this doesn't set `waited`: with M4DX_GPU_EVENT a fence signalled right after
     /// (DXGI's frame-latency fence, after every Present) may complete before the wait resolves, as no app work is
     /// behind it, and every later commit still waits. Setting it would add an empty commit to almost every frame.
-    pub(crate) fn wait_event_locked(&self, _st: &mut QueueState, event: &ProtocolObject<dyn MTLEvent>, value: u64) {
+    pub(crate) fn wait_event_locked(&self, st: &mut QueueState, event: &ProtocolObject<dyn MTLEvent>, value: u64) {
+        self.order_across_wait(st);
         self.mtl.waitForEvent_value(event, value);
+    }
+
+    /// Call before a waitForEvent that may not be reached yet. Metal 4's queue barriers don't order a commit after an earlier one of
+    /// the same queue across an unresolved waitForEvent: once the event comes, both run at the same time (bench/sigvis.m,
+    /// research/queue_stall.md). So the next commit also waits for the queue's own timeline to reach the last commit before
+    /// the wait, unless the CPU knows by then that it is done.
+    pub(crate) fn order_across_wait(&self, st: &mut QueueState) {
+        if st.tl.value() < st.next_value {
+            if crate::gpuevent::on() {
+                self.signal_pending_on_gpu(st, false);
+            }
+            st.own_wait = st.next_value;
+        }
     }
 
     /// The CPU's view of this queue's timeline (value N: the Nth commit has completed).
@@ -801,7 +819,15 @@ impl Queue {
         self.device.commit_residency();
         // New targets are cleared before anything can read them.
         if let Some((ev, v)) = crate::texinit::before_commit(&self.device, &mut st.texinit) {
+            self.order_across_wait(st);
             self.mtl.waitForEvent_value(ProtocolObject::from_ref(&*ev), v);
+        }
+        let own = std::mem::take(&mut st.own_wait);
+        if own > st.tl.value() {
+            crate::stats::count(crate::stats::OWN_WAITS, 1);
+            #[cfg(test)]
+            crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("wait own {own}"));
+            self.mtl.waitForEvent_value(ProtocolObject::from_ref(&*st.timeline.0), own);
         }
         let mut ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(*c)).collect();
         // GPU-side failures (faults, invalid resources) are otherwise silent: log the first ones.

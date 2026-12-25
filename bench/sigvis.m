@@ -7,6 +7,11 @@
 //   16: up to 100 us pause after that wait   32: a second signal behind each commit, on another shared event
 //   64: the CPU's wait is not for this commit but only a look: barrier only if the event isn't there yet (what M4DX does)
 //   128: as 64, looking at the feedback
+//   256: a queue wait before each commit, for an event the CPU signals 0-60 us after that commit   512: ... signals just before the wait
+//   1024: ... that another queue signals after the commit   2048: the barrier is an encoder (barrier both ways) in a command buffer of its own
+//   4096: after that wait one for the queue's own signal behind the last commit (T)   8192: the same before it   16384: ... after it, on a
+//   non-shared event   32768: an MTLFence from each commit to the next
+// 256, 512 and 1024 with 4: is the barrier enough when a queue wait stands between the two commits?
 // Mode 0 is the control that may fail (nothing orders the copies), 4 the one that must not.
 // Build: clang -O2 -fobjc-arc -framework Metal -framework Foundation bench/sigvis.m -o sigvis
 // Usage: sigvis <seconds per mode> <mode>...
@@ -19,19 +24,35 @@ enum { CELL = 256 << 10, N = 60 };
 static id<MTLDevice> dev;
 static id<MTLBuffer> buf;
 static int errors;
+static id<MTLFence> fence;
 
-static void commit(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> a, int from, int to, BOOL barrier, int *done) {
+static void commit(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> a, int from, int to, int barrier, int *done) {
+    id<MTL4CommandBuffer> l[2];
+    int c = 0;
+    if (barrier == 2) {
+        id<MTL4CommandAllocator> a2 = [dev newCommandAllocator];
+        id<MTL4CommandBuffer> b = [dev newCommandBuffer];
+        [b beginCommandBufferWithAllocator:a2];
+        id<MTL4ComputeCommandEncoder> e = [b computeCommandEncoder];
+        [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+        [e barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
+        [e endEncoding];
+        [b endCommandBuffer];
+        l[c++] = b;
+    }
     id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
     [cb beginCommandBufferWithAllocator:a];
     id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
-    if (barrier) [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    if (barrier == 1) [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    if (fence && from < N) [e waitForFence:fence beforeEncoderStages:MTLStageBlit];
     [e copyFromBuffer:buf sourceOffset:from * CELL toBuffer:buf destinationOffset:to * CELL size:CELL];
+    if (fence && from < N) [e updateFence:fence afterEncoderStages:MTLStageBlit];
     [e endEncoding];
     [cb endCommandBuffer];
     MTL4CommitOptions *o = [MTL4CommitOptions new];
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)a; if (f.error) __sync_fetch_and_add(&errors, 1); __atomic_fetch_add(done, 1, __ATOMIC_RELEASE); }];
-    id<MTL4CommandBuffer> l[1] = { cb };
-    [q commit:l count:1 options:o];
+    l[c++] = cb;
+    [q commit:l count:c options:o];
 }
 
 static uint64_t now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
@@ -43,12 +64,15 @@ int main(int argc, char **argv) {
     [rs addAllocation:buf]; [rs commit]; [rs requestResidency];
     id<MTL4CommandQueue> q[3];
     for (int i = 0; i < 3; i++) { q[i] = [dev newMTL4CommandQueue]; [q[i] addResidencySet:rs]; }
-    id<MTLSharedEvent> T = [dev newSharedEvent], U = [dev newSharedEvent], D = [dev newSharedEvent];
+    id<MTLSharedEvent> T = [dev newSharedEvent], U = [dev newSharedEvent], W = [dev newSharedEvent], D = [dev newSharedEvent];
+    id<MTLEvent> O = [dev newEvent];
     static int fb, other;
-    uint64_t t = 0, d = 0, *p = buf.contents, n = CELL / 8;
+    uint64_t t = 0, d = 0, wv = 0, *p = buf.contents, n = CELL / 8;
     double secs = argc > 1 ? atof(argv[1]) : 5;
     for (int m = 2; m < argc; m++) {
         int mode = atoi(argv[m]), slow = 0, rounds = 0, bad = 0, badfree = 0, links = 0, freel = 0;
+        fence = mode & 32768 ? [dev newFence] : nil;
+        [q[0] signalEvent:O value:t];
         uint64_t stop = now() + (uint64_t)(secs * 1e9);
         for (; now() < stop && !errors && !slow; rounds++) @autoreleasepool {
             uint64_t v = ((uint64_t)(mode + 1) << 32) | (uint64_t)(rounds + 1);
@@ -56,17 +80,27 @@ int main(int argc, char **argv) {
             memset(p + n, 0xDD, N * CELL);
             fb = other = 0;
             int others = 0;
-            BOOL barrier[N];
+            int barrier[N];
             for (int k = 0; k < N; k++) {
                 if ((mode & 8) && k % 4 == 0) for (int i = 1; i < 3; i++, others++) commit(q[i], [dev newCommandAllocator], N + 2 * i - 1, N + 2 * i, NO, &other);
                 BOOL seen = mode & 128 ? __atomic_load_n(&fb, __ATOMIC_ACQUIRE) >= k : T.signaledValue >= t;
                 barrier[k] = (mode & 4) || ((mode & 192) && !seen);
+                if (barrier[k] && (mode & 2048)) barrier[k] = 2;
+                if (mode & 512) W.signaledValue = wv + 1;
+                if (mode & 8192) [q[0] waitForEvent:T value:t];
+                if (mode & (256 | 512 | 1024)) [q[0] waitForEvent:W value:++wv];
+                if (mode & 4096) [q[0] waitForEvent:T value:t];
+                if (mode & 16384) [q[0] waitForEvent:O value:t];
                 commit(q[0], [dev newCommandAllocator], k, k + 1, barrier[k], &fb);
                 [q[0] signalEvent:T value:++t];
                 if (mode & 32) [q[0] signalEvent:U value:t];
-                uint64_t end = now() + 1000000000ull;
+                if (mode & 16384) [q[0] signalEvent:O value:t];
+                uint64_t end = now() + arc4random_uniform(60000);
+                if (mode & 256) { while (now() < end) { } W.signaledValue = wv; }
+                if (mode & 1024) [q[1] signalEvent:W value:wv];
+                end = now() + 1000000000ull;
                 while (((mode & 1) && T.signaledValue < t) || ((mode & 2) && __atomic_load_n(&fb, __ATOMIC_ACQUIRE) <= k)) if (now() > end) { slow = 1; break; }
-                if (mode & 16) { end = now() + arc4random_uniform(100000); while (now() < end); }
+                if (mode & 16) { end = now() + arc4random_uniform(100000); while (now() < end) { } }
             }
             for (int i = 0; i < 3; i++) { [q[i] signalEvent:D value:++d]; if (![D waitUntilSignaledValue:d timeoutMS:3000]) slow = 1; }
             while (__atomic_load_n(&fb, __ATOMIC_ACQUIRE) < N || __atomic_load_n(&other, __ATOMIC_ACQUIRE) < others) usleep(20);
