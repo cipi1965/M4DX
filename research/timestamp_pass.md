@@ -9,7 +9,9 @@ Machine for everything below: M2 Pro 16-core GPU (Apple8), macOS 27.2.1, x86_64 
 
 ## Result
 
-**Less GPU time, but only as a pair, only on top of PR #360, and opt-in, not recommended as a default (more long frames live, below):** `M4DX_TS_MERGE=pass` + `M4DX_EI_CARRY=1` with M4DX_COPY_TAIL, INPASS_SPLIT, PASS_WAR and ECL_WIDE on in both arms.
+**Less GPU time, but only as a pair, only on top of PR #360, and opt-in, not recommended as a default (a less even rhythm live, below):** `M4DX_TS_MERGE=pass` + `M4DX_EI_CARRY=1` with M4DX_COPY_TAIL, INPASS_SPLIT, PASS_WAR and ECL_WIDE on in both arms.
+**The times of the pair, recorded and live, were all taken with these four switches. The code now asks for a fifth, `M4DX_SYNC_CHAIN`** (below), which was off in both arms. The comparison stays fair;
+the fifth switch cost 0 to 0.4 % GPU time by itself (research/lost_waits.md), but the pair has not been timed with all five.
 Recorded frames, 6 interleaved runs per arm, 95 % intervals (measured):
 
 | scene | GPU ms per frame | GPU ms | GPU cycles | CPU instructions | render passes |
@@ -25,17 +27,23 @@ Recorded frames, 6 interleaved runs per arm, 95 % intervals (measured):
 40 % of the gap (derived; not enough alone). The walkway outside (34.5 ms, 18 ms too slow) was not measured with this. The first save is under 16.7 ms on average already and
 gets 1.1 ms more room.
 
-### Live, megabase hub view
+### Live, Satisfactory
 
-Satisfactory, camera moving, 4 runs of 45 s per arm (M = #360's four switches, E = the same + both switches), M2 Pro, macOS 27.2.1, 25 Dec, run-satisfactory-20261225-120829:
+M = #360's four switches, E = the same + both switches; 4 starts per arm; V-sync off; M2 Pro, macOS 27.2.1, 25 Dec. Megabase hub view, camera moving, 45 s per start
+(run-satisfactory-20261225-120829); first save, 20 s per start (run-satisfactory-20261225-124402).
 
-| | M | E |
-|---|---|---|
-| GPU ms per frame (Metal HUD, mean of the runs' medians) | 19.3 | **16.8** |
-| fps | 47.5 | **50.4** |
-| frames over 33.4 ms, per minute | 21 (runs 43, 8, 12, 21) | **39** (36, 56, 31, 33) |
+| | megabase M | E | first save M | E |
+|---|---|---|---|---|
+| GPU ms per frame (Metal HUD, mean of the starts' medians) | 19.3 | **16.8** | 15.16 | **14.04** |
+| fps | 47.5 | **50.4** | 64.7 | **69.0** |
+| pace error, ms (rms distance from an even rhythm) | 9.6 | 10.2 | 12.7 | **17.7** |
+| pictures put up late or never shown, per minute | 2.7 | **43** | 97 | **151** |
+| standing longer than 33.4 ms, ms per s | 3.9 +- 3.8 | 7.7 +- 2.9 | 4.1 +- 0.9 | 4.3 +- 1.2 |
 
-So the average is better and the long frames are worse. The cause is not known yet. Until it is, this should not become a default.
+So the average is better in both scenes and the rhythm is less even. (Megabase frames over 33.4 ms by the HUD's list: 21 -> 39 per minute.) The last three rows are from
+local/claude/native60/pacing-1225.md, section 7. By that evaluation nearly the whole difference in the megabase is finished pictures that are put up late. **Likely cause, not proven:** M4DX's present thread hears late
+that a frame is done, because it waits for Metal's commit feedback. M probably has the same fault, hidden by its longer frames. The test is `satpace` (branch present-wake, limits fixed in the driver's header);
+no result is included here. Until it is settled this should not become a default.
 
 ### Timestamps
 
@@ -151,12 +159,12 @@ With `M4DX_LIST_CARRY=0` the same passes are joined (670 passes, 250 joins in bo
 | only COPY_TAIL; only INPASS_SPLIT + PASS_WAR; none | 2 of 2 each |
 
 So `M4DX_ECL_WIDE` is the one it can't do without: #360's lost wait between a pixel shader and the next ExecuteCommandLists call's vertex shaders. A split pass happened to hide it.
-**ECL_WIDE alone still failed in 1 of 2 runs, and that is not explained.** So `M4DX_EI_CARRY` and `M4DX_TS_MERGE=pass` both stay off, with one line in the log, unless all four
-are on (`joining_is_safe`). `=reuse` joins nothing and needs none of them.
+**ECL_WIDE alone still failed in 1 of 2 runs, and that is not explained.** So `M4DX_EI_CARRY` and `M4DX_TS_MERGE=pass` both stay off, with one line in the log, unless these four and
+`M4DX_SYNC_CHAIN` ("The fifth switch", below) are on (`joining_is_safe`). `=reuse` joins nothing and needs none of them.
 
-Two open points from the review: a join puts in a queue barrier only (`carry_in`), while `keep_in_pass` adds an encoder barrier because HZD's pictures were off in 0.04 % of the pixels
-without it. The megabase replay's own noise (about 0.1 %) would hide a fault of that size. And it is not tested on the GPU whether a barrier in the middle of a pass holds back the
-reading of indirect arguments, which the joins rely on. With all four Hellblade, the menu and
+One open point from the review: a join puts in a queue barrier only (`carry_in`), while `keep_in_pass` adds an encoder barrier because HZD's pictures were off in 0.04 % of the pixels
+without it. The megabase replay's own noise (about 0.1 %) would hide a fault of that size. The other point is answered: a barrier in the middle of a pass does hold back the reading
+of indirect arguments, which the joins rely on (`indbar`, M2 Pro: without a barrier 60 of 60 draws missing, with any mid-pass barrier 0 of 60). With all four Hellblade, the menu and
 the first save are clean too (3 runs each, nothing above 8/255).
 
 ## With the sync switches of PR #360
@@ -171,15 +179,28 @@ Added for this (`FUZZ_TS=1`): a timestamp before and/or after about 3 of 4 comma
 
 (Without timestamps in the programs the defaults give 353 either way.) A timestamp that ends a pass happens to hide lost waits main has; `pass` takes that cover
 away. **So `pass` belongs behind #360's switches, not before them.** `M4DX_ECL_WIDE` lies outside what this test sees. `M4DX_EI_CARRY` passes with 0 as well; its fault without ECL_WIDE
-lies between calls, which this test doesn't cover. `FUZZ_TS=1` puts the timestamps in.
+lies between calls, which this test doesn't cover. That run had SYNC_CHAIN on; without it see "The fifth switch". `FUZZ_TS=1` puts the timestamps in.
 
 Passes with COPY_TAIL, INPASS_SPLIT, PASS_WAR and ECL_WIDE on, per frame, off -> `pass`: megabase 89.7 -> 83.2, first save 65.8 -> 60.8, Artisan, Hellblade and HZD
 unchanged. Passes that end at a query: megabase 46.1 -> 1.0, first save 27.6 -> 0.
 
 Pictures of `pass` with the four switches: Artisan, Hellblade, first save 0 pixels above 8/255 (2 runs each); HZD 0.0008 % against 0.0006 % between two runs of off.
 
-`sync_fuzz_order_joined` runs all three sets with both switches, every sync switch and timestamps on, and fails if no pass went on with an ExecuteIndirect or no timestamp was held:
+### The fifth switch, `M4DX_SYNC_CHAIN`
 
+The second review ran the same 90,000 programs with only the four switches the guard asked for then. Programs with a missing order:
+
+| | set 0 | set 1 | set 2 |
+|---|---|---|---|
+| four switches, with or without `M4DX_EI_CARRY` | 38 | 53 | 55 |
+| + `M4DX_TS_MERGE=pass`, with or without `M4DX_EI_CARRY` | **60** | **116** | **67** |
+| + both + `M4DX_SYNC_CHAIN=1` | 0 | 0 | 0 |
+
+A pass split at a timestamp also hides the waits lost in two transitions with nothing between them. The recorded pictures showed no fault from it. The test had hidden the gap by turning SYNC_CHAIN on
+itself. Now the tests turn on exactly the list the guard checks (`JOIN_NEEDS`), and `sync_fuzz_order_joined_needs` leaves out one at a time:
+of 3000 programs (set 0) 170 lack an order without COPY_TAIL, 46 without INPASS_SPLIT, 33 without PASS_WAR, 11 without SYNC_CHAIN. ECL_WIDE lies outside what these programs show; the test only checks that the guard asks for it.
+
+`sync_fuzz_order_joined` runs all three sets with both switches, the five sync switches and timestamps on, and fails if no pass went on with an ExecuteIndirect or no timestamp was held:
 
 | 30,000 programs per set (seeds from 10001) | missing orders | passes that went on with an ExecuteIndirect | timestamps held |
 |---|---|---|---|
@@ -230,13 +251,13 @@ Mcycles -5.2 % +- 2.8. (The -6.6 % quoted elsewhere is from another evaluation o
 
 ### Checks
 
-- Unit tests: 85 of 85 on branch joined-passes (6 GPU tests are only run on request).
+- Unit tests: 86 on branch joined-passes (6 GPU tests are only run on request). `pacer_caps_rate` goes by the clock and can fail on a busy Mac.
 - timestamptest and tsordertest in the test bottle: 12/12, for off, reuse and pass, each with CPU and GPU resolve and with a cut at every list on four threads.
 - Order of all stamps in the recorded frames: menu 1592 and megabase 1718 stamps, off, reuse and pass: all written, none 0, none out of order.
 
 ### Not tested
 
-- Live: only the megabase hub view is evaluated; not the first save, the walkway or another game.
+- Live: the megabase hub view and the first save, both with four switches; not with M4DX_SYNC_CHAIN, not another game.
 - Returnal: no recorded frames. It uses ExecuteIndirect, so the pair would act there; last, and only with Gioele's go.
 - The megabase walkway.
 - Wine tests (timestamptest, tsordertest) ran with the first commit only, not with `M4DX_EI_CARRY` or #360.
@@ -244,15 +265,16 @@ Mcycles -5.2 % +- 2.8. (The -6.6 % quoted elsewhere is from another evaluation o
 
 ## Run it again
 
-    EXTRA="M4DX_COPY_TAIL=1 M4DX_INPASS_SPLIT=1 M4DX_PASS_WAR=1 M4DX_ECL_WIDE=1" VARIANTS="pass+ei" ROUNDS=6 out/m3vm4/wp-tspass/out/replay-tree/measure.sh satisfactory-mega
+    EXTRA="M4DX_SYNC_CHAIN=1 M4DX_COPY_TAIL=1 M4DX_INPASS_SPLIT=1 M4DX_PASS_WAR=1 M4DX_ECL_WIDE=1" VARIANTS="pass+ei" ROUNDS=6 out/m3vm4/wp-tspass/out/replay-tree/measure.sh satisfactory-mega
 
 Pictures, timing and stamp order. The replayer in it is this branch + replay-loops + a print of the timestamp values (not committed).
 
 ## Decisions for Gioele and Matteo
 
-1. Opt-in for now: a pair of timestamps around part of a pass reads 0, and the long frames in the megabase have to be explained first.
+1. Opt-in for now: a pair of timestamps around part of a pass reads 0, and the late pictures have to be settled first (`satpace`).
 2. Artisan gets about 2 % slower (two measurements: +1.3 +- 1.3 without, +2.0 +- 1.6 with the switches), cause not known. If it is ever switched on, then per game.
 3. #360 must go in first, and `M4DX_ECL_WIDE` should become a default whatever happens here: Artisan's frames show that a game can need that wait.
+4. The stats slots 94 and 95 (`ts_reused`, `ts_held`) are also used by #367, #353, #354 and #362: whichever is merged later renumbers.
 
 ## PR text
 
@@ -261,13 +283,16 @@ Pictures, timing and stamp order. The replayer in it is this branch + replay-loo
 > Builds on #360, merge that first. Satisfactory writes two timestamps per command list and draws most lists with ExecuteIndirect; M4DX ended the render pass at both.
 > With `M4DX_TS_MERGE=pass` a timestamp in an open pass waits for the pass's end and all of them share one stamp there, which is also what Metal's own in-pass
 > timestamp returns on Apple8 (`bench/tspassbench.m`). With `M4DX_EI_CARRY=1` a list that starts with an ExecuteIndirect draw continues the previous list's pass.
-> Both need #360's M4DX_COPY_TAIL, INPASS_SPLIT, PASS_WAR and ECL_WIDE and stay off without them (one line in the log): without ECL_WIDE Artisan's frames were wrong in
-> every run. ECL_WIDE alone still gave wrong frames in 1 of 2 runs, which is not explained; with all four 0 of 10.
+> Both need #360's M4DX_COPY_TAIL, INPASS_SPLIT, PASS_WAR, ECL_WIDE and SYNC_CHAIN and stay off without them (one line in the log). Without ECL_WIDE Artisan's frames were wrong in
+> every run; ECL_WIDE alone still gave wrong frames in 1 of 2 runs, which is not explained; with the first four 0 of 10. Without SYNC_CHAIN more random programs lack an order (90,000 programs: 146 -> 243; with it 0).
+>
+> **All numbers below were taken with the first four switches, not SYNC_CHAIN, in both arms.**
 >
 > Recorded frames, M2 Pro, macOS 27.2.1: 830 h megabase 23.1 -> 21.3 ms GPU (-7.7 % +- 1.0), first save 14.9 -> 13.8 ms (-7.6 % +- 0.3), Artisan +2.0 % +- 1.6 (slower);
 > Hellblade and HZD encode the same passes. Pictures within the replay's own noise, all timestamps written and in order.
-> Live, megabase hub view, 4 runs of 45 s per arm: GPU 19.3 -> 16.8 ms, 47.5 -> 50.4 fps, **but frames over 33.4 ms went from 21 to 39 per minute**. The cause is not known yet, so this is
-> not recommended as a default.
+> Live, Satisfactory, 4 starts per arm: megabase GPU 19.3 -> 16.8 ms, 47.5 -> 50.4 fps; first save 15.16 -> 14.04 ms, 64.7 -> 69.0 fps. **But the rhythm is less even**: pictures put up late or never shown
+> 2.7 -> 43 and 97 -> 151 per minute. Likely cause, not proven: the present thread hears late that a frame is done; a test is prepared. Not recommended as a default until that is settled.
 >
 > Opt-in also because of what a game reads: a pair of timestamps around part of a merged pass gives exactly 0, and the first pair gets the whole time. Order and frame total stay.
-> The new test `sync_fuzz_order_joined` checks the barriers of joined passes and fails if none was joined. Details: research/timestamp_pass.md.
+> The new test `sync_fuzz_order_joined` checks the barriers of joined passes and fails if none was joined; `sync_fuzz_order_joined_needs` checks that the guard asks for each switch.
+> Stats slots 94 and 95 are also used by #367, #353, #354 and #362: whichever is merged later renumbers. Details: research/timestamp_pass.md.

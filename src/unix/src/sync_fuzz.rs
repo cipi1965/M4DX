@@ -19,7 +19,7 @@
 //!   The two GPU tests use the shipped defaults; M4DX_COPY_TAIL=1 M4DX_SYNC_CHAIN=1 M4DX_PASS_WAR=1 M4DX_INPASS_SPLIT=1 set
 //!   the switches. `sync_fuzz_order` turns all four on (FUZZ_ENV=1: takes them from the environment too);
 //!   `sync_fuzz_order_default` holds the known failures of the defaults. FUZZ_DOC=1: Metal as documented, not as measured.
-//!   `sync_fuzz_order_joined`: with M4DX_TS_MERGE=pass and M4DX_EI_CARRY=1 (sets every switch they need itself); FUZZ_TS=1: timestamps in the other tests.
+//!   `sync_fuzz_order_joined`: with M4DX_TS_MERGE=pass and M4DX_EI_CARRY=1 (sets the switches the guard asks for itself); FUZZ_TS=1: timestamps in the other tests.
 //!   FUZZ_MISSING=1: only programs with a missing order, to see which of them go wrong on this GPU
 //!   cargo test --release --lib sync_fuzz_in_pass -- --ignored --nocapture
 //!   cargo test --release --lib sync_fuzz_power -- --nocapture           the check's own test
@@ -1378,8 +1378,9 @@ fn sync_fuzz_order_in_pass() {
     }
 }
 
-/// All three sets with passes that go on over timestamps and ExecuteIndirects (M4DX_TS_MERGE=pass, M4DX_EI_CARRY=1, which need every sync
-/// switch) and a timestamp around most commands. Fails too when nothing was joined: then it tested nothing.
+/// All three sets with passes that go on over timestamps and ExecuteIndirects (M4DX_TS_MERGE=pass, M4DX_EI_CARRY=1) and a
+/// timestamp around most commands. Only the switches the guard asks for are on (JOIN_NEEDS): one missing there shows as a missing order.
+/// Fails too when nothing was joined: then it tested nothing.
 #[test]
 fn sync_fuzz_order_joined() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1397,6 +1398,33 @@ fn sync_fuzz_order_joined() {
     }
 }
 
+/// Every switch in JOIN_NEEDS is needed: without it the guard says no, and joined passes lack orders. (M4DX_ECL_WIDE is about waits between
+/// calls, which this check doesn't see: only the guard is tested.)
+#[test]
+fn sync_fuzz_order_joined_needs() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if World::new().is_none() {
+        return eprintln!("no Metal device");
+    }
+    for (name, on) in JOIN_NEEDS {
+        let _on = Joined::without(name);
+        if on() {
+            println!("{name}: set in the environment, not tested");
+            continue;
+        }
+        assert!(!joining_is_safe(), "{name}: the guard lets passes join without it");
+        if name != "M4DX_ECL_WIDE" {
+            let n = order(3000, false, 0).len();
+            println!("without {name}: {n} of 3000 programs lack an order");
+            assert!(n > 0, "without {name} nothing is missing: is it needed?");
+        }
+    }
+    let _on = Joined::on();
+    assert!(joining_is_safe());
+    // No random program shows this one: Artisan's recorded frames did (research/timestamp_pass.md).
+    assert!(JOIN_NEEDS.iter().any(|n| n.0 == "M4DX_ECL_WIDE"), "the guard doesn't ask for M4DX_ECL_WIDE");
+}
+
 fn random(seed: u64, ops: u64, spin: u32, vertex: u64) -> Program {
     let p = Program::random(seed, ops as u32, spin);
     match vertex {
@@ -1412,7 +1440,7 @@ fn all_ordered(vertex: u64) {
     let set = |k: &str, v: &str| std::env::var(k).is_ok_and(|x| x.trim() == v);
     assert!(
         !(set("M4DX_EI_CARRY", "1") || set("M4DX_TS_MERGE", "pass")) || joining_is_safe(),
-        "M4DX_EI_CARRY / M4DX_TS_MERGE=pass asked for but left off: set M4DX_ECL_WIDE=1 too, or run sync_fuzz_order_joined"
+        "M4DX_EI_CARRY / M4DX_TS_MERGE=pass asked for but left off: set every switch in JOIN_NEEDS too, or run sync_fuzz_order_joined"
     );
     let failing = order(env("FUZZ_RUNS", 3000), true, vertex);
     assert!(failing.is_empty(), "{} programs with a missing order", failing.len());

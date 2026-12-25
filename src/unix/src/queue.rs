@@ -1518,14 +1518,18 @@ fn ei_carry() -> bool {
     joined_test() || *V.get_or_init(|| std::env::var("M4DX_EI_CARRY").is_ok_and(|v| v.trim() == "1")) && joining_is_safe()
 }
 
-/// The switches that keep render passes open for longer (M4DX_TS_MERGE=pass, M4DX_EI_CARRY=1) work only with M4DX_ECL_WIDE, M4DX_COPY_TAIL,
-/// M4DX_INPASS_SPLIT and M4DX_PASS_WAR on: a split pass happens to hide waits that are lost without them. Without M4DX_ECL_WIDE Artisan's
-/// recorded frames came out wrong in every run (research/timestamp_pass.md). Says so once if they are left off.
+/// What the switches that keep render passes open for longer (M4DX_TS_MERGE=pass, M4DX_EI_CARRY=1) need: a split pass happens to hide waits
+/// that are lost without these. Without M4DX_ECL_WIDE Artisan's recorded frames came out wrong in every run; without one of the others
+/// more random programs lack an order (research/timestamp_pass.md, sync_fuzz_order_joined_needs). The unit tests turn on exactly this list (`Joined`).
+const JOIN_NEEDS: [(&str, fn() -> bool); 5] =
+    [("M4DX_ECL_WIDE", ecl_wide), ("M4DX_COPY_TAIL", copy_tail), ("M4DX_INPASS_SPLIT", inpass_split), ("M4DX_PASS_WAR", pass_war), ("M4DX_SYNC_CHAIN", sync_chain)];
+
+/// All of JOIN_NEEDS is on. Says so once if not: the switches that asked are left off.
 pub(crate) fn joining_is_safe() -> bool {
-    let safe = ecl_wide() && copy_tail() && inpass_split() && pass_war();
+    let safe = JOIN_NEEDS.iter().all(|(_, on)| on());
     if !safe {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| eprintln!("m4dx: M4DX_TS_MERGE=pass and M4DX_EI_CARRY need M4DX_ECL_WIDE, M4DX_COPY_TAIL, M4DX_INPASS_SPLIT and M4DX_PASS_WAR: left off"));
+        ONCE.call_once(|| eprintln!("m4dx: M4DX_TS_MERGE=pass and M4DX_EI_CARRY need {}: left off", JOIN_NEEDS.map(|n| n.0).join(", ")));
     }
     safe
 }
@@ -1693,7 +1697,7 @@ fn new_cenc(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &'static str) -> Op
 /// (`encode_tail_barrier`) and for the encoders around MetalFX's scaler (upscale.rs).
 fn ecl_wide() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    joined_test() || *V.get_or_init(|| std::env::var("M4DX_ECL_WIDE").is_ok_and(|v| v.trim() == "1"))
+    joined_with("M4DX_ECL_WIDE") || *V.get_or_init(|| std::env::var("M4DX_ECL_WIDE").is_ok_and(|v| v.trim() == "1"))
 }
 
 pub(crate) fn ecl_stages() -> MTLStages {
@@ -7909,7 +7913,7 @@ fn narrow_stages() -> bool {
 /// exactly.
 fn inpass_split() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    test_switches() || *V.get_or_init(|| std::env::var("M4DX_INPASS_SPLIT").is_ok_and(|v| v.trim() == "1"))
+    test_switches() || joined_with("M4DX_INPASS_SPLIT") || *V.get_or_init(|| std::env::var("M4DX_INPASS_SPLIT").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// M4DX_PASS_KEEP=1 (the default): a resource transition recorded while a render pass is open, that no draw
@@ -7951,7 +7955,7 @@ fn clear_fold_mode() -> u8 {
 /// a list stays the same.
 fn copy_tail() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    test_switches() || *V.get_or_init(|| std::env::var("M4DX_COPY_TAIL").is_ok_and(|v| v.trim() == "1"))
+    test_switches() || joined_with("M4DX_COPY_TAIL") || *V.get_or_init(|| std::env::var("M4DX_COPY_TAIL").is_ok_and(|v| v.trim() == "1"))
 }
 
 fn clear_batch() -> bool {
@@ -8038,7 +8042,7 @@ fn relax(bit: u8) -> bool {
 /// transitions before it waited for, where no work has taken that wait yet (Unmet).
 fn sync_chain() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    test_switches() || *V.get_or_init(|| std::env::var("M4DX_SYNC_CHAIN").is_ok_and(|v| v.trim() == "1"))
+    test_switches() || joined_with("M4DX_SYNC_CHAIN") || *V.get_or_init(|| std::env::var("M4DX_SYNC_CHAIN").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Draws after a transition to `after` may write the resource from their shaders or as stream output. COMMON: a buffer is
@@ -8054,7 +8058,7 @@ fn uav_writable(after: u32) -> bool {
 /// barrier. Use the two together only.
 fn pass_war() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    test_switches() || *V.get_or_init(|| std::env::var("M4DX_PASS_WAR").is_ok_and(|v| v.trim() == "1"))
+    test_switches() || joined_with("M4DX_PASS_WAR") || *V.get_or_init(|| std::env::var("M4DX_PASS_WAR").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Unmet entries kept at most (Sync::note_unmet).
@@ -8080,20 +8084,38 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     static JOINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static JOIN_WITHOUT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
     /// Render passes that went on with an ExecuteIndirect, and timestamps held in an open pass, on this thread.
     static JOINS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-/// Every sync switch, M4DX_ECL_WIDE too, with M4DX_TS_MERGE=pass and M4DX_EI_CARRY=1, for what this thread encodes while it lives.
+/// M4DX_TS_MERGE=pass and M4DX_EI_CARRY=1 with the switches of JOIN_NEEDS and no others, for what this thread encodes while it lives.
 #[cfg(test)]
-struct Joined(#[allow(dead_code)] Switches);
+struct Joined;
+
+/// `Joined` lives on this thread and turns this sync switch on.
+#[cfg(test)]
+fn joined_with(name: &str) -> bool {
+    JOINED.get() && JOIN_WITHOUT.get() != name && JOIN_NEEDS.iter().any(|n| n.0 == name)
+}
+#[cfg(not(test))]
+#[inline(always)]
+fn joined_with(_: &str) -> bool {
+    false
+}
 
 #[cfg(test)]
 impl Joined {
     fn on() -> Joined {
+        Joined::without("")
+    }
+
+    /// One switch of the list left out.
+    fn without(name: &'static str) -> Joined {
         JOINED.set(true);
+        JOIN_WITHOUT.set(name);
         JOINS.set((0, 0));
-        Joined(Switches::on())
+        Joined
     }
 }
 
