@@ -878,7 +878,7 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     };
     // M4DX_PSO_STAGES: the converted shader from memory, or convert it holding its slot (concurrent
     // requests for it wait). Debug replacement and dumps bypass the memo (they're read per call).
-    let memo = pre_key.filter(|_| stage_memo_cap() > 0 && std::env::var_os("M4DX_SHADER_REPLACE").is_none() && std::env::var_os("M4DX_SHADER_DUMP").is_none() && std::env::var_os("M4DX_DUMP_REFLECTION").is_none()).map(stage_slot);
+    let memo = pre_key.filter(|_| stage_memo_cap() > 0 && std::env::var_os("M4DX_SHADER_REPLACE").is_none() && std::env::var_os("M4DX_METALLIB_REPLACE").is_none() && std::env::var_os("M4DX_SHADER_DUMP").is_none() && std::env::var_os("M4DX_DUMP_REFLECTION").is_none()).map(stage_slot);
     let mut held = memo.as_ref().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
     if let Some(s) = held.as_ref().and_then(|g| (**g).clone()) {
         crate::stats::count(crate::stats::STAGE_MEMO_HIT, 1);
@@ -922,6 +922,14 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
         let data = dispatch2::DispatchData::from_bytes(bytes);
         crate::stats::timed(crate::stats::MTL_LIBRARY, || device.mtl.newLibraryWithData_error(&data)).map_err(|e| format!("newLibraryWithData: {e:?}"))
     };
+    // Debugging aid (offline replay): M4DX_METALLIB_REPLACE=dir takes <hash>.metallib (entry `lab_main`) as this shader's
+    // Metal code. MSC's conversion still runs: the bindings and the reflection stay its own.
+    let mut c = c;
+    if let Some(b) = std::env::var_os("M4DX_METALLIB_REPLACE").and_then(|d| std::fs::read(std::path::Path::new(&d).join(format!("{hash:016x}.metallib"))).ok()) {
+        eprintln!("m4dx: shader {hash:016x}: Metal code replaced");
+        c.metallib = b;
+        c.entry_point = "lab_main".into();
+    }
     let lib = new_lib(&c.metallib)?;
     let stage_in = match &c.stage_in {
         Some(b) => Some(new_lib(b)?),
