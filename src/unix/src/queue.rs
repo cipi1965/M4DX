@@ -71,6 +71,8 @@ pub struct QueueState {
     tl: Arc<crate::gpuevent::Timeline>,
     /// A queue Wait was encoded after the last commit.
     waited: bool,
+    /// The next commit waits for `timeline` to reach this too (`Queue::order_across_wait`); 0: nothing to wait for.
+    own_wait: u64,
     /// M4DX_GPU_EVENT: the last value `timeline` was signalled with (only for Signals that signal a fence's shared event).
     tl_signalled: u64,
     next_value: u64,
@@ -319,7 +321,7 @@ impl Queue {
             enc: Encoder::create(device)?,
             deferred: Arc::new(Deferred::default()),
             idle: Default::default(),
-            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, tl_signalled: 0, next_value: 0, texinit: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new(), wait_probe: None, held: Vec::new() }),
+            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, own_wait: 0, tl_signalled: 0, next_value: 0, texinit: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new(), wait_probe: None, held: Vec::new() }),
         })
     }
 
@@ -447,8 +449,8 @@ impl Queue {
                 });
                 let mut st = self.lock_now();
                 match go {
-                    crate::gate::Go::Gpu { ev, .. } => self.wait_gpu_event(&mut st, &ev, v),
-                    crate::gate::Go::Encoded => self.wait_shared_event(&mut st, &f, &ev, v),
+                    crate::gate::Go::Gpu { ev, .. } if crate::gpuevent::waits() => self.wait_gpu_event(&mut st, &ev, v),
+                    crate::gate::Go::Gpu { .. } | crate::gate::Go::Encoded => self.wait_shared_event(&mut st, &f, &ev, v),
                     crate::gate::Go::Reached | crate::gate::Go::Ungated => self.wait_gpu(&mut st, &f, &ev, v),
                 }
             }
@@ -478,15 +480,24 @@ impl Queue {
 
     /// `wait_gpu` on the fence's shared event.
     fn wait_shared_event(&self, st: &mut QueueState, f: &crate::device::Fence, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
-        st.waited = true;
         if crate::gpuevent::on() {
             crate::passlog::line(|| format!("Ws {value} {}", event.signaledValue()));
             f.note_shared_wait(event, value);
-            if event.signaledValue() < value {
-                self.flush_before_wait(st);
-            }
         }
+        // Reached already: later commits may start now, so nothing goes on the Metal queue. (A shared event's value is signalled
+        // after the work before the signal. If a rewind lowers the fence later, the Wait was fulfilled before.)
+        if event.signaledValue() >= value {
+            crate::stats::count(crate::stats::WAITS_REACHED, 1);
+            return;
+        }
+        st.waited = true;
+        if crate::gpuevent::on() {
+            self.flush_before_wait(st);
+        }
+        self.order_across_wait(st);
         crate::stats::count(crate::stats::SHARED_WAITS, 1);
+        #[cfg(test)]
+        crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("wait shared {:x} {value} (at {})", event as *const _ as *const u8 as usize & 0xffffff, event.signaledValue()));
         self.mtl.waitForEvent_value(ProtocolObject::from_ref(event), value);
         Self::hold(st, event, None);
         if wait_check() {
@@ -501,6 +512,9 @@ impl Queue {
         crate::stats::count(crate::stats::GPU_EVENT_WAITS, 1);
         crate::passlog::line(|| format!("Wg {value}"));
         self.flush_before_wait(st);
+        self.order_across_wait(st);
+        #[cfg(test)]
+        crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("wait gpuev {:x} {value}", ev as *const _ as *const u8 as usize & 0xffffff));
         self.mtl.waitForEvent_value(ev, value);
     }
 
@@ -568,8 +582,23 @@ impl Queue {
     /// Unlike an ID3D12CommandQueue::Wait this doesn't set `waited`: with M4DX_GPU_EVENT a fence signalled right after
     /// (DXGI's frame-latency fence, after every Present) may complete before the wait resolves, as no app work is
     /// behind it, and every later commit still waits. Setting it would add an empty commit to almost every frame.
-    pub(crate) fn wait_event_locked(&self, _st: &mut QueueState, event: &ProtocolObject<dyn MTLEvent>, value: u64) {
+    pub(crate) fn wait_event_locked(&self, st: &mut QueueState, event: &ProtocolObject<dyn MTLEvent>, value: u64) {
+        self.order_across_wait(st);
         self.mtl.waitForEvent_value(event, value);
+    }
+
+    /// Call before a waitForEvent that may not be reached yet. Measured on Apple8, against what MTL4CommandEncoder.h promises for queue
+    /// barriers ("all work prior" on the queue): a barrier doesn't always order a commit after an earlier one of the same queue when an
+    /// unresolved waitForEvent stands between them. The later one can run before the earlier one is done, more often with a
+    /// queue signal behind the earlier one, but also without (bench/sigvis.m, research/queue_stall.md). So the next commit also waits for the queue's own timeline to reach the last commit before
+    /// the wait, unless the CPU knows by then that it is done.
+    pub(crate) fn order_across_wait(&self, st: &mut QueueState) {
+        if st.tl.value() < st.next_value {
+            if crate::gpuevent::on() {
+                self.signal_pending_on_gpu(st, false);
+            }
+            st.own_wait = st.next_value;
+        }
     }
 
     /// The CPU's view of this queue's timeline (value N: the Nth commit has completed).
@@ -612,10 +641,14 @@ impl Queue {
                 }
             }
             for ev in &evs {
+                #[cfg(test)]
+                crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("signal gpuev {:x} {value} after {}", &*ev.0 as *const _ as *const u8 as usize & 0xffffff, st.next_value));
                 self.mtl.signalEvent_value(ev, value);
             }
             crate::stats::count(crate::stats::GPU_EVENT_SIGNALS, evs.len() as u64);
             if !shared {
+                #[cfg(test)]
+                crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("forward {:x} {value} after {}", &*f.event() as *const _ as *const u8 as usize & 0xffffff, st.next_value));
                 st.tl.forward(st.next_value, f.forward_target(value), value);
                 return;
             }
@@ -628,6 +661,8 @@ impl Queue {
             crate::passlog::line(|| format!("Gs {value}"));
         }
         let ev = f.begin_gpu_signal(value, &st.tl, st.next_value, st.waited);
+        #[cfg(test)]
+        crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("signal shared {:x} {value} after {}", &*ev as *const _ as *const u8 as usize & 0xffffff, st.next_value));
         self.mtl.signalEvent_value(ProtocolObject::from_ref(&*ev), value);
         crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
         Self::hold(st, &ev, Some(value));
@@ -664,6 +699,8 @@ impl Queue {
         for (target, v) in st.tl.take_unsignalled_forwards(st.next_value) {
             let (ev, below) = crate::device::Fence::begin_gpu_signal_state(&target, v, &st.tl, st.next_value, false);
             if below {
+                #[cfg(test)]
+                crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("signal shared {:x} {v} (flush) after {}", &*ev as *const _ as *const u8 as usize & 0xffffff, st.next_value));
                 self.mtl.signalEvent_value(ProtocolObject::from_ref(&*ev), v);
                 crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
                 Self::hold(st, &ev, Some(v));
@@ -683,7 +720,10 @@ impl Queue {
     /// on the GPU yet (whatever else waits for held-back feedback, allocator and upload-ring reuse, deferred releases,
     /// only waits longer). M4DX_GPU_EVENT_FLUSH=0: off.
     fn flush_before_wait(&self, st: &mut QueueState) {
-        if !crate::gpuevent::flush_on() || st.tl.value() >= st.next_value || !st.tl.has_unsignalled_forwards() {
+        // Not left out when only `tl.value()` says the GPU is done: a Signal on the shared path has signalled the timeline event on
+        // the GPU then, and forwards registered after it (a second fence, the same commit) still need the feedback, which the
+        // Wait would hold back (queue_fuzz.rs, `a_forward_behind_a_shared_signal`).
+        if !crate::gpuevent::flush_on() || !st.tl.has_unsignalled_forwards() {
             return;
         }
         crate::stats::count(crate::stats::GPU_EVENT_WAIT_FLUSHES, 1);
@@ -757,7 +797,10 @@ impl Queue {
         if list_sync_full() || barrier_mode() == 2 {
             return false;
         }
-        !(ecl_idle_skip() && st.tl.value() >= st.next_value)
+        let idle = ecl_idle_skip() && st.tl.value() >= st.next_value;
+        #[cfg(test)]
+        crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("list after {}: barrier {}", st.next_value, !idle));
+        !idle
     }
 
     /// Ends and commits a command buffer started with `begin`, then advances the timeline.
@@ -801,7 +844,15 @@ impl Queue {
         self.device.commit_residency();
         // New targets are cleared before anything can read them.
         if let Some((ev, v)) = crate::texinit::before_commit(&self.device, &mut st.texinit) {
+            self.order_across_wait(st);
             self.mtl.waitForEvent_value(ProtocolObject::from_ref(&*ev), v);
+        }
+        let own = std::mem::take(&mut st.own_wait);
+        if own > st.tl.value() {
+            crate::stats::count(crate::stats::OWN_WAITS, 1);
+            #[cfg(test)]
+            crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("wait own {own}"));
+            self.mtl.waitForEvent_value(ProtocolObject::from_ref(&*st.timeline.0), own);
         }
         let mut ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(*c)).collect();
         let empty = if NULL_GPU.load(std::sync::atomic::Ordering::Relaxed) { self.empty_command_buffer() } else { None };
@@ -829,6 +880,8 @@ impl Queue {
                 crate::timestamps::completed(b);
             }
             // After the timestamp jobs: a fence forwarded here has them written.
+            #[cfg(test)]
+            crate::queue_fuzz::trace::done(who.0, who.1, unsafe { fb.as_ref() });
             if let Some((t, v)) = &tl {
                 t.complete(*v);
             }
@@ -866,6 +919,8 @@ impl Queue {
         }
         crate::stats::count(crate::stats::COMMITS, 1);
         st.next_value += 1;
+        #[cfg(test)]
+        crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("commit {}", st.next_value));
         crate::faultlog::rec(crate::faultlog::Ev::Commit, self as *const Self as u64, st.next_value, ptrs.len() as u64);
         for cb in cbs {
             crate::faultlog::cb_commit(cb, self as *const Self as u64, st.next_value);
@@ -4879,8 +4934,8 @@ impl Encoder {
                     }
                 }
             }
-            w = w.min(tex.width >> v.mip);
-            h = h.min(tex.height >> v.mip);
+            w = w.min((tex.width >> v.mip).max(1));
+            h = h.min((tex.height >> v.mip).max(1));
         }
         if rts.has_depth != 0 {
             if let Some(tex) = unsafe { handles::texture(rts.depth.texture) } {
@@ -5490,9 +5545,11 @@ impl Encoder {
         // D3D12 always scissors; Metal rects must lie inside the render target.
         let (w, h) = (it.rt_size.0 as i64, it.rt_size.1 as i64);
         let mut rects = [MTLScissorRect { x: 0, y: 0, width: 0, height: 0 }; 16];
+        // As many as viewports, as Metal wants it. Rects that weren't set are empty in the record (D3D12: disabled).
+        let n_views = it.viewports.as_ref().map_or(1, |v| v.count.clamp(1, 16) as usize);
         let n_rects = match &it.scissors {
             Some(s) => {
-                let n = s.count.clamp(1, 16) as usize;
+                let n = n_views;
                 for (i, d) in rects.iter_mut().enumerate().take(n) {
                     let r = &s.rect[i];
                     let (mut l, mut t, mut rr, mut b) = (r.left as i64, r.top as i64, r.right as i64, r.bottom as i64);
@@ -5511,7 +5568,7 @@ impl Encoder {
                 }
                 n
             }
-            None => 1,
+            None => n_views,
         };
         let same = track && same_bytes(&mut it.rshadow.scissors, &rects[..n_rects]);
         crate::calls::set(crate::calls::K::Scissors, same);
@@ -8251,6 +8308,10 @@ static TEST_SERIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 mod sync_fuzz;
 
 #[cfg(test)]
+#[path = "draw_tests.rs"]
+mod draw_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -8316,6 +8377,7 @@ mod tests {
             d.setVertexDescriptor(Some(&vd));
             let state = dev.mtl.newRenderPipelineStateWithDescriptor_error(&d).unwrap();
             let p = Pipeline {
+                device: dev.clone(),
                 state: crate::pso_defer::Lazy::ready(state),
                 depth_stencil: [None, None, None, None],
                 cull: MTLCullMode::None,
