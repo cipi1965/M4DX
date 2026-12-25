@@ -623,3 +623,29 @@ pub fn pass_end_name(op: u32) -> String {
     };
     n.to_string()
 }
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+
+    /// The slot constants and NAMES are two lists: two branches that each add a counter can merge into code that compiles
+    /// but uses a slot twice or prints a counter under another's name.
+    #[test]
+    fn every_slot_has_one_constant_and_its_name() {
+        let src = include_str!("stats.rs");
+        let slots = src.split("\nconst N_SLOTS").next().unwrap();
+        let mut by_slot: Vec<Option<&str>> = vec![None; N_SLOTS];
+        for l in slots.lines().filter_map(|l| l.strip_prefix("pub const ")) {
+            let Some((name, n)) = l.split_once(": usize = ") else { continue };
+            let n: usize = n.split(';').next().unwrap().parse().unwrap();
+            assert!(n < N_SLOTS, "{name} = {n}, but N_SLOTS is {N_SLOTS}");
+            assert!(by_slot[n].is_none(), "slot {n} is used by {} and {name}", by_slot[n].unwrap());
+            by_slot[n] = Some(name);
+        }
+        for (n, c) in by_slot.iter().enumerate() {
+            let c = c.unwrap_or_else(|| panic!("slot {n} ({}) has no constant", NAMES[n]));
+            let want = if c == "RESIDENCY" { "residency_commit".into() } else { c.to_lowercase() };
+            assert_eq!(NAMES[n], want, "NAMES[{n}] is not {c}'s name");
+        }
+    }
+}
