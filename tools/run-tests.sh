@@ -75,6 +75,9 @@ check asynccomputetest-nogpuevent env M4DX_GPU_EVENT=0 "$RUN" "$T/asynccomputete
 # back the feedback of commits before a pending queue wait; main faulted it: 4 s per round, stale reads).
 check waitfeedbacktest "$RUN" "$T/waitfeedbacktest.exe" "Z:$ROOT/tests/sync" 8
 check waitfeedbacktest-nogpuevent env M4DX_GPU_EVENT=0 "$RUN" "$T/waitfeedbacktest.exe" "Z:$ROOT/tests/sync" 8
+# Queue Waits still open when later work comes: no stall, and one queue's copies stay in order across them (research/queue_stall.md).
+check waitordertest "$RUN" "$T/waitordertest.exe"
+check waitordertest-nogpuevent env M4DX_GPU_EVENT=0 "$RUN" "$T/waitordertest.exe"
 # DIRECT + COMPUTE queues ordered by Signal/Wait both ways every frame (UE4 async compute; fences kept: the fence-release
 # case is a separate fix), with the fences' GPU event waits and with M4DX_GPU_EVENT=0 (shared events only).
 check asynccomputetest-keep "$RUN" "$T/asynccomputetest.exe" "Z:$ROOT/tests/sync" 48 keep
