@@ -177,7 +177,11 @@ pub const GATE_REFUSED_HOLDING: usize = 90;
 pub const GATE_REFUSED_AHEAD: usize = 91;
 pub const GATE_LATE_HOLD: usize = 92;
 pub const GATE_YIELDED: usize = 93;
-const N_SLOTS: usize = 94;
+// M4DX_TUNE=1: chunks the queue thread kept from the helper (count only), by what became of the start state the helper would
+// have got: right = work the helper could have done, wrong = work it would have done for nothing.
+pub const TUNE_KEPT_RIGHT: usize = 94;
+pub const TUNE_KEPT_WRONG: usize = 95;
+const N_SLOTS: usize = 96;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -191,7 +195,8 @@ const NAMES: [&str; N_SLOTS] = [
     "stereo_present_gpu", "stereo_snap_gpu", "rtc_copies", "rtc_twins", "clears_batched", "clears_carried",
     "spec_dropped_encoders", "spec_dropped_barriers", "present_backpressure", "present_dropped",
     "gpu_event_wait_flushes", "fence_releases", "fence_release_deferred", "upscales",
-    "gate_reached", "gate_encoded", "gate_released", "gate_refused_holding", "gate_refused_ahead", "gate_late_hold", "gate_yielded"];
+    "gate_reached", "gate_encoded", "gate_released", "gate_refused_holding", "gate_refused_ahead", "gate_late_hold", "gate_yielded",
+    "tune_kept_right", "tune_kept_wrong"];
 
 struct Slot {
     n: AtomicU64,
