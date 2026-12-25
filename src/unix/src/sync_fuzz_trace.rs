@@ -47,8 +47,8 @@ pub enum What {
 
 #[derive(Clone, Debug)]
 pub enum Ev {
-    /// The attachments' textures of a render encoder.
-    Open(bool, Vec<usize>),
+    /// A render encoder or not, its attachments' textures, the record it was opened at.
+    Open(bool, Vec<usize>, u32),
     End,
     Queue(MTLStages, MTLStages),
     Producer(MTLStages, MTLStages),
@@ -79,7 +79,7 @@ pub fn digest(events: &[Ev], mut h: u64) -> u64 {
     let mut add = |v: u64| h = (h ^ v).wrapping_mul(0x100_0000_01b3).rotate_left(23);
     for e in events {
         match e {
-            Ev::Open(r, a) => [1, *r as u64, a.len() as u64].into_iter().for_each(&mut add),
+            Ev::Open(r, a, _) => [1, *r as u64, a.len() as u64].into_iter().for_each(&mut add),
             Ev::End => add(2),
             Ev::Queue(a, b) => [3, a.0 as u64, b.0 as u64].into_iter().for_each(&mut add),
             Ev::Producer(a, b) => [4, a.0 as u64, b.0 as u64].into_iter().for_each(&mut add),
@@ -164,7 +164,7 @@ pub fn install(device: &Arc<Device>) {
         let bc = class(&*cb as *const _ as *const u8);
         cb.endCommandBuffer();
         use objc2::sel;
-        hook!(bc, sel!(computeCommandEncoder), () -> Obj, rec(|| Ev::Open(false, Vec::new())));
+        hook!(bc, sel!(computeCommandEncoder), () -> Obj, rec(|| Ev::Open(false, Vec::new(), POS.get())));
         hook!(bc, sel!(renderCommandEncoderWithDescriptor:), (d: *const MTL4RenderPassDescriptor) -> Obj, rec(|| {
             let mut v = Vec::new();
             let d = unsafe { &*d };
@@ -174,7 +174,7 @@ pub fn install(device: &Arc<Device>) {
                 texture_mem(a.resolveTexture(), &mut v);
             }
             texture_mem(d.depthAttachment().texture(), &mut v);
-            Ev::Open(true, v)
+            Ev::Open(true, v, POS.get())
         }));
         // Twice: the two classes may have implementations of their own.
         hook!(cc, sel!(endEncoding), (), rec(|| Ev::End));
@@ -199,6 +199,10 @@ pub fn install(device: &Arc<Device>) {
             cmd(What::Copy((s as usize, o as u64, (o + image) as u64), (d as usize, 0, ALL))));
         hook!(cc, sel!(copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:),
             (s: Obj, sl: usize, l: usize, or: MTLOrigin, sz: MTLSize, d: Obj, dsl: usize, dl: usize, dor: MTLOrigin),
+            cmd(What::Copy((s as usize, 0, ALL), (d as usize, 0, ALL))));
+        hook!(cc, sel!(copyFromTexture:toTexture:), (s: Obj, d: Obj), cmd(What::Copy((s as usize, 0, ALL), (d as usize, 0, ALL))));
+        hook!(cc, sel!(copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:),
+            (s: Obj, sl: usize, l: usize, d: Obj, dsl: usize, dl: usize, n: usize, m: usize),
             cmd(What::Copy((s as usize, 0, ALL), (d as usize, 0, ALL))));
         hook!(rc, sel!(drawPrimitives:vertexStart:vertexCount:), (p: usize, s: usize, n: usize), cmd(What::Own));
         hook!(rc, sel!(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:), (p: usize, s: usize, n: usize, i: usize, b: usize), cmd(What::Draw));
@@ -303,9 +307,16 @@ pub struct Fault {
     pub mem: u32,
 }
 
+/// What `check` found.
+pub struct Checked {
+    pub faults: Vec<Fault>,
+    /// (item, memory, written) of everything it saw touched.
+    pub seen: Vec<(usize, u32, bool)>,
+}
+
 /// The conflicting pairs of commands in `events` that nothing orders. `map`: record number -> item; `accesses`: an
 /// item's shader accesses; `find`: Metal resource -> memory.
-pub fn check<'a>(events: &[Ev], map: &[usize], accesses: &dyn Fn(usize) -> &'a Vec<Access>, find: &dyn Fn(usize) -> Option<u32>) -> Vec<Fault> {
+pub fn check<'a>(events: &[Ev], map: &[usize], accesses: &dyn Fn(usize) -> &'a Vec<Access>, find: &dyn Fn(usize) -> Option<u32>) -> Checked {
     let mut g = Graph { strict: env("FUZZ_STRICT", 0) != 0, ..Default::default() };
     let distrust = env("FUZZ_INPASS", 0) != 0;
     let mut touched: Vec<Touch> = Vec::new();
@@ -328,7 +339,8 @@ pub fn check<'a>(events: &[Ev], map: &[usize], accesses: &dyn Fn(usize) -> &'a V
     };
     for (n, e) in events.iter().enumerate() {
         match e {
-            Ev::Open(r, att) => {
+            Ev::Open(r, att, pos) => {
+                item = map.get(*pos as usize).copied().unwrap_or(item);
                 (render, opened) = (*r, false);
                 encoder += 1;
                 g.own.clear();
@@ -407,7 +419,28 @@ pub fn check<'a>(events: &[Ev], map: &[usize], accesses: &dyn Fn(usize) -> &'a V
             }
         }
     }
-    faults
+    Checked { faults, seen: touched.iter().map(|t| (t.item, t.mem, t.write)).collect() }
+}
+
+/// By (kind, after, before): of how many barriers `check` notices the loss, and how many there are.
+pub type Power = std::collections::BTreeMap<(&'static str, usize, usize), (u32, u32)>;
+
+/// Counts into `out` which barriers of `events` are needed. Those of a run of barriers one by one.
+pub fn needed<'a>(events: &[Ev], map: &[usize], accesses: &dyn Fn(usize) -> &'a Vec<Access>, find: &dyn Fn(usize) -> Option<u32>, out: &mut Power) {
+    let before = check(events, map, accesses, find).faults.len();
+    for i in 0..events.len() {
+        let key = match &events[i] {
+            Ev::Queue(a, b) => ("queue", a.0 as usize, b.0 as usize),
+            Ev::Producer(a, b) => ("producer", a.0 as usize, b.0 as usize),
+            Ev::Encoder(a, b) => ("encoder", a.0 as usize, b.0 as usize),
+            _ => continue,
+        };
+        let mut less = events.to_vec();
+        less.remove(i);
+        let e = out.entry(key).or_default();
+        e.0 += (check(&less, map, accesses, find).faults.len() > before) as u32;
+        e.1 += 1;
+    }
 }
 
 impl Graph {

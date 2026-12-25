@@ -16,7 +16,9 @@
 //!
 //!   cargo test --release --lib sync_fuzz_order -- --nocapture           FUZZ_SEED=<first> FUZZ_RUNS=<n> FUZZ_OPS=<n>
 //!   cargo test --release --lib sync_fuzz_gpu -- --ignored --nocapture   the same, FUZZ_REPEAT=<runs per program>
+//!   FUZZ_MISSING=1: only programs with a missing order, to see which of them go wrong on this GPU
 //!   cargo test --release --lib sync_fuzz_in_pass -- --ignored --nocapture
+//!   cargo test --release --lib sync_fuzz_power -- --nocapture           the check's own test
 //! A failing program is reduced (operations taken out while it still fails) and printed.
 use super::*;
 use crate::device::{Heap, TexShape, Texture};
@@ -482,6 +484,8 @@ struct Item {
     split: Option<K>,
     barrier: bool,
     accesses: Vec<Access>,
+    /// Copies and resolves: (memory, written). The recording must show them (`unordered_digest`).
+    copies: Vec<(u32, bool)>,
 }
 
 struct State {
@@ -548,7 +552,7 @@ impl<'a> Lower<'a> {
     }
 
     fn barrier(&mut self, at: usize, bytes: Vec<u8>, text: String) {
-        self.insert(at, Item { bytes, text, split: None, barrier: true, accesses: Vec::new() });
+        self.insert(at, Item { bytes, text, split: None, barrier: true, accesses: Vec::new(), copies: Vec::new() });
     }
 
     /// Somewhere from `lo` to the end of the program so far, often the end.
@@ -646,7 +650,14 @@ impl<'a> Lower<'a> {
             self.st[i].uav.0 |= reads;
             self.st[i].uav.1 |= writes;
         }
-        self.items.push(Item { bytes, text, split: None, barrier: false, accesses });
+        self.items.push(Item { bytes, text, split: None, barrier: false, accesses, copies: Vec::new() });
+    }
+
+    /// The last command copied or resolved `s` to `d`.
+    fn copied(&mut self, s: usize, d: usize) {
+        let n = self.items.len();
+        (self.st[d].after, self.st[s].after) = (n, n);
+        self.items[n - 1].copies = vec![(self.w.res[s].mem as u32, false), (self.w.res[d].mem as u32, true)];
     }
 
     fn acc(&self, i: usize, who: Who, write: bool) -> Access {
@@ -665,7 +676,7 @@ impl<'a> Lower<'a> {
         let name = |i: usize| w.res[i].name;
         match op.k {
             K::List | K::Call => {
-                self.items.push(Item { bytes: Vec::new(), text: format!("---- {:?}", op.k), split: Some(op.k), barrier: false, accesses: Vec::new() });
+                self.items.push(Item { bytes: Vec::new(), text: format!("---- {:?}", op.k), split: Some(op.k), barrier: false, accesses: Vec::new(), copies: Vec::new() });
                 if op.k == K::Call {
                     let n = self.items.len();
                     for (s, r) in self.st.iter_mut().zip(&w.res) {
@@ -887,7 +898,7 @@ impl<'a> Lower<'a> {
                 (c.dst, c.src, c.size) = (handle(d), handle(s), BYTES >> part);
                 (c.dst_offset, c.src_offset) = (part * r.next(2) as u64 * BYTES / 2, part * r.next(2) as u64 * BYTES / 2);
                 self.push(cmd(M4DX_OP_COPY_BUFFER, 0, c), format!("{n}: Copy {} <- {}", name(d), name(s)), vec![]);
-                (self.st[d].after, self.st[s].after) = (self.items.len(), self.items.len());
+                self.copied(s, d);
             }
             K::CopyTexture | K::Resolve => {
                 let resolve = op.k == K::Resolve;
@@ -913,7 +924,7 @@ impl<'a> Lower<'a> {
                     cmd(M4DX_OP_COPY_TEXTURE, 0, c)
                 };
                 self.push(bytes, format!("{n}: {:?} {} <- {}", op.k, name(d), name(s)), vec![]);
-                (self.st[d].after, self.st[s].after) = (self.items.len(), self.items.len());
+                self.copied(s, d);
             }
             K::TextureToBuffer | K::BufferToTexture => {
                 let all: Vec<usize> = if op.k == K::TextureToBuffer { textures.iter().copied().chain([DEPTH]).collect() } else { textures };
@@ -928,7 +939,8 @@ impl<'a> Lower<'a> {
                 (c.src, c.dst, c.row_pitch, c.rows_per_image, c.w, c.hgt, c.d) = (handle(b), handle(t), SIZE * 4, SIZE, SIZE, SIZE, 1);
                 let (o, text) = if to_buffer { (M4DX_OP_COPY_TEXTURE_TO_BUFFER, format!("{n}: Copy {} <- {}", name(b), name(t))) } else { (M4DX_OP_COPY_BUFFER_TO_TEXTURE, format!("{n}: Copy {} <- {}", name(t), name(b))) };
                 self.push(cmd(o, 0, c), text, vec![]);
-                (self.st[t].after, self.st[b].after) = (self.items.len(), self.items.len());
+                let (s, d) = if to_buffer { (t, b) } else { (b, t) };
+                self.copied(s, d);
             }
             K::ResolveQuery => {
                 if self.queries == 0 || buffers.is_empty() {
@@ -1171,10 +1183,10 @@ fn env(name: &str, default: u64) -> u64 {
 /// Encodes every call of the program, without committing, and checks the order of its commands. The missing orders,
 /// each as (text, signature).
 fn unordered(w: &World, ctx: &mut EncodeContext, l: &Lowered) -> Vec<(String, String)> {
-    unordered_digest(w, ctx, l, &mut 0)
+    unordered_digest(w, ctx, l, &mut 0, None)
 }
 
-fn unordered_digest(w: &World, ctx: &mut EncodeContext, l: &Lowered, digest: &mut u64) -> Vec<(String, String)> {
+fn unordered_digest(w: &World, ctx: &mut EncodeContext, l: &Lowered, digest: &mut u64, mut power: Option<&mut trace::Power>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for call in l.calls() {
         let mut map = Vec::new();
@@ -1201,7 +1213,20 @@ fn unordered_digest(w: &World, ctx: &mut EncodeContext, l: &Lowered, digest: &mu
         assert!(r.is_ok(), "encode: {:?}", r.err());
         *digest = trace::digest(&events, *digest);
         let find = |mtl: usize| w.res.iter().find(|r| r.mtl == mtl).map(|r| r.mem as u32).or((mtl == &*w.query.1.mtl.0 as *const _ as *const u8 as usize).then_some(QUERIES));
-        for f in trace::check(&events, &map, &|i| &l.items[i].accesses, &find) {
+        let accesses = |i: usize| &l.items[i].accesses;
+        let checked = trace::check(&events, &map, &accesses, &find);
+        // The check is blind to a Metal call `trace` doesn't wrap: everything a command touches must have been seen
+        // (attachments always count as written; clears of targets may be merged or deferred).
+        for &i in call.iter().flatten() {
+            let it = &l.items[i];
+            for (mem, write) in it.copies.iter().copied().chain(it.accesses.iter().map(|a| (a.mem, a.write))) {
+                assert!(checked.seen.iter().any(|s| s.0 == i && s.1 == mem && (s.2 || !write)), "{} on memory {mem} isn't in the recorded Metal calls\n{}", it.text, l.text());
+            }
+        }
+        if let Some(t) = power.as_deref_mut() {
+            trace::needed(&events, &map, &accesses, &find, t);
+        }
+        for f in checked.faults {
             let name = |i: usize| l.items[i].text.split_once(": ").map_or("?", |t| t.1).split(' ').next().unwrap().to_string();
             let mem = w.res.iter().find(|r| r.mem as u32 == f.mem).map_or(format!("memory {}", f.mem), |r| r.name.trim_end_matches(char::is_numeric).to_string());
             let sig = format!("{} {} -> {} {} on {mem}", name(f.a.0), f.a.1, name(f.b.0), f.b.1);
@@ -1224,7 +1249,7 @@ fn sync_fuzz_order() {
     for seed in first..first + runs {
         let p = Program::random(seed, ops as u32, 0);
         let (l, before) = (lower(&w, &p), trace::pairs());
-        let bad = unordered_digest(&w, &mut ctx, &l, &mut digest);
+        let bad = unordered_digest(&w, &mut ctx, &l, &mut digest, None);
         commands += l.items.iter().filter(|i| !i.barrier && i.split.is_none()).count();
         pairs += trace::pairs() - before;
         if bad.is_empty() {
@@ -1248,6 +1273,29 @@ fn sync_fuzz_order() {
         println!("{n} x {sig}\n  {text}\n{}", lower(&w, p).text());
     }
     assert!(failing == 0);
+}
+
+/// The check itself: takes each barrier M4DX encoded out of the recording and looks whether `check` notices.
+/// A barrier it doesn't notice is redundant in that program, or the check is blind to it.
+#[test]
+fn sync_fuzz_power() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(w) = World::new() else { return eprintln!("no Metal device") };
+    let mut ctx = EncodeContext::create(&w.device).unwrap();
+    trace::install(&w.device);
+    let mut power = trace::Power::new();
+    let first = env("FUZZ_SEED", 1);
+    for seed in first..first + env("FUZZ_RUNS", 300) {
+        let l = lower(&w, &Program::random(seed, env("FUZZ_OPS", 24) as u32, 0));
+        unordered_digest(&w, &mut ctx, &l, &mut 0, Some(&mut power));
+    }
+    for ((kind, after, before), (n, all)) in &power {
+        println!("{n:6} of {all:6} caught when taken out: {kind} {after:x} -> {before:x}");
+    }
+    for kind in ["queue", "producer", "encoder"] {
+        let n: u32 = power.iter().filter(|(k, _)| k.0 == kind).map(|(_, v)| v.0).sum();
+        assert!(n > 0, "no {kind} barrier is ever noticed");
+    }
 }
 
 // ---- contents, on the GPU ----
@@ -1396,7 +1444,7 @@ fn sync_fuzz_gpu() {
     let (first, runs, ops, repeat) = (env("FUZZ_SEED", 1), env("FUZZ_RUNS", 300), env("FUZZ_OPS", 24), env("FUZZ_REPEAT", 3));
     let spin = env("FUZZ_SPIN", 400) as u32;
     let until = std::time::Instant::now() + std::time::Duration::from_secs(env("FUZZ_SECONDS", 90));
-    let (mut done, mut wrong, mut both, mut unstable, mut shown) = (0, 0, 0, 0, 0);
+    let (mut done, mut wrong, mut both, mut unstable, mut shown, mut missing) = (0, 0, 0, 0, 0, 0);
     for seed in first..first + runs {
         if std::time::Instant::now() > until {
             break;
@@ -1404,6 +1452,12 @@ fn sync_fuzz_gpu() {
         let p = Program::random(seed, ops as u32, spin);
         let queues = seed % 4 == 0;
         let l = lower(&w, &p);
+        let ordered = unordered(&w, &mut ctx, &l).is_empty();
+        // Wrong indirect arguments could be a huge dispatch: such programs only run with every order in place.
+        if !ordered && p.ops.iter().any(|o| matches!(o.k, K::WriteArgs | K::IndirectDispatch | K::IndirectDraw)) || ordered && env("FUZZ_MISSING", 0) != 0 {
+            continue;
+        }
+        missing += !ordered as u32;
         let good = w.serial(&l);
         done += 1;
         if let Some(d) = w.differs(&good, &w.serial(&l)) {
@@ -1412,7 +1466,6 @@ fn sync_fuzz_gpu() {
             continue;
         }
         let bad: Vec<String> = (0..repeat).filter_map(|_| w.differs(&good, &w.run(&l, queues))).collect();
-        let ordered = unordered(&w, &mut ctx, &l).is_empty();
         if bad.is_empty() {
             continue;
         }
@@ -1434,7 +1487,7 @@ fn sync_fuzz_gpu() {
             println!("  reduced: {} of 50 wrong ({:?}), queues {queues}\n{}", bad.len(), bad.first(), l.text());
         }
     }
-    println!("{done} programs x {repeat}: {wrong} with other contents than the serialised run, {both} of them with a missing order; {unstable} unstable");
+    println!("{done} programs x {repeat}: {wrong} with other contents than the serialised run, {both} of them with a missing order (of {missing} such programs); {unstable} unstable");
     assert!(wrong == 0 && unstable == 0);
 }
 

@@ -3616,6 +3616,7 @@ impl Encoder {
                     keep_war: std::mem::take(&mut it.keep_war),
                     geo_war: std::mem::take(&mut it.geo_war),
                     uav_out: std::mem::take(&mut it.uav_out),
+                    geo_again: std::mem::take(&mut it.geo_again),
                     draws: it.pl_draws,
                     dstore: std::mem::take(&mut it.dstore),
                 });
@@ -5156,6 +5157,7 @@ impl Encoder {
         it.hold_uav |= k.hold_uav;
         it.geo_war = k.geo_war;
         it.uav_out = k.uav_out;
+        it.geo_again = k.geo_again;
         // The list set the same render targets again: a barrier on one of them ends the pass.
         it.rebound = true;
         it.pl_draws = k.draws;
@@ -5264,6 +5266,9 @@ impl Encoder {
         crate::passlog::draw_pso(p.shader_hashes);
         crate::faultlog::draw(cb, p.shader_hashes);
         let t_state = crate::stats::ops_enabled().then(std::time::Instant::now);
+        // Into UNORDERED_ACCESS inside this pass: its own earlier draws may read the resource, which the queue barrier
+        // this draw takes doesn't cover. The wait comes back when the pass ends (geo_again).
+        let geo = (pass_war() && it.inpass_war.is_some() && p.geo_reads && it.sync.geo_pending()).then(|| (it.sync.geo_wait, it.sync.geo_res.clone()));
         let enc = it.enc.as_ref().unwrap();
         let any_args = it.rr_any_args;
         let root = &it.root[0];
@@ -5276,6 +5281,12 @@ impl Encoder {
             let (hash, data) = root.sig.as_ref().map_or((0, &[][..]), |s| (s.ir.1, &root.data[..]));
             crate::uavres::resolve(&p.rr_geo, hash, data, k);
         });
+        if let Some((wait, res)) = geo {
+            if !wait.is_empty() && it.sync.geo_wait.is_empty() {
+                it.geo_again.push((0, wait));
+            }
+            it.geo_again.extend(res.into_iter().filter(|e| !it.sync.geo_res.contains(e)));
+        }
         if crate::rtc::on() && p.rtc_ps.access {
             Self::rtc_feedback(it, &p);
         }
@@ -5736,6 +5747,9 @@ struct Interp {
     keep_war: bool,
     /// Resources that left UNORDERED_ACCESS in the open pass after draws that may have written UAVs.
     uav_out: Vec<u64>,
+    /// Vertex-side waits (resource, 0 = any; stages) that a draw of the open pass took although they may be on the
+    /// pass's own draws: due again when it ends.
+    geo_again: Vec<(u64, MTLStages)>,
     /// A transition into UNORDERED_ACCESS of something the open pass's vertex shaders may have read went into the pass.
     geo_war: bool,
     /// Render stages (MTLRenderStages bits) the open render encoder has `Encoder::table` bound at, and
@@ -5814,6 +5828,7 @@ pub(crate) struct Carry {
     keep_war: bool,
     geo_war: bool,
     uav_out: Vec<u64>,
+    geo_again: Vec<(u64, MTLStages)>,
     draws: u32,
     /// Interp::dstore.
     dstore: Vec<crate::discard::PendingStore>,
@@ -5947,11 +5962,13 @@ impl Interp {
     /// Ends the previous list's carried render pass; what its list's barriers left pending (Sync::tail)
     /// now orders this list's work.
     fn end_carry(&mut self) {
-        if let Some(k) = self.carry.take() {
+        if let Some(mut k) = self.carry.take() {
+            let again = std::mem::take(&mut k.geo_again);
             let tail = k.sync.tail();
             k.end(&self.scan, self.pos, &mut self.undef);
             self.sync.unmet_pass_ended();
             self.sync.inherit(tail);
+            self.sync.geo_due(again);
         }
     }
 
@@ -6021,6 +6038,7 @@ impl Interp {
                 crate::stats::op_time(crate::stats::OP_ENCODER_END, t.elapsed().as_nanos() as u64);
             }
         }
+        self.sync.geo_due(std::mem::take(&mut self.geo_again));
     }
 
     /// The next zeroed segment slot of the region, if it has one left: (buffer, offset, GPU address).
@@ -7042,6 +7060,19 @@ impl Sync {
         let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
         crate::passlog::ev(|| format!("v {:x} {:x}", after.0, geometry.0));
         barrier("geo_draw", enc, after, geometry);
+    }
+
+    /// Puts back vertex-side waits (Interp::geo_again).
+    fn geo_due(&mut self, waits: Vec<(u64, MTLStages)>) {
+        for (r, a) in waits {
+            if let Some(e) = self.geo_res.iter_mut().find(|e| e.0 == r) {
+                e.1 |= a;
+            } else if r != 0 && self.geo_res.len() < RR_MAX {
+                self.geo_res.push((r, a));
+            } else {
+                self.geo_wait |= a;
+            }
+        }
     }
 
     /// A deferred geometry wait may be `resource`'s.
