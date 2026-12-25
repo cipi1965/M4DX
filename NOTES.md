@@ -208,3 +208,16 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
 - M2 Pro, macOS 27.2.1, recorded frames without GPU work: submit thread -10 to -27 % instructions; cycles -16 % +-11 in Satisfactory's large save,
   -8 % +-3 in HZD. No live run yet. Details: research/metal_call_diet.md, section 10.
 - `M4DX_STATS` prints `submit_kinstr` and `submit_kcyc`: thousands of instructions and cycles of the queue thread in the window.
+## 2026-12-24: a copy at the end of a list lost waits for the next list (`M4DX_COPY_TAIL`, opt-in)
+- After a copy, UAV clear or another pass of M4DX's own, `Sync::pending_all` replaces the barrier state with a wait of its own on everything.
+  That wait ends with the list, so if no encoder took it, the next list of the call (`SyncTail`) didn't know what it had covered.
+- `copy_tail_on_the_gpu` (`tail_tests.rs`), M2 Pro 16-core GPU, macOS 27.2.1, 200 runs a case, wrong results without / with the switch:
+  - copy from X, X to UNORDERED_ACCESS, a copy | write X: 42-44 / 0
+  - write X, X to NON_PIXEL_SHADER_RESOURCE, a copy | a vertex shader reads X: 200 / 0
+  - write X, a copy | UAV barrier, read X: 200 / 0; the same with the UAV barrier after the copy: 200 / 0
+  - clear X as a UAV | UAV barrier, read X: 198-200 / 0
+  - draw to X, a copy | draw to X: 0 / 0. The state is lost there too (unit test), but no wrong pixel on this GPU, nor without the copy.
+- Fix: the state before that wait is kept aside (`HeldTail`), the list's later barriers go into both, and the list's end hands it on unless an
+  encoder took the wait. Inside a list the encoding stays the same. Not seen in a game; opt-in until its GPU cost is measured.
+- Gap, only outside `M4DX_ENCODE_ASYNC=queue` (no `SyncTail`): a UAV clear done as a copy, then a UAV barrier in the *next* list, still doesn't wait for
+  Blit, because that list starts with `uav_access` = shader stages only.
