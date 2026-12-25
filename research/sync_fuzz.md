@@ -10,6 +10,12 @@
 | `sync_fuzz_gpu` | yes, `--ignored` | runs the programs and compares the contents with a run of one command at a time. |
 | `sync_fuzz_in_pass` | yes, `--ignored` | two draws of one pass, the second reads at another pixel what the first wrote. |
 
+`cargo test` also runs `sync_fuzz_order_default`: main's defaults must keep exactly the 353 failures known below. Reviewed in research/lost_waits.md
+(what D3D12 and Metal document, games, cost, and a fourth kind of lost wait between ExecuteCommandLists calls that this test can't see).
+
+`FUZZ_VERTEX=1` adds vertex shaders that write UAVs, `FUZZ_VERTEX=2` constant buffers as well (tests `sync_fuzz_order_vertex`, `sync_fuzz_order_constant`). `sync_fuzz_order_in_pass`
+holds two programs from those sets that all the switches used to miss (research/lost_waits.md, kind 2).
+
 A failing program is reduced and printed with its barriers. Usage: head of the file.
 
 ## Results of the order check
@@ -75,14 +81,14 @@ All 4 have a write after read of case 2; in seed 5675 other missing orders may p
 
 Case 1 (chain) has not been seen going wrong on the GPU: only the order check finds it.
 
-**The GPU error**: "Insufficient Memory" (kIOGPUCommandBufferCallbackErrorOutOfMemory), no hang. The test caused it: the order check inside it never let
+**The GPU error** (since then run again within its memory, see research/lost_waits.md): "Insufficient Memory" (kIOGPUCommandBufferCallbackErrorOutOfMemory), no hang. The test caused it: the order check inside it never let
 its upload memory be reused and had allocated 24,447 blocks of 1 MB. Fixed (`encode_lists` window); a process now stays at about 33 MB for 3000
-programs. No GPU run was made after that, so the fix is only checked offline, and main's own setting was not run through `sync_fuzz_gpu`
+programs. Main's own setting was not run through `sync_fuzz_gpu`
 (`FUZZ_MISSING=1` with every switch at 0).
 
 ## How far the check can be trusted
 
-The model (head of `sync_fuzz_trace.rs`) is only as right as this repo's measurements of Metal 4 barriers. What was done about it:
+The model (head of `sync_fuzz_trace.rs`) is only as right as this repo's measurements of Metal 4 barriers; `FUZZ_DOC=1` uses Apple's documented rules instead. What was done about it:
 - The recording must show every access a command is said to make, or the test stops. So a Metal call that isn't wrapped can't hide anything.
   Clears of render targets are the exception (M4DX may merge or defer them): a clear that was lost altogether is only seen by `sync_fuzz_gpu`.
 - `sync_fuzz_power`, 300 programs: noticed when taken out are 1578 of 6073 queue barriers, 47 of 4185 producer barriers and 407 of 1216
@@ -101,7 +107,7 @@ Not generated, so not covered:
   tier 2 mixes, no aliasing without a barrier.
 - **ExecuteIndirect**: draws and dispatches with one or two records, with and without a count buffer. No per-command root arguments, no indexed draws,
   no emulated pipelines, no predication.
-- **Render passes**: up to two colour targets and depth, 1 or 4 samples. No subresources (every barrier is for the whole resource, one mip, one slice),
+- **Render passes**: up to two colour targets and depth, 1 or 4 samples. No subresources (every barrier is for the whole resource, one mip, one slice; one unit test covers a chain on two mips),
   no read-only depth, no stencil, no stream output, no mesh or tessellation pipelines, no enhanced barriers, no index or vertex buffers.
 - **M4DX's other ways**: parallel chunks (`M4DX_QUEUE_THREADS` > 1), the encode modes without a `SyncTail`, render target compression copies
   (`M4DX_RT_COMPRESS`), stereo, upscaling, timestamps.
