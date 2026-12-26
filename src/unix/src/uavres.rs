@@ -68,6 +68,9 @@ pub struct UavUse {
     pub slots: Vec<UavSlot>,
     /// Hash of the root signature the slots belong to (msc::RootSignature's).
     pub sig_hash: u64,
+    /// The resources themselves (sync_fuzz.rs, whose pipelines have no root signature).
+    #[cfg(test)]
+    pub test_keys: Option<Vec<u64>>,
 }
 
 /// Bindings beyond this many descriptors count as "any".
@@ -150,6 +153,27 @@ impl Registry {
         }
         found
     }
+
+    /// The descriptor at `p` (MSC's IRDescriptorTableEntry: GPU address, texture view ID, metadata): its
+    /// resource, or with `raw` its view ID; u64::MAX for nothing (null, or a buffer with `raw`), None if unknown.
+    /// Descriptor heaps are write-combined, so every word read is slow (bench/descread.m): the ID first, the
+    /// address only when there is no ID.
+    ///
+    /// # Safety
+    /// `p` points to at least two readable u64.
+    unsafe fn descriptor(&self, p: *const u64, raw: bool) -> Option<u64> {
+        let id = unsafe { std::ptr::read_unaligned(p.add(1)) };
+        if id != 0 {
+            return if raw { Some(id) } else { self.ids.get(&id).copied() };
+        }
+        if raw {
+            return Some(u64::MAX);
+        }
+        match unsafe { std::ptr::read_unaligned(p) } {
+            0 => Some(u64::MAX),
+            va => self.buffer_at(va).map(|b| b.0),
+        }
+    }
 }
 
 /// Resolves a pipeline stage group's UAV slots against the root arguments `data` (top-level argument
@@ -167,6 +191,11 @@ pub fn resolve_ids(u: &UavUse, sig_hash: u64, data: &[u8], out: &mut Vec<u64>) {
 
 fn resolve_with(u: &UavUse, sig_hash: u64, data: &[u8], out: &mut Vec<u64>, raw: bool) {
     if !u.access {
+        return;
+    }
+    #[cfg(test)]
+    if let Some(k) = &u.test_keys {
+        out.extend(k);
         return;
     }
     let push = |out: &mut Vec<u64>, k: u64| {
@@ -195,17 +224,8 @@ fn resolve_with(u: &UavUse, sig_hash: u64, data: &[u8], out: &mut Vec<u64>, raw:
                 if cpu == 0 || va + 24 > end {
                     return None;
                 }
-                // MSC's IRDescriptorTableEntry: GPU address, texture view ID, metadata.
-                let p = (cpu + (va - start)) as *const u64;
-                let (gpu_va, id) = unsafe { (std::ptr::read_unaligned(p), std::ptr::read_unaligned(p.add(1))) };
-                if id != 0 {
-                    return if raw { Some(id) } else { r.ids.get(&id).copied() };
-                }
-                if gpu_va == 0 || raw {
-                    // A null descriptor: nothing.
-                    return Some(u64::MAX);
-                }
-                r.buffer_at(gpu_va).map(|b| b.0)
+                // SAFETY: inside the buffer's CPU mapping (checked above).
+                unsafe { r.descriptor((cpu + (va - start)) as *const u64, raw) }
             })()
             .unwrap_or(ANY),
         };
@@ -236,5 +256,39 @@ mod tests {
         assert_eq!(r.buffer_at(0x1900), None);
         assert_eq!(r.buffer_at(0x2800).map(|b| b.0), Some(3));
         assert_eq!(r.buffer_at(0x1000).map(|b| b.0), Some(1));
+    }
+
+    /// Reading the ID word first gives what reading both words did, for every kind of descriptor.
+    #[test]
+    fn descriptor_id_first() {
+        let both_words = |r: &Registry, d: &[u64; 3], raw: bool| -> Option<u64> {
+            let (gpu_va, id) = (d[0], d[1]);
+            if id != 0 {
+                return if raw { Some(id) } else { r.ids.get(&id).copied() };
+            }
+            if gpu_va == 0 || raw {
+                return Some(u64::MAX);
+            }
+            r.buffer_at(gpu_va).map(|b| b.0)
+        };
+        let mut r = Registry::default();
+        r.vas.insert(0x1000, (0x2000, 1, 0));
+        r.vas.insert(0x3000, (0x4000, 2, 0));
+        r.aliased.push((0x3800, 0x5000, 3, 0));
+        r.ids.insert(7, 40);
+        // Address: null, a buffer's start and last byte, between buffers, two buffers, the aliasing one, far away.
+        for va in [0, 0x1000, 0x1fff, 0x2800, 0x3900, 0x4800, u64::MAX] {
+            // ID: none, a live view's, an unknown one.
+            for id in [0, 7, 8] {
+                let d = [va, id, 0x55];
+                for raw in [false, true] {
+                    let new = unsafe { r.descriptor(d.as_ptr(), raw) };
+                    assert_eq!(new, both_words(&r, &d, raw), "address {va:#x} id {id} raw {raw}");
+                }
+            }
+        }
+        let get = |va, id, raw| unsafe { r.descriptor([va, id, 0u64].as_ptr(), raw) };
+        assert_eq!([get(0x1800, 0, false), get(0x1800, 7, false), get(0x1800, 7, true)], [Some(1), Some(40), Some(7)]);
+        assert_eq!([get(0, 0, false), get(0x1800, 0, true), get(0, 8, false), get(0x3900, 0, false)], [Some(u64::MAX), Some(u64::MAX), None, None]);
     }
 }

@@ -36,6 +36,11 @@ pub struct RootSig {
 }
 
 impl RootSig {
+    /// The device of its static-sampler table, if it has one: the only GPU memory a root signature owns.
+    pub fn device(&self) -> Option<Arc<Device>> {
+        self._static_buffer.as_ref().map(|b| b.device.clone())
+    }
+
     /// Descriptor-table parameter `param`: the indices (from the table's start) of its CBV descriptors, at most
     /// `max` of them; empty for any other parameter type (stereo near scan).
     pub fn table_cbvs(&self, param: usize, max: usize) -> Vec<u32> {
@@ -563,6 +568,8 @@ fn slice<'a, T>(ptr: u64, n: u32) -> &'a [T] {
 }
 
 pub struct Pipeline {
+    /// Its release waits for the GPU there (Device::release_after_gpu).
+    pub device: Arc<Device>,
     /// Ready at creation, or still compiling with M4DX_PSO_DEFER (pso_defer.rs; `get` waits).
     pub state: crate::pso_defer::Lazy<ProtocolObject<dyn MTLRenderPipelineState>>,
     /// Depth-stencil state, indexed by the bound DSV's read-only flags (bit 0 depth, bit 1
@@ -575,6 +582,8 @@ pub struct Pipeline {
     pub depth_clip: bool,
     pub rootsig: Option<Arc<RootSig>>,
     pub needs_draw_params: bool,
+    /// Vertex-buffer slots its input layout fetches from (bit per slot; 0 for emulated pipelines).
+    pub vb_slots: u32,
     /// M4DX_SKIP_SHADERS names one of its shaders.
     pub skip: bool,
     /// DXGI formats of the colour targets (debug checks).
@@ -883,6 +892,7 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     if !opts.cull_to_clip {
         flags &= !crate::dxilconv::rw::CULL_TO_CLIP;
     }
+    flags = crate::dxilconv::flags_for(flags, code);
     match opts.rt_samples {
         Some(n) if flags & crate::dxilconv::rw::RT_SAMPLES != 0 => flags |= crate::dxilconv::rw::rt_samples(n),
         _ => flags &= !crate::dxilconv::rw::RT_SAMPLES,
@@ -903,13 +913,13 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     };
     // M4DX_PSO_STAGES: the converted shader from memory, or convert it holding its slot (concurrent
     // requests for it wait). Debug replacement and dumps bypass the memo (they're read per call).
-    let memo = pre_key.filter(|_| stage_memo_cap() > 0 && std::env::var_os("M4DX_SHADER_REPLACE").is_none() && std::env::var_os("M4DX_SHADER_DUMP").is_none() && std::env::var_os("M4DX_DUMP_REFLECTION").is_none()).map(stage_slot);
+    let memo = pre_key.as_ref().filter(|_| stage_memo_cap() > 0 && std::env::var_os("M4DX_SHADER_REPLACE").is_none() && std::env::var_os("M4DX_SHADER_DUMP").is_none() && std::env::var_os("M4DX_DUMP_REFLECTION").is_none()).map(|k| stage_slot(k.id));
     let mut held = memo.as_ref().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
     if let Some(s) = held.as_ref().and_then(|g| (**g).clone()) {
         crate::stats::count(crate::stats::STAGE_MEMO_HIT, 1);
         return Ok(s);
     }
-    let c = match pre_key.and_then(|k| crate::stats::timed(crate::stats::MSC_CACHE_LOAD, || crate::shader_cache::load(k))) {
+    let c = match pre_key.as_ref().and_then(|k| crate::stats::timed(crate::stats::MSC_CACHE_LOAD, || crate::shader_cache::load(k))) {
         Some(c) => {
             crate::stats::count(crate::stats::MSC_CACHE_HIT, 1);
             c
@@ -920,7 +930,7 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
                     crate::msc_dump::failure(hash, e, &rootsig.map_or(String::new(), |r| r.src.describe()), &crate::sig::bindings(code).map_or(String::new(), |b| describe_bindings(&b)));
                 }
             })?;
-            if let Some(k) = pre_key {
+            if let Some(k) = &pre_key {
                 crate::shader_cache::store(k, &c);
             }
             c
@@ -1282,24 +1292,57 @@ impl Pipeline {
         } else {
             (vs_code, Some(p.topology_type).filter(|t| (1..=3).contains(t)))
         };
-        let so_unsupported = !so_entries.is_empty() && (!gs_code.is_empty() || so_topology.is_none());
-        if so_unsupported {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                eprintln!("m4dx: stream output from an application GS, or with an undefined topology type, is not supported yet (ignored)")
-            });
+        let mut strides = [0u32; 4];
+        for i in 0..(p.so_stride_count as usize).min(4) {
+            strides[i] = p.so_strides[i];
         }
-        let (so_gs, so_state, rootsig) = if so_entries.is_empty() || so_unsupported {
+        // An application GS: instrument it to stage its stream-0 vertices (sogs.rs).
+        let app_gs = if so_entries.is_empty() || gs_code.is_empty() {
+            None
+        } else {
+            match crate::sogs::instrument(gs_code, so_entries, &strides) {
+                Ok(i) => Some(i),
+                Err(e) => {
+                    eprintln!("m4dx: stream output after this application GS is not supported ({e}; ignored)");
+                    None
+                }
+            }
+        };
+        let so_unsupported = !so_entries.is_empty() && app_gs.is_none() && (!gs_code.is_empty() || so_topology.is_none());
+        if so_unsupported && gs_code.is_empty() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("m4dx: stream output with an undefined topology type is not supported yet (ignored)"));
+        }
+        // Instanced SO draws are split per instance (queue.rs emu_draw), so primitives land in
+        // instance order: the GS can't see the draw instance. SV_InstanceID then takes the
+        // instance from the info buffer, and per-instance vertex data must step by 1 (the split
+        // draws move the start instance).
+        let so_active = app_gs.is_some() || (!so_entries.is_empty() && !so_unsupported);
+        let inputs_step_1 = slice::<wire::m4dx_input_element>(p.input, p.input_count).iter().all(|e| e.per_instance == 0 || e.step_rate == 1);
+        let (offset_vs, split_instances) = if so_active && inputs_step_1 {
+            match crate::sogs::offset_instance_id(vs_code) {
+                Ok(v) => (v, true),
+                Err(e) => {
+                    eprintln!("m4dx: stream output: SV_InstanceID can't be offset ({e}); instanced SO draws stay unordered");
+                    (None, false)
+                }
+            }
+        } else {
+            (None, false)
+        };
+        let vs_code: &[u8] = offset_vs.as_deref().unwrap_or(vs_code);
+        let (so_gs, so_state, rootsig) = if let Some(g) = app_gs {
+            let rs = rootsig.as_ref().ok_or("stream output needs a root signature")?;
+            let derived = Arc::new(rs.with_root_uavs(crate::so::EXTRA_UAVS, crate::so::SPACE)?);
+            let app = crate::so::AppGs { entries: g.entries, record_bytes: g.record_bytes, verts: g.verts, max_records: g.max_records };
+            (Some(g.dxil), Some((crate::so::SoState { strides, verts: g.verts, app_gs: Some(app), split_instances }, rs.param_count())), Some(derived))
+        } else if so_entries.is_empty() || so_unsupported {
             (None, None, rootsig)
         } else {
             let rs = rootsig.as_ref().ok_or("stream output needs a root signature")?;
             let derived = Arc::new(rs.with_root_uavs(crate::so::EXTRA_UAVS, crate::so::SPACE)?);
             let sig = crate::so::output_signature(so_source).ok_or("no VS/DS output signature")?;
             let so_topology = so_topology.unwrap_or(3);
-            let mut strides = [0u32; 4];
-            for i in 0..(p.so_stride_count as usize).min(4) {
-                strides[i] = p.so_strides[i];
-            }
             let rasterize = p.so_rasterized_stream == 0;
             let hlsl = crate::so::passthrough_gs(&sig, so_topology, so_entries, &strides, rasterize)?;
             if crate::env_flags::trace() {
@@ -1311,7 +1354,7 @@ impl Pipeline {
                 2 => 2,
                 _ => 3,
             };
-            (Some(dxil), Some((crate::so::SoState { strides, verts }, rs.param_count())), Some(derived))
+            (Some(dxil), Some((crate::so::SoState { strides, verts, app_gs: None, split_instances }, rs.param_count())), Some(derived))
         };
         if let Some(g) = &so_gs {
             gs_code = g;
@@ -1510,6 +1553,7 @@ impl Pipeline {
         };
         let state = &vs.reflection["state"];
         let needs_draw_params = state["needs_draw_params"].as_bool().unwrap_or(false);
+        let mut vb_slots = 0u32;
         let (state, emu, vdesc) = if emulated {
             let stage_in_lib = vs.stage_in.as_ref().ok_or("no stage-in function")?;
             let stage_in = function(stage_in_lib, "irconverter_stage_in_shader", None)
@@ -1584,6 +1628,11 @@ impl Pipeline {
                 })
             };
             set_attachments!(&d, p, blend, rts, dual, renderable, depth_fmt, atoc);
+            // SO after an application GS with no rasterized stream (or another than 0): the GS
+            // still emits to the rasterizer, so turn rasterization off.
+            if so_state.as_ref().is_some_and(|(s, _)| s.app_gs.is_some()) && p.so_rasterized_stream != 0 {
+                d.setRasterizationEnabled(false);
+            }
             let d = VariantDesc::Mesh(d);
             let state = render_state(device, &d, key, "mesh pipeline")?;
             dump("mesh");
@@ -1618,6 +1667,7 @@ impl Pipeline {
                     let ty = vs_inputs.iter().find(|s| format!("{}{}", s.name, s.index).eq_ignore_ascii_case(name)).map(|s| s.component_type);
                     let fmt = ty.map_or(fmt, |t| retype_vertex_format(fmt, t));
                     let buffer = VERTEX_BUFFER_BASE + e.slot as usize;
+                    vb_slots |= 1 << e.slot;
                     let att = unsafe { vd.attributes().objectAtIndexedSubscript(STAGE_IN_ATTRIBUTE_BASE + index) };
                     att.setFormat(fmt);
                     unsafe {
@@ -1685,6 +1735,7 @@ impl Pipeline {
         let depth_variants = vdesc.map(|desc| Box::new(DepthVariants { depth_stencil: ds_states(), cache: std::sync::Mutex::new((desc, Vec::new())), key }));
 
         Ok(Pipeline {
+            device: device.clone(),
             state,
             depth_stencil,
             cull: match p.cull_mode {
@@ -1698,6 +1749,7 @@ impl Pipeline {
             depth_clip: p.depth_clip != 0,
             rootsig,
             needs_draw_params,
+            vb_slots,
             skip,
             rt_formats: std::array::from_fn(|i| if i < p.rt_count as usize { p.rt_formats[i] } else { 0 }),
             sample_count: p.sample_count.max(1),
@@ -1729,6 +1781,8 @@ fn cstr(b: &[core::ffi::c_char]) -> &str {
 
 /// A compute pipeline state (CS through MSC).
 pub struct ComputePipeline {
+    /// Its release waits for the GPU there (Device::release_after_gpu).
+    pub device: Arc<Device>,
     /// Ready at creation, or still compiling with M4DX_PSO_DEFER (pso_defer.rs; `get` waits).
     pub state: crate::pso_defer::Lazy<ProtocolObject<dyn MTLComputePipelineState>>,
     pub tg_size: MTLSize,
@@ -1784,6 +1838,7 @@ impl ComputePipeline {
         let uav = RootSig::uav_use(rootsig.as_deref(), &[(code, None)], false);
         let srv = if crate::uavres::enabled() { RootSig::srv_use(rootsig.as_deref(), &[(code, None)]) } else { Default::default() };
         Ok(ComputePipeline {
+            device: device.clone(),
             state,
             tg_size: MTLSize { width: x.max(1) as _, height: y.max(1) as _, depth: z.max(1) as _ },
             rootsig,

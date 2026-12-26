@@ -15,7 +15,7 @@ use objc2_metal::*;
 
 use crate::device::{Buffer, Device, Mtl};
 use crate::handles;
-use crate::pipeline::{ComputePipeline, MAX_VERTEX_BUFFERS, Pipeline, RootSig, VERTEX_BUFFER_BASE};
+use crate::pipeline::{ComputePipeline, Pipeline, RootSig, VERTEX_BUFFER_BASE};
 use crate::wire;
 
 pub struct Queue {
@@ -71,6 +71,8 @@ pub struct QueueState {
     tl: Arc<crate::gpuevent::Timeline>,
     /// A queue Wait was encoded after the last commit.
     waited: bool,
+    /// The next commit waits for `timeline` to reach this too (`Queue::order_across_wait`); 0: nothing to wait for.
+    own_wait: u64,
     /// M4DX_GPU_EVENT: the last value `timeline` was signalled with (only for Signals that signal a fence's shared event).
     tl_signalled: u64,
     next_value: u64,
@@ -88,8 +90,9 @@ pub struct QueueState {
     inflight: Vec<(Arc<Encoded>, u64)>,
     /// M4DX_QUEUE_THREADS: the state the chunk of a call starting at a list began with last time a
     /// call with as many lists was cut there, keyed by (lists, first list): a helper thread encodes the
-    /// chunk from it (`ChunkIn`), and the chunk is committed only if the actual state matches.
-    chunk_hist: std::collections::HashMap<(usize, usize), ChunkIn>,
+    /// chunk from it (`ChunkIn`), and the chunk is committed only if the actual state matches. With M4DX_TUNE=1
+    /// only the cuts where it usually does go to a helper (tune.rs).
+    chunk_hist: crate::tune::Cuts<ChunkIn>,
     /// M4DX_WAIT_CHECK=1: an event this queue signals right after each Wait, and its last value (`wait_check`).
     wait_probe: Option<(Mtl<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
     /// Fence events this queue encoded a Wait or Signal on, kept alive until the GPU is past the operation (`hold`).
@@ -130,6 +133,38 @@ fn nserror_text(e: &objc2_foundation::NSError, depth: usize) -> String {
     s
 }
 
+/// A queue the app releases while its work runs. The test moves the timeline itself: no GPU work.
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+    use crate::handles::{Object, into_handle, release};
+
+    #[test]
+    fn a_released_queue_outlives_its_work() {
+        let device = Arc::new(Device::create().expect("Metal device"));
+        let q = Arc::new(Queue::create(&device).expect("queue"));
+        let alive = Arc::downgrade(&q);
+        let tl = {
+            let st = q.lock();
+            st.submitted.store(1, std::sync::atomic::Ordering::Release); // one commit, not finished
+            q.timeline(&st)
+        };
+        unsafe { release(into_handle(Object::Queue(q))) };
+        assert!(alive.upgrade().is_some(), "freed with work still running");
+        device.reap_released();
+        assert!(alive.upgrade().is_some(), "freed by the next submit with work still running");
+        tl.complete(1);
+        device.reap_released();
+        assert!(alive.upgrade().is_none(), "kept after its work finished");
+
+        // With nothing running it goes at once.
+        let q = Arc::new(Queue::create(&device).expect("queue"));
+        let alive = Arc::downgrade(&q);
+        unsafe { release(into_handle(Object::Queue(q))) };
+        assert!(alive.upgrade().is_none(), "an idle queue is kept");
+    }
+}
+
 #[cfg(test)]
 mod nserror_tests {
     use objc2_foundation::{NSDictionary, NSError, NSString, NSUnderlyingErrorKey};
@@ -154,6 +189,9 @@ const UPLOAD_CHUNK: u64 = 1 << 20;
 pub type CommitTimingHook = Box<dyn Fn(u64, f64, f64, usize) + Send + std::marker::Sync>;
 pub static COMMIT_TIMING: std::sync::OnceLock<CommitTimingHook> = std::sync::OnceLock::new();
 pub static COMMIT_TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Frame replay (--cpu-only): commits carry an empty command buffer instead of the encoded ones, so everything but
+/// the GPU work happens. Never set in a game.
+pub static NULL_GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Debug (M4DX_VERIFY_COPIES): a buffer-to-texture copy with a snapshot of its source bytes.
 /// Blit option selecting one plane of a combined depth-stencil texture (none for other formats).
@@ -276,6 +314,19 @@ impl UploadRing {
         self.temps.push((t, retire));
     }
 
+    /// CPU-visible scratch of any size: (cpu pointer, gpu address), valid for the command buffer
+    /// being recorded.
+    fn alloc_any(&mut self, device: &Arc<Device>, size: u64, done: u64, retire: u64) -> Option<(*mut u8, u64)> {
+        if size <= UPLOAD_CHUNK {
+            return self.alloc(device, size, done, retire);
+        }
+        self.big.retain(|(_, r)| *r > done);
+        let b = Buffer::create(device, size.next_multiple_of(4096), wire::M4DX_HEAP_UPLOAD)?;
+        let r = (b.cpu_ptr as *mut u8, b.gpu_va);
+        self.big.push((b, retire));
+        Some(r)
+    }
+
     /// GPU scratch memory for staged copies: (buffer, offset), valid for the command buffer being recorded.
     fn scratch(&mut self, device: &Arc<Device>, size: u64, done: u64, retire: u64) -> Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u64)> {
         if size <= UPLOAD_CHUNK {
@@ -316,7 +367,7 @@ impl Queue {
             enc: Encoder::create(device)?,
             deferred: Arc::new(Deferred::default()),
             idle: Default::default(),
-            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, tl_signalled: 0, next_value: 0, texinit: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new(), wait_probe: None, held: Vec::new() }),
+            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, own_wait: 0, tl_signalled: 0, next_value: 0, texinit: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: crate::tune::Cuts::new(crate::tune::on()), wait_probe: None, held: Vec::new() }),
         })
     }
 
@@ -444,8 +495,8 @@ impl Queue {
                 });
                 let mut st = self.lock_now();
                 match go {
-                    crate::gate::Go::Gpu { ev, .. } => self.wait_gpu_event(&mut st, &ev, v),
-                    crate::gate::Go::Encoded => self.wait_shared_event(&mut st, &f, &ev, v),
+                    crate::gate::Go::Gpu { ev, .. } if crate::gpuevent::waits() => self.wait_gpu_event(&mut st, &ev, v),
+                    crate::gate::Go::Gpu { .. } | crate::gate::Go::Encoded => self.wait_shared_event(&mut st, &f, &ev, v),
                     crate::gate::Go::Reached | crate::gate::Go::Ungated => self.wait_gpu(&mut st, &f, &ev, v),
                 }
             }
@@ -475,15 +526,24 @@ impl Queue {
 
     /// `wait_gpu` on the fence's shared event.
     fn wait_shared_event(&self, st: &mut QueueState, f: &crate::device::Fence, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
-        st.waited = true;
         if crate::gpuevent::on() {
             crate::passlog::line(|| format!("Ws {value} {}", event.signaledValue()));
             f.note_shared_wait(event, value);
-            if event.signaledValue() < value {
-                self.flush_before_wait(st);
-            }
         }
+        // Reached already: later commits may start now, so nothing goes on the Metal queue. (A shared event's value is signalled
+        // after the work before the signal. If a rewind lowers the fence later, the Wait was fulfilled before.)
+        if event.signaledValue() >= value {
+            crate::stats::count(crate::stats::WAITS_REACHED, 1);
+            return;
+        }
+        st.waited = true;
+        if crate::gpuevent::on() {
+            self.flush_before_wait(st);
+        }
+        self.order_across_wait(st);
         crate::stats::count(crate::stats::SHARED_WAITS, 1);
+        #[cfg(test)]
+        crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("wait shared {:x} {value} (at {})", event as *const _ as *const u8 as usize & 0xffffff, event.signaledValue()));
         self.mtl.waitForEvent_value(ProtocolObject::from_ref(event), value);
         Self::hold(st, event, None);
         if wait_check() {
@@ -498,6 +558,9 @@ impl Queue {
         crate::stats::count(crate::stats::GPU_EVENT_WAITS, 1);
         crate::passlog::line(|| format!("Wg {value}"));
         self.flush_before_wait(st);
+        self.order_across_wait(st);
+        #[cfg(test)]
+        crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("wait gpuev {:x} {value}", ev as *const _ as *const u8 as usize & 0xffffff));
         self.mtl.waitForEvent_value(ev, value);
     }
 
@@ -565,8 +628,23 @@ impl Queue {
     /// Unlike an ID3D12CommandQueue::Wait this doesn't set `waited`: with M4DX_GPU_EVENT a fence signalled right after
     /// (DXGI's frame-latency fence, after every Present) may complete before the wait resolves, as no app work is
     /// behind it, and every later commit still waits. Setting it would add an empty commit to almost every frame.
-    pub(crate) fn wait_event_locked(&self, _st: &mut QueueState, event: &ProtocolObject<dyn MTLEvent>, value: u64) {
+    pub(crate) fn wait_event_locked(&self, st: &mut QueueState, event: &ProtocolObject<dyn MTLEvent>, value: u64) {
+        self.order_across_wait(st);
         self.mtl.waitForEvent_value(event, value);
+    }
+
+    /// Call before a waitForEvent that may not be reached yet. Measured on Apple8, against what MTL4CommandEncoder.h promises for queue
+    /// barriers ("all work prior" on the queue): a barrier doesn't always order a commit after an earlier one of the same queue when an
+    /// unresolved waitForEvent stands between them. The later one can run before the earlier one is done, more often with a
+    /// queue signal behind the earlier one, but also without (bench/sigvis.m, research/queue_stall.md). So the next commit also waits for the queue's own timeline to reach the last commit before
+    /// the wait, unless the CPU knows by then that it is done.
+    pub(crate) fn order_across_wait(&self, st: &mut QueueState) {
+        if st.tl.value() < st.next_value {
+            if crate::gpuevent::on() {
+                self.signal_pending_on_gpu(st, false);
+            }
+            st.own_wait = st.next_value;
+        }
     }
 
     /// The CPU's view of this queue's timeline (value N: the Nth commit has completed).
@@ -609,10 +687,14 @@ impl Queue {
                 }
             }
             for ev in &evs {
+                #[cfg(test)]
+                crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("signal gpuev {:x} {value} after {}", &*ev.0 as *const _ as *const u8 as usize & 0xffffff, st.next_value));
                 self.mtl.signalEvent_value(ev, value);
             }
             crate::stats::count(crate::stats::GPU_EVENT_SIGNALS, evs.len() as u64);
             if !shared {
+                #[cfg(test)]
+                crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("forward {:x} {value} after {}", &*f.event() as *const _ as *const u8 as usize & 0xffffff, st.next_value));
                 st.tl.forward(st.next_value, f.forward_target(value), value);
                 return;
             }
@@ -625,6 +707,8 @@ impl Queue {
             crate::passlog::line(|| format!("Gs {value}"));
         }
         let ev = f.begin_gpu_signal(value, &st.tl, st.next_value, st.waited);
+        #[cfg(test)]
+        crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("signal shared {:x} {value} after {}", &*ev as *const _ as *const u8 as usize & 0xffffff, st.next_value));
         self.mtl.signalEvent_value(ProtocolObject::from_ref(&*ev), value);
         crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
         Self::hold(st, &ev, Some(value));
@@ -661,6 +745,8 @@ impl Queue {
         for (target, v) in st.tl.take_unsignalled_forwards(st.next_value) {
             let (ev, below) = crate::device::Fence::begin_gpu_signal_state(&target, v, &st.tl, st.next_value, false);
             if below {
+                #[cfg(test)]
+                crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("signal shared {:x} {v} (flush) after {}", &*ev as *const _ as *const u8 as usize & 0xffffff, st.next_value));
                 self.mtl.signalEvent_value(ProtocolObject::from_ref(&*ev), v);
                 crate::stats::count(crate::stats::SHARED_SIGNALS, 1);
                 Self::hold(st, &ev, Some(v));
@@ -680,7 +766,10 @@ impl Queue {
     /// on the GPU yet (whatever else waits for held-back feedback, allocator and upload-ring reuse, deferred releases,
     /// only waits longer). M4DX_GPU_EVENT_FLUSH=0: off.
     fn flush_before_wait(&self, st: &mut QueueState) {
-        if !crate::gpuevent::flush_on() || st.tl.value() >= st.next_value || !st.tl.has_unsignalled_forwards() {
+        // Not left out when only `tl.value()` says the GPU is done: a Signal on the shared path has signalled the timeline event on
+        // the GPU then, and forwards registered after it (a second fence, the same commit) still need the feedback, which the
+        // Wait would hold back (queue_fuzz.rs, `a_forward_behind_a_shared_signal`).
+        if !crate::gpuevent::flush_on() || !st.tl.has_unsignalled_forwards() {
             return;
         }
         crate::stats::count(crate::stats::GPU_EVENT_WAIT_FLUSHES, 1);
@@ -754,7 +843,10 @@ impl Queue {
         if list_sync_full() || barrier_mode() == 2 {
             return false;
         }
-        !(ecl_idle_skip() && st.tl.value() >= st.next_value)
+        let idle = ecl_idle_skip() && st.tl.value() >= st.next_value;
+        #[cfg(test)]
+        crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("list after {}: barrier {}", st.next_value, !idle));
+        !idle
     }
 
     /// Ends and commits a command buffer started with `begin`, then advances the timeline.
@@ -775,6 +867,21 @@ impl Queue {
         self.commit_ended_span(st, cbs, None)
     }
 
+    /// NULL_GPU: a command buffer with nothing in it. The last 256 stay alive, longer than any is in flight.
+    #[allow(clippy::type_complexity)]
+    fn empty_command_buffer(&self) -> Option<Retained<ProtocolObject<dyn MTL4CommandBuffer>>> {
+        static KEEP: Mutex<std::collections::VecDeque<(Mtl<ProtocolObject<dyn MTL4CommandBuffer>>, Mtl<ProtocolObject<dyn MTL4CommandAllocator>>)>> = Mutex::new(std::collections::VecDeque::new());
+        let (cb, al) = (self.device.mtl.newCommandBuffer()?, self.device.mtl.newCommandAllocator()?);
+        cb.beginCommandBufferWithAllocator(&al);
+        cb.endCommandBuffer();
+        let mut k = KEEP.lock().unwrap_or_else(|e| e.into_inner());
+        k.push_back((Mtl(cb.clone()), Mtl(al)));
+        if k.len() > 256 {
+            k.pop_front();
+        }
+        Some(cb)
+    }
+
     fn commit_ended_span(&self, st: &mut QueueState, cbs: &[&ProtocolObject<dyn MTL4CommandBuffer>], span: Option<usize>) {
         if cbs.is_empty() {
             return;
@@ -783,9 +890,21 @@ impl Queue {
         self.device.commit_residency();
         // New targets are cleared before anything can read them.
         if let Some((ev, v)) = crate::texinit::before_commit(&self.device, &mut st.texinit) {
+            self.order_across_wait(st);
             self.mtl.waitForEvent_value(ProtocolObject::from_ref(&*ev), v);
         }
+        let own = std::mem::take(&mut st.own_wait);
+        if own > st.tl.value() {
+            crate::stats::count(crate::stats::OWN_WAITS, 1);
+            #[cfg(test)]
+            crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("wait own {own}"));
+            self.mtl.waitForEvent_value(ProtocolObject::from_ref(&*st.timeline.0), own);
+        }
         let mut ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(*c)).collect();
+        let empty = if NULL_GPU.load(std::sync::atomic::Ordering::Relaxed) { self.empty_command_buffer() } else { None };
+        if let Some(cb) = &empty {
+            ptrs = vec![NonNull::from(&**cb)];
+        }
         // GPU-side failures (faults, invalid resources) are otherwise silent: log the first ones.
         let opts = MTL4CommitOptions::new();
         // Frame replay: GPU start/end of every commit, tagged with the frame it was committed in.
@@ -807,6 +926,8 @@ impl Queue {
                 crate::timestamps::completed(b);
             }
             // After the timestamp jobs: a fence forwarded here has them written.
+            #[cfg(test)]
+            crate::queue_fuzz::trace::done(who.0, who.1, unsafe { fb.as_ref() });
             if let Some((t, v)) = &tl {
                 t.complete(*v);
             }
@@ -844,6 +965,8 @@ impl Queue {
         }
         crate::stats::count(crate::stats::COMMITS, 1);
         st.next_value += 1;
+        #[cfg(test)]
+        crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("commit {}", st.next_value));
         crate::faultlog::rec(crate::faultlog::Ev::Commit, self as *const Self as u64, st.next_value, ptrs.len() as u64);
         for cb in cbs {
             crate::faultlog::cb_commit(cb, self as *const Self as u64, st.next_value);
@@ -941,22 +1064,26 @@ impl Queue {
         };
         let ecl_at = |undef: crate::discard::Undef, list: usize| scan.as_ref().map(|s| crate::discard::Ecl { undef, scan: s.clone(), base: bases[list] });
         let fresh = || ChunkIn { tail: tailed.then(SyncTail::default), undef: crate::discard::Undef::default() };
+        let n = streams.len();
+        let last = ranges.len() - 1;
+        // Per chunk after the first: the start state for a helper, None if this thread encodes it (M4DX_TUNE).
+        let guesses: Vec<Option<ChunkIn>> = ranges[1..].iter().map(|r| st.chunk_hist.guess((n, r.start), fresh)).collect();
         // Every context first: once a job is queued this call must not return before taking it back.
-        let mut ctxs: Vec<EncodeContext> = Vec::with_capacity(ranges.len() - 1);
-        while ctxs.len() < ranges.len() - 1 {
+        let sent = guesses.iter().flatten().count();
+        let mut ctxs: Vec<EncodeContext> = Vec::with_capacity(sent);
+        while ctxs.len() < sent {
             match st.ctxs.iter().position(|(_, r)| *r <= done) {
                 Some(i) => ctxs.push(st.ctxs.swap_remove(i).0),
                 None => ctxs.push(EncodeContext::create(&self.device).ok_or("no encode context")?),
             }
         }
-        let n = streams.len();
-        let last = ranges.len() - 1;
-        let jobs: Vec<Arc<ChunkJob>> = ranges[1..]
+        let mut ctxs = ctxs.into_iter();
+        let jobs: Vec<Option<Arc<ChunkJob>>> = ranges[1..]
             .iter()
             .enumerate()
-            .zip(ctxs)
-            .map(|((k, r), ctx)| {
-                let guess = st.chunk_hist.get(&(n, r.start)).cloned().unwrap_or_else(fresh);
+            .zip(guesses)
+            .map(|((k, r), guess)| {
+                let (guess, ctx) = (guess?, ctxs.next()?);
                 let job = Arc::new(ChunkJob {
                     st: Mutex::new(ChunkState::Queued(ctx)),
                     cv: std::sync::Condvar::new(),
@@ -968,7 +1095,7 @@ impl Queue {
                 });
                 let j = job.clone();
                 crate::encode_pool::helper(Box::new(move || j.run()));
-                job
+                Some(job)
             })
             .collect();
         crate::stats::count(crate::stats::QUEUE_CHUNKS, jobs.len() as u64);
@@ -977,8 +1104,8 @@ impl Queue {
         let first = fresh();
         let mut err = self.encode_chunk_here(&mut st, &streams[ranges[0].clone()], ecl_barrier, first.tail, ecl_at(first.undef, 0), false);
         let mut back: Vec<EncodeContext> = Vec::with_capacity(jobs.len());
-        for (job, r) in jobs.iter().zip(&ranges[1..]) {
-            let taken = {
+        for (k, (job, r)) in jobs.iter().zip(&ranges[1..]).enumerate() {
+            let taken = job.as_ref().map(|job| {
                 let mut g = job.st.lock().unwrap_or_else(|e| e.into_inner());
                 if matches!(*g, ChunkState::Running) {
                     let t = std::time::Instant::now();
@@ -989,25 +1116,37 @@ impl Queue {
                     crate::stats::add_time(crate::stats::QUEUE_PAR_WAIT, t.elapsed().as_nanos() as u64);
                 }
                 std::mem::replace(&mut *g, ChunkState::Taken)
+            });
+            let (res, ts, held) = match taken {
+                None => (None, None, None),
+                Some(ChunkState::Queued(ctx)) => {
+                    back.push(ctx);
+                    (None, None, None)
+                }
+                Some(ChunkState::Done(ctx, res, ts, held)) => {
+                    back.push(ctx);
+                    (Some(res), ts, Some(held))
+                }
+                Some(ChunkState::Running | ChunkState::Taken) => continue,
             };
-            let (ctx, res, ts, held) = match taken {
-                ChunkState::Queued(ctx) => (ctx, None, None, None),
-                ChunkState::Done(ctx, res, ts, held) => (ctx, Some(res), ts, Some(held)),
-                ChunkState::Running | ChunkState::Taken => continue,
-            };
-            back.push(ctx);
             let Ok(prev) = err else { continue };
             // What this chunk actually starts from: the previous chunk's end state.
             let input = ChunkIn { tail: prev.tail, undef: prev.undef };
-            st.chunk_hist.insert((n, r.start), input.clone());
             let here = |q: &Queue, st: &mut QueueState, input: ChunkIn| {
-                q.encode_chunk_here(st, &streams[r.clone()], false, input.tail, ecl_at(input.undef, r.start), job.last)
+                q.encode_chunk_here(st, &streams[r.clone()], false, input.tail, ecl_at(input.undef, r.start), k + 1 == last)
             };
             // M4DX_TS_MODE=cpu: the chunk's timestamp work applied in queue order, if it still holds.
-            let spec_ok = matches!(res, Some(Ok(_))) && !prev.carried && input == job.input && crate::timestamps::spec_apply(ts);
-            if matches!(res, Some(Ok(_))) && !spec_ok {
-                crate::stats::barrier_kind(Self::spec_miss_why(prev.carried, &input, &job.input), 0, 0);
+            let encoded = job.as_ref().filter(|_| matches!(res, Some(Ok(_))));
+            let spec_ok = encoded.is_some_and(|j| !prev.carried && input == j.input) && crate::timestamps::spec_apply(ts);
+            if let Some(j) = encoded.filter(|_| !spec_ok) {
+                crate::stats::barrier_kind(Self::spec_miss_why(prev.carried, &input, &j.input), 0, 0);
             }
+            // M4DX_TUNE: was the guess right, sent or not?
+            let right = !prev.carried && st.chunk_hist.expected((n, r.start), &input);
+            if job.is_none() {
+                crate::stats::count(if right { crate::stats::TUNE_KEPT_RIGHT } else { crate::stats::TUNE_KEPT_WRONG }, 1);
+            }
+            st.chunk_hist.learn((n, r.start), input.clone(), right, right && res.is_some() && !spec_ok);
             // M4DX_STATS: count the helper's encode only if it is committed.
             match held {
                 Some(h) if spec_ok => h.apply(),
@@ -1603,11 +1742,26 @@ fn new_cenc(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &'static str) -> Op
     cb.computeCommandEncoder()
 }
 
+/// M4DX_ECL_WIDE=1 (opt-in): the ExecuteCommandLists barrier names every stage on both of its sides. Without it its two
+/// barriers meet in the compute stages of an encoder that is mostly empty, and Metal doesn't combine barriers through a
+/// stage without work: on an M2 Pro the next call's vertex shaders then don't wait for the calls before
+/// (research/lost_waits.md, bench/relaybarrier.m). The same for the barrier at the end of a list encoded on its own
+/// (`encode_tail_barrier`) and for the encoders around MetalFX's scaler (upscale.rs).
+fn ecl_wide() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_ECL_WIDE").is_ok_and(|v| v.trim() == "1"))
+}
+
+pub(crate) fn ecl_stages() -> MTLStages {
+    if ecl_wide() { MTLStages::All } else { MTLStages::Dispatch | MTLStages::Blit }
+}
+
 /// The ExecuteCommandLists barrier encoder (see `Queue::ecl_barrier`), at the start of `cb`.
 fn encode_ecl_barrier(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> Option<()> {
     let enc = new_cenc(cb, "ecl")?;
-    enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Dispatch | MTLStages::Blit, MTL4VisibilityOptions::Device);
-    enc.barrierAfterStages_beforeQueueStages_visibilityOptions(MTLStages::Dispatch | MTLStages::Blit, MTLStages::All, MTL4VisibilityOptions::Device);
+    let here = ecl_stages();
+    enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, here, MTL4VisibilityOptions::Device);
+    enc.barrierAfterStages_beforeQueueStages_visibilityOptions(here, MTLStages::All, MTL4VisibilityOptions::Device);
     enc.endEncoding();
     Some(())
 }
@@ -1625,7 +1779,7 @@ thread_local! {
 /// then makes all later work wait for it (the producer barrier, Interp::ecl_cenc), as the empty encoder's did.
 fn ecl_open(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> Result<(), &'static str> {
     let enc = new_cenc(cb, "ecl").ok_or("no compute encoder")?;
-    enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, MTLStages::Dispatch | MTLStages::Blit, MTL4VisibilityOptions::Device);
+    enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::All, ecl_stages(), MTL4VisibilityOptions::Device);
     let old = ECL_OPEN.with(|e| e.borrow_mut().replace((cb as *const _ as *const u8 as usize, enc)));
     debug_assert!(old.is_none());
     Ok(())
@@ -1643,7 +1797,7 @@ fn ecl_take(cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> Option<Retained<Proto
 /// Ends an `ecl_open` encoder no list took (none should be left; before `cb` ends).
 fn ecl_close(cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
     if let Some(enc) = ecl_take(cb) {
-        enc.barrierAfterStages_beforeQueueStages_visibilityOptions(MTLStages::Dispatch | MTLStages::Blit, MTLStages::All, MTL4VisibilityOptions::Device);
+        enc.barrierAfterStages_beforeQueueStages_visibilityOptions(ecl_stages(), MTLStages::All, MTL4VisibilityOptions::Device);
         enc.endEncoding();
     }
 }
@@ -1659,7 +1813,8 @@ fn encode_tail_barrier(cb: &ProtocolObject<dyn MTL4CommandBuffer>, after: MTLSta
     let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
     let here = MTLStages::Dispatch | MTLStages::Blit;
     crate::passlog::ev(|| format!("E {:x} {:x}", after.0, before.0));
-    barrier("tail", e, after, here);
+    // M4DX_ECL_WIDE: names the later stages itself, instead of reaching them through this empty encoder.
+    barrier("tail", e, after, if ecl_wide() { here | before } else { here });
     crate::stats::count(crate::stats::BARRIERS, 1);
     crate::stats::barrier_kind("tail_end", here.bits() as u64, before.bits() as u64);
     e.barrierAfterStages_beforeQueueStages_visibilityOptions(here, before, vis);
@@ -2215,6 +2370,8 @@ impl Encoder {
             }
             records += 1;
             it.pos = base + index;
+            #[cfg(test)]
+            sync_fuzz::at(it.pos);
             index += 1;
             // The record is an EndQuery(TIMESTAMP) that ended the previous list's carried render pass
             // (stats::TS_AT_CARRY; with M4DX_TS_INLINE the pass stays open until the stamp is in it).
@@ -2355,17 +2512,22 @@ impl Encoder {
                         let slot = c.start as usize + i;
                         if slot < it.vbs.len() {
                             it.vbs[slot] = c.vb[i];
+                            if c.vb[i].size == 0 {
+                                it.vbs[slot].gpu_va = 0; // D3D12: size 0 is a null view, its address is ignored
+                            }
                         }
                     }
                 }
                 wire::M4DX_OP_DRAW => {
                     let c = read::<wire::m4dx_cmd_draw>(rec)?;
+                    it.so_draw = (c.vertex_count, c.instance_count);
                     if self.prepare_draw(cb, &mut it, up, done, retire) {
                         if let Some(emu) = it.pipeline.as_ref().and_then(|p| p.emu) {
                             self.emu_draw(cb, &mut it, up, done, retire, emu, None, c.vertex_count, c.instance_count, c.start_vertex, c.start_instance)?;
                             bytes = &bytes[size..];
                             continue;
                         }
+                        it.pstats_draw(c.vertex_count, c.instance_count);
                         self.bind_draw_params(&mut it, up, done, retire, [c.vertex_count, c.instance_count, c.start_vertex, c.start_instance, 0], 0);
                         let enc = it.enc.as_ref().unwrap();
                         let t = crate::stats::ops_enabled().then(std::time::Instant::now);
@@ -2399,6 +2561,7 @@ impl Encoder {
                             }
                         }
                     }
+                    it.so_draw = (c.index_count, c.instance_count);
                     if ib.gpu_va != 0 && self.prepare_draw(cb, &mut it, up, done, retire) {
                         if let Some(emu) = it.pipeline.as_ref().and_then(|p| p.emu) {
                             let indexed = Some((index_is_32(ib.format), ib.gpu_va, c.start_index, c.base_vertex as i32));
@@ -2406,6 +2569,7 @@ impl Encoder {
                             bytes = &bytes[size..];
                             continue;
                         }
+                        it.pstats_draw(c.index_count, c.instance_count);
                         let (ty, isz) = if !index_is_32(ib.format) { (MTLIndexType::UInt16, 2u64) } else { (MTLIndexType::UInt32, 4u64) };
                         self.bind_draw_params(
                             &mut it, up, done, retire,
@@ -2689,6 +2853,11 @@ impl Encoder {
                         }
                     }
                     it.end_encoder();
+                    if c.kind == wire::M4DX_QUERY_PSTATS_BEGIN || c.kind == wire::M4DX_QUERY_PSTATS_END {
+                        self.pstats_query(cb, &mut it, up, done, retire, &c, &dst)?;
+                        bytes = &bytes[size..];
+                        continue;
+                    }
                     if c.kind == wire::M4DX_QUERY_SO_BEGIN || c.kind == wire::M4DX_QUERY_SO_END {
                         // BeginQuery snapshots the list's SO counters into the slot; EndQuery stores
                         // counters minus that snapshot.
@@ -2876,6 +3045,20 @@ impl Encoder {
                         (base, stride) = (dst, rec_w as u64 * 4);
                         src = (abuf.clone(), aoff);
                     }
+                    // Emulated (mesh) pipelines draw the records from the CPU (emu_indirect), and emu_draw counts them.
+                    let emu = c.kind != wire::M4DX_INDIRECT_DISPATCH && it.pipeline.as_ref().is_some_and(|p| p.emu.is_some());
+                    if !it.pstats.is_empty() && c.max_count > 0 && !emu {
+                        // Records rewritten by indirect_multi have their count applied already.
+                        let count_va = if counted && base == args.gpu_va + c.args_offset + c.draw_offset as u64 {
+                            unsafe { handles::buffer(c.count_buffer) }.map_or(0, |b| b.gpu_va + c.count_offset)
+                        } else {
+                            0
+                        };
+                        let dispatch = c.kind == wire::M4DX_INDIRECT_DISPATCH;
+                        let tg = it.compute.as_ref().filter(|_| dispatch).map_or(0, |p| (p.tg_size.width * p.tg_size.height * p.tg_size.depth) as u32);
+                        let (mode, flags) = if dispatch { (2u32, 0u32) } else { (0, it.pstats_flags()) };
+                        self.pstats_indirect(cb, &mut it, up, done, retire, base, count_va, (stride / 4) as u32, c.max_count, mode, flags, tg)?;
+                    }
                     if c.kind == wire::M4DX_INDIRECT_DISPATCH {
                         it.end_render();
                         // M4DX_PSO_DEFER: `get` waits for the compile; a failed one drops the dispatches.
@@ -2937,15 +3120,40 @@ impl Encoder {
                         ok
                     } {
                         crate::calls::n(crate::calls::K::DrawIndirect, c.max_count as u64);
-                        let enc = it.enc.as_ref().unwrap();
-                        let ib = it.ib;
+                        let mut ib = it.ib;
+                        if c.kind == wire::M4DX_INDIRECT_DRAW_INDEXED && ib.gpu_va == 0 {
+                            // No index buffer: every index reads as 0 (see DRAW_INDEXED). One zero is enough: Metal takes 0
+                            // for indices past the length it is given.
+                            let zeros = self.device.null_vertices().ok_or("null index buffer")?;
+                            ib = wire::m4dx_cmd_set_index_buffer { gpu_va: zeros, size: 4, format: 42, ..ib };
+                        }
+                        // The vertex shader reads its draw arguments (bind_draw_params) from the record itself, as the
+                        // runtime header's IRRuntimeDraw(Indexed)Primitives with an indirect buffer do.
+                        let params = it.pipeline.as_ref().is_some_and(|p| p.needs_draw_params);
+                        if params {
+                            let index_type = match c.kind {
+                                wire::M4DX_INDIRECT_DRAW_INDEXED => 1 + index_is_32(ib.format) as u32,
+                                _ => 0,
+                            };
+                            let (cpu, gpu) = up.alloc(&self.device, 4, done, retire).ok_or("upload ring")?;
+                            unsafe { std::ptr::write_unaligned(cpu as *mut u32, index_type) };
+                            self.tset(gpu, 5);
+                        }
                         for i in 0..c.max_count as u64 {
                             if let Some((t, ts)) = tlabs {
                                 self.tset(t + i * ts, 2);
-                                enc.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
                             }
                             let at = base + i * stride;
+                            if params {
+                                self.tset(at, 4);
+                            }
+                            if params || tlabs.is_some() {
+                                self.bind_render_table(&mut it, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
+                            }
+                            let enc = it.enc.as_ref().unwrap();
                             if c.kind == wire::M4DX_INDIRECT_DRAW_INDEXED {
+                                #[cfg(test)]
+                                tests::INDEX_BUFFERS.with(|v| v.borrow_mut().push((ib.gpu_va, ib.size)));
                                 let ty = if !index_is_32(ib.format) { MTLIndexType::UInt16 } else { MTLIndexType::UInt32 };
                                 unsafe { enc.drawIndexedPrimitives_indexType_indexBuffer_indexBufferLength_indirectBuffer(it.prim(), ty, ib.gpu_va, ib.size as _, at) };
                             } else {
@@ -3232,7 +3440,12 @@ impl Encoder {
                         self.encode_clear_dsv(cb, &mut it.sync, &c);
                     }
                 }
-                wire::M4DX_OP_SET_INDEX_BUFFER => it.ib = read::<wire::m4dx_cmd_set_index_buffer>(rec)?,
+                wire::M4DX_OP_SET_INDEX_BUFFER => {
+                    it.ib = read::<wire::m4dx_cmd_set_index_buffer>(rec)?;
+                    if it.ib.size == 0 {
+                        it.ib.gpu_va = 0; // a null view, its address is ignored
+                    }
+                }
                 wire::M4DX_OP_SET_ROOT_SIGNATURE => {
                     let c = read::<wire::m4dx_cmd_root_handle>(rec)?;
                     let rs = unsafe { handles::rootsig(c.handle) };
@@ -3414,6 +3627,18 @@ impl Encoder {
                             it.end_carry();
                         }
                     }
+                    // Into UNORDERED_ACCESS (or a UAV barrier after draws that read UAVs): this list's draws may write
+                    // what the open pass's draws read at other pixels or in the vertex shader. As for a transition
+                    // kept in the pass that opened here: the first draw that may write UAVs ends it.
+                    if let Some(k) = &mut it.carry {
+                        if uav_writable(c.state_after) && !k.uav && (c.texture != 0 || k.uav_any) && barrier_mode() == 0 && pass_war() {
+                            crate::passlog::ev(|| format!("pw a {:x} {:x} {}", c.texture, c.state_before, k.uav_any as u8));
+                            k.war_due = true;
+                        }
+                        if c.state_before & 0x8 != 0 && k.uav && c.texture != 0 && pass_war() {
+                            k.uav_out.push(c.texture);
+                        }
+                    }
                     if it.rebound && it.rts.as_ref().is_some_and(|r| binds(r, c.texture)) {
                         it.end_render();
                     }
@@ -3432,12 +3657,19 @@ impl Encoder {
                     // ends the pass first hands it to the next encoder as before. Not where
                     // M4DX_INPASS_SPLIT wants the split.
                     let keep = it.enc.is_some() && pass_keep() && it.keep_ok(&c) && !it.inpass_split();
+                    if it.enc.is_some() && it.pass_uav && c.state_before & 0x8 != 0 && c.texture != 0 && pass_war() {
+                        it.uav_out.push(c.texture);
+                    }
                     let recent = it.sync.geo_recent;
+                    it.sync.partial = rec.len() >= size_of::<wire::m4dx_cmd_barrier_ext>() && read::<wire::m4dx_cmd_barrier_ext>(rec)?.subresource != u32::MAX;
                     it.sync.barrier(c.texture, c.state_before, c.state_after);
                     if hold && it.sync.geo_recent != recent {
                         it.hold_uav = true;
                         it.in_pass_due = true;
                         it.sync.geo_recent = recent;
+                        // With a kept transition pending, both go into the pass together (keep_in_pass): the UAV barrier's own
+                        // rule then has to come along, a later draw that writes what an earlier one read ends the pass.
+                        it.keep_war |= it.keep_due && it.pass_uav_any && (inpass_split() || pass_war());
                         crate::passlog::ev(|| "h".to_string());
                     } else if it.enc.is_some() && it.keep_due && keep {
                         // More kept transitions after one already pending.
@@ -3452,6 +3684,7 @@ impl Encoder {
                         if it.sync.in_pass(ProtocolObject::from_ref(&**it.enc.as_ref().unwrap()), split) {
                             it.inpass_kept("b");
                             it.in_pass_due = false;
+                            it.geo_war |= pass_war() && c.texture != 0 && uav_writable(c.state_after) && state_stages(c.state_before).intersects(MTLStages::Vertex);
                         } else if keep {
                             it.keep_due = true;
                             it.keep_war = c.state_after & 0x8 != 0;
@@ -3509,12 +3742,20 @@ impl Encoder {
                 for i in 0..n as usize {
                     let w = |k: usize| unsafe { std::ptr::read_volatile((ptr as *const u8).add(i * stride as usize + k * 4) as *const u32) };
                     let Some(emu) = emu else { break };
+                    it.so_draw = (w(0), w(1));
                     if !self.prepare_draw(&cur, &mut it, up, done, retire) {
                         break;
                     }
                     if kind == wire::M4DX_INDIRECT_DRAW_INDEXED {
                         let ib = it.ib;
-                        let indexed = Some((index_is_32(ib.format), ib.gpu_va, w(2), w(3) as i32));
+                        let mut indexed = Some((index_is_32(ib.format), ib.gpu_va, w(2), w(3) as i32));
+                        if ib.gpu_va == 0 {
+                            // As for DRAW_INDEXED. The object shader reads the indices itself, without a length.
+                            let bytes = w(0) as u64 * 4;
+                            let Some((cpu, gpu)) = up.alloc(&self.device, bytes, done, retire) else { continue };
+                            unsafe { std::ptr::write_bytes(cpu, 0, bytes as usize) };
+                            indexed = Some((true, gpu, 0, w(3) as i32));
+                        }
                         self.emu_draw(&cur, &mut it, up, done, retire, emu, indexed, w(0), w(1), 0, w(4))?;
                     } else {
                         self.emu_draw(&cur, &mut it, up, done, retire, emu, None, w(0), w(1), w(2), w(3))?;
@@ -3550,9 +3791,11 @@ impl Encoder {
         // SyncTail: as if they were recorded at the start of the next list (adopt_carry applies them, or the
         // pass ends there). Only with a tail: without one the list's leftover barrier would need an encoder
         // of its own (encode_tail_barrier) while the pass is still open.
+        let mut handed = false;
         if pass_keep_list() && tail.is_some() && it.carry.is_some() && it.enc.is_none() && it.cenc.is_none() && it.pending_clears.is_empty() {
             if let Some(slot) = carry.as_deref_mut() {
                 *slot = it.carry.take();
+                handed = pass_war();
                 crate::passlog::ev(|| "k p".to_string());
             }
         }
@@ -3595,6 +3838,10 @@ impl Encoder {
                     hold_uav: std::mem::take(&mut it.hold_uav),
                     keep_due: std::mem::take(&mut it.keep_due),
                     keep_war: std::mem::take(&mut it.keep_war),
+                    war_due: false,
+                    geo_war: std::mem::take(&mut it.geo_war),
+                    uav_out: std::mem::take(&mut it.uav_out),
+                    geo_again: std::mem::take(&mut it.geo_again),
                     draws: it.pl_draws,
                     dstore: std::mem::take(&mut it.dstore),
                 });
@@ -3620,7 +3867,12 @@ impl Encoder {
         // adopt_carry / end_carry); otherwise they are issued here, in every encode mode, since the next
         // list (encoded at Close, possibly before this one) can't know.
         if let Some(slot) = tail {
-            *slot = Some(it.sync.take_tail());
+            let recent = (it.sync.geo_recent, it.sync.recent_other);
+            let mut t = it.sync.take_tail();
+            if handed {
+                t.recent = recent;
+            }
+            *slot = Some(t);
         } else if let Some((after, before)) = it.sync.tail() {
             encode_tail_barrier(&cur, after, before);
         }
@@ -4158,6 +4410,10 @@ impl Encoder {
                 e
             }
         };
+        if !it.pstats.is_empty() {
+            let t = p.tg_size;
+            it.pstats_cpu[10] += c.x as u64 * c.y as u64 * c.z as u64 * (t.width * t.height * t.depth) as u64; // CSInvocations
+        }
         crate::passlog::ev(|| format!("D {:x} {}", p.hash, c.x as u64 * c.y as u64 * c.z as u64));
         crate::faultlog::dispatch(cb, p.hash, c.x as u64 * c.y as u64 * c.z as u64);
         // M4DX_BIND_DIET: not again for the pipeline the encoder has (`cpso` holds it, so its address
@@ -4259,6 +4515,96 @@ impl Encoder {
         enc.setArgumentTable(Some(&self.table));
         enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: count as _, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
         Ok(Some(wire::m4dx_cmd_set_index_buffer { gpu_va: dst, size: n as _, format: 42, ..*ib }))
+    }
+
+    /// Begin/EndQuery of a pipeline-statistics query (no encoder is open). BeginQuery zeroes the
+    /// slot and makes slot + 56 (PSInvocations) an occlusion address, so the samples render passes
+    /// count while it is active land there: Metal has no fragment-invocation counter, and passed
+    /// samples are the closest it has (no helper lanes, counts discarded and late-Z-failed pixels
+    /// out). EndQuery adds the counts known at encode time since BeginQuery.
+    #[allow(clippy::too_many_arguments)]
+    fn pstats_query(
+        &self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64, c: &wire::m4dx_cmd_write_query,
+        dst: &crate::device::Buffer,
+    ) -> Result<(), &'static str> {
+        let slot = dst.gpu_va + c.offset;
+        let words = (c.size / 8).clamp(11, 14);
+        let ps = slot + 56;
+        self.close_occlusion_segment(cb, it, up, done, retire)?;
+        let begun = it.pstats.iter().position(|q| q.0 == slot).map(|i| it.pstats.remove(i).2);
+        it.occlusion.retain(|&q| q != ps);
+        if c.kind == wire::M4DX_QUERY_PSTATS_BEGIN {
+            let n = words as usize * 8;
+            let (cpu, _) = up.alloc(&self.device, n as u64, done, retire).ok_or("upload ring")?;
+            let (chunk, off) = up.last();
+            unsafe { std::ptr::write_bytes(cpu, 0, n) };
+            let enc = new_cenc(cb, "query_pstats").ok_or("no compute encoder")?;
+            it.sync.internal(ProtocolObject::from_ref(&*enc));
+            unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&chunk, off as _, &dst.mtl, c.offset as _, n as _) };
+            enc.endEncoding();
+            it.occlusion_seen = true;
+            it.occlusion.push(ps);
+            it.pstats.push((slot, words, it.pstats_cpu));
+        }
+        if c.kind == wire::M4DX_QUERY_PSTATS_END {
+            if let Some(begin) = begun {
+                let mut delta = [0u8; 14 * 8];
+                for i in 0..14 {
+                    delta[i * 8..i * 8 + 8].copy_from_slice(&it.pstats_cpu[i].wrapping_sub(begin[i]).to_le_bytes());
+                }
+                let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
+                let Ok(k) = k else { return Err("query kernels") };
+                let p = k.pipeline(&self.device, "pstats_add").ok_or("pstats kernel")?;
+                let (dcpu, dgpu) = up.alloc(&self.device, delta.len() as u64, done, retire).ok_or("upload ring")?;
+                unsafe { std::ptr::copy_nonoverlapping(delta.as_ptr(), dcpu, delta.len()) };
+                let mut args = [0u8; 24];
+                args[..8].copy_from_slice(&dgpu.to_le_bytes());
+                args[8..16].copy_from_slice(&slot.to_le_bytes());
+                args[16..20].copy_from_slice(&words.to_le_bytes());
+                let (acpu, agpu) = up.alloc(&self.device, 24, done, retire).ok_or("upload ring")?;
+                unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), acpu, 24) };
+                let enc = new_cenc(cb, "query_pstats").ok_or("no compute encoder")?;
+                it.sync.internal(ProtocolObject::from_ref(&*enc));
+                enc.setComputePipelineState(&p);
+                self.tset(agpu, 0);
+                enc.setArgumentTable(Some(&self.table));
+                enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
+                enc.endEncoding();
+            }
+        }
+        self.open_occlusion_segment(it, up, done, retire)
+    }
+
+    /// ExecuteIndirect while pipeline-statistics queries are active: sums the records' counts into
+    /// each active query on the GPU (clear.rs pstats_indirect), before the commands run.
+    #[allow(clippy::too_many_arguments)]
+    fn pstats_indirect(
+        &self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64, rec: u64, count: u64, stride_words: u32,
+        n: u32, mode: u32, flags: u32, tg: u32,
+    ) -> Result<(), &'static str> {
+        let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
+        let Ok(k) = k else { return Err("query kernels") };
+        let p = k.pipeline(&self.device, "pstats_indirect").ok_or("pstats kernel")?;
+        it.end_encoder();
+        let enc = new_cenc(cb, "query_pstats_indirect").ok_or("no compute encoder")?;
+        it.sync.internal(ProtocolObject::from_ref(&*enc));
+        enc.setComputePipelineState(&p);
+        for &(slot, _, _) in &it.pstats {
+            let mut a = Vec::with_capacity(48);
+            for v in [rec, slot, count] {
+                a.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in [stride_words, n, mode, it.topology, flags, tg] {
+                a.extend_from_slice(&v.to_le_bytes());
+            }
+            let (cpu, gpu) = up.alloc(&self.device, a.len() as u64, done, retire).ok_or("upload ring")?;
+            unsafe { std::ptr::copy_nonoverlapping(a.as_ptr(), cpu, a.len()) };
+            self.tset(gpu, 0);
+            enc.setArgumentTable(Some(&self.table));
+            enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
+        }
+        enc.endEncoding();
+        Ok(())
     }
 
     /// Ends the current occlusion segment: adds its sample count to every active query.
@@ -4416,6 +4762,29 @@ impl Encoder {
         addrs[8] = igpu;
         // The index buffer, for strip cuts (emu_draw); 4-byte aligned, the rest in the start index.
         addrs[9] = if it.ib.gpu_va != 0 { it.ib.gpu_va & !3 } else { igpu };
+        // An instrumented application GS stages its vertices (sogs.rs); so_gather sorts them out.
+        it.so_staging = 0;
+        if let Some(g) = p.so.as_ref().and_then(|(s, _)| s.app_gs.as_ref()) {
+            let mut max_vertices = 0u64;
+            for k in 0..4 {
+                let v = &it.so[k];
+                if v.buffer_va != 0 && v.filled_size_va != 0 && p.so.as_ref().unwrap().0.strides[k] != 0 {
+                    max_vertices = max_vertices.max(v.size / p.so.as_ref().unwrap().0.strides[k] as u64);
+                }
+            }
+            // Split draws (emu_draw) stage one instance at a time.
+            let (count, instances) = it.so_draw;
+            let instances = if p.so.as_ref().unwrap().0.split_instances { 1 } else { instances.max(1) };
+            let draw_max = (!matches!(p.emu, Some(crate::pipeline::Emu::Tessellation(_))))
+                .then(|| crate::so::gs_input_prims(it.topology, count) as u64 * instances as u64 * g.max_records as u64);
+            let cap = crate::sogs::capacity(max_vertices, draw_max);
+            let (scpu, sgpu) = up.alloc_any(&self.device, crate::sogs::staging_bytes(cap, g.record_bytes), done, retire).ok_or("SO staging")?;
+            unsafe { std::ptr::copy_nonoverlapping([0u32, 0, cap, 0].as_ptr() as *const u8, scpu, 16) };
+            addrs[10] = sgpu;
+            it.so_staging = sgpu;
+        } else {
+            addrs[10] = igpu;
+        }
         for (k, a) in addrs.iter().enumerate() {
             if let Some(&off) = rs.offsets.get(app_n + k) {
                 data[off as usize..off as usize + 8].copy_from_slice(&a.to_le_bytes());
@@ -4565,11 +4934,33 @@ impl Encoder {
         Ok(e)
     }
 
-    /// An emulated draw (prepare_draw done), plus stream output's bookkeeping. SV_PrimitiveID
-    /// restarts per instance and the GS can't see the instance, so instanced SO draws set the
-    /// info buffer's instanced flag: the GS then takes primitive slots from an atomic counter.
+    /// An emulated draw (prepare_draw done), plus stream output's bookkeeping.
     #[allow(clippy::too_many_arguments)]
     fn emu_draw(
+        &self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64, emu: crate::pipeline::Emu,
+        indexed: Option<(bool, u64, u32, i32)>, count: u32, instances: u32, start_vertex: u32, start_instance: u32,
+    ) -> Result<(), &'static str> {
+        // Instanced SO draws, one instance at a time (so.rs SoState::split_instances): SV_PrimitiveID
+        // restarts per instance and the GS can't see the instance, so this is how primitives land
+        // in instance order. The VS adds the info buffer's instance word to SV_InstanceID.
+        if instances > 1 && it.so_info != 0 && it.pipeline.as_ref().is_some_and(|p| p.so.as_ref().is_some_and(|(s, _)| s.split_instances)) {
+            for i in 0..instances {
+                if i > 0 && !self.prepare_draw(cb, it, up, done, retire) {
+                    return Ok(());
+                }
+                unsafe { std::ptr::write_unaligned((it.so_info as *mut u32).add(crate::so::INFO_INSTANCE_WORD as usize), i) };
+                self.emu_draw_one(cb, it, up, done, retire, emu, indexed, count, 1, start_vertex, start_instance + i)?;
+            }
+            return Ok(());
+        }
+        self.emu_draw_one(cb, it, up, done, retire, emu, indexed, count, instances, start_vertex, start_instance)
+    }
+
+    /// One emulated draw and its SO update. SV_PrimitiveID restarts per instance and the GS can't
+    /// see the instance, so instanced SO draws that aren't split set the info buffer's counted-slot
+    /// flag: the GS then takes primitive slots from an atomic counter (order unspecified).
+    #[allow(clippy::too_many_arguments)]
+    fn emu_draw_one(
         &self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64, emu: crate::pipeline::Emu,
         indexed: Option<(bool, u64, u32, i32)>, count: u32, instances: u32, start_vertex: u32, start_instance: u32,
     ) -> Result<(), &'static str> {
@@ -4587,6 +4978,7 @@ impl Encoder {
             }
             unsafe { std::ptr::write_unaligned(info.add(5), flags) };
         }
+        it.pstats_draw(count, instances);
         self.emulated_draw(it, up, done, retire, emu, indexed, count, instances, start_vertex, start_instance);
         self.so_after_draw(cb, it, up, done, retire, count, instances)
     }
@@ -4619,12 +5011,22 @@ impl Encoder {
         }
         let prims = crate::so::primitive_count(it.topology, count, instances);
         it.end_encoder();
-        let args = crate::so::update_args(filled, size, so.strides, prims, so.verts, mask, it.so_info_gpu, it.so_stats_gpu);
+        let (args, kernel) = match &so.app_gs {
+            Some(g) if it.so_staging != 0 => {
+                let mut bufs = [0u64; 4];
+                for (i, b) in bufs.iter_mut().enumerate() {
+                    *b = it.so[i].buffer_va;
+                }
+                (crate::so::gather_args(it.so_staging, filled, bufs, size, so.strides, mask, g, it.so_stats_gpu), k.gather())
+            }
+            Some(_) => return Ok(()),
+            None => (crate::so::update_args(filled, size, so.strides, prims, so.verts, mask, it.so_info_gpu, it.so_stats_gpu), k.update()),
+        };
         let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
         let enc = new_cenc(cb, "so_update").ok_or("no compute encoder")?;
         it.sync.internal(ProtocolObject::from_ref(&*enc));
-        enc.setComputePipelineState(k.update());
+        enc.setComputePipelineState(kernel);
         self.tset(gpu, 0);
         enc.setArgumentTable(Some(&self.table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
@@ -4768,8 +5170,8 @@ impl Encoder {
                     }
                 }
             }
-            w = w.min(tex.width >> v.mip);
-            h = h.min(tex.height >> v.mip);
+            w = w.min((tex.width >> v.mip).max(1));
+            h = h.min((tex.height >> v.mip).max(1));
         }
         if rts.has_depth != 0 {
             if let Some(tex) = unsafe { handles::texture(rts.depth.texture) } {
@@ -5061,7 +5463,14 @@ impl Encoder {
             // stages access UAVs need to end the pass (hold_uav), as for a UAV barrier inside a pass.
             let recent = std::mem::replace(&mut it.sync.geo_recent, MTLStages::empty());
             let uav_only = !std::mem::take(&mut it.sync.recent_other);
-            if k.geo_uav || !it.sync.in_pass(e, inpass_split() && k.uav) {
+            // Transitions kept in the pass at the end of the previous list: what they defer isn't in `recent`, and into
+            // UNORDERED_ACCESS its next UAV-writing draw has to end it.
+            let kept = (k.keep_due || k.war_due) && pass_war();
+            let keep_war = k.keep_war || k.war_due;
+            if kept && keep_war {
+                crate::passlog::ev(|| "pw c".to_string());
+            }
+            if kept && keep_war || k.geo_uav || !it.sync.in_pass(e, inpass_split() && k.uav) {
                 crate::passlog::ev(|| format!("Kx uav geo={}", k.geo_uav));
                 return false;
             }
@@ -5069,7 +5478,7 @@ impl Encoder {
                 crate::stats::count(crate::stats::INPASS_UAV, 1);
                 crate::passlog::ev(|| format!("j c {} {} {} {}", k.uav as u8, k.uav_any as u8, k.geo_access as u8, k.draws));
             }
-            if uav_only && !k.geo_access && uav_in_pass() {
+            if uav_only && !kept && !k.geo_access && uav_in_pass() {
                 it.hold_uav |= !recent.is_empty();
             } else {
                 it.carried_frag_uav = true;
@@ -5085,6 +5494,15 @@ impl Encoder {
                     if inpass_split() {
                         war = Some(war_or(war, (after, before)));
                     }
+                }
+            }
+            // M4DX_PASS_WAR: this list's barriers go in as without the switch (no encoder barrier: that cost HZD's G-buffer
+            // pass 2 % of the frame's GPU time and orders nothing here); only a draw that may write UAVs ends the pass.
+            if k.war_due {
+                if let Some((after, before)) = it.sync.view(1).filter(|t| t.1.intersects(Sync::RENDER)) {
+                    let t = (after, before & Sync::RENDER);
+                    war = Some(war_or(war, t));
+                    crate::passlog::ev(|| format!("kw {:x} {:x}", t.0 .0, t.1 .0));
                 }
             }
             if k.keep_due {
@@ -5125,6 +5543,9 @@ impl Encoder {
         it.pass_uav_any = k.uav_any;
         it.inpass_war = war;
         it.hold_uav |= k.hold_uav;
+        it.geo_war = k.geo_war;
+        it.uav_out = k.uav_out;
+        it.geo_again = k.geo_again;
         // The list set the same render targets again: a barrier on one of them ends the pass.
         it.rebound = true;
         it.pl_draws = k.draws;
@@ -5169,7 +5590,11 @@ impl Encoder {
             it.end_render();
         }
         // A UAV barrier was kept inside the pass (hold_uav): vertex-side UAV accesses can't wait in it.
-        if it.enc.is_some() && it.hold_uav && p.geo_uav_access {
+        // The same for those that may read what has left UNORDERED_ACCESS since (`uav_out`).
+        if it.enc.is_some() && !(it.hold_uav && p.geo_uav_access) && p.geo_reads && !it.uav_out.is_empty() && it.sync.geo_pending() {
+            crate::passlog::ev(|| "pw out".to_string());
+        }
+        if it.enc.is_some() && (it.hold_uav && p.geo_uav_access || p.geo_reads && !it.uav_out.is_empty() && it.sync.geo_pending()) {
             it.op = wire::M4DX_OP_BARRIER;
             it.end_render();
         }
@@ -5191,6 +5616,14 @@ impl Encoder {
                 it.op = wire::M4DX_OP_BARRIER;
                 it.end_render();
             }
+        }
+        // Vertex work of the pass may have read what this draw's vertex shader writes: no barrier in the pass orders those.
+        if it.enc.is_some() && it.geo_war && p.geo_writes_uavs {
+            let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
+            crate::passlog::ev(|| "pw geo".to_string());
+            it.sync.need(geometry, geometry);
+            it.op = wire::M4DX_OP_BARRIER;
+            it.end_render();
         }
         // M4DX_INPASS_SPLIT: a barrier kept in the pass after draws that only read UAVs; this draw may
         // write them (at other pixels too): a new pass, waiting for the barrier again.
@@ -5218,6 +5651,12 @@ impl Encoder {
         it.pass_geo_uav |= p.geo_writes_uavs;
         it.sync.note_draw_uavs(p.geo_uav_access, p.uav_access);
         it.pass_geo_access |= p.geo_uav_access;
+        if crate::passlog::on() && p.geo_reads {
+            let (hash, data) = it.root[0].sig.as_ref().map_or((0, &[][..]), |s| (s.ir.1, &it.root[0].data[..]));
+            let mut k = Vec::new();
+            crate::uavres::resolve(&p.rr_geo, hash, data, &mut k);
+            crate::passlog::ev(|| format!("Vr {}", k.iter().map(|k| format!("{k:x}")).collect::<Vec<_>>().join(" ")));
+        }
         if crate::passlog::on() && p.uav_access {
             crate::passlog::ev(|| format!("Du {:016x} {:016x} {} {} {}", p.shader_hashes[0], p.shader_hashes[1], p.geo_uav_access as u8, p.geo_writes_uavs as u8, p.writes_uavs as u8));
         }
@@ -5225,6 +5664,9 @@ impl Encoder {
         crate::passlog::draw_pso(p.shader_hashes);
         crate::faultlog::draw(cb, p.shader_hashes);
         let t_state = crate::stats::ops_enabled().then(std::time::Instant::now);
+        // Into UNORDERED_ACCESS inside this pass: its own earlier draws may read the resource, which the queue barrier
+        // this draw takes doesn't cover. The wait comes back when the pass ends (geo_again).
+        let geo = (pass_war() && it.inpass_war.is_some() && p.geo_reads && it.sync.geo_pending()).then(|| (it.sync.geo_wait, it.sync.geo_res.clone()));
         let enc = it.enc.as_ref().unwrap();
         let any_args = it.rr_any_args;
         let root = &it.root[0];
@@ -5237,6 +5679,12 @@ impl Encoder {
             let (hash, data) = root.sig.as_ref().map_or((0, &[][..]), |s| (s.ir.1, &root.data[..]));
             crate::uavres::resolve(&p.rr_geo, hash, data, k);
         });
+        if let Some((wait, res)) = geo {
+            if !wait.is_empty() && it.sync.geo_wait.is_empty() {
+                it.geo_again.push((0, wait));
+            }
+            it.geo_again.extend(res.into_iter().filter(|e| !it.sync.geo_res.contains(e)));
+        }
         if crate::rtc::on() && p.rtc_ps.access {
             Self::rtc_feedback(it, &p);
         }
@@ -5333,9 +5781,11 @@ impl Encoder {
         // D3D12 always scissors; Metal rects must lie inside the render target.
         let (w, h) = (it.rt_size.0 as i64, it.rt_size.1 as i64);
         let mut rects = [MTLScissorRect { x: 0, y: 0, width: 0, height: 0 }; 16];
+        // As many as viewports, as Metal wants it. Rects that weren't set are empty in the record (D3D12: disabled).
+        let n_views = it.viewports.as_ref().map_or(1, |v| v.count.clamp(1, 16) as usize);
         let n_rects = match &it.scissors {
             Some(s) => {
-                let n = s.count.clamp(1, 16) as usize;
+                let n = n_views;
                 for (i, d) in rects.iter_mut().enumerate().take(n) {
                     let r = &s.rect[i];
                     let (mut l, mut t, mut rr, mut b) = (r.left as i64, r.top as i64, r.right as i64, r.bottom as i64);
@@ -5354,7 +5804,7 @@ impl Encoder {
                 }
                 n
             }
-            None => 1,
+            None => n_views,
         };
         let same = track && same_bytes(&mut it.rshadow.scissors, &rects[..n_rects]);
         crate::calls::set(crate::calls::K::Scissors, same);
@@ -5374,10 +5824,20 @@ impl Encoder {
             self.tset(gpu, VERTEX_BUFFER_BASE);
             MTLRenderStages::Object | MTLRenderStages::Mesh | MTLRenderStages::Fragment
         } else {
-            for (i, vb) in it.vbs.iter().enumerate().take(MAX_VERTEX_BUFFERS) {
-                if vb.gpu_va != 0 {
-                    crate::calls::set(crate::calls::K::TableVb, self.tset_stride_diet(vb.gpu_va, vb.stride as u64, VERTEX_BUFFER_BASE + i));
-                }
+            // Only the slots the pipeline fetches from; no other is read.
+            let mut slots = p.vb_slots;
+            while slots != 0 {
+                let i = slots.trailing_zeros() as usize;
+                slots &= slots - 1;
+                let vb = &it.vbs[i];
+                let (va, stride) = if vb.gpu_va != 0 {
+                    (vb.gpu_va, vb.stride as u64)
+                } else {
+                    // No view: the fetch reads 0. The slot would still hold an earlier draw's buffer, freed since perhaps.
+                    let Some(zeros) = self.device.null_vertices() else { return false };
+                    (zeros, 0)
+                };
+                crate::calls::set(crate::calls::K::TableVb, self.tset_stride_diet(va, stride, VERTEX_BUFFER_BASE + i));
             }
             MTLRenderStages::Vertex | MTLRenderStages::Fragment
         };
@@ -5593,6 +6053,23 @@ fn clear_neutral(op: u32) -> bool {
     )
 }
 
+/// Primitives a draw of `n` vertices assembles (D3D_PRIMITIVE_TOPOLOGY; clear.rs pstats_prims).
+fn pstats_prims(topology: u32, n: u32) -> u32 {
+    match topology {
+        1 => n,
+        2 => n / 2,
+        3 => n.saturating_sub(1),
+        4 => n / 3,
+        5 => n.saturating_sub(2),
+        10 => n / 4,
+        11 => n.saturating_sub(3),
+        12 => n / 6,
+        13 => if n >= 6 { (n - 4) / 2 } else { 0 },
+        33..=64 => n / (topology - 32),
+        _ => 0,
+    }
+}
+
 /// Per-command-list state of the reference interpreter.
 #[derive(Default)]
 struct Interp {
@@ -5657,7 +6134,17 @@ struct Interp {
     /// SO statistics counters of this list (u64 written, u64 needed; GPU address), from the first
     /// SO_STATISTICS BeginQuery on.
     so_stats_gpu: u64,
+    /// Vertex or index count and instances of the draw being prepared (sizes the SO staging buffer).
+    so_draw: (u32, u32),
+    /// SO after an application GS: the current draw's staging buffer (GPU address; sogs.rs).
+    so_staging: u64,
     so_stats: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u64)>,
+    /// Active pipeline-statistics queries: (slot GPU address, u64 words, `pstats_cpu` at BeginQuery).
+    /// PSInvocations comes from the occlusion machinery (slot + 56 is an active occlusion address);
+    /// counts known at encode time accumulate in `pstats_cpu` and are added at EndQuery; indirect
+    /// draws and dispatches add theirs on the GPU (pstats_indirect).
+    pstats: Vec<(u64, u32, [u64; 14])>,
+    pstats_cpu: [u64; 14],
     /// Synchronisation between this list's encoders.
     sync: Sync,
     /// Opcode being encoded (or a stats::PASS_END_* reason): what ended a render pass, for M4DX_STATS.
@@ -5695,6 +6182,13 @@ struct Interp {
     /// into UNORDERED_ACCESS (inpass_war after it).
     keep_due: bool,
     keep_war: bool,
+    /// Resources that left UNORDERED_ACCESS in the open pass after draws that may have written UAVs.
+    uav_out: Vec<u64>,
+    /// Vertex-side waits (resource, 0 = any; stages) that a draw of the open pass took although they may be on the
+    /// pass's own draws: due again when it ends.
+    geo_again: Vec<(u64, MTLStages)>,
+    /// A transition into UNORDERED_ACCESS of something the open pass's vertex shaders may have read went into the pass.
+    geo_war: bool,
     /// Render stages (MTLRenderStages bits) the open render encoder has `Encoder::table` bound at, and
     /// whether the open compute encoder has it (M4DX_BIND_DIET; reset when an encoder opens).
     tab_bound: usize,
@@ -5769,6 +6263,11 @@ pub(crate) struct Carry {
     /// the pass, adopt_carry).
     keep_due: bool,
     keep_war: bool,
+    /// M4DX_PASS_WAR: a barrier of a later list, into UNORDERED_ACCESS, is pending: the first draw that may write UAVs ends the pass.
+    war_due: bool,
+    geo_war: bool,
+    uav_out: Vec<u64>,
+    geo_again: Vec<(u64, MTLStages)>,
     draws: u32,
     /// Interp::dstore.
     dstore: Vec<crate::discard::PendingStore>,
@@ -5868,18 +6367,49 @@ impl Interp {
     /// - out of UNORDERED_ACCESS only when no draw of the pass may have written UAVs (Pipeline::writes_uavs):
     ///   otherwise an earlier draw may have written the resource. Out of the other write states (render
     ///   target / depth of another pass, copy / resolve destination) the writer is an earlier encoder;
-    ///   read states on both sides need no order between the pass's draws at all.
+    ///   read states on both sides need no order between the pass's draws at all, unless the resource left
+    ///   UNORDERED_ACCESS inside this pass, whose draws may have written it (`uav_out`).
     /// - nothing else pending for render work but other kept transitions (`keep_due`), no UAV barrier
     ///   waiting for the next draw (in_pass_due), and the default barrier modes.
     fn keep_ok(&self, c: &wire::m4dx_cmd_barrier) -> bool {
         c.texture != 0
             && keep_states(c.state_before, c.state_after, self.pass_uav)
+            && !self.uav_out.contains(&c.texture)
             && !self.rts.as_ref().is_some_and(|r| binds(r, c.texture))
             && !self.in_pass_due
             && (self.keep_due || (self.sync.view(1).is_none() && self.sync.geo_recent.is_empty()))
             && barrier_mode() == 0
             && !Sync::full()
             && !list_sync_full()
+    }
+
+    /// A draw's pipeline-statistics counts, when a query is active (see `pstats`).
+    fn pstats_draw(&mut self, count: u32, instances: u32) {
+        if self.pstats.is_empty() {
+            return;
+        }
+        let (v, p) = (count as u64 * instances as u64, pstats_prims(self.topology, count) as u64 * instances as u64);
+        let emu = self.pipeline.as_ref().and_then(|p| p.emu);
+        let q = &mut self.pstats_cpu;
+        q[0] += v; // IAVertices
+        q[1] += p; // IAPrimitives
+        q[2] += v; // VSInvocations
+        match emu {
+            Some(crate::pipeline::Emu::Geometry(_)) => q[3] += p, // GSInvocations
+            Some(crate::pipeline::Emu::Tessellation(_)) => q[8] += p, // HSInvocations (patches)
+            None => {}
+        }
+        q[5] += p; // CInvocations
+        q[6] += p; // CPrimitives
+    }
+
+    /// pstats_indirect's flags for the bound graphics pipeline.
+    fn pstats_flags(&self) -> u32 {
+        match self.pipeline.as_ref().and_then(|p| p.emu) {
+            Some(crate::pipeline::Emu::Geometry(_)) => 1,
+            Some(crate::pipeline::Emu::Tessellation(_)) => 2,
+            None => 0,
+        }
     }
 
     fn prim(&self) -> MTLPrimitiveType {
@@ -5900,10 +6430,13 @@ impl Interp {
     /// Ends the previous list's carried render pass; what its list's barriers left pending (Sync::tail)
     /// now orders this list's work.
     fn end_carry(&mut self) {
-        if let Some(k) = self.carry.take() {
+        if let Some(mut k) = self.carry.take() {
+            let again = std::mem::take(&mut k.geo_again);
             let tail = k.sync.tail();
             k.end(&self.scan, self.pos, &mut self.undef);
+            self.sync.unmet_pass_ended();
             self.sync.inherit(tail);
+            self.sync.geo_due(again);
         }
     }
 
@@ -5940,6 +6473,8 @@ impl Interp {
         self.in_pass_due = false;
         self.keep_due = false;
         self.keep_war = false;
+        self.geo_war = false;
+        self.uav_out.clear();
         if std::mem::take(&mut self.hold_uav) {
             self.sync.geo_wait |= state_stages(0x8);
         }
@@ -5971,6 +6506,7 @@ impl Interp {
                 crate::stats::op_time(crate::stats::OP_ENCODER_END, t.elapsed().as_nanos() as u64);
             }
         }
+        self.sync.geo_due(std::mem::take(&mut self.geo_again));
     }
 
     /// The next zeroed segment slot of the region, if it has one left: (buffer, offset, GPU address).
@@ -6007,10 +6543,14 @@ impl Interp {
 
     fn end_compute(&mut self) {
         self.ecl_stamped = false;
-        if std::mem::take(&mut self.ecl_cenc) && self.pl_cops > 0 {
+        let ecl = std::mem::take(&mut self.ecl_cenc);
+        if ecl && self.pl_cops > 0 {
             fold_noted("ecl");
         }
         if let Some(e) = self.cenc.take() {
+            if ecl && ecl_wide() {
+                e.barrierAfterStages_beforeQueueStages_visibilityOptions(MTLStages::All, MTLStages::All, MTL4VisibilityOptions::Device);
+            }
             crate::passlog::ev(|| format!("c {} {}", self.pl_cops, crate::stats::pass_end_name(self.op)));
             let t = crate::stats::ops_enabled().then(std::time::Instant::now);
             self.sync.end(ProtocolObject::from_ref(&*e), Sync::COMPUTE);
@@ -6183,6 +6723,10 @@ struct Sync {
     recorded: Option<(MTLStages, MTLStages)>,
     /// M4DX_COPY_TAIL: the state before M4DX's own wait on everything (`pending_all`), while no encoder has taken it.
     held: Option<Box<HeldTail>>,
+    /// Transitions whose waits the resource's next transition may have to repeat (Unmet).
+    unmet: Vec<Unmet>,
+    /// The barrier being recorded is of one subresource: what `unmet` holds for the resource stays, for the others.
+    partial: bool,
     /// M4DX_DISPATCH_OVERLAP=1: what the dispatches of the open compute encoder access.
     dov: DispatchDeps,
     /// M4DX_RR_NARROW: `draw`'s buffer for a draw's resources, kept so draws don't allocate.
@@ -6196,6 +6740,28 @@ struct Sync {
     /// M4DX_BARRIER_RELAX=f: the open render pass began with a queue barrier ordering its fragment work after all
     /// earlier fragment work: its attachments (Sync::rt_fence).
     rtf: Option<Vec<u64>>,
+}
+
+/// Barriers on one resource order everything before the first of them against everything after the last. A transition
+/// S1 -> S2 is encoded as a wait of S2's stages for S1's, so a chain S1 -> S2 -> S3 orders S1's stages before S3's only
+/// if some work at S2's stages waited in between. When none did (RENDER_TARGET -> NON_PIXEL -> PIXEL_SHADER_RESOURCE
+/// with no dispatch between: the pass sampling the texture waited for vertex and compute work only), S2 -> S3 has to
+/// wait for S1's stages too. The same for a transition M4DX_READ_NOOP left out (COPY_SOURCE -> PIXEL_SHADER_RESOURCE ->
+/// RENDER_TARGET: the pass must wait for the copy). Kept only while it says more than the state's own stages.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Unmet {
+    /// 0: the last UAV barrier.
+    resource: u64,
+    /// What the transition waits for.
+    after: MTLStages,
+    /// The stages it made wait at once, and those of them that an encoder has taken since.
+    before: MTLStages,
+    taken: MTLStages,
+    /// The same for the open render pass: its own work can't pass the wait on to its later draws' vertex work
+    /// (which runs first), so transitions recorded inside it repeat the wait.
+    here: MTLStages,
+    /// Stages that may have read the resource before a transition that was left out.
+    readers: MTLStages,
 }
 
 /// The resources one dispatch may access and write (crate::uavres keys: unix handles, ANY = unknown).
@@ -6308,6 +6874,7 @@ struct HeldTail {
     recent_other: bool,
     uav_access: MTLStages,
     uav_geo_deferred: bool,
+    unmet: Vec<Unmet>,
 }
 
 /// The barrier state a list ends with, for the next list of the same ExecuteCommandLists call when
@@ -6323,11 +6890,14 @@ pub(crate) struct SyncTail {
     uav_access: MTLStages,
     uav_geo_deferred: bool,
     states: Vec<(u64, u32)>,
+    unmet: Vec<Unmet>,
+    /// The list had no work and handed the pass before it on: `geo_recent`, `recent_other` for adopt_carry.
+    recent: (MTLStages, bool),
 }
 
 impl Default for SyncTail {
     fn default() -> SyncTail {
-        SyncTail { pending: [None, None], attachments: Vec::new(), geo_wait: MTLStages::empty(), geo_res: Vec::new(), uav_access: MTLStages::empty(), uav_geo_deferred: false, states: Vec::new() }
+        SyncTail { pending: [None, None], attachments: Vec::new(), geo_wait: MTLStages::empty(), geo_res: Vec::new(), uav_access: MTLStages::empty(), uav_geo_deferred: false, states: Vec::new(), unmet: Vec::new(), recent: (MTLStages::empty(), false) }
     }
 }
 
@@ -6344,7 +6914,7 @@ impl Default for Sync {
         let geo_wait = if narrow_stages() { MTLStages::All } else { MTLStages::empty() };
         let uav_access = if uav_track() { Sync::SHADERS } else { MTLStages::empty() };
         let start = Sync::slots(start.0, start.1);
-        Sync { inpass_rr: false, inpass_last: (MTLStages::empty(), MTLStages::empty()), pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_res: Vec::new(), rr: false, geo_drawn: false, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, uav_geo_deferred: true, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None, held: None, dov: DispatchDeps::default(), rr_keys: Vec::new(), qcov: None, crun: None, rtf: None }
+        Sync { inpass_rr: false, inpass_last: (MTLStages::empty(), MTLStages::empty()), pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_res: Vec::new(), rr: false, geo_drawn: false, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, uav_geo_deferred: true, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None, held: None, unmet: Vec::new(), partial: false, dov: DispatchDeps::default(), rr_keys: Vec::new(), qcov: None, crun: None, rtf: None }
     }
 }
 
@@ -6370,6 +6940,8 @@ impl Sync {
                 self.uav_access = t.uav_access;
             }
             self.uav_geo_deferred = t.uav_geo_deferred;
+            self.unmet = t.unmet;
+            (self.geo_recent, self.recent_other) = t.recent;
         } else {
             for (a, b) in t.pending.into_iter().flatten() {
                 self.need(a, b);
@@ -6396,6 +6968,8 @@ impl Sync {
             uav_access: self.uav_access,
             uav_geo_deferred: self.uav_geo_deferred,
             states: std::mem::take(&mut self.states),
+            unmet: std::mem::take(&mut self.unmet),
+            recent: (MTLStages::empty(), false),
         }
     }
 
@@ -6453,6 +7027,12 @@ impl Sync {
         }
         self.app[k] = None;
         self.int_before &= !Sync::KINDS[k];
+        for u in &mut self.unmet {
+            *(if k == 1 { &mut u.here } else { &mut u.taken }) |= u.before & Sync::KINDS[k];
+        }
+        if k == 0 {
+            self.unmet_prune();
+        }
         // The pending barrier was taken in full: no recorded D3D12 barrier is left for the list's end.
         if self.pending.iter().all(|p| p.is_none()) {
             self.recorded = None;
@@ -6495,7 +7075,7 @@ impl Sync {
     fn hold(&mut self) {
         if copy_tail() && self.held.is_none() {
             let none = MTLStages::empty();
-            let mut h = Box::new(HeldTail { pending: [None, None], app: [None, None], recorded: None, attachments: Vec::new(), geo_wait: none, geo_res: Vec::new(), geo_recent: none, recent_other: false, uav_access: none, uav_geo_deferred: false });
+            let mut h = Box::new(HeldTail { pending: [None, None], app: [None, None], recorded: None, attachments: Vec::new(), geo_wait: none, geo_res: Vec::new(), geo_recent: none, recent_other: false, uav_access: none, uav_geo_deferred: false, unmet: Vec::new() });
             self.swap_held(&mut h);
             self.held = Some(h);
         }
@@ -6513,6 +7093,7 @@ impl Sync {
         swap(&mut self.recent_other, &mut h.recent_other);
         swap(&mut self.uav_access, &mut h.uav_access);
         swap(&mut self.uav_geo_deferred, &mut h.uav_geo_deferred);
+        swap(&mut self.unmet, &mut h.unmet);
     }
 
     /// The list ends before an encoder took M4DX's own wait: what it covered goes on to the next list.
@@ -6535,6 +7116,88 @@ impl Sync {
         }
         self.uav_access |= h.uav_access;
         self.uav_geo_deferred |= h.uav_geo_deferred;
+        for u in h.unmet {
+            // The barriers since are in both (Sync::barrier): the held one knows more.
+            self.unmet.retain(|e| e.resource != u.resource);
+            self.unmet.push(u);
+        }
+    }
+
+    /// What the transition of `resource` out of `state` has to wait for besides the state's stages (Unmet).
+    fn unmet_after(&self, resource: u64, state: u32) -> MTLStages {
+        self.unmet.iter().find(|u| u.resource == resource).map_or(MTLStages::empty(), |u| {
+            // Work at one of the state's stages that waited for it passes it on.
+            u.readers | if u.taken.intersects(state_stages(state)) { MTLStages::empty() } else { u.after }
+        })
+    }
+
+    /// M4DX_UAV_TRACK: a transition of `resource` from UNORDERED_ACCESS into `state` that leaves the accesses before
+    /// the last UAV barrier to that barrier, and waits for `after` besides.
+    fn note_unmet_uav(&mut self, resource: u64, state: u32, after: MTLStages) {
+        let here = state_stages(state) & (Sync::COMPUTE | MTLStages::Fragment);
+        let bar = self.unmet.iter().find(|u| u.resource == 0).copied();
+        self.note_unmet(resource, state, after | bar.map_or(MTLStages::empty(), |u| u.after), here);
+        if let (Some(b), Some(u), true) = (bar, self.unmet.last_mut(), after.is_empty() && !self.partial) {
+            if u.resource == resource {
+                (u.taken, u.here) = (b.taken & here, b.here & here);
+            }
+        }
+    }
+
+    /// The open render pass ended.
+    fn unmet_pass_ended(&mut self) {
+        for u in &mut self.unmet {
+            u.taken |= std::mem::replace(&mut u.here, MTLStages::empty());
+        }
+        self.unmet_prune();
+    }
+
+    /// Every stage waited: the resource's state says it all again.
+    fn unmet_prune(&mut self) {
+        self.unmet.retain(|u| !(u.before & !u.taken).is_empty() || !u.readers.is_empty() || u.before.is_empty());
+    }
+
+    /// Notes a barrier of `resource` into `state` that waits for `after` and makes `before` wait at once.
+    fn note_unmet(&mut self, resource: u64, state: u32, after: MTLStages, before: MTLStages) {
+        if !sync_chain() {
+            return;
+        }
+        let old = self.unmet.iter().position(|u| u.resource == resource).map(|i| self.unmet.remove(i)).filter(|_| self.partial);
+        // The next transition waits for the state's own stages anyway.
+        if !state_stages(state).contains(after) || resource == 0 || old.is_some() {
+            if self.unmet.len() >= UNMET_MAX {
+                // Too many to keep: the oldest one's next transition waits for everything, as a wait of its own now.
+                let u = self.unmet.remove(0);
+                self.need_recorded(u.after | u.readers, Sync::COMPUTE | Sync::RENDER);
+            }
+            let none = MTLStages::empty();
+            let (a, b, readers) = old.map_or((none, none, none), |u| (u.after, u.before, u.readers));
+            self.unmet.push(Unmet { resource, after: after | a, before: before | b, taken: none, here: none, readers });
+        }
+    }
+
+    /// Notes a transition M4DX_READ_NOOP leaves out.
+    fn note_left_out(&mut self, resource: u64, before: u32, after: u32) {
+        let (was, is) = (state_stages(before), state_stages(after));
+        let more = was & !is;
+        match self.unmet.iter_mut().find(|u| u.resource == resource) {
+            Some(u) if self.partial => u.readers |= more,
+            Some(u) => {
+                if u.taken.intersects(was) {
+                    // The work that took it is among the readers.
+                    u.after = MTLStages::empty();
+                }
+                u.before &= is;
+                u.readers |= more;
+            }
+            None if !more.is_empty() => {
+                self.note_unmet(resource, after, more, MTLStages::empty());
+                if let Some(u) = self.unmet.iter_mut().find(|u| u.resource == resource) {
+                    (u.after, u.readers) = (MTLStages::empty(), more);
+                }
+            }
+            None => {}
+        }
     }
 
     /// M4DX_COPY_TAIL: M4DX's own work just encoded (Sync::transfer) wrote a UAV for the app (ClearUnorderedAccessView,
@@ -6719,6 +7382,13 @@ impl Sync {
         if resource != 0 && read_noop() && barrier_mode() < 2 && Sync::read_noop_skips(before, after, narrow_stages()) {
             crate::stats::barrier_kind("read_noop", before as u64, after as u64);
             crate::passlog::ev(|| "n".to_string());
+            self.note_left_out(resource, before, after);
+            if let Some(mut h) = self.held.take() {
+                self.swap_held(&mut h);
+                self.note_left_out(resource, before, after);
+                self.swap_held(&mut h);
+                self.held = Some(h);
+            }
             return;
         }
         self.barrier_waits(resource, before, after);
@@ -6746,6 +7416,7 @@ impl Sync {
         if before == 0x8 && self.uav_access.contains(MTLStages::Blit) {
             a |= MTLStages::Blit;
         }
+        let unmet = if resource != 0 { self.unmet_after(resource, before) } else { MTLStages::empty() };
         if self.uav_tracked() && before == 0x8 {
             // M4DX_UAV_TRACK: UAV accesses before the barrier were made by the stages in uav_access;
             // earlier ones are ordered by the last UAV barrier, which made every later shader stage wait.
@@ -6757,13 +7428,17 @@ impl Sync {
                 if a.is_empty() {
                     return;
                 }
-            } else if resource != 0 && Sync::uav_track_masks(after, narrow_stages() && self.uav_geo_deferred) {
+            } else if resource != 0 && Sync::uav_track_masks(after, narrow_stages() && (self.uav_geo_deferred || sync_chain() && self.geo_deferred(resource))) {
                 // A transition to shader-read (or UAV) states: only shaders consume it, and the last UAV
                 // barrier made them all wait for the accesses it covered (uav_track_masks). Not reset (one
                 // resource).
                 a &= self.uav_access;
                 crate::passlog::ev(|| format!("u {:x}", a.0));
                 if a.is_empty() {
+                    // Vertex shaders that read it now rely on the UAV barrier's deferred wait: a pass continued from
+                    // the previous list has to end for them too, not only for those that access UAVs (adopt_carry).
+                    self.recent_other |= pass_war() && state_stages(after).intersects(MTLStages::Vertex);
+                    self.note_unmet_uav(resource, after, unmet);
                     return;
                 }
             } else if resource != 0 && Sync::uav_track_masks(after, false) {
@@ -6771,12 +7446,19 @@ impl Sync {
                 crate::stats::barrier_kind("uav_track_keep", before as u64, after as u64);
             }
         }
+        if !(unmet & !a).is_empty() {
+            crate::passlog::ev(|| format!("ux {resource:x} {before:x} {after:x} {:x} {:x}", a.0, (unmet & !a).0));
+        }
+        a |= unmet;
         if a == MTLStages::All && b == MTLStages::All {
             // Everything later waits for everything earlier, every UAV access included.
             self.uav_geo_deferred = false;
         }
         if !narrow_stages() || after == 0 || b == MTLStages::All || Sync::full() || barrier_mode() == 2 {
             self.need_recorded(a, b);
+            if resource != 0 {
+                self.note_unmet(resource, after, a, b);
+            }
             return;
         }
         // Narrow: vertex-side stages reach SRV (NON_PIXEL_SHADER_RESOURCE) and UAV states only
@@ -6801,6 +7483,15 @@ impl Sync {
             self.uav_geo_deferred |= Sync::uav_barrier(resource, before, after);
         }
         self.need_recorded(a, b & !defer);
+        if resource != 0 && before == 0x8 && self.uav_tracked() && !a.contains(Sync::SHADERS) {
+            self.note_unmet_uav(resource, after, a);
+        } else if resource != 0 {
+            self.note_unmet(resource, after, a, b & !defer);
+        } else if Sync::uav_barrier(resource, before, after) {
+            // With the one before, where that is still waited for.
+            let was = self.unmet.iter().find(|u| u.resource == 0).map_or(MTLStages::empty(), |u| u.after);
+            self.note_unmet(0, after, a | was, b & !defer);
+        }
     }
 
     /// Narrow: a draw whose vertex-side shaders may access SRVs or UAVs takes the deferred geometry
@@ -6851,6 +7542,24 @@ impl Sync {
         barrier("geo_draw", enc, after, geometry);
     }
 
+    /// Puts back vertex-side waits (Interp::geo_again).
+    fn geo_due(&mut self, waits: Vec<(u64, MTLStages)>) {
+        for (r, a) in waits {
+            if let Some(e) = self.geo_res.iter_mut().find(|e| e.0 == r) {
+                e.1 |= a;
+            } else if r != 0 && self.geo_res.len() < RR_MAX {
+                self.geo_res.push((r, a));
+            } else {
+                self.geo_wait |= a;
+            }
+        }
+    }
+
+    /// A deferred geometry wait may be `resource`'s.
+    fn geo_deferred(&self, resource: u64) -> bool {
+        !self.geo_wait.is_empty() || self.geo_res.iter().any(|e| e.0 == resource)
+    }
+
     /// A deferred geometry wait is pending (for some draw).
     fn geo_pending(&self) -> bool {
         !self.geo_wait.is_empty() || !self.geo_res.is_empty()
@@ -6866,6 +7575,7 @@ impl Sync {
         // A full barrier: everything later waits for all earlier UAV accesses too.
         self.uav_access = MTLStages::empty();
         self.uav_geo_deferred = false;
+        self.unmet.clear();
     }
 
     /// Every shader stage (UNORDERED_ACCESS's stages).
@@ -7021,6 +7731,9 @@ impl Sync {
         self.qcov = None;
         self.crun = None;
         self.rtf = None;
+        if stages == Sync::RENDER {
+            self.unmet_pass_ended();
+        }
         let mut before = std::mem::replace(&mut self.producer, MTLStages::empty());
         let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
         if self.rr && stages == Sync::RENDER && before.intersects(geometry) && std::mem::take(&mut self.geo_drawn) && !Sync::full() && barrier_mode() == 0 {
@@ -7435,7 +8148,7 @@ fn narrow_stages() -> bool {
 /// exactly.
 fn inpass_split() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_INPASS_SPLIT").is_ok_and(|v| v.trim() == "1"))
+    test_switches() || *V.get_or_init(|| std::env::var("M4DX_INPASS_SPLIT").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// M4DX_PASS_KEEP=1 (the default): a resource transition recorded while a render pass is open, that no draw
@@ -7470,14 +8183,14 @@ fn clear_fold_mode() -> u8 {
     } * defer_clears() as u8)
 }
 
-/// M4DX_COPY_TAIL=1 (opt-in; on in the unit tests unless `=0`): a copy, UAV clear or another pass of M4DX's own at the
+/// M4DX_COPY_TAIL=1 (opt-in): a copy, UAV clear or another pass of M4DX's own at the
 /// end of a list doesn't drop what the list hands on (SyncTail, Sync::tail). M4DX makes everything later wait for such
 /// a pass, but only within the list (SyncTail leaves its own waits out), and forgot what that wait covered: barriers
 /// recorded before it, render targets written, deferred geometry waits and UAV accesses (HeldTail). The encoding inside
 /// a list stays the same.
 fn copy_tail() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_COPY_TAIL").map_or(cfg!(test), |v| v.trim() == "1"))
+    test_switches() || *V.get_or_init(|| std::env::var("M4DX_COPY_TAIL").is_ok_and(|v| v.trim() == "1"))
 }
 
 fn clear_batch() -> bool {
@@ -7558,6 +8271,68 @@ fn relax(bit: u8) -> bool {
         })
     });
     v & bit != 0 && barrier_mode() == 0 && !list_sync_full()
+}
+
+/// M4DX_SYNC_CHAIN=1 (opt-in): a transition also waits for what the resource's
+/// transitions before it waited for, where no work has taken that wait yet (Unmet).
+fn sync_chain() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    test_switches() || *V.get_or_init(|| std::env::var("M4DX_SYNC_CHAIN").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Draws after a transition to `after` may write the resource from their shaders or as stream output. COMMON: a buffer is
+/// promoted from it to any state, UNORDERED_ACCESS too, without another barrier.
+fn uav_writable(after: u32) -> bool {
+    after == 0 || after & (0x8 | 0x100) != 0
+}
+
+/// M4DX_PASS_WAR=1 (opt-in): ends a render pass where one of its draws may write as a
+/// UAV what an earlier one reads (a pass continued from the previous list, or vertex shaders on both sides), and where
+/// one may read in the vertex shader what an earlier one wrote (after more than one transition, or some lists later).
+/// Incomplete on its own: a pass whose draws already wrote UAVs is left to M4DX_INPASS_SPLIT=1, which ends it at the
+/// barrier. Use the two together only.
+fn pass_war() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    test_switches() || *V.get_or_init(|| std::env::var("M4DX_PASS_WAR").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Unmet entries kept at most (Sync::note_unmet).
+const UNMET_MAX: usize = 256;
+
+/// The unit tests run with the shipped defaults; one that tests the four sync switches together (M4DX_COPY_TAIL,
+/// M4DX_SYNC_CHAIN, M4DX_PASS_WAR, M4DX_INPASS_SPLIT) turns them on for its own thread (`Switches`).
+#[cfg(test)]
+fn test_switches() -> bool {
+    ALL_SWITCHES.get()
+}
+#[cfg(not(test))]
+#[inline(always)]
+fn test_switches() -> bool {
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    static ALL_SWITCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The four switches on, for what this thread encodes while it lives.
+#[cfg(test)]
+struct Switches;
+
+#[cfg(test)]
+impl Switches {
+    fn on() -> Switches {
+        ALL_SWITCHES.set(true);
+        Switches
+    }
+}
+
+#[cfg(test)]
+impl Drop for Switches {
+    fn drop(&mut self) {
+        ALL_SWITCHES.set(false);
+    }
 }
 
 const RELAX_Q: u8 = 1;
@@ -7743,6 +8518,10 @@ fn list_sync_full() -> bool {
 /// M4DX_BARRIERS: 0 full (default: barriers where Sync needs them), 1 novis, 2 none, 3 always (a full
 /// barrier before every encoder, as before P5).
 fn barrier_mode() -> u8 {
+    #[cfg(test)]
+    if TEST_SERIAL.load(Relaxed) {
+        return 3;
+    }
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("M4DX_BARRIERS").as_deref() {
         Ok("none") => 2,
@@ -7812,6 +8591,18 @@ fn index_is_32(format: u32) -> bool {
 #[path = "tail_tests.rs"]
 mod tail_tests;
 
+/// sync_fuzz.rs: M4DX_BARRIERS=always for now.
+#[cfg(test)]
+static TEST_SERIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+#[path = "sync_fuzz.rs"]
+mod sync_fuzz;
+
+#[cfg(test)]
+#[path = "draw_tests.rs"]
+mod draw_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7826,6 +8617,176 @@ mod tests {
 
     fn list(ops: &[u32]) -> Vec<u8> {
         ops.iter().flat_map(|&o| rec(o)).collect()
+    }
+
+    fn bytes<T>(v: &T) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(v as *const T as *const u8, size_of::<T>()) }
+    }
+
+    /// A record with its header filled in.
+    macro_rules! cmd {
+        ($t:ident, $op:expr, $($f:ident: $v:expr),*) => {{
+            let mut c: wire::$t = unsafe { std::mem::zeroed() };
+            c.h = wire::m4dx_cmd_header { op: $op as _, flags: 0, size: size_of::<wire::$t>() as _ };
+            $(c.$f = $v;)*
+            bytes(&c).to_vec()
+        }};
+    }
+
+    thread_local! {
+        /// (address, size) of the index buffer of each indexed indirect draw this thread encoded.
+        pub(super) static INDEX_BUFFERS: std::cell::RefCell<Vec<(u64, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// What the next three tests draw with: encoded only, nothing is committed.
+    struct Rig {
+        dev: Arc<Device>,
+        ctx: EncodeContext,
+        n: u64,
+        pipeline: u64,
+        buffer: u64,
+        va: u64,
+    }
+
+    impl Rig {
+        fn new() -> Rig {
+            let dev = Arc::new(Device::create().expect("Metal device"));
+            // Two attributes, from vertex-buffer slots 0 and 1.
+            let src = "#include <metal_stdlib>\nusing namespace metal;\nstruct I { float4 a [[attribute(0)]]; float4 b [[attribute(1)]]; };\n\
+                       vertex float4 vs(I i [[stage_in]]) { return i.a + i.b; }\n";
+            let lib = dev.mtl.newLibraryWithSource_options_error(&objc2_foundation::NSString::from_str(src), None).unwrap();
+            let vd = MTLVertexDescriptor::new();
+            for i in 0..2 {
+                unsafe {
+                    let a = vd.attributes().objectAtIndexedSubscript(i);
+                    a.setFormat(MTLVertexFormat::Float4);
+                    a.setBufferIndex(VERTEX_BUFFER_BASE + i);
+                    vd.layouts().objectAtIndexedSubscript(VERTEX_BUFFER_BASE + i).setStride(MTLBufferLayoutStrideDynamic);
+                }
+            }
+            let d = MTLRenderPipelineDescriptor::new();
+            d.setVertexFunction(lib.newFunctionWithName(&objc2_foundation::NSString::from_str("vs")).as_deref());
+            d.setVertexDescriptor(Some(&vd));
+            let state = dev.mtl.newRenderPipelineStateWithDescriptor_error(&d).unwrap();
+            let p = Pipeline {
+                device: dev.clone(),
+                state: crate::pso_defer::Lazy::ready(state),
+                depth_stencil: [None, None, None, None],
+                cull: MTLCullMode::None,
+                front_ccw: false,
+                fill: MTLTriangleFillMode::Fill,
+                depth_bias: (0.0, 0.0, 0.0),
+                depth_clip: true,
+                rootsig: None,
+                needs_draw_params: true,
+                vb_slots: 3,
+                skip: false,
+                rt_formats: [0; 8],
+                sample_count: 1,
+                emu: None,
+                so: None,
+                depth_variants: None,
+                strip_cut: 0,
+                geo_reads: false,
+                writes_uavs: false,
+                geo_writes_uavs: false,
+                geo_uav_access: false,
+                uav_access: false,
+                shader_hashes: [0; 2],
+                rr_geo: Default::default(),
+                rtc_ps: Default::default(),
+            };
+            let buf = Arc::new(crate::device::Buffer::create(&dev, 4096, wire::M4DX_HEAP_UPLOAD).unwrap());
+            let va = buf.gpu_va;
+            let (hp, hb) = (handles::into_handle(handles::Object::Pipeline(Arc::new(p))), handles::into_handle(handles::Object::Buffer(buf)));
+            let ctx = EncodeContext::create(&dev).unwrap();
+            INDEX_BUFFERS.with(|v| v.borrow_mut().clear());
+            Rig { dev, ctx, n: 0, pipeline: hp, buffer: hb, va }
+        }
+
+        /// Encodes a list that binds the pipeline, then `cmds`.
+        fn list(&mut self, cmds: &[Vec<u8>]) {
+            let start = [cmd!(m4dx_cmd_set_handle, wire::M4DX_OP_SET_PIPELINE, handle: self.pipeline), cmd!(m4dx_cmd_set_u32, wire::M4DX_OP_SET_TOPOLOGY, value: 4)];
+            self.ctx.encode(&[start.concat(), cmds.concat()].concat(), (self.n, self.n + 1)).unwrap();
+            self.n += 1;
+        }
+
+        fn slot(&self, i: usize) -> u64 {
+            self.ctx.enc.tab[i].load(Relaxed)
+        }
+
+        fn vb(slot: u32, gpu_va: u64, size: u32) -> Vec<u8> {
+            let mut views: [wire::m4dx_vertex_buffer_view; 32] = unsafe { std::mem::zeroed() };
+            views[0] = wire::m4dx_vertex_buffer_view { gpu_va, size, stride: 16 };
+            cmd!(m4dx_cmd_set_vertex_buffers, wire::M4DX_OP_SET_VERTEX_BUFFERS, start: slot, count: 1, vb: views)
+        }
+
+        fn ib(gpu_va: u64, size: u32) -> Vec<u8> {
+            cmd!(m4dx_cmd_set_index_buffer, wire::M4DX_OP_SET_INDEX_BUFFER, gpu_va: gpu_va, size: size, format: 57)
+        }
+
+        fn draw() -> Vec<u8> {
+            cmd!(m4dx_cmd_draw, wire::M4DX_OP_DRAW, vertex_count: 3, instance_count: 1)
+        }
+
+        fn indirect(&self, kind: u32, n: u32) -> Vec<u8> {
+            cmd!(m4dx_cmd_execute_indirect, wire::M4DX_OP_EXECUTE_INDIRECT, args: self.buffer, args_offset: 1024, kind: kind, stride: 20, max_count: n)
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            for h in [self.pipeline, self.buffer] {
+                unsafe { handles::release_now(h) };
+            }
+        }
+    }
+
+    #[test]
+    fn indirect_draws_bind_their_record_as_draw_arguments() {
+        let mut r = Rig::new();
+        let u16_at = |va: u64, r: &Rig| unsafe {
+            let c = r.ctx.up.chunks.iter().find(|c| (c.0.gpu_va..c.0.gpu_va + UPLOAD_CHUNK).contains(&va)).expect("not upload memory");
+            std::ptr::read((c.0.cpu_ptr + va - c.0.gpu_va) as *const u16)
+        };
+        let l = [Rig::vb(0, r.va, 256), Rig::vb(1, r.va, 256), r.indirect(wire::M4DX_INDIRECT_DRAW, 2)];
+        r.list(&l);
+        assert_eq!(r.slot(4), r.va + 1024 + 20, "the second record");
+        assert_eq!(u16_at(r.slot(5), &r), 0, "not indexed");
+        // After a direct draw, whose arguments the slots then hold; 16-bit indices.
+        let l = [Rig::draw(), Rig::ib(r.va, 64), r.indirect(wire::M4DX_INDIRECT_DRAW_INDEXED, 1)];
+        r.list(&l);
+        assert_eq!(r.slot(4), r.va + 1024);
+        assert_eq!(u16_at(r.slot(5), &r), 1, "16-bit indices");
+    }
+
+    #[test]
+    fn a_null_vertex_buffer_reads_zeros() {
+        let mut r = Rig::new();
+        let l = [Rig::vb(0, r.va, 256), Rig::vb(1, r.va + 256, 256), Rig::vb(2, r.va + 512, 256), Rig::draw()];
+        r.list(&l);
+        assert_eq!((r.slot(VERTEX_BUFFER_BASE), r.slot(VERTEX_BUFFER_BASE + 1)), (r.va, r.va + 256));
+        assert_eq!(r.slot(VERTEX_BUFFER_BASE + 2), UNKNOWN, "the pipeline doesn't fetch from slot 2");
+        let zeros = r.dev.null_vertices().unwrap();
+        // The next list binds slot 0 only.
+        let l = [Rig::vb(0, r.va, 256), Rig::draw()];
+        r.list(&l);
+        assert_eq!((r.slot(VERTEX_BUFFER_BASE), r.slot(VERTEX_BUFFER_BASE + 1)), (r.va, zeros));
+        // Size 0: a null view too, whatever its address.
+        let l = [Rig::vb(0, r.va, 0), Rig::vb(1, r.va, 256), Rig::draw()];
+        r.list(&l);
+        assert_eq!((r.slot(VERTEX_BUFFER_BASE), r.slot(VERTEX_BUFFER_BASE + 1)), (zeros, r.va));
+    }
+
+    #[test]
+    fn an_indexed_indirect_draw_without_index_buffer_reads_index_0() {
+        let mut r = Rig::new();
+        let n = wire::M4DX_INDIRECT_DRAW_INDEXED;
+        let va = r.va;
+        let l = [r.indirect(n, 1), Rig::ib(va, 0), r.indirect(n, 1), Rig::ib(va, 64), r.indirect(n, 1)];
+        r.list(&l);
+        let zeros = r.dev.null_vertices().unwrap();
+        assert_eq!(INDEX_BUFFERS.with(|v| v.borrow().clone()), [(zeros, 4), (zeros, 4), (va, 64)]);
     }
 
     #[test]
@@ -7871,9 +8832,30 @@ mod tests {
         n
     }
 
+    /// M4DX_SYNC_CHAIN with barriers of single subresources: one's transition doesn't forget another's wait.
+    #[test]
+    fn chain_subresources() {
+        if !narrow_stages() || !uav_track() {
+            return;
+        }
+        let _on = Switches::on();
+        let mut s = first_list();
+        s.uav_access = MTLStages::Dispatch;
+        s.partial = true;
+        // Mip 0: written by a dispatch, to PIXEL_SHADER_RESOURCE; mip 1 the other way; mip 0 on to NON_PIXEL.
+        s.barrier(0x10, 0x8, 0x80);
+        s.barrier(0x10, 0x80, 0x8);
+        s.geo_wait = MTLStages::empty();
+        s.geo_res.clear();
+        s.barrier(0x10, 0x80, 0x40);
+        let geo = s.geo_res.iter().fold(s.geo_wait, |a, e| a | e.1);
+        assert!(geo.contains(MTLStages::Dispatch | MTLStages::Fragment), "{geo:?}");
+    }
+
     /// M4DX_COPY_TAIL: what M4DX's own wait (pending_all) covers goes on to the next list when no encoder took it.
     #[test]
     fn copy_tail_barriers() {
+        let _on = Switches::on();
         let has = |t: Option<(MTLStages, MTLStages)>, a, b| t.is_some_and(|t| t.0.contains(a) && t.1.contains(b));
         // Copy from T, T back to RENDER_TARGET, one or more copies.
         for copies in 1..4 {
@@ -7903,6 +8885,7 @@ mod tests {
 
     #[test]
     fn copy_tail_attachments() {
+        let _on = Switches::on();
         let mut s = first_list();
         s.attachments = vec![1, 2];
         s.pending_all();
@@ -7913,6 +8896,7 @@ mod tests {
 
     #[test]
     fn copy_tail_geometry_waits() {
+        let _on = Switches::on();
         if !narrow_stages() {
             return;
         }
@@ -7934,6 +8918,7 @@ mod tests {
 
     #[test]
     fn copy_tail_uav_accesses() {
+        let _on = Switches::on();
         if !uav_track() || !narrow_stages() {
             return;
         }

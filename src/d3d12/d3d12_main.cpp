@@ -1064,7 +1064,10 @@ public:
         AcquireSRWLockExclusive(&g_pso_lock);
         ULONG r = --public_;
         bool dead = !r && !libraries_;
-        if (!r)
+        /* Not when it goes now: the destructor releases the handle first, then device_. The other way round the
+         * device may be gone from the app's side when the unix side parks the pipeline for the GPU, and the two
+         * would keep each other alive. */
+        if (!r && !dead)
             device_.reset();
         ReleaseSRWLockExclusive(&g_pso_lock);
         if (dead)
@@ -1167,6 +1170,7 @@ public:
     {
         switch (t) {
         case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS: return sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
+        case (D3D12_QUERY_HEAP_TYPE)7 /* PIPELINE_STATISTICS1: 14 u64 (adds AS/MS counters) */: return 14 * sizeof(UINT64);
         case D3D12_QUERY_HEAP_TYPE_SO_STATISTICS: return sizeof(D3D12_QUERY_DATA_SO_STATISTICS);
         default: return 8;
         }
@@ -1831,17 +1835,21 @@ public:
     {
         clear_uav(cpu, res, values, true, rects, rect_list);
     }
+    /* PIPELINE_STATISTICS and PIPELINE_STATISTICS1 (10; not in our headers yet): emulated on the
+     * unix side (queue.rs pstats_*). */
+    static bool is_pipeline_stats(D3D12_QUERY_TYPE t) { return t == D3D12_QUERY_TYPE_PIPELINE_STATISTICS || t == (D3D12_QUERY_TYPE)10; }
     void STDMETHODCALLTYPE BeginQuery(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT index) override
     {
         auto *h = static_cast<QueryHeap *>(heap);
         bool so = type == D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0;
-        if (!h || (type != D3D12_QUERY_TYPE_OCCLUSION && type != D3D12_QUERY_TYPE_BINARY_OCCLUSION && !so))
+        bool pstats = is_pipeline_stats(type);
+        if (!h || (type != D3D12_QUERY_TYPE_OCCLUSION && type != D3D12_QUERY_TYPE_BINARY_OCCLUSION && !so && !pstats))
             return;
         m4dx_cmd_write_query c = {};
         c.buffer = h->buffer();
         c.size = QueryHeap::stride(h->desc().Type);
         c.offset = (uint64_t)index * c.size;
-        c.kind = so ? M4DX_QUERY_SO_BEGIN : M4DX_QUERY_OCCLUSION_BEGIN;
+        c.kind = so ? M4DX_QUERY_SO_BEGIN : pstats ? M4DX_QUERY_PSTATS_BEGIN : M4DX_QUERY_OCCLUSION_BEGIN;
         append(M4DX_OP_WRITE_QUERY, &c, sizeof(c));
     }
     void STDMETHODCALLTYPE OMSetBlendFactor(const FLOAT f[4]) override
@@ -1973,6 +1981,7 @@ public:
                : type == D3D12_QUERY_TYPE_OCCLUSION ? M4DX_QUERY_OCCLUSION_END
                : type == D3D12_QUERY_TYPE_BINARY_OCCLUSION ? M4DX_QUERY_BINARY_END
                : type == D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 ? M4DX_QUERY_SO_END
+               : is_pipeline_stats(type) ? M4DX_QUERY_PSTATS_END
                : M4DX_QUERY_ZERO;
         append(M4DX_OP_WRITE_QUERY, &c, sizeof(c));
     }
