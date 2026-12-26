@@ -122,4 +122,4 @@ a fetch that was interrupted starts again instead of passing for complete.
 Old (0001-0008) against new, in turn, 3 rounds, on the efficiency cores beside a game: ntdll's sync tests clean in all runs; kernel32's failed on the same
 timing lines in 5 of 6 runs of the old and 3 of 6 of the new build; no hang in 15 runs each of the killed-thread programs. No game has run with this build yet.
 
-The build signs `wine.app` ad hoc, and macOS refuses that one. It needs a signature with the entitlement `com.apple.developer.cross-architecture-support`.
+The build signs `wine.app` ad hoc; Wine's configure warns that it then crashes at launch (not tried here). These runs used one with a developer signature with the entitlement `com.apple.developer.cross-architecture-support`.
