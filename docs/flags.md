@@ -123,7 +123,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 | `M4DX_TS_MODE` | cpu, cb, now | cpu | How GPU timestamps are read back | The others are slower | #243, 2026-12-06 |
 | `M4DX_TS_INLINE` | 1, 0 | 1 | Writes timestamps inside the running encoder | 0 is slower | #269, 2026-12-07 |
 | `M4DX_RT_COMPRESS` | 1, 0, 2, 3 | 1 | Keeps more render targets compressed, learned per game from earlier runs. 2: also on GPUs that don't need it | 0 if a picture is wrong. 3 ignores what was learned: testing only | #292, 2026-12-08 |
-| `M4DX_RT_COMPRESS_SELF` | 0, 1 | 0 | Keeps render targets compressed that a draw reads while drawing into them; finds out by itself which ones need it | Less GPU time on M2/M4 GPUs in games that do this, little CPU time in others | #PRNUM, 2026-12-26 |
+| `M4DX_RT_COMPRESS_SELF` | 0, 1 | 0 | Keeps render targets compressed that a draw reads while drawing into them; finds out by itself which ones need it | Less GPU time on M2/M4 GPUs in games that do this, little CPU time in others | #381, 2026-12-26 |
 | `M4DX_TEX_USAGE_NARROW` | 1, 0, 2, 3 | 1 | Keeps textures compressed by not asking for format views | 2 and 3 can give wrong pictures | #267, 2026-12-07 |
 | `M4DX_TEX_NARROW_SRGB` | 1, 0 | 1 | The same for textures that differ only by sRGB | 0 is slower | #305, 2026-12-10 |
 | `M4DX_GS_PASSTHRU` | 1, 0 | 1 | Runs simple geometry shaders as vertex shaders | 0 is slower | #307, 2026-12-11 |
