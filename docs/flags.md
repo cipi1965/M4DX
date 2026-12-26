@@ -205,7 +205,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 </details>
 
 <details>
-<summary><b>Diagnosis and logs</b> (62)</summary>
+<summary><b>Diagnosis and logs</b> (63)</summary>
 
 | Flag | Values | Default | What it does | When to use it, or the risk | Added |
 |---|---|---|---|---|---|
@@ -237,6 +237,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 | `M4DX_DUMP_SIZE` | WxH | size of the picture | That size | With `M4DX_DUMP_TEXTURES` | #26, 2026-12-04 |
 | `M4DX_DUMP_REFLECTION` | any value | not set | Prints what the shader converter reports |  | #17, 2026-12-04 |
 | `M4DX_SHADER_DUMP` | existing folder | not set | Saves the game's shaders | Don't share them | #26, 2026-12-04 |
+| `M4DX_SO_GS_DUMP` | any value | not set | Prints geometry shaders changed for stream output | Don't share them | #146, 2026-12-05 |
 | `M4DX_SHADER_REPLACE` | folder | not set | Uses shaders from this folder instead | Changes the picture | #26, 2026-12-04 |
 | `M4DX_TYPED_PAD_DUMP` | existing folder | not set | Saves shaders before and after M4DX's corrections | Don't share them | #142, 2026-12-05 |
 | `M4DX_MSC_DUMP` | folder | not set | Saves converted shaders and lists of them | Don't share them | #252, 2026-12-07 |
