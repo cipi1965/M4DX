@@ -1529,6 +1529,15 @@ fn spec_miss_why(carried: bool, actual: &ChunkIn, guess: &ChunkIn) -> &'static s
 
 }
 
+impl Drop for Queue {
+    /// Ends the queue's submit thread, which waits for ops and holds only a weak reference. The lock: it may be between its
+    /// last look at the reference count and the wait.
+    fn drop(&mut self) {
+        drop(self.deferred.st.lock().unwrap_or_else(|e| e.into_inner()));
+        self.deferred.cv.notify_all();
+    }
+}
+
 thread_local! {
     /// Encoders of application work begun on this thread (Sync::app/pass, full_barrier): the queue thread's
     /// chunk size (M4DX_QUEUE_CHUNK).
@@ -2413,6 +2422,9 @@ impl Encoder {
             // ExecuteIndirect with an emulated (mesh) pipeline: (records in upload memory, count,
             // stride, kind), drawn one by one after a GPU round trip.
             let mut emu_indirect: Option<(*const u32, u64, u32, u64, u32)> = None;
+            // Its per-command root arguments, if the signature sets any: (upload memory, gpu address, stride) of the
+            // copies the indirect_multi kernel made, and the patched parts of one.
+            let mut emu_roots: Option<(*const u8, u64, u64, Vec<(u32, u32, u32)>)> = None;
             it.op = h.op as u32;
             if !it.pending_clears.is_empty() && !clear_neutral(h.op as u32) {
                 let keep = h.op as u32 == wire::M4DX_OP_BARRIER && {
@@ -2992,6 +3004,7 @@ impl Encoder {
                     let (mut base, mut stride) = (args.gpu_va + c.args_offset + c.draw_offset as u64, c.stride as u64);
                     let mut src: (Retained<ProtocolObject<dyn MTLBuffer>>, u64) = (args.mtl.0.clone(), c.args_offset + c.draw_offset as u64);
                     let mut tlabs: Option<(u64, u64)> = None;
+                    let mut tlab_src: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u64)> = None;
                     let counted = c.count_buffer != 0;
                     if c.max_count > 0 && (counted || !patches.is_empty()) {
                         let count_va = if counted {
@@ -3019,6 +3032,7 @@ impl Encoder {
                             let (tbuf, toff) = up.scratch(&self.device, max * rw as u64 * 4, done, retire).ok_or("scratch")?;
                             tlab_va = tbuf.gpuAddress() + toff;
                             tlabs = Some((tlab_va, rw as u64 * 4));
+                            tlab_src = Some((tbuf, toff));
                         }
                         let mut a = Vec::with_capacity(192);
                         for v in [args.gpu_va + c.args_offset, dst, count_va, root_va, tlab_va] {
@@ -3104,12 +3118,31 @@ impl Encoder {
                         it.end_encoder();
                         let n = c.max_count.min(4096);
                         let bytes_n = (n as u64 * stride).max(4);
-                        if n > 0 && bytes_n <= UPLOAD_CHUNK {
+                        let roots_n = tlabs.map_or(0, |(_, ts)| n as u64 * ts);
+                        let fits = bytes_n <= UPLOAD_CHUNK && roots_n <= UPLOAD_CHUNK;
+                        if !fits || c.max_count > n {
+                            let hashes = it.pipeline.as_ref().map_or([0; 2], |p| p.shader_hashes);
+                            if first_drop(hashes) {
+                                let read = if fits { n } else { 0 };
+                                eprintln!(
+                                    "m4dx: ExecuteIndirect with GS/tessellation pipeline {:016x}/{:016x}: {read} of at most {} commands are drawn, any others are dropped",
+                                    hashes[0], hashes[1], c.max_count
+                                );
+                            }
+                        }
+                        if n > 0 && fits {
                             let (cpu, gpu) = up.alloc(&self.device, bytes_n, done, retire).ok_or("upload ring")?;
                             let (chunk, off) = up.last();
                             let enc = new_cenc(cb, "ei_emu").ok_or("no compute encoder")?;
                             it.sync.internal(ProtocolObject::from_ref(&*enc));
                             unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&src.0, src.1 as _, &chunk, off as _, bytes_n as _) };
+                            // Reading them back from `it.root` would find them zeroed (below).
+                            if let (Some((_, ts)), Some((tbuf, toff))) = (tlabs, &tlab_src) {
+                                let (rcpu, rgpu) = up.alloc(&self.device, roots_n, done, retire).ok_or("upload ring")?;
+                                let (chunk, off) = up.last();
+                                unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(tbuf, *toff as _, &chunk, off as _, roots_n as _) };
+                                emu_roots = Some((rcpu as *const u8, rgpu, ts, patches.clone()));
+                            }
                             enc.endEncoding();
                             emu_indirect = Some((cpu as *const u32, gpu, n, stride, c.kind));
                         }
@@ -3164,11 +3197,7 @@ impl Encoder {
                     // Root arguments an ExecuteIndirect changed are undefined afterwards; zero them,
                     // as native drivers leave them (vkd3d-proton execute_indirect_multi_dispatch_*).
                     if !patches.is_empty() {
-                        let r = &mut it.root[which];
-                        for &(_, d, w) in &patches {
-                            let (s, e) = (d as usize * 4, (d + w) as usize * 4);
-                            r.data[s..e].fill(0);
-                        }
+                        zero_root(&mut it.root[which].data, &patches);
                     }
                 }
                 wire::M4DX_OP_WRITE_IMMEDIATE => {
@@ -3639,7 +3668,8 @@ impl Encoder {
                             k.uav_out.push(c.texture);
                         }
                     }
-                    if it.rebound && it.rts.as_ref().is_some_and(|r| binds(r, c.texture)) {
+                    let sub = if rec.len() >= size_of::<wire::m4dx_cmd_barrier_ext>() { read::<wire::m4dx_cmd_barrier_ext>(rec)?.subresource } else { u32::MAX };
+                    if it.rts.as_ref().is_some_and(|r| binds(r, c.texture) && (it.rebound || it.enc.is_some() && leaves_attachment(r, &c, sub))) {
                         it.end_render();
                     }
                     // A UAV barrier inside a render pass none of whose draws so far accessed UAVs from
@@ -3661,7 +3691,7 @@ impl Encoder {
                         it.uav_out.push(c.texture);
                     }
                     let recent = it.sync.geo_recent;
-                    it.sync.partial = rec.len() >= size_of::<wire::m4dx_cmd_barrier_ext>() && read::<wire::m4dx_cmd_barrier_ext>(rec)?.subresource != u32::MAX;
+                    it.sync.partial = sub != u32::MAX;
                     it.sync.barrier(c.texture, c.state_before, c.state_after);
                     if hold && it.sync.geo_recent != recent {
                         it.hold_uav = true;
@@ -3738,11 +3768,20 @@ impl Encoder {
                 (done, retire) = sink.window();
                 it.hold_counters(up, retire);
                 up.hold(gpu, retire); // read below, between the draws' own uploads
+                if let Some((_, gpu, ..)) = &emu_roots {
+                    up.hold(*gpu, retire);
+                }
                 let emu = it.pipeline.as_ref().and_then(|p| p.emu);
                 for i in 0..n as usize {
                     let w = |k: usize| unsafe { std::ptr::read_volatile((ptr as *const u8).add(i * stride as usize + k * 4) as *const u32) };
                     let Some(emu) = emu else { break };
                     it.so_draw = (w(0), w(1));
+                    if let Some((roots, _, ts, patches)) = &emu_roots {
+                        let args = unsafe { std::slice::from_raw_parts(roots.add(i * *ts as usize), *ts as usize) };
+                        patch_root(&mut it.root[0].data, args, patches);
+                    }
+                    #[cfg(test)]
+                    tests::EMU_ROOTS.lock().unwrap().push(it.root[0].data.clone());
                     if !self.prepare_draw(&cur, &mut it, up, done, retire) {
                         break;
                     }
@@ -3760,6 +3799,10 @@ impl Encoder {
                     } else {
                         self.emu_draw(&cur, &mut it, up, done, retire, emu, None, w(0), w(1), w(2), w(3))?;
                     }
+                }
+                // Zero again, as after any ExecuteIndirect that changes them.
+                if let Some((.., patches)) = &emu_roots {
+                    zero_root(&mut it.root[0].data, patches);
                 }
             }
             if let Some((ptr, op)) = predicate {
@@ -3990,7 +4033,8 @@ impl Encoder {
             let stencil_fmt = if has_stencil { fmt } else { MTLPixelFormat::Invalid };
             let p = rc.pipeline(&self.device, MTLPixelFormat::Invalid, fmt, stencil_fmt, samples).ok_or("rect clear pipeline")?;
             let ds = rc.depth_state(&self.device, c.flags & 1 != 0, has_stencil && c.flags & 2 != 0).ok_or("rect clear depth state")?;
-            (p, Some(ds), c.stencil, crate::clear::rect_args([0.0; 4], false, c.depth))
+            // Clamped here: a triangle outside [0, 1] would be clipped and clear nothing.
+            (p, Some(ds), c.stencil, crate::clear::rect_args([0.0; 4], false, c.depth.clamp(0.0, 1.0)))
         };
         let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
@@ -5177,6 +5221,8 @@ impl Encoder {
             if let Some(tex) = unsafe { handles::texture(rts.depth.texture) } {
                 let da = rp.depthAttachment();
                 da.setTexture(Some(&tex.mtl));
+                let dmip = rts.depth.mip.min(tex.mips.max(1) - 1);
+                da.setLevel(dmip as _);
                 da.setSlice(rts.depth.slice as _);
                 layers = layers.min(rts.depth.slices.max(1));
                 da.setLoadAction(MTLLoadAction::Load);
@@ -5186,13 +5232,13 @@ impl Encoder {
                 if has_stencil {
                     let sa = rp.stencilAttachment();
                     sa.setTexture(Some(&tex.mtl));
+                    sa.setLevel(dmip as _);
                     sa.setSlice(rts.depth.slice as _);
                     sa.setLoadAction(MTLLoadAction::Load);
                     sa.setStoreAction(MTLStoreAction::Store);
                 }
-                // Undefined planes (DiscardResource / aliasing barrier): nothing to load. The depth
-                // attachment is always level 0 here, so only views of mip 0 qualify (and a view of
-                // another mip writes level 0 too).
+                // Undefined planes (DiscardResource / aliasing barrier): nothing to load. Only looked up
+                // for views of mip 0; the others always load.
                 let d = &rts.depth;
                 if !it.undef.is_empty() {
                     let planes = if has_stencil { 3 } else { 1 };
@@ -5207,10 +5253,7 @@ impl Encoder {
                             crate::passlog::ev(|| format!("N {plane} {:x} {} {} {}x{} 0/{}", d.texture, src, tex.mtl.pixelFormat().0, tex.width, tex.height, d.slice));
                         }
                     }
-                    it.undef.written(d.texture, 0, d.slice, d.slices, planes);
-                    if d.mip != 0 {
-                        it.undef.written(d.texture, d.mip, d.slice, d.slices, planes);
-                    }
+                    it.undef.written(d.texture, d.mip, d.slice, d.slices, planes);
                 }
                 if d.mip == 0 && !it.scan.is_empty() && crate::discard::stores() && it.scan.later(d.texture, it.pos) {
                     da.setStoreAction(MTLStoreAction::Unknown);
@@ -5238,8 +5281,8 @@ impl Encoder {
                         }
                     }
                 }
-                w = w.min(tex.width);
-                h = h.min(tex.height);
+                w = w.min((tex.width >> dmip).max(1));
+                h = h.min((tex.height >> dmip).max(1));
             }
         }
         // A Clear load action clears only the render area: a view larger than the pass (another
@@ -6019,6 +6062,31 @@ fn binds(r: &wire::m4dx_cmd_set_render_targets, texture: u64) -> bool {
             || (r.has_depth & 1 != 0 && r.depth.texture == texture))
 }
 
+/// The transition `c` (of subresource `sub`, u32::MAX: all) takes an attachment the record binds out of its attachment-only
+/// states, or back into them: shaders or copies read it on one side. D3D12 allows that with the view still bound:
+/// DEPTH_WRITE -> DEPTH_READ | PIXEL_SHADER_RESOURCE, then draws without depth writes that test and sample the depth. What the
+/// open Metal pass drew is only in tile memory until it ends, so no barrier inside it makes that readable.
+fn leaves_attachment(r: &wire::m4dx_cmd_set_render_targets, c: &wire::m4dx_cmd_barrier, sub: u32) -> bool {
+    // RENDER_TARGET, DEPTH_WRITE, DEPTH_READ
+    let only = |s: u32| s != 0 && s & !0x34 == 0;
+    if only(c.state_before) && only(c.state_after) {
+        return false;
+    }
+    let shape = (sub != u32::MAX).then(|| unsafe { handles::texture(c.texture) }).flatten().map(|t| (t.mips.max(1), if t.ty == MTLTextureType::Type3D { 0 } else { t.array.max(1) }));
+    let depth = (r.has_depth & 1 != 0).then_some(&r.depth);
+    r.rt[..r.count.min(8) as usize].iter().chain(depth).any(|v| v.texture == c.texture && view_has(v, sub, shape))
+}
+
+/// The view covers subresource `sub` (u32::MAX: all) of a texture with (mips, layers; 0 layers: 3D), as far as known.
+fn view_has(v: &wire::m4dx_rt_view, sub: u32, shape: Option<(u32, u32)>) -> bool {
+    match shape {
+        Some((mips, layers)) if sub != u32::MAX => {
+            v.mip == sub % mips && (layers == 0 || (v.slice..v.slice.saturating_add(v.slices.max(1))).contains(&(sub / mips % layers)))
+        }
+        _ => true,
+    }
+}
+
 fn defer_clears() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("M4DX_DEFER_CLEARS").is_ok_and(|v| v == "0"))
@@ -6310,6 +6378,30 @@ fn resolve_stores(
         if why == 1 {
             undef.mark(&p);
         }
+    }
+}
+
+/// Whether this is the first ExecuteIndirect of the pipeline with these shaders that may lose draws (logged once each).
+fn first_drop(hashes: [u64; 2]) -> bool {
+    static SEEN: Mutex<std::collections::BTreeSet<[u64; 2]>> = Mutex::new(std::collections::BTreeSet::new());
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(hashes)
+}
+
+/// Bytes of a top-level argument buffer an ExecuteIndirect patch (source word, destination word, words) sets.
+fn patched((_, dst, words): (u32, u32, u32)) -> std::ops::Range<usize> {
+    dst as usize * 4..(dst + words) as usize * 4
+}
+
+/// Root arguments `data` with the parts one ExecuteIndirect command sets, from its copy `args`.
+fn patch_root(data: &mut [u8], args: &[u8], patches: &[(u32, u32, u32)]) {
+    for r in patches.iter().map(|p| patched(*p)) {
+        data[r.clone()].copy_from_slice(&args[r]);
+    }
+}
+
+fn zero_root(data: &mut [u8], patches: &[(u32, u32, u32)]) {
+    for p in patches {
+        data[patched(*p)].fill(0);
     }
 }
 
@@ -8638,6 +8730,26 @@ mod tests {
         pub(super) static INDEX_BUFFERS: std::cell::RefCell<Vec<(u64, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
+    #[test]
+    fn dropped_draws_are_logged_once_per_pipeline() {
+        assert!(first_drop([0xd0, 1]) && first_drop([0xd0, 2]));
+        assert!(!first_drop([0xd0, 1]) && !first_drop([0xd0, 2]));
+    }
+
+    /// The root arguments of each emulated indirect draw (written on the queue's thread).
+    pub(super) static EMU_ROOTS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+    #[test]
+    fn indirect_root_patches() {
+        let mut data: Vec<u8> = (0..24).collect();
+        let args: Vec<u8> = (100..132).collect(); // padded to 16 bytes
+        let p = [(0, 1, 2), (2, 5, 1)];
+        patch_root(&mut data, &args, &p);
+        assert_eq!(data, [0, 1, 2, 3, 104, 105, 106, 107, 108, 109, 110, 111, 12, 13, 14, 15, 16, 17, 18, 19, 120, 121, 122, 123]);
+        zero_root(&mut data, &p);
+        assert_eq!(data, [0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 12, 13, 14, 15, 16, 17, 18, 19, 0, 0, 0, 0]);
+    }
+
     /// What the next three tests draw with: encoded only, nothing is committed.
     struct Rig {
         dev: Arc<Device>,
@@ -8789,6 +8901,21 @@ mod tests {
         assert_eq!(INDEX_BUFFERS.with(|v| v.borrow().clone()), [(zeros, 4), (zeros, 4), (va, 64)]);
     }
 
+    /// No GPU work: the queued call has no lists.
+    #[test]
+    fn a_dropped_queue_ends_its_submit_thread() {
+        let q = Arc::new(Queue::create(&Arc::new(Device::create().expect("device"))).expect("queue"));
+        q.enqueue(DeferredOp::Submit(Vec::new()));
+        q.drain();
+        let d = Arc::downgrade(&q.deferred);
+        drop(q);
+        let t = std::time::Instant::now();
+        while d.strong_count() != 0 {
+            assert!(t.elapsed().as_secs() < 5, "the submit thread is still there");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn chunk_cut_rules() {
         use wire::*;
@@ -8817,6 +8944,91 @@ mod tests {
         for (b, a) in [(0x0, 0x1), (0x400, 0x0), (0x100, 0x1), (0x1, 0x100), (0x8, 0x0)] {
             assert!(!keep_states(b, a, false), "{b:#x} -> {a:#x}");
         }
+    }
+
+    #[test]
+    fn attachment_transition_rules() {
+        let view = |texture, mip, slice, slices| wire::m4dx_rt_view { texture, format: 0, mip, slice, slices };
+        let mut r: wire::m4dx_cmd_set_render_targets = unsafe { std::mem::zeroed() };
+        (r.has_depth, r.depth) = (1, view(0x10, 0, 0, 1));
+        let t = |texture, before, after| {
+            let mut c: wire::m4dx_cmd_barrier = unsafe { std::mem::zeroed() };
+            (c.texture, c.state_before, c.state_after) = (texture, before, after);
+            c
+        };
+        // Sampled after it was written, or written after it was sampled, COMMON and copies: the pass ends.
+        for (b, a) in [(0x10, 0xa0), (0x10, 0x80), (0xa0, 0x10), (0x20, 0xa0), (0x10, 0), (0, 0x10), (0x10, 0x800)] {
+            assert!(leaves_attachment(&r, &t(0x10, b, a), u32::MAX), "{b:#x} -> {a:#x}");
+        }
+        // Only tested, or another texture: it stays open.
+        assert!(!leaves_attachment(&r, &t(0x10, 0x10, 0x20), u32::MAX) && !leaves_attachment(&r, &t(0x10, 0x20, 0x10), u32::MAX));
+        assert!(!leaves_attachment(&r, &t(0x20, 0x10, 0xa0), u32::MAX));
+        // Mip 1, slices 2 and 3 of a texture with 4 mips and 6 layers; the second plane; 3D textures have no slices here.
+        let v = view(0x10, 1, 2, 2);
+        for (sub, hit) in [(u32::MAX, true), (9, true), (13, true), (5, false), (8, false), (17, false), (24 + 9, true)] {
+            assert_eq!(view_has(&v, sub, Some((4, 6))), hit, "{sub}");
+        }
+        assert!(view_has(&v, 1, Some((4, 0))) && !view_has(&v, 0, Some((4, 0))) && view_has(&v, 0, None));
+    }
+
+    /// Depth written, then DEPTH_READ | PIXEL_SHADER_RESOURCE with the view still bound, then a draw that samples it: two
+    /// passes. DEPTH_READ alone needs only one. (Encoded only, nothing is committed.)
+    #[test]
+    fn depth_sampled_after_its_transition_gets_a_new_pass() {
+        let mut r = Rig::new();
+        let t = crate::device::Texture::create(&r.dev, 64, 64, 40, wire::M4DX_TEXTURE_DEPTH_STENCIL, 1, 1).expect("texture");
+        let h = handles::into_handle(handles::Object::Texture(Arc::new(t)));
+        // A pipeline for the depth attachment that needs nothing else.
+        let src = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 vs(uint i [[vertex_id]]) { return float4(i, 0, 0, 1); }\n";
+        let lib = r.dev.mtl.newLibraryWithSource_options_error(&objc2_foundation::NSString::from_str(src), None).unwrap();
+        let d = MTLRenderPipelineDescriptor::new();
+        d.setVertexFunction(lib.newFunctionWithName(&objc2_foundation::NSString::from_str("vs")).as_deref());
+        d.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+        let state = r.dev.mtl.newRenderPipelineStateWithDescriptor_error(&d).unwrap();
+        let old = std::mem::replace(&mut r.pipeline, handles::into_handle(handles::Object::Pipeline(Arc::new(Pipeline {
+            device: r.dev.clone(),
+            state: crate::pso_defer::Lazy::ready(state),
+            depth_stencil: [None, None, None, None],
+            cull: MTLCullMode::None,
+            front_ccw: false,
+            fill: MTLTriangleFillMode::Fill,
+            depth_bias: (0.0, 0.0, 0.0),
+            depth_clip: true,
+            rootsig: None,
+            needs_draw_params: false,
+            vb_slots: 0,
+            skip: false,
+            rt_formats: [0; 8],
+            sample_count: 1,
+            emu: None,
+            so: None,
+            depth_variants: None,
+            strip_cut: 0,
+            geo_reads: false,
+            writes_uavs: false,
+            geo_writes_uavs: false,
+            geo_uav_access: false,
+            uav_access: false,
+            shader_hashes: [0; 2],
+            rr_geo: Default::default(),
+            rtc_ps: Default::default(),
+        }))));
+        unsafe { handles::release_now(old) };
+        sync_fuzz::trace::install(&r.dev);
+        let view = wire::m4dx_rt_view { texture: h, format: 40, mip: 0, slice: 0, slices: 1 };
+        for (after, passes) in [(0xa0, 2), (0x80, 2), (0x20, 1)] {
+            let l = [
+                cmd!(m4dx_cmd_set_render_targets, wire::M4DX_OP_SET_RENDER_TARGETS, has_depth: 1, depth: view),
+                Rig::draw(),
+                cmd!(m4dx_cmd_barrier, wire::M4DX_OP_BARRIER, texture: h, state_before: 0x10, state_after: after),
+                Rig::draw(),
+            ];
+            sync_fuzz::trace::start();
+            r.list(&l);
+            let n = sync_fuzz::trace::stop().iter().filter(|e| matches!(e, sync_fuzz::trace::Ev::Open(true, ..))).count();
+            assert_eq!(n, passes, "DEPTH_WRITE -> {after:#x}");
+        }
+        unsafe { handles::release_now(h) };
     }
 
     /// A list start with nothing to wait for (the first list of a call).
