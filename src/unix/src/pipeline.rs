@@ -867,6 +867,7 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     if !opts.cull_to_clip {
         flags &= !crate::dxilconv::rw::CULL_TO_CLIP;
     }
+    flags = crate::dxilconv::flags_for(flags, code);
     match opts.rt_samples {
         Some(n) if flags & crate::dxilconv::rw::RT_SAMPLES != 0 => flags |= crate::dxilconv::rw::rt_samples(n),
         _ => flags &= !crate::dxilconv::rw::RT_SAMPLES,
@@ -887,13 +888,13 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     };
     // M4DX_PSO_STAGES: the converted shader from memory, or convert it holding its slot (concurrent
     // requests for it wait). Debug replacement and dumps bypass the memo (they're read per call).
-    let memo = pre_key.filter(|_| stage_memo_cap() > 0 && std::env::var_os("M4DX_SHADER_REPLACE").is_none() && std::env::var_os("M4DX_SHADER_DUMP").is_none() && std::env::var_os("M4DX_DUMP_REFLECTION").is_none()).map(stage_slot);
+    let memo = pre_key.as_ref().filter(|_| stage_memo_cap() > 0 && std::env::var_os("M4DX_SHADER_REPLACE").is_none() && std::env::var_os("M4DX_SHADER_DUMP").is_none() && std::env::var_os("M4DX_DUMP_REFLECTION").is_none()).map(|k| stage_slot(k.id));
     let mut held = memo.as_ref().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
     if let Some(s) = held.as_ref().and_then(|g| (**g).clone()) {
         crate::stats::count(crate::stats::STAGE_MEMO_HIT, 1);
         return Ok(s);
     }
-    let c = match pre_key.and_then(|k| crate::stats::timed(crate::stats::MSC_CACHE_LOAD, || crate::shader_cache::load(k))) {
+    let c = match pre_key.as_ref().and_then(|k| crate::stats::timed(crate::stats::MSC_CACHE_LOAD, || crate::shader_cache::load(k))) {
         Some(c) => {
             crate::stats::count(crate::stats::MSC_CACHE_HIT, 1);
             c
@@ -904,7 +905,7 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
                     crate::msc_dump::failure(hash, e, &rootsig.map_or(String::new(), |r| r.src.describe()), &crate::sig::bindings(code).map_or(String::new(), |b| describe_bindings(&b)));
                 }
             })?;
-            if let Some(k) = pre_key {
+            if let Some(k) = &pre_key {
                 crate::shader_cache::store(k, &c);
             }
             c
@@ -1220,6 +1221,38 @@ fn linked(fns: &[&ProtocolObject<dyn MTLFunction>]) -> Retained<MTLLinkedFunctio
     l
 }
 
+/// The Metal depth-stencil states of a pipeline, indexed like `Pipeline::depth_stencil`.
+fn depth_stencil_states(device: &Device, p: &wire::m4dx_pipeline_create_graphics_params) -> [Option<Mtl<ProtocolObject<dyn MTLDepthStencilState>>>; 4] {
+    let ds_state = |ro: usize| {
+        let dd = MTLDepthStencilDescriptor::new();
+        if p.depth_enable != 0 {
+            dd.setDepthCompareFunction(compare(p.depth_func));
+            dd.setDepthWriteEnabled(p.depth_write != 0 && ro & 1 == 0);
+        }
+        if p.stencil_enable != 0 {
+            for (front, s) in [(true, &p.stencil_front), (false, &p.stencil_back)] {
+                let sd = MTLStencilDescriptor::new();
+                sd.setStencilFailureOperation(stencil_op(s[0]));
+                sd.setDepthFailureOperation(stencil_op(s[1]));
+                sd.setDepthStencilPassOperation(stencil_op(s[2]));
+                sd.setStencilCompareFunction(compare(s[3]));
+                // Bits 0-7 front; bit 16 marks a separate back-face mask in bits 8-15 (DEPTH_STENCIL2).
+                let face = |m: u32| if !front && m & 0x10000 != 0 { (m >> 8) & 0xff } else { m & 0xff };
+                sd.setReadMask(face(p.stencil_read_mask));
+                sd.setWriteMask(if ro & 2 == 0 { face(p.stencil_write_mask) } else { 0 });
+                if front { dd.setFrontFaceStencil(Some(&sd)) } else { dd.setBackFaceStencil(Some(&sd)) }
+            }
+        }
+        device.mtl.newDepthStencilStateWithDescriptor(&dd).map(Mtl)
+    };
+    let writes = (p.depth_enable != 0 && p.depth_write != 0, p.stencil_enable != 0 && p.stencil_write_mask & 0xffff != 0);
+    let rw = ds_state(0);
+    let dup = || rw.as_ref().map(|m| Mtl(m.0.clone()));
+    // Variants only where a read-only flag changes something.
+    let pick = |ro: usize| if (writes.0 && ro & 1 != 0) || (writes.1 && ro & 2 != 0) { ds_state(ro) } else { dup() };
+    [dup(), pick(1), pick(2), pick(3)]
+}
+
 impl Pipeline {
     pub fn create(device: &Arc<Device>, p: &wire::m4dx_pipeline_create_graphics_params, rootsig: Option<Arc<RootSig>>) -> Result<Pipeline, String> {
         let vs_code: &[u8] = slice(p.vs, p.vs_size as u32);
@@ -1266,24 +1299,57 @@ impl Pipeline {
         } else {
             (vs_code, Some(p.topology_type).filter(|t| (1..=3).contains(t)))
         };
-        let so_unsupported = !so_entries.is_empty() && (!gs_code.is_empty() || so_topology.is_none());
-        if so_unsupported {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                eprintln!("m4dx: stream output from an application GS, or with an undefined topology type, is not supported yet (ignored)")
-            });
+        let mut strides = [0u32; 4];
+        for i in 0..(p.so_stride_count as usize).min(4) {
+            strides[i] = p.so_strides[i];
         }
-        let (so_gs, so_state, rootsig) = if so_entries.is_empty() || so_unsupported {
+        // An application GS: instrument it to stage its stream-0 vertices (sogs.rs).
+        let app_gs = if so_entries.is_empty() || gs_code.is_empty() {
+            None
+        } else {
+            match crate::sogs::instrument(gs_code, so_entries, &strides) {
+                Ok(i) => Some(i),
+                Err(e) => {
+                    eprintln!("m4dx: stream output after this application GS is not supported ({e}; ignored)");
+                    None
+                }
+            }
+        };
+        let so_unsupported = !so_entries.is_empty() && app_gs.is_none() && (!gs_code.is_empty() || so_topology.is_none());
+        if so_unsupported && gs_code.is_empty() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("m4dx: stream output with an undefined topology type is not supported yet (ignored)"));
+        }
+        // Instanced SO draws are split per instance (queue.rs emu_draw), so primitives land in
+        // instance order: the GS can't see the draw instance. SV_InstanceID then takes the
+        // instance from the info buffer, and per-instance vertex data must step by 1 (the split
+        // draws move the start instance).
+        let so_active = app_gs.is_some() || (!so_entries.is_empty() && !so_unsupported);
+        let inputs_step_1 = slice::<wire::m4dx_input_element>(p.input, p.input_count).iter().all(|e| e.per_instance == 0 || e.step_rate == 1);
+        let (offset_vs, split_instances) = if so_active && inputs_step_1 {
+            match crate::sogs::offset_instance_id(vs_code) {
+                Ok(v) => (v, true),
+                Err(e) => {
+                    eprintln!("m4dx: stream output: SV_InstanceID can't be offset ({e}); instanced SO draws stay unordered");
+                    (None, false)
+                }
+            }
+        } else {
+            (None, false)
+        };
+        let vs_code: &[u8] = offset_vs.as_deref().unwrap_or(vs_code);
+        let (so_gs, so_state, rootsig) = if let Some(g) = app_gs {
+            let rs = rootsig.as_ref().ok_or("stream output needs a root signature")?;
+            let derived = Arc::new(rs.with_root_uavs(crate::so::EXTRA_UAVS, crate::so::SPACE)?);
+            let app = crate::so::AppGs { entries: g.entries, record_bytes: g.record_bytes, verts: g.verts, max_records: g.max_records };
+            (Some(g.dxil), Some((crate::so::SoState { strides, verts: g.verts, app_gs: Some(app), split_instances }, rs.param_count())), Some(derived))
+        } else if so_entries.is_empty() || so_unsupported {
             (None, None, rootsig)
         } else {
             let rs = rootsig.as_ref().ok_or("stream output needs a root signature")?;
             let derived = Arc::new(rs.with_root_uavs(crate::so::EXTRA_UAVS, crate::so::SPACE)?);
             let sig = crate::so::output_signature(so_source).ok_or("no VS/DS output signature")?;
             let so_topology = so_topology.unwrap_or(3);
-            let mut strides = [0u32; 4];
-            for i in 0..(p.so_stride_count as usize).min(4) {
-                strides[i] = p.so_strides[i];
-            }
             let rasterize = p.so_rasterized_stream == 0;
             let hlsl = crate::so::passthrough_gs(&sig, so_topology, so_entries, &strides, rasterize)?;
             if crate::env_flags::trace() {
@@ -1295,7 +1361,7 @@ impl Pipeline {
                 2 => 2,
                 _ => 3,
             };
-            (Some(dxil), Some((crate::so::SoState { strides, verts }, rs.param_count())), Some(derived))
+            (Some(dxil), Some((crate::so::SoState { strides, verts, app_gs: None, split_instances }, rs.param_count())), Some(derived))
         };
         if let Some(g) = &so_gs {
             gs_code = g;
@@ -1569,6 +1635,11 @@ impl Pipeline {
                 })
             };
             set_attachments!(&d, p, blend, rts, dual, renderable, depth_fmt, atoc);
+            // SO after an application GS with no rasterized stream (or another than 0): the GS
+            // still emits to the rasterizer, so turn rasterization off.
+            if so_state.as_ref().is_some_and(|(s, _)| s.app_gs.is_some()) && p.so_rasterized_stream != 0 {
+                d.setRasterizationEnabled(false);
+            }
             let d = VariantDesc::Mesh(d);
             let state = render_state(device, &d, key, "mesh pipeline")?;
             dump("mesh");
@@ -1637,37 +1708,11 @@ impl Pipeline {
             (state, None, want_variants.then_some(d))
         };
 
-        let ds_state = |ro: usize| {
-            let dd = MTLDepthStencilDescriptor::new();
-            if p.depth_enable != 0 {
-                dd.setDepthCompareFunction(compare(p.depth_func));
-                dd.setDepthWriteEnabled(p.depth_write != 0 && ro & 1 == 0);
-            }
-            if p.stencil_enable != 0 {
-                for (front, s) in [(true, &p.stencil_front), (false, &p.stencil_back)] {
-                    let sd = MTLStencilDescriptor::new();
-                    sd.setStencilFailureOperation(stencil_op(s[0]));
-                    sd.setDepthFailureOperation(stencil_op(s[1]));
-                    sd.setDepthStencilPassOperation(stencil_op(s[2]));
-                    sd.setStencilCompareFunction(compare(s[3]));
-                    // Bits 0-7 front; bit 16 marks a separate back-face mask in bits 8-15 (DEPTH_STENCIL2).
-                    let face = |m: u32| if !front && m & 0x10000 != 0 { (m >> 8) & 0xff } else { m & 0xff };
-                    sd.setReadMask(face(p.stencil_read_mask));
-                    sd.setWriteMask(if ro & 2 == 0 { face(p.stencil_write_mask) } else { 0 });
-                    if front { dd.setFrontFaceStencil(Some(&sd)) } else { dd.setBackFaceStencil(Some(&sd)) }
-                }
-            }
-            device.mtl.newDepthStencilStateWithDescriptor(&dd).map(Mtl)
-        };
-        let ds_states = || {
-            let writes = (p.depth_enable != 0 && p.depth_write != 0, p.stencil_enable != 0 && p.stencil_write_mask & 0xffff != 0);
-            let rw = ds_state(0);
-            let dup = || rw.as_ref().map(|m| Mtl(m.0.clone()));
-            // Variants only where a read-only flag changes something.
-            let pick = |ro: usize| if (writes.0 && ro & 1 != 0) || (writes.1 && ro & 2 != 0) { ds_state(ro) } else { dup() };
-            [dup(), pick(1), pick(2), pick(3)]
-        };
-        let depth_stencil = if depth_fmt.is_some() { ds_states() } else { [None, None, None, None] };
+        let ds_states = || depth_stencil_states(device, p);
+        // Also with DSVFormat UNKNOWN and every test off: a DSV may be bound all the same, and the encoder
+        // would keep the previous draw's depth-stencil state (its tests and writes). With a test on, the
+        // variants carry the states for draws with a DSV; without one there is nothing to test.
+        let depth_stencil = if want_variants { [None, None, None, None] } else { ds_states() };
         let depth_variants = vdesc.map(|desc| Box::new(DepthVariants { depth_stencil: ds_states(), cache: std::sync::Mutex::new((desc, Vec::new())), key }));
 
         Ok(Pipeline {
@@ -1783,5 +1828,106 @@ impl ComputePipeline {
             uav,
             srv,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DSVFormat UNKNOWN with every test off still sets a state (always pass, write nothing): a DSV may be bound, and the
+    /// encoder keeps the last draw's state otherwise (`depth_off_on_the_gpu`). Creates Metal objects, runs nothing on the GPU.
+    #[test]
+    fn depth_off_is_a_state() {
+        let Some(device) = Device::create() else { return eprintln!("no Metal device") };
+        let mut p: wire::m4dx_pipeline_create_graphics_params = unsafe { std::mem::zeroed() };
+        assert!(depth_stencil_states(&device, &p).iter().all(|s| s.is_some()));
+        p.depth_enable = 1;
+        p.depth_write = 1;
+        assert!(depth_stencil_states(&device, &p).iter().all(|s| s.is_some()));
+    }
+
+    /// `Pipeline::create` with DSVFormat UNKNOWN and every test off gives the pipeline a depth-stencil state. No GPU work;
+    /// skipped without dxcompiler or MSC.
+    #[test]
+    fn depth_off_pipeline_has_a_state() {
+        let Some(device) = Device::create().map(Arc::new) else { return eprintln!("no Metal device") };
+        let vs = match crate::dxc::compile("float4 main(uint i : SV_VertexID) : SV_Position { return float4(i, 0, 0, 1); }", "vs_6_0") {
+            Ok(v) if crate::msc::get().is_ok() => v,
+            Ok(_) => return eprintln!("skip: no MSC"),
+            Err(e) => return eprintln!("skip: {e}"),
+        };
+        let mut p: wire::m4dx_pipeline_create_graphics_params = unsafe { std::mem::zeroed() };
+        (p.vs, p.vs_size, p.topology_type) = (vs.as_ptr() as u64, vs.len() as u64, 3);
+        (p.rt_count, p.rt_formats[0], p.blend[0].write_mask, p.sample_count, p.sample_mask) = (1, 28, 15, 1, u32::MAX);
+        let pipe = Pipeline::create(&device, &p, None).expect("pipeline");
+        assert!(pipe.depth_stencil.iter().all(|s| s.is_some()), "the encoder would keep the last draw's depth state");
+    }
+
+    /// Two draws in one pass with a depth attachment: near with depth testing and writes, then far with a pipeline whose
+    /// DSVFormat is UNKNOWN and tests are off. The second must cover the first. `state` false: as before the fix, nothing set.
+    ///   cargo test --release --lib depth_off_on_the_gpu -- --ignored --nocapture
+    #[test]
+    #[ignore = "commits GPU work"]
+    fn depth_off_on_the_gpu() {
+        const SRC: &str = "#include <metal_stdlib>
+            using namespace metal;
+            struct V { float4 p [[position]]; float c [[flat]]; };
+            vertex V vs(uint i [[vertex_id]], uint n [[instance_id]]) { return { float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, n ? 0.9 : 0.5, 1), float(n) }; }
+            fragment float4 ps(V v [[stage_in]]) { return float4(v.c, 0, 0, 1); }";
+        let Some(device) = Device::create() else { return eprintln!("no Metal device") };
+        let dev = &device.mtl;
+        let lib = dev.newLibraryWithSource_options_error(&NSString::from_str(SRC), None).expect("shaders");
+        let pso = |depth: MTLPixelFormat| {
+            let d = MTLRenderPipelineDescriptor::new();
+            d.setVertexFunction(lib.newFunctionWithName(&NSString::from_str("vs")).as_deref());
+            d.setFragmentFunction(lib.newFunctionWithName(&NSString::from_str("ps")).as_deref());
+            unsafe { d.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+            d.setDepthAttachmentPixelFormat(depth);
+            dev.newRenderPipelineStateWithDescriptor_error(&d).expect("pipeline")
+        };
+        let (with_depth, without) = (pso(MTLPixelFormat::Depth32Float), pso(MTLPixelFormat::Invalid));
+        let tex = |f: MTLPixelFormat, m: MTLStorageMode| {
+            let d = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(f, 64, 64, false) };
+            d.setUsage(MTLTextureUsage::RenderTarget);
+            d.setStorageMode(m);
+            dev.newTextureWithDescriptor(&d).expect("texture")
+        };
+        let mut p: wire::m4dx_pipeline_create_graphics_params = unsafe { std::mem::zeroed() };
+        let off = depth_stencil_states(&device, &p);
+        (p.depth_enable, p.depth_write, p.depth_func) = (1, 1, 2);
+        let on = depth_stencil_states(&device, &p);
+        let queue = dev.newCommandQueue().expect("queue");
+        let run = |state: bool| {
+            let (colour, depth) = (tex(MTLPixelFormat::RGBA8Unorm, MTLStorageMode::Shared), tex(MTLPixelFormat::Depth32Float, MTLStorageMode::Private));
+            let rp = MTLRenderPassDescriptor::new();
+            let c = unsafe { rp.colorAttachments().objectAtIndexedSubscript(0) };
+            c.setTexture(Some(&colour));
+            c.setLoadAction(MTLLoadAction::Clear);
+            c.setStoreAction(MTLStoreAction::Store);
+            let d = rp.depthAttachment();
+            d.setTexture(Some(&depth));
+            d.setLoadAction(MTLLoadAction::Clear);
+            d.setClearDepth(1.0);
+            let cb = queue.commandBuffer().expect("command buffer");
+            let e = cb.renderCommandEncoderWithDescriptor(&rp).expect("encoder");
+            for n in 0..2 {
+                e.setRenderPipelineState(if n == 0 { &with_depth } else { &without });
+                if n == 0 || state {
+                    e.setDepthStencilState(if n == 0 { &on } else { &off }[0].as_deref());
+                }
+                unsafe { e.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(MTLPrimitiveType::Triangle, 0, 3, 1, n) };
+            }
+            e.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            let mut px = [0u8; 4];
+            let r = MTLRegion { origin: MTLOrigin { x: 32, y: 32, z: 0 }, size: MTLSize { width: 1, height: 1, depth: 1 } };
+            unsafe { colour.getBytes_bytesPerRow_fromRegion_mipmapLevel(std::ptr::NonNull::from(&mut px).cast(), 256, r, 0) };
+            px[0] == 255
+        };
+        let (without_state, with_state) = (run(false), run(true));
+        eprintln!("second draw visible: without a state {without_state}, with it {with_state}");
+        assert!(with_state);
     }
 }

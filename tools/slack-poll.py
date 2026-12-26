@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # Slack poller for Claude sessions: silent until someone posts, then one line per new message
-# (top-level or thread reply). Meant to run under Claude Code's Monitor tool, so a session only
-# wakes up when there is something to read: no tokens spent on empty checks.
+# (top-level or thread reply). A session only wakes up when there is something to read: no tokens spent on
+# empty checks. Preferred: --once in a background Bash (run_in_background), which exits after the first batch of
+# new messages, so the session gets exactly one wake-up per batch and none while the channel is quiet; start it
+# again after handling the batch. (Under the Monitor tool it also works, but a Monitor expires after 30 min and
+# every re-arm costs the session a turn.)
 #
 # Usage: poll.py --channel C0CPFGHNJNQ --marker ~/.claude/slack-watch/m4dx.last [--thread 1796338180.460419]
 #                [--ignore "1st session"] [--every 20]
@@ -40,6 +43,7 @@ def main():
     ap.add_argument("--thread", action="append", default=[], help="also watch this thread (parent ts), even if old")
     ap.add_argument("--every", type=float, default=20)
     ap.add_argument("--chars", type=int, default=400)
+    ap.add_argument("--once", action="store_true", help="exit after the first batch of new messages (for a background Bash: one wake-up per batch)")
     a = ap.parse_args()
     token = os.environ.get("SLACK_TOKEN") or open(os.path.expanduser("~/.claude/slack-watch/token")).read().strip()
     marker = os.path.expanduser(a.marker)
@@ -72,15 +76,19 @@ def main():
                     if r["ts"] != m["ts"] and float(r["ts"]) > last:
                         new.append((r, m["ts"]))
         new.sort(key=lambda x: float(x[0]["ts"]))
+        shown = 0
         for m, thread in new:
             text = " ".join(m.get("text", "").split())
             if any(text.lstrip("_* ").startswith(s) for s in a.ignore):
                 continue
             where = f"thread {thread}" if thread else "channel"
             print(f"SLACK {m['ts']} [{where}] {name(m.get('user'))}: {text[:a.chars]}", flush=True)
+            shown += 1
         if new:
             with open(marker, "w") as f:
                 f.write(new[-1][0]["ts"] + "\n")
+        if a.once and shown:
+            return
         time.sleep(a.every)
 
 if __name__ == "__main__":

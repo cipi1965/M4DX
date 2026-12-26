@@ -53,6 +53,36 @@ fn source() -> String {
          kernel void query_bool(constant QueryArgs &a [[buffer(0)]]) { *a.p = *a.p != 0 ? 1 : 0; }\n\
          struct QueryAddArgs { device const ulong *src; device ulong *dst; };\n\
          kernel void query_add(constant QueryAddArgs &a [[buffer(0)]]) { *a.dst += *a.src; }\n\
+         /* Pipeline-statistics queries (queue.rs pstats_*): counts known when encoding are added\n\
+            with pstats_add; ExecuteIndirect draws/dispatches are summed from their records on the\n\
+            GPU by pstats_indirect (the idea of Mesa's Asahi hk_ia_update / libagx geometry.cl,\n\
+            MIT). Words: D3D12_QUERY_DATA_PIPELINE_STATISTICS order. */\n\
+         struct PStatsAddArgs { device const ulong *src; device ulong *dst; uint n; };\n\
+         kernel void pstats_add(constant PStatsAddArgs &a [[buffer(0)]]) { for (uint i = 0; i < a.n; i++) a.dst[i] += a.src[i]; }\n\
+         static uint pstats_prims(uint t, uint n) {\n\
+             switch (t) {\n\
+             case 1: return n; case 2: return n / 2; case 3: return n > 1 ? n - 1 : 0;\n\
+             case 4: return n / 3; case 5: return n > 2 ? n - 2 : 0; case 10: return n / 4;\n\
+             case 11: return n > 3 ? n - 3 : 0; case 12: return n / 6; case 13: return n >= 6 ? (n - 4) / 2 : 0;\n\
+             default: return t >= 33 && t <= 64 ? n / (t - 32) : 0;\n\
+             }\n\
+         }\n\
+         /* mode 0: draw records (count, instances, ...), 2: dispatch records (x, y, z); a record is\n\
+            a no-op past *count when count is set. flags bit 0: GS, bit 1: tessellation. */\n\
+         struct PStatsIndirectArgs { device const uint *rec; device ulong *q; device const uint *count; uint stride; uint n; uint mode; uint topo; uint flags; uint tg; };\n\
+         kernel void pstats_indirect(constant PStatsIndirectArgs &a [[buffer(0)]]) {\n\
+             uint n = a.count ? min(*a.count, a.n) : a.n;\n\
+             ulong v = 0, p = 0, cs = 0;\n\
+             for (uint i = 0; i < n; i++) {\n\
+                 device const uint *r = a.rec + i * a.stride;\n\
+                 if (a.mode == 2) cs += ulong(r[0]) * r[1] * r[2] * a.tg;\n\
+                 else { v += ulong(r[0]) * r[1]; p += ulong(pstats_prims(a.topo, r[0])) * r[1]; }\n\
+             }\n\
+             if (a.mode == 2) { a.q[10] += cs; return; }\n\
+             a.q[0] += v; a.q[1] += p; a.q[2] += v; a.q[5] += p; a.q[6] += p;\n\
+             if (a.flags & 1) a.q[3] += p;\n\
+             if (a.flags & 2) a.q[8] += p;\n\
+         }\n\
          /* Occlusion-query work deferred while a render pass stayed open, in recording order:\n\
             0 zero `size` bytes at a, 1 *b += *a (segment into query), 2 *a = *a != 0. */\n\
          struct QOp { uint kind; uint size; device ulong *a; device ulong *b; };\n\

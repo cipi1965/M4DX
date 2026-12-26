@@ -126,7 +126,10 @@ fn dedupe<T: objc2::Message, E>(
         .entry(key)
         .or_insert_with(|| Arc::new(Mutex::new(WeakState(None))))
         .clone();
-    let mut g = slot.lock().unwrap();
+    let mut g = match slot.try_lock() {
+        Ok(g) => g,
+        Err(_) => crate::stats::timed(crate::stats::PSO_DEDUPE_WAIT, || slot.lock().unwrap()),
+    };
     if let Some(s) = g.0.as_ref().and_then(|w| w.load()) {
         crate::stats::count(crate::stats::PSO_DEDUPE, 1);
         return Ok(s);
@@ -158,7 +161,9 @@ fn open(
     }
     let d = MTLBinaryArchiveDescriptor::new();
     d.setUrl(Some(&url(&p)));
-    device.newBinaryArchiveWithDescriptor_error(&d).ok()
+    crate::stats::timed(crate::stats::PSO_ARCHIVE_OPEN, || {
+        device.newBinaryArchiveWithDescriptor_error(&d).ok()
+    })
 }
 
 /// A descriptor to add to a new archive, copied so the caller can keep changing its own.

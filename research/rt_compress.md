@@ -216,3 +216,19 @@ Hellblade and Returnal strip RDEF from their SM 5.0 shaders, so the feedback che
 shaders' bindings and flags almost every candidate (hb1 6 of 8). `M4DX_DXBC_BINDINGS` (opt-in) reads the bindings
 from the declarations instead, and keeps its RT_COMPRESS profile in a separate file (`<exe>.decl.txt`) so the
 sticky feedback bits learned without it don't carry over: research/dxbc_bindings.md.
+
+## 2026-12-26: `M4DX_RT_COMPRESS_SELF` decides by itself where to look
+
+`M4DX_RT_COMPRESS_SELF=1` (opt-in) keeps targets compressed that a draw reads while drawing into them, or that become UAVs: such passes draw into a second
+texture (the twin) and copy. HZD on the M2 Pro: GPU busy 14.48 -> 13.92 ms, 49.6 -> 51.0 fps (552e033). Hellblade: submit CPU 3.4 -> 4.1 ms per frame, for
+nothing: none of its 11 textures is read that way.
+
+- **Cause:** each draw into a compressed target read its descriptors to look for such a read, and descriptor heaps are write-combined, so each read is slow.
+- **Rule, no setting per game (Matteo, 2026-12-26):** all draws are checked only for targets marked as read that way, in this session or an earlier one. For the
+  others the first 4096 draws of a session are, then one draw in 17, a different one each frame. The first hit marks the target, and that draw is already right.
+- **What is left:** a read that begins after a target's first 4096 draws, in a target no session has marked, may misrender for up to 17 frames, once. Main has
+  the same gap without `SELF`, until the next session. A texture is never compressed in its first session, which looks for such reads too.
+- Whether compression pays is decided per texture too, as before: one that needs its twin in at least one of eight frames that use it stays
+  uncompressed for the next eight sessions.
+- **Checked:** unit tests of the rule; `rtc_self_read_on_the_gpu` (M5 Max, `M4DX_RT_COMPRESS=2`, 20 runs a case): 0 wrong with the switch in all 11 compressed cases,
+  18 of 20 wrong without it in the control; a read that begins late is found and kept. CPU time in Hellblade and HZD: not measured yet.

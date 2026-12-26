@@ -428,10 +428,10 @@ index 0000000..fd0f3f8
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
 new file mode 100644
-index 0000000..f25421f
+index 0000000..0a7c174
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
-@@ -0,0 +1,2102 @@
+@@ -0,0 +1,2142 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -769,6 +769,43 @@ index 0000000..f25421f
 +      cast<SelectInst>(r)->setOperand(2, CI);
 +      changed = true;
 +    }
++    return changed;
++  }
++
++  // ---- divisions as a * (1/b) ------------------------------------------------------------------
++  // Without fast-math flags (a shader's `precise` maths) MSC emits an IEEE division: 31 Apple8 instructions with range
++  // scaling and a correctly rounded result. For DXBC, D3D asks for less, strict shader or not: D3D11.3 functional spec
++  // 3.1.3.2 allows x*(1.0f/y) with a 1 ULP reciprocal, 22.10.19 gives rsq a relative error of 2^-21. DXIL grants the
++  // reciprocal form only to divisions with fast-math flags, so the caller sets this for shaders that came as DXBC.
++  // Only the reciprocal gets `arcp`; the products stay strict, so nothing is fused or reordered. Above 2^125 1/b would be a
++  // denormal and flush to 0 (D3D allows that too): both operands are scaled by 2^-4 there, which keeps the quotient.
++  // The result depends only on the operands: two shaders with the same position maths keep the same bits.
++  bool fastDiv() {
++    bool changed = false;
++    std::vector<BinaryOperator *> divs;
++    for (Function &F : M)
++      for (BasicBlock &BB : F)
++        for (Instruction &I : BB)
++          if (I.getOpcode() == Instruction::FDiv && I.getType()->isFloatTy() && !I.hasAllowReciprocal())
++            divs.push_back(cast<BinaryOperator>(&I));
++    for (BinaryOperator *D : divs) {
++      Value *a = D->getOperand(0), *b = D->getOperand(1);
++      if (isa<Constant>(b))
++        continue; // rare, and a constant reciprocal would be rounded by the compiler, not the GPU
++      IRBuilder<> B(D);
++      Value *big = B.CreateFCmpOGT(unary(B, DXIL::OpCode::FAbs, b), ConstantFP::get(f32(), 0x1p125));
++      Value *s = B.CreateSelect(big, ConstantFP::get(f32(), 0x1p-4), ConstantFP::get(f32(), 1.0));
++      Value *r = B.CreateFDiv(ConstantFP::get(f32(), 1.0), B.CreateFMul(b, s));
++      cast<Instruction>(r)->setHasAllowReciprocal(true);
++      D->replaceAllUsesWith(B.CreateFMul(B.CreateFMul(a, s), r, "m4dx.div"));
++      D->eraseFromParent();
++      changed = true;
++    }
++    for (CallInst *CI : callsOf(M, DXIL::OpCode::Rsqrt))
++      if (CI->getMetadata(DxilMDHelper::kDxilPreciseAttributeMDName)) {
++        CI->setMetadata(DxilMDHelper::kDxilPreciseAttributeMDName, nullptr);
++        changed = true;
++      }
 +    return changed;
 +  }
 +
@@ -2389,7 +2426,8 @@ index 0000000..f25421f
 +         M4DX_REWRITE_CULL_TO_CLIP | M4DX_REWRITE_F16_RTZ | M4DX_REWRITE_MIN_LOD |
 +         M4DX_REWRITE_CUSTOM_BORDER | M4DX_REWRITE_TYPED_BOUNDS | M4DX_REWRITE_TYPED_UNTYPED |
 +         M4DX_REWRITE_HOIST_DERIVS | M4DX_REWRITE_STAGE_IO_SV | M4DX_REWRITE_STEREO_SHIFT |
-+         M4DX_REWRITE_STEREO_PREV | M4DX_REWRITE_RAW_LITE | M4DX_REWRITE_STEREO_REL;
++         M4DX_REWRITE_STEREO_PREV | M4DX_REWRITE_RAW_LITE | M4DX_REWRITE_STEREO_REL |
++         M4DX_REWRITE_FAST_DIV;
 +}
 +
 +/// Runs the rewrites selected by `flags` (M4DX_REWRITE_*) on a DXIL container.
@@ -2466,6 +2504,8 @@ index 0000000..f25421f
 +    done |= M4DX_REWRITE_CALC_LOD;
 +  if ((flags & M4DX_REWRITE_F16_RTZ) && X.f16RTZ())
 +    done |= M4DX_REWRITE_F16_RTZ;
++  if ((flags & M4DX_REWRITE_FAST_DIV) && X.fastDiv())
++    done |= M4DX_REWRITE_FAST_DIV;
 +  if ((flags & M4DX_REWRITE_RAW_BOUNDS) && X.rawBounds((flags & M4DX_REWRITE_RAW_LITE) != 0))
 +    done |= M4DX_REWRITE_RAW_BOUNDS;
 +  if ((flags & M4DX_REWRITE_HOIST_DERIVS) && X.hoistDerivs())
@@ -2536,10 +2576,10 @@ index 0000000..f25421f
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
 new file mode 100644
-index 0000000..7fa098d
+index 0000000..6b52cf1
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,61 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3 (see m4dx_rewrite.cpp).
 +#pragma once
@@ -2575,6 +2615,7 @@ index 0000000..7fa098d
 +                                        // (previous frame's, for velocity); *diag names them on success
 +  M4DX_REWRITE_RAW_LITE = 1u << 27,     // with RAW_BOUNDS: structured loads left to MSC, straddling structured
 +                                        // stores dropped whole (exact for matching strides)
++  M4DX_REWRITE_FAST_DIV = 1u << 29,     // divisions as a * (1/b), rsqrt as the hardware instruction (D3D's precision)
 +  M4DX_REWRITE_STEREO_REL = 1u << 28,   // caps only: STEREO_SHIFT takes zpd < 0 as depth-relative (zpd times the
 +                                        // near plane, from the vertex's clip z; pop < 0 flags standard depth)
 +};

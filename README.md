@@ -19,7 +19,10 @@ D3DMetal, Apple's closed D3D12 layer, runs many games, but measurements show tha
 | `NOTES.md` | Current state and findings |
 | `research/` | Phase 0 research: Metal 4 mapping, cost model, licenses, DXMT study, decisions |
 | `bench/` | Standalone Metal 4 microbenchmarks (`encbench.m`, `fvbarrier.m`) and their results |
+| `docs/flags.md` | All `M4DX_*` flags (environment variables) |
 | `tools/env.sh` | Puts the toolchains on PATH |
+
+Most people need no flags. How to set one, and what each does: [docs/flags.md](docs/flags.md).
 
 ## Building the benchmarks
 ```sh

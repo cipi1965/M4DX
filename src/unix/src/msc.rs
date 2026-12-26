@@ -270,12 +270,12 @@ impl Msc {
         } else {
             crate::shader_cache::key(dxil, root_sig.map_or(0, |r| r.1), compat_flags(), o.int_rt_mask, o.dual_source, o.emulation, o.sample_mask)
         };
-        if let Some(c) = key.and_then(|k| crate::stats::timed(crate::stats::MSC_CACHE_LOAD, || crate::shader_cache::load(k))) {
+        if let Some(c) = key.as_ref().and_then(|k| crate::stats::timed(crate::stats::MSC_CACHE_LOAD, || crate::shader_cache::load(k))) {
             crate::stats::count(crate::stats::MSC_CACHE_HIT, 1);
             return Ok(c);
         }
         let r = crate::stats::timed(crate::stats::MSC, || self.convert_inner(dxil, root_sig, o));
-        if let (Some(k), Ok(c)) = (key, &r) {
+        if let (Some(k), Ok(c)) = (&key, &r) {
             crate::shader_cache::store(k, c);
         }
         r
