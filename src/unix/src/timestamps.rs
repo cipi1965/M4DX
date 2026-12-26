@@ -169,6 +169,82 @@ pub fn inline() -> bool {
     *V.get_or_init(|| !std::env::var("M4DX_TS_INLINE").is_ok_and(|v| v.trim() == "0") && !resolve_now())
 }
 
+/// `M4DX_TS_MERGE` (opt-in, needs `M4DX_TS_INLINE`; research/timestamp_pass.md): fewer encoder ends and barriers
+/// for games that take many timestamps (Satisfactory: two per command list).
+/// - `reuse`: a timestamp with no GPU work since the previous one in the same command buffer (one at a list's end, the
+///   next at the following list's start) takes the previous one's slot. Both mean "all earlier work is done", and it is
+///   the same earlier work.
+/// - `pass`: also, a timestamp no longer ends an open render pass. It is held until the pass ends, and all timestamps
+///   held in one pass share the stamp written there (`Held`). Where the pass would have ended anyway the value is the same as
+///   before. Where the pass now goes on, the value is later: the end of the merged pass. Order stays monotonic and all work
+///   before the timestamp is done by then (on a tile-based GPU the draws of a pass finish tile by tile, together),
+///   but the time between two timestamps in one pass reads 0 and the first interval gets the whole pass.
+/// - `auto` (the one to use; the others are for measurements): `pass`, and a list that starts with an ExecuteIndirect continues the pass (queue.rs `ei_carry`) only where a timestamp
+///   stood between the two lists' draws. A timestamp makes everything after it wait, so a pass cut there costs the store, the
+///   load and the overlap of the next pass's vertex work with this one's pixels; one cut at a bare list end keeps the overlap,
+///   and joining it can cost more than the store and load (Artisan). M4DX_EI_CARRY is ignored.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Merge {
+    Off,
+    Reuse,
+    Pass,
+    Auto,
+}
+
+fn parse_merge(v: &str) -> Merge {
+    match v.trim() {
+        "reuse" => Merge::Reuse,
+        "pass" => Merge::Pass,
+        "auto" => Merge::Auto,
+        _ => Merge::Off,
+    }
+}
+
+/// `Pass` and `Auto` only with the sync switches it needs (queue.rs `joining_is_safe`), otherwise `Off`.
+pub fn merge() -> Merge {
+    static V: std::sync::OnceLock<Merge> = std::sync::OnceLock::new();
+    if crate::queue::joined_test() {
+        return if crate::queue::joined_auto() { Merge::Auto } else { Merge::Pass };
+    }
+    let want = *V.get_or_init(|| if inline() { std::env::var("M4DX_TS_MERGE").map_or(Merge::Off, |v| parse_merge(&v)) } else { Merge::Off });
+    if matches!(want, Merge::Pass | Merge::Auto) && !crate::queue::joining_is_safe() { Merge::Off } else { want }
+}
+
+thread_local! {
+    /// M4DX_TS_MERGE: (command buffer, slot) of the last stamp on this thread, while no GPU work was encoded after it.
+    static LAST: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Timestamps that shared the previous slot, on this thread.
+    pub(crate) static REUSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// GPU work other than a stamp's own is about to be encoded on this thread (queue.rs: every encoder it opens, and work that continues an open compute encoder).
+pub fn work() {
+    LAST.with(|l| l.set(None));
+}
+
+/// The slot a timestamp in command buffer `cb` can share: no work since that stamp.
+fn last_slot(cb: usize) -> Option<usize> {
+    LAST.with(|l| l.get()).filter(|l| l.0 == cb).map(|l| l.1)
+}
+
+/// `M4DX_TS_MERGE=pass`: the slot of the timestamps held in an open render pass, written when the pass ends.
+pub struct Held {
+    cb: usize,
+    slot: usize,
+    ts: *const Timestamps,
+}
+
+impl Held {
+    /// Writes the stamp at the end of the pass (the caller ends `enc` right after).
+    pub fn write(self, enc: &ProtocolObject<dyn MTL4RenderCommandEncoder>) {
+        unsafe { &*self.ts }.stamp_in(self.cb, InlineEnc::Render(enc), self.slot);
+    }
+}
+
 /// An open encoder for `Timestamps::write_in`.
 pub enum InlineEnc<'a> {
     Compute(&'a ProtocolObject<dyn MTL4ComputeCommandEncoder>),
@@ -293,6 +369,7 @@ pub fn begin(cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
     if inline() {
         // Left by a command buffer dropped before its end on this thread.
         DEFER.with(|d| d.borrow_mut().clear());
+        work();
     }
     if cpu_mode() && OPEN.load(Ordering::Relaxed) != 0 {
         cpu_forget(k);
@@ -418,6 +495,12 @@ impl Timestamps {
     /// value reaches the query heap entry as `write`'s does. Never with M4DX_TS_RESOLVE=now.
     pub fn write_in(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, enc: InlineEnc<'_>, dst: &Arc<Buffer>, offset: u64) -> Result<(), &'static str> {
         let slot = self.next.fetch_add(1, Ordering::Relaxed) % SLOTS;
+        self.stamp_in(key(cb), enc, slot);
+        self.wrote(cb, slot, dst, offset).map(|_| ())
+    }
+
+    /// The queue barrier and the stamp of `write_in`, into `slot`.
+    fn stamp_in(&self, cb: usize, enc: InlineEnc<'_>, slot: usize) {
         let (e, render): (&ProtocolObject<dyn MTL4CommandEncoder>, bool) = match enc {
             InlineEnc::Compute(e) => (ProtocolObject::from_ref(e), false),
             InlineEnc::Render(e) => (ProtocolObject::from_ref(e), true),
@@ -429,7 +512,24 @@ impl Timestamps {
             InlineEnc::Render(e) => unsafe { e.writeTimestampWithGranularity_afterStage_intoHeap_atIndex(MTL4TimestampGranularity::Precise, MTLRenderStages::Fragment, &self.heap, slot) },
         }
         crate::stats::count(crate::stats::TS_INLINE, 1);
-        self.wrote(cb, slot, dst, offset).map(|_| ())
+        LAST.with(|l| l.set(Some((cb, slot))));
+    }
+
+    /// M4DX_TS_MERGE: no GPU work was encoded in `cb` since the last stamp: the entry gets that stamp's value. False: there
+    /// was some (or no stamp yet), nothing done.
+    pub fn reuse(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, dst: &Arc<Buffer>, offset: u64) -> Result<bool, &'static str> {
+        let Some(slot) = last_slot(key(cb)) else { return Ok(false) };
+        crate::stats::count(crate::stats::TS_REUSED, 1);
+        #[cfg(test)]
+        REUSES.set(REUSES.get() + 1);
+        self.wrote(cb, slot, dst, offset).map(|_| true)
+    }
+
+    /// M4DX_TS_MERGE=pass: a timestamp while a render pass is open, which goes on. `held`: the pass's, if it has one already.
+    pub fn hold(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, held: &mut Option<Held>, dst: &Arc<Buffer>, offset: u64) -> Result<(), &'static str> {
+        let h = held.get_or_insert_with(|| Held { cb: key(cb), slot: self.next.fetch_add(1, Ordering::Relaxed) % SLOTS, ts: self });
+        crate::stats::count(crate::stats::TS_HELD, 1);
+        self.wrote(cb, h.slot, dst, offset).map(|_| ())
     }
 
     /// `write_in` into an encoder that stays open with no work in it yet (M4DX_ENC_FOLD's ExecuteCommandLists
@@ -451,6 +551,7 @@ impl Timestamps {
         }
         let slot = self.next.fetch_add(1, Ordering::Relaxed) % SLOTS;
         DEFER.with(|d| d.borrow_mut().push(Deferred { cb: key(cb), slot, ts: self }));
+        LAST.with(|l| l.set(Some((key(cb), slot))));
         self.wrote(cb, slot, dst, offset).map(|_| ())
     }
 
@@ -1077,4 +1178,32 @@ pub fn spec_apply(log: Option<SpecLog>) -> bool {
     }
     c.update_live();
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_values() {
+        assert_eq!(parse_merge(" reuse"), Merge::Reuse);
+        assert_eq!(parse_merge("pass"), Merge::Pass);
+        assert_eq!(parse_merge("auto "), Merge::Auto);
+        for v in ["", "0", "1", "on"] {
+            assert_eq!(parse_merge(v), Merge::Off);
+        }
+    }
+
+    #[test]
+    fn a_slot_is_shared_only_without_work_in_between() {
+        work();
+        assert_eq!(last_slot(1), None);
+        LAST.with(|l| l.set(Some((1, 7))));
+        // Again and again, but not from another command buffer.
+        assert_eq!(last_slot(1), Some(7));
+        assert_eq!(last_slot(1), Some(7));
+        assert_eq!(last_slot(2), None);
+        work();
+        assert_eq!(last_slot(1), None);
+    }
 }

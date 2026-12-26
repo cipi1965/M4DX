@@ -1575,10 +1575,14 @@ fn encoders_here() -> u32 {
 fn plan_chunks(streams: &[&[u8]]) -> Option<Vec<usize>> {
     let total: usize = streams.iter().map(|s| s.len()).sum();
     let target = (total / (crate::encode_pool::queue_threads() * crate::encode_pool::queue_par_chunks())).max(1);
+    let merge = crate::timestamps::merge();
+    let every = CutRules { ts_held: merge == crate::timestamps::Merge::Pass, ei_carry: ei_carry() };
     let mut starts = vec![0];
     let mut acc = 0;
     for (i, s) in streams.iter().enumerate() {
-        if i > 0 && acc >= target && !may_adopt_carry(s) && !may_leave_pass(streams[i - 1]) && !(clear_carry() && tail_wanted() && may_leave_clears(streams[i - 1])) {
+        // M4DX_TS_MERGE=auto: only boundaries with a timestamp between the draws join more than they do without it.
+        let rules = if i > 0 && merge == crate::timestamps::Merge::Auto && stamp_between(streams[i - 1], s) { CutRules { ts_held: true, ei_carry: true } } else { every };
+        if i > 0 && acc >= target && !may_adopt_carry(s, rules) && !may_leave_pass(streams[i - 1], rules) && !(clear_carry() && tail_wanted() && may_leave_clears(streams[i - 1])) {
             starts.push(i);
             acc = 0;
         }
@@ -1626,9 +1630,109 @@ fn chunk_due(start: (u32, std::time::Instant)) -> bool {
     (enc != 0 && n >= enc) || (us != 0 && start.1.elapsed().as_micros() as u64 >= us)
 }
 
+/// What `plan_chunks` has to know about the switches that keep render passes open over more commands.
+#[derive(Clone, Copy, Default)]
+struct CutRules {
+    /// M4DX_TS_MERGE=pass: a timestamp doesn't end a render pass.
+    ts_held: bool,
+    /// M4DX_EI_CARRY: a list may continue the previous one's pass with an ExecuteIndirect.
+    ei_carry: bool,
+}
+
+/// `M4DX_EI_CARRY=1` (for measurements; M4DX_TS_MERGE=auto has its own rule and ignores it): a list whose first draw is an ExecuteIndirect may continue the previous list's render pass, by the
+/// same rules as one that starts with a plain draw (Encoder::adopt_carry). Unreal 5 draws most of a scene with ExecuteIndirect.
+/// Only with `joining_is_safe`.
+fn ei_carry() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::timestamps::merge() != crate::timestamps::Merge::Auto
+        && (joined_test() || *V.get_or_init(|| std::env::var("M4DX_EI_CARRY").is_ok_and(|v| v.trim() == "1")) && joining_is_safe())
+}
+
+/// What the switches that keep render passes open for longer (M4DX_TS_MERGE=pass, M4DX_EI_CARRY=1) need: a split pass happens to hide waits
+/// that are lost without these. Without M4DX_ECL_WIDE Artisan's recorded frames came out wrong in every run; without one of the others
+/// more random programs lack an order (research/timestamp_pass.md, sync_fuzz_order_joined_needs). The unit tests turn on exactly this list (`Joined`).
+const JOIN_NEEDS: [(&str, fn() -> bool); 5] =
+    [("M4DX_ECL_WIDE", ecl_wide), ("M4DX_COPY_TAIL", copy_tail), ("M4DX_INPASS_SPLIT", inpass_split), ("M4DX_PASS_WAR", pass_war), ("M4DX_SYNC_CHAIN", sync_chain)];
+
+/// All of JOIN_NEEDS is on. Says so once if not: the switches that asked are left off.
+pub(crate) fn joining_is_safe() -> bool {
+    let safe = JOIN_NEEDS.iter().all(|(_, on)| on());
+    if !safe {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| eprintln!("m4dx: M4DX_TS_MERGE=pass or auto and M4DX_EI_CARRY need {}: left off", JOIN_NEEDS.map(|n| n.0).join(", ")));
+    }
+    safe
+}
+
+/// The unit tests' own way to turn both on for one thread (`Joined`).
+#[cfg(test)]
+pub(crate) fn joined_test() -> bool {
+    JOINED.get()
+}
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) fn joined_test() -> bool {
+    false
+}
+/// `joined_test` with M4DX_TS_MERGE=auto.
+#[cfg(test)]
+pub(crate) fn joined_auto() -> bool {
+    JOINED_AUTO.get()
+}
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) fn joined_auto() -> bool {
+    false
+}
+
+/// The ExecuteIndirect record at the start of `bytes` draws (it doesn't dispatch).
+fn indirect_draw(bytes: &[u8]) -> bool {
+    let n = read_partial::<wire::m4dx_cmd_header>(bytes).size as usize;
+    let c = read_partial::<wire::m4dx_cmd_execute_indirect>(&bytes[..n.min(bytes.len())]);
+    c.kind == wire::M4DX_INDIRECT_DRAW || c.kind == wire::M4DX_INDIRECT_DRAW_INDEXED
+}
+
+/// `indirect_draw`, and the records are drawn as they are: no count buffer, no root arguments in them.
+fn plain_indirect_draw(bytes: &[u8]) -> bool {
+    let n = read_partial::<wire::m4dx_cmd_header>(bytes).size as usize;
+    let c = read_partial::<wire::m4dx_cmd_execute_indirect>(&bytes[..n.min(bytes.len())]);
+    indirect_draw(bytes) && c.count_buffer == 0 && c.npatch == 0
+}
+
+/// The record is an EndQuery(TIMESTAMP).
+fn is_timestamp(rec: &[u8]) -> bool {
+    read::<wire::m4dx_cmd_write_query>(rec).is_ok_and(|c| c.h.op as u32 == wire::M4DX_OP_WRITE_QUERY && c.kind == wire::M4DX_QUERY_TIMESTAMP)
+}
+
+/// A timestamp lies between the last draw (or other work) of list `prev` and the first of list `next`.
+fn stamp_between(prev: &[u8], next: &[u8]) -> bool {
+    /// Walks the records until `f` returns true.
+    fn records(mut bytes: &[u8], mut f: impl FnMut(u32, &[u8]) -> bool) {
+        while bytes.len() >= size_of::<wire::m4dx_cmd_header>() {
+            let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const _) };
+            let size = h.size as usize;
+            if size < size_of::<wire::m4dx_cmd_header>() || size > bytes.len() || f(h.op as u32, &bytes[..size]) {
+                return;
+            }
+            bytes = &bytes[size..];
+        }
+    }
+    let quiet = |op: u32| clear_neutral(op) || op == wire::M4DX_OP_BARRIER;
+    let (mut after, mut before) = (false, false);
+    records(prev, |op, rec| {
+        after = is_timestamp(rec) || after && quiet(op);
+        false
+    });
+    records(next, |op, rec| {
+        before |= is_timestamp(rec);
+        before || !quiet(op)
+    });
+    after || before
+}
+
 /// The list may continue the previous list's open render pass (Interp::adopt_carry): a draw comes before
 /// any command other than state and barriers (anything else ends a carried pass, encode_stream_carry).
-fn may_adopt_carry(mut bytes: &[u8]) -> bool {
+fn may_adopt_carry(mut bytes: &[u8], rules: CutRules) -> bool {
     while bytes.len() >= size_of::<wire::m4dx_cmd_header>() {
         let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const _) };
         let size = h.size as usize;
@@ -1636,10 +1740,10 @@ fn may_adopt_carry(mut bytes: &[u8]) -> bool {
             return true;
         }
         let op = h.op as u32;
-        if op == wire::M4DX_OP_DRAW || op == wire::M4DX_OP_DRAW_INDEXED {
+        if op == wire::M4DX_OP_DRAW || op == wire::M4DX_OP_DRAW_INDEXED || rules.ei_carry && op == wire::M4DX_OP_EXECUTE_INDIRECT && plain_indirect_draw(bytes) {
             return true;
         }
-        if !(clear_neutral(op) || op == wire::M4DX_OP_BARRIER) {
+        if !(clear_neutral(op) || op == wire::M4DX_OP_BARRIER || rules.ts_held && is_timestamp(&bytes[..size])) {
             return false;
         }
         bytes = &bytes[size..];
@@ -1650,7 +1754,7 @@ fn may_adopt_carry(mut bytes: &[u8]) -> bool {
 /// The list may end with a render pass open (one the next list could continue, Carry): its last command
 /// other than state, discards and barriers is a draw. Anything else (dispatch, copy, clear, query, ...)
 /// ends or follows the pass, or keeps it from carrying (can_carry).
-fn may_leave_pass(mut bytes: &[u8]) -> bool {
+fn may_leave_pass(mut bytes: &[u8], rules: CutRules) -> bool {
     let mut draw = false;
     while bytes.len() >= size_of::<wire::m4dx_cmd_header>() {
         let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const _) };
@@ -1659,9 +1763,9 @@ fn may_leave_pass(mut bytes: &[u8]) -> bool {
             return true;
         }
         let op = h.op as u32;
-        if op == wire::M4DX_OP_DRAW || op == wire::M4DX_OP_DRAW_INDEXED {
+        if op == wire::M4DX_OP_DRAW || op == wire::M4DX_OP_DRAW_INDEXED || (rules.ts_held || rules.ei_carry) && op == wire::M4DX_OP_EXECUTE_INDIRECT && indirect_draw(bytes) {
             draw = true;
-        } else if !(clear_neutral(op) || op == wire::M4DX_OP_BARRIER) {
+        } else if !(clear_neutral(op) || op == wire::M4DX_OP_BARRIER || rules.ts_held && is_timestamp(&bytes[..size])) {
             draw = false;
         }
         bytes = &bytes[size..];
@@ -1748,6 +1852,7 @@ impl ChunkJob {
 /// A compute encoder in `cb`, counted by source for M4DX_STATS (`cenc`).
 fn new_cenc(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &'static str) -> Option<Retained<ProtocolObject<dyn MTL4ComputeCommandEncoder>>> {
     crate::stats::enc_open(cb as *const _ as *const u8 as usize, src);
+    crate::timestamps::work();
     cb.computeCommandEncoder()
 }
 
@@ -1758,7 +1863,7 @@ fn new_cenc(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &'static str) -> Op
 /// (`encode_tail_barrier`) and for the encoders around MetalFX's scaler (upscale.rs).
 fn ecl_wide() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_ECL_WIDE").is_ok_and(|v| v.trim() == "1"))
+    joined_with("M4DX_ECL_WIDE") || *V.get_or_init(|| std::env::var("M4DX_ECL_WIDE").is_ok_and(|v| v.trim() == "1"))
 }
 
 pub(crate) fn ecl_stages() -> MTLStages {
@@ -2214,7 +2319,7 @@ pub struct Encoder {
     pub device: Arc<Device>,
     table: Mtl<ProtocolObject<dyn MTL4ArgumentTable>>,
     /// What `table` holds per slot (address, attribute stride or NO_STRIDE; UNKNOWN when not known):
-    /// every write to it goes through `tset`/`tset_stride`, so M4DX_BIND_DIET can leave out rewrites
+    /// every write to it goes through `tset`/`tset_stride`, so M4DX_TABLE_DIET can leave out rewrites
     /// of the value a slot already holds. Atomics only to keep `Encoder` Sync; one thread uses it.
     tab: [AtomicU64; TABLE_SLOTS],
     tab_stride: [AtomicU64; TABLE_SLOTS],
@@ -2225,18 +2330,25 @@ const TABLE_SLOTS: usize = 31;
 const UNKNOWN: u64 = u64::MAX;
 const NO_STRIDE: u64 = u64::MAX;
 
-/// M4DX_STATE_DIET=1 (opt-in; supersedes #129): render state the open render encoder already has
+/// M4DX_STATE_DIET (default on; `=0` turns it off): render state the open render encoder already has
 /// (pipeline, depth-stencil, raster, depth bias, blend colour, stencil reference, viewports, scissors) is
-/// not set again (research/metal_call_diet.md). Off, prepare_draw makes every call as before.
+/// not set again (research/metal_call_diet.md). Off, prepare_draw makes every call.
 pub(crate) fn state_diet() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_STATE_DIET").is_ok_and(|v| v == "1"))
+    *V.get_or_init(|| std::env::var("M4DX_STATE_DIET").map_or(true, |v| v != "0"))
 }
 
-/// M4DX_BIND_DIET=1 (opt-in): argument-table writes of the value a slot already holds, re-binding
-/// the table to an encoder it is bound to, and root-argument uploads of the bytes the previous upload
-/// in the same command buffer had are left out (research/metal_call_diet.md). Metal reads the table's
-/// contents at each draw and dispatch, so a table bound once per encoder sees every later write.
+/// M4DX_TABLE_DIET (default on; `=0` turns it off): argument-table writes of the value a slot already holds and
+/// re-binding the table to an encoder it is bound to are left out (research/metal_call_diet.md). Metal reads the
+/// table's contents at each draw and dispatch, so a table bound once per encoder sees every later write.
+pub(crate) fn table_diet() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_TABLE_DIET").map_or(true, |v| v != "0"))
+}
+
+/// M4DX_BIND_DIET=1 (opt-in, on top of M4DX_TABLE_DIET): setting the compute pipeline a compute encoder has already, and
+/// root-argument uploads of the bytes the previous upload in the same command buffer had, are left out
+/// (research/metal_call_diet.md).
 pub(crate) fn bind_diet() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("M4DX_BIND_DIET").is_ok_and(|v| v == "1"))
@@ -2260,24 +2372,28 @@ impl Encoder {
     fn tset(&self, addr: u64, i: usize) {
         self.tab[i].store(addr, Relaxed);
         self.tab_stride[i].store(NO_STRIDE, Relaxed);
+        #[cfg(test)]
+        tests::TABLE_WRITES.with(|w| w.borrow_mut().push((i, addr, NO_STRIDE)));
         unsafe { self.table.setAddress_atIndex(addr, i) };
     }
 
-    /// `tset` that leaves out a write of the value the slot holds (M4DX_BIND_DIET). True if it held it.
+    /// `tset` that leaves out a write of the value the slot holds (M4DX_TABLE_DIET). True if it held it.
     fn tset_diet(&self, addr: u64, i: usize) -> bool {
         let same = self.tab[i].load(Relaxed) == addr && self.tab_stride[i].load(Relaxed) == NO_STRIDE;
-        if !(same && bind_diet()) {
+        if !(same && table_diet()) {
             self.tset(addr, i);
         }
         same
     }
 
-    /// A vertex-buffer slot with its attribute stride; leaves out a write of what it holds (M4DX_BIND_DIET).
+    /// A vertex-buffer slot with its attribute stride; leaves out a write of what it holds (M4DX_TABLE_DIET).
     fn tset_stride_diet(&self, addr: u64, stride: u64, i: usize) -> bool {
         let same = self.tab[i].load(Relaxed) == addr && self.tab_stride[i].load(Relaxed) == stride;
-        if !(same && bind_diet()) {
+        if !(same && table_diet()) {
             self.tab[i].store(addr, Relaxed);
             self.tab_stride[i].store(stride, Relaxed);
+            #[cfg(test)]
+            tests::TABLE_WRITES.with(|w| w.borrow_mut().push((i, addr, stride)));
             unsafe { self.table.setAddress_attributeStride_atIndex(addr, stride as _, i) };
         }
         same
@@ -2393,7 +2509,14 @@ impl Encoder {
                 // Only state, barriers and draws keep the previous list's pass open (draws: prepare_draw);
                 // with M4DX_TS_INLINE, a timestamp until it is written into the pass (M4DX_OP_WRITE_QUERY).
                 let ts_inline = ts && crate::timestamps::inline() && it.pending_clears.is_empty();
-                if records >= RECORDS_PER_CB || !(clear_neutral(op) || op == wire::M4DX_OP_BARRIER || ts_inline) {
+                // M4DX_EI_CARRY: also an ExecuteIndirect of draws that goes straight into the pass (no count buffer or root
+                // arguments to rewrite, no emulated pipeline: those open an encoder first).
+                let ei = op == wire::M4DX_OP_EXECUTE_INDIRECT
+                    && (ei_carry() || it.carry.as_ref().is_some_and(|k| k.stamped) && crate::timestamps::merge() == crate::timestamps::Merge::Auto)
+                    && it.pending_clears.is_empty()
+                    && plain_indirect_draw(bytes)
+                    && it.pipeline.as_ref().is_some_and(|p| p.emu.is_none());
+                if records >= RECORDS_PER_CB || !(clear_neutral(op) || op == wire::M4DX_OP_BARRIER || ts_inline || ei) {
                     ts_carried = ts;
                     it.end_carry();
                 }
@@ -2515,20 +2638,15 @@ impl Encoder {
                         }
                     }
                 }
-                wire::M4DX_OP_SET_VIEWPORTS => it.viewports = Some(read::<wire::m4dx_cmd_set_viewports>(rec)?),
-                wire::M4DX_OP_SET_SCISSORS => it.scissors = Some(read::<wire::m4dx_cmd_set_scissors>(rec)?),
+                wire::M4DX_OP_SET_VIEWPORTS => {
+                    it.record_viewports(read::<wire::m4dx_cmd_set_viewports>(rec)?);
+                }
+                wire::M4DX_OP_SET_SCISSORS => {
+                    it.record_scissors(read::<wire::m4dx_cmd_set_scissors>(rec)?);
+                }
                 wire::M4DX_OP_SET_TOPOLOGY => it.topology = read::<wire::m4dx_cmd_set_u32>(rec)?.value,
                 wire::M4DX_OP_SET_VERTEX_BUFFERS => {
-                    let c = read::<wire::m4dx_cmd_set_vertex_buffers>(rec)?;
-                    for i in 0..c.count.min(32) as usize {
-                        let slot = c.start as usize + i;
-                        if slot < it.vbs.len() {
-                            it.vbs[slot] = c.vb[i];
-                            if c.vb[i].size == 0 {
-                                it.vbs[slot].gpu_va = 0; // D3D12: size 0 is a null view, its address is ignored
-                            }
-                        }
-                    }
+                    set_vertex_buffers(&mut it.vbs, rec)?;
                 }
                 wire::M4DX_OP_DRAW => {
                     let c = read::<wire::m4dx_cmd_draw>(rec)?;
@@ -3086,6 +3204,7 @@ impl Encoder {
                                     let e = e.clone();
                                     it.sync.app_continue(ProtocolObject::from_ref(&*e), None);
                                     it.pl_cops += 1;
+                                    crate::timestamps::work(); // no shared stamp across this (M4DX_TS_MERGE)
                                     e
                                 }
                                 None => {
@@ -3417,6 +3536,7 @@ impl Encoder {
                         }
                     }
                     crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
+                    crate::timestamps::work();
                     let enc = cb.renderCommandEncoderWithDescriptor(&rp).ok_or("no resolve encoder")?;
                     crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Resolve);
                     crate::passlog::ev(|| "K m".to_string());
@@ -3484,20 +3604,23 @@ impl Encoder {
                     // (constants: the values both hold), and apps rely on it (vkd3d-proton
                     // test_update_descriptor_tables_after_root_signature_change,
                     // test_uninit_root_parameters).
-                    let mut data = vec![0; rs.as_ref().map_or(0, |x| x.tlab_size as usize)];
-                    if let (Some(old), Some(new)) = (&r.sig, &rs) {
-                        for i in 0..old.offsets.len().min(new.offsets.len()) {
-                            if old.param_kind(i).map(|k| k.0) != new.param_kind(i).map(|k| k.0) {
-                                continue;
-                            }
-                            let n = old.param_size(i).min(new.param_size(i));
-                            let (a, b) = (old.offsets[i] as usize, new.offsets[i] as usize);
-                            if let (Some(src), Some(dst)) = (r.data.get(a..a + n), data.get_mut(b..b + n)) {
-                                dst.copy_from_slice(src);
+                    // The signature that is set already keeps every argument: nothing to carry over.
+                    if !matches!((&r.sig, &rs), (Some(a), Some(b)) if Arc::ptr_eq(a, b)) {
+                        let mut data = vec![0; rs.as_ref().map_or(0, |x| x.tlab_size as usize)];
+                        if let (Some(old), Some(new)) = (&r.sig, &rs) {
+                            for i in 0..old.offsets.len().min(new.offsets.len()) {
+                                if old.param_kind(i).map(|k| k.0) != new.param_kind(i).map(|k| k.0) {
+                                    continue;
+                                }
+                                let n = old.param_size(i).min(new.param_size(i));
+                                let (a, b) = (old.offsets[i] as usize, new.offsets[i] as usize);
+                                if let (Some(src), Some(dst)) = (r.data.get(a..a + n), data.get_mut(b..b + n)) {
+                                    dst.copy_from_slice(src);
+                                }
                             }
                         }
+                        r.data = data;
                     }
-                    r.data = data;
                     if let Some((slot, va)) = rs.as_ref().and_then(|x| x.static_table) {
                         r.data[slot as usize..slot as usize + 8].copy_from_slice(&va.to_le_bytes());
                     }
@@ -3514,8 +3637,8 @@ impl Encoder {
                 wire::M4DX_OP_SET_ROOT_CONSTANTS => {
                     let c = read_partial::<wire::m4dx_cmd_root_constants>(rec);
                     let n = c.count.min(64) as usize;
-                    let bytes: Vec<u8> = c.values[..n].iter().flat_map(|v| v.to_le_bytes()).collect();
-                    it.root[(c.compute != 0) as usize].write(c.index, c.offset * 4, &bytes);
+                    let bytes = unsafe { std::slice::from_raw_parts(c.values.as_ptr() as *const u8, n * 4) };
+                    it.root[(c.compute != 0) as usize].write(c.index, c.offset * 4, bytes);
                 }
                 wire::M4DX_OP_COPY_BUFFER => {
                     let c = read::<wire::m4dx_cmd_copy_buffer>(rec)?;
@@ -3817,7 +3940,9 @@ impl Encoder {
                 (done, retire) = sink.window();
                 it.hold_counters(up, retire);
             }
-            it.undef.after_op(h.op as u32, rec);
+            if !it.undef.is_empty() {
+                it.undef.after_op(h.op as u32, rec);
+            }
             // A draw after a discard of an attachment of its pass: the pass must store it again.
             if !it.dstore.is_empty() && !crate::discard::no_texture_access(h.op as u32) {
                 it.dstore.iter_mut().for_each(|p| p.discarded = false);
@@ -3887,6 +4012,8 @@ impl Encoder {
                     geo_again: std::mem::take(&mut it.geo_again),
                     draws: it.pl_draws,
                     dstore: std::mem::take(&mut it.dstore),
+                    held: it.held.take(),
+                    stamped: std::mem::take(&mut it.stamped),
                 });
                 crate::passlog::ev(|| "k".to_string());
             }
@@ -3964,6 +4091,7 @@ impl Encoder {
         let v = crate::formats::clear_color(att.texture().map_or(MTLPixelFormat::Invalid, |t| t.pixelFormat()), c.rgba);
         att.setClearColor(MTLClearColor { red: v[0], green: v[1], blue: v[2], alpha: v[3] });
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
+        crate::timestamps::work();
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
         crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| format!("K c {:x}:{}:{}:{} {}x{}", c.texture, c.mip, c.slice, att.texture().map_or(0, |t| t.pixelFormat().0), tex.width >> c.mip, tex.height >> c.mip));
@@ -4039,6 +4167,7 @@ impl Encoder {
         let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
+        crate::timestamps::work();
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return Ok(()) };
         crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| "K x".to_string());
@@ -4190,6 +4319,7 @@ impl Encoder {
         let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
+        crate::timestamps::work();
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return Ok(()) };
         crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| "K x".to_string());
@@ -4231,6 +4361,7 @@ impl Encoder {
             sa.setClearStencil(c.stencil);
         }
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
+        crate::timestamps::work();
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
         crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| format!("K d {:x}:{}:{}:{} {}x{} f{}", c.texture, c.mip, c.slice, tex.mtl.pixelFormat().0, tex.width >> c.mip, tex.height >> c.mip, c.flags));
@@ -4348,6 +4479,7 @@ impl Encoder {
         rp.setRenderTargetHeight(h as _);
         rp.setRenderTargetArrayLength(n as _);
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
+        crate::timestamps::work();
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
         crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| format!("K l {:x}:{}:{}:{} {w}x{h} n{n}", c.texture, c.mip, c.slice, att.texture().map_or(0, |t| t.pixelFormat().0)));
@@ -4402,6 +4534,7 @@ impl Encoder {
         rp.setRenderTargetWidth(w as _);
         rp.setRenderTargetHeight(h as _);
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
+        crate::timestamps::work();
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return };
         crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Clear);
         crate::passlog::ev(|| {
@@ -4441,6 +4574,7 @@ impl Encoder {
                 let e = e.clone();
                 it.sync.app_continue(ProtocolObject::from_ref(&*e), access.as_ref());
                 it.pl_cops += 1;
+                crate::timestamps::work(); // no shared stamp across this (M4DX_TS_MERGE)
                 e
             }
             None => {
@@ -4947,6 +5081,7 @@ impl Encoder {
                 crate::passlog::ev(|| format!("T {} n", crate::stats::pass_end_name(it.op)));
                 it.sync.copy(ProtocolObject::from_ref(&*e), true, &acc);
                 it.pl_cops += 1;
+                crate::timestamps::work(); // no shared stamp across this (M4DX_TS_MERGE)
                 it.cpso = None;
                 return Ok(e);
             }
@@ -4964,6 +5099,7 @@ impl Encoder {
             crate::passlog::ev(|| format!("T {}", crate::stats::pass_end_name(it.op)));
             it.sync.transfer_continue(ProtocolObject::from_ref(&*e), &acc);
             it.pl_cops += 1;
+            crate::timestamps::work(); // no shared stamp across this (M4DX_TS_MERGE)
             it.cpso = None;
             return Ok(e);
         }
@@ -5079,7 +5215,7 @@ impl Encoder {
     }
 
     /// Binds descriptor heaps and a fresh copy of the root arguments (`which`: 0 graphics, 1 compute).
-    /// M4DX_BIND_DIET: slots that hold these values already aren't written again, and root arguments
+    /// M4DX_TABLE_DIET: slots that hold these values already aren't written again. M4DX_BIND_DIET: root arguments
     /// with the bytes of the previous upload in the same command buffer reuse that upload.
     fn bind_root(&self, it: &mut Interp, which: usize, up: &mut UploadRing, done: u64, retire: u64) -> Result<(), &'static str> {
         use crate::calls::{set, K};
@@ -5113,8 +5249,9 @@ impl Encoder {
             set(K::TableRoot, self.tset_diet(gpu, 2)); // kIRArgumentBufferBindPoint
             // Hull and domain shaders under emulation read the same root arguments from
             // kIRArgumentBufferHullDomainBindPoint (undocumented; found by vkd3d's
-            // test_nop_tessellation_shaders reading tessellation factors from root constants).
-            if which == 0 {
+            // test_nop_tessellation_shaders reading tessellation factors from root constants). No other
+            // pipeline reads slot 3, and every draw with an emulated one writes it here.
+            if which == 0 && it.pipeline.as_ref().is_some_and(|p| p.emu.is_some()) {
                 set(K::TableRoot, self.tset_diet(gpu, 3));
             }
         }
@@ -5373,6 +5510,7 @@ impl Encoder {
         self.flush_clears(cb, it);
         let t = crate::stats::ops_enabled().then(std::time::Instant::now);
         crate::stats::enc_open(cb as *const _ as *const u8 as usize, "R");
+        crate::timestamps::work();
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rp) else { return false };
         crate::faultlog::pass(cb, &rp, crate::faultlog::Kind::Draw);
         if let Some(t) = t {
@@ -5437,13 +5575,32 @@ impl Encoder {
 
     /// M4DX_TS_INLINE: EndQuery(TIMESTAMP) inside the open encoder (the list's compute encoder or render
     /// pass, or the carried pass), which then ends as it would have; with none open, at the start of the
-    /// next encoder (timestamps::inline). False: no GPU timestamps (the caller's fallback).
+    /// next encoder (timestamps::inline). M4DX_TS_MERGE: it may share the previous stamp, or leave the render pass
+    /// open (timestamps::merge). False: no GPU timestamps (the caller's fallback).
     fn stamp_inline(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, dst: &Arc<crate::device::Buffer>, offset: u64) -> Result<bool, &'static str> {
         use crate::timestamps::InlineEnc;
         let Ok(ts) = self.device.timestamps.get_or_init(|| crate::timestamps::Timestamps::new(&self.device)) else {
             it.end_carry();
             return Ok(false);
         };
+        let merge = crate::timestamps::merge();
+        if merge != crate::timestamps::Merge::Off {
+            // (An adopted ExecuteCommandLists encoder without work counts as none open.)
+            let idle = it.enc.is_none() && it.carry.is_none() && (it.cenc.is_none() || it.ecl_cenc && it.pl_cops == 0);
+            if idle && ts.reuse(cb, dst, offset)? {
+                crate::passlog::ev(|| "J r".to_string());
+                return Ok(true);
+            }
+            let held = if it.enc.is_some() { Some((&mut it.held, &mut it.stamped)) } else { it.carry.as_mut().map(|k| (&mut k.held, &mut k.stamped)) };
+            if let (crate::timestamps::Merge::Pass | crate::timestamps::Merge::Auto, None, Some((held, stamped))) = (merge, &it.cenc, held) {
+                *stamped = true;
+                crate::passlog::ev(|| "J h".to_string());
+                ts.hold(cb, held, dst, offset)?;
+                #[cfg(test)]
+                JOINS.set((JOINS.get().0, JOINS.get().1 + 1));
+                return Ok(true);
+            }
+        }
         let enc = if let Some(e) = &it.cenc {
             Some(InlineEnc::Compute(e))
         } else if let Some(e) = &it.enc {
@@ -5558,7 +5715,10 @@ impl Encoder {
                     crate::passlog::ev(|| format!("kw {:x} {:x}", t.0 .0, t.1 .0));
                 }
             } else {
-                it.sync.carry_in(e);
+                // Only for passes that go on because of M4DX_TS_MERGE or M4DX_EI_CARRY: the others stay as they were (it cost HZD's
+                // G-buffer pass 2 % of the frame's GPU time).
+                let new_join = k.stamped || it.op == wire::M4DX_OP_EXECUTE_INDIRECT;
+                it.sync.carry_in(e, new_join);
             }
         }
         let k = it.carry.take().unwrap();
@@ -5593,7 +5753,13 @@ impl Encoder {
         it.rebound = true;
         it.pl_draws = k.draws;
         it.dstore = k.dstore;
+        it.held = k.held;
+        it.stamped = k.stamped;
         crate::stats::count(crate::stats::PASS_CARRIED, 1);
+        #[cfg(test)]
+        if it.op == wire::M4DX_OP_EXECUTE_INDIRECT {
+            JOINS.set((JOINS.get().0 + 1, JOINS.get().1));
+        }
         crate::passlog::ev(|| "K".to_string());
         true
     }
@@ -5690,6 +5856,7 @@ impl Encoder {
             return false;
         }
         it.pl_draws += 1;
+        it.stamped = false;
         it.pass_uav |= p.writes_uavs;
         it.pass_geo_uav |= p.geo_writes_uavs;
         it.sync.note_draw_uavs(p.geo_uav_access, p.uav_access);
@@ -5739,7 +5906,7 @@ impl Encoder {
             let f = unsafe { handles::texture(r.depth.texture) }?.mtl.pixelFormat();
             Some((v.state(&self.device, f)?, v.depth_stencil[ro].as_ref()))
         });
-        // Render state, in the same order as always. M4DX_STATE_DIET=1 leaves out what the open render
+        // Render state, in the same order as always. M4DX_STATE_DIET leaves out what the open render
         // encoder has already (`rshadow`, reset when an encoder opens or a pass is continued); off, every
         // call is made. M4DX_STATS_CALLS counts the sets of what is already set.
         let sd = state_diet();
@@ -5765,6 +5932,9 @@ impl Encoder {
                     enc.setDepthStencilState(Some(d));
                 }
                 sh.dss = a;
+            } else {
+                // This pipeline doesn't keep the older depth state alive: its address may come back as another's.
+                sh.dss = 0;
             }
             let raster = Some((p.cull.0, p.front_ccw, p.fill.0));
             let same_raster = track && sh.raster == raster;
@@ -5802,11 +5972,64 @@ impl Encoder {
                 enc.setStencilFrontReferenceValue_backReferenceValue(it.stencil_ref.0, it.stencil_ref.1);
             }
             (sh.pso, sh.raster, sh.bias, sh.clip, sh.blend, sh.stencil) = (a, raster, bb, clip, bl, Some(it.stencil_ref));
-            if sd {
+            if sd && !sh.keep.as_ref().is_some_and(|k| Arc::ptr_eq(k, &p)) {
                 // Keeps the pipeline (and its variants) alive, so `pso`/`dss` can't come back as another's.
                 sh.keep = Some(p.clone());
             }
         }
+        // Neither viewports nor scissors were recorded since this encoder's last draw: nothing to compute.
+        if !(sd && it.rshadow.views) {
+            self.set_views(it, track, sd);
+        } else {
+            crate::calls::set(crate::calls::K::Viewports, true);
+            crate::calls::set(crate::calls::K::Scissors, true);
+        }
+        crate::stats::lap(t_state, crate::stats::OP_DRAW_STATE);
+        let t_bind = crate::stats::ops_enabled().then(std::time::Instant::now);
+        let stages = if p.emu.is_some() {
+            // Emulated pipelines fetch vertices in software: an IRRuntimeVertexBuffers array
+            // ({ address, length, stride } per input slot) at kIRVertexBufferBindPoint.
+            let Some((cpu, gpu)) = up.alloc(&self.device, 31 * 16, done, retire) else { return false };
+            for (i, vb) in it.vbs.iter().enumerate().take(31) {
+                let e: [u64; 2] = [vb.gpu_va, vb.size as u64 | (vb.stride as u64) << 32];
+                unsafe { std::ptr::write_unaligned((cpu as *mut [u64; 2]).add(i), e) };
+            }
+            self.tset(gpu, VERTEX_BUFFER_BASE);
+            MTLRenderStages::Object | MTLRenderStages::Mesh | MTLRenderStages::Fragment
+        } else {
+            // Only the slots the pipeline fetches from; no other is read.
+            let mut slots = p.vb_slots;
+            while slots != 0 {
+                let i = slots.trailing_zeros() as usize;
+                slots &= slots - 1;
+                let vb = &it.vbs[i];
+                let (va, stride) = if vb.gpu_va != 0 {
+                    (vb.gpu_va, vb.stride as u64)
+                } else {
+                    // No view: the fetch reads 0. The slot would still hold an earlier draw's buffer, freed since perhaps.
+                    let Some(zeros) = self.device.null_vertices() else { return false };
+                    (zeros, 0)
+                };
+                crate::calls::set(crate::calls::K::TableVb, self.tset_stride_diet(va, stride, VERTEX_BUFFER_BASE + i));
+            }
+            MTLRenderStages::Vertex | MTLRenderStages::Fragment
+        };
+        if self.bind_root(it, 0, up, done, retire).is_err() {
+            return false;
+        }
+        if p.so.is_some() && self.so_bind(it, &p, up, done, retire).is_err() {
+            return false;
+        }
+        self.bind_render_table(it, stages);
+        crate::stats::lap(t_bind, crate::stats::OP_DRAW_BIND);
+        it.sync.geo_drawn = true;
+        true
+    }
+
+    /// Sets the recorded viewports and scissor rects on the open render encoder. Their inputs are the two records and the
+    /// size of the render targets, which is fixed while an encoder is open (`RenderShadow::views`).
+    fn set_views(&self, it: &mut Interp, track: bool, sd: bool) {
+        let enc = it.enc.as_ref().unwrap();
         // Viewports and scissor rects in stack arrays (no allocation per draw).
         if let Some(v) = &it.viewports {
             let n = v.count.clamp(1, 16) as usize;
@@ -5854,46 +6077,7 @@ impl Encoder {
         if !(same && sd) {
             unsafe { enc.setScissorRects_count(std::ptr::NonNull::new(rects.as_mut_ptr()).unwrap(), n_rects) };
         }
-        crate::stats::lap(t_state, crate::stats::OP_DRAW_STATE);
-        let t_bind = crate::stats::ops_enabled().then(std::time::Instant::now);
-        let stages = if p.emu.is_some() {
-            // Emulated pipelines fetch vertices in software: an IRRuntimeVertexBuffers array
-            // ({ address, length, stride } per input slot) at kIRVertexBufferBindPoint.
-            let Some((cpu, gpu)) = up.alloc(&self.device, 31 * 16, done, retire) else { return false };
-            for (i, vb) in it.vbs.iter().enumerate().take(31) {
-                let e: [u64; 2] = [vb.gpu_va, vb.size as u64 | (vb.stride as u64) << 32];
-                unsafe { std::ptr::write_unaligned((cpu as *mut [u64; 2]).add(i), e) };
-            }
-            self.tset(gpu, VERTEX_BUFFER_BASE);
-            MTLRenderStages::Object | MTLRenderStages::Mesh | MTLRenderStages::Fragment
-        } else {
-            // Only the slots the pipeline fetches from; no other is read.
-            let mut slots = p.vb_slots;
-            while slots != 0 {
-                let i = slots.trailing_zeros() as usize;
-                slots &= slots - 1;
-                let vb = &it.vbs[i];
-                let (va, stride) = if vb.gpu_va != 0 {
-                    (vb.gpu_va, vb.stride as u64)
-                } else {
-                    // No view: the fetch reads 0. The slot would still hold an earlier draw's buffer, freed since perhaps.
-                    let Some(zeros) = self.device.null_vertices() else { return false };
-                    (zeros, 0)
-                };
-                crate::calls::set(crate::calls::K::TableVb, self.tset_stride_diet(va, stride, VERTEX_BUFFER_BASE + i));
-            }
-            MTLRenderStages::Vertex | MTLRenderStages::Fragment
-        };
-        if self.bind_root(it, 0, up, done, retire).is_err() {
-            return false;
-        }
-        if p.so.is_some() && self.so_bind(it, &p, up, done, retire).is_err() {
-            return false;
-        }
-        self.bind_render_table(it, stages);
-        crate::stats::lap(t_bind, crate::stats::OP_DRAW_BIND);
-        it.sync.geo_drawn = true;
-        true
+        it.rshadow.views = true;
     }
 
     /// Shaders that read SV_VertexID/SV_InstanceID bases get MSC's draw parameters: the draw
@@ -5915,21 +6099,21 @@ impl Encoder {
         self.bind_render_table(it, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
     }
 
-    /// Binds `table` to the open render encoder at `stages`; M4DX_BIND_DIET leaves out a bind the
+    /// Binds `table` to the open render encoder at `stages`; M4DX_TABLE_DIET leaves out a bind the
     /// encoder has already (Metal reads the table's contents at each draw).
     fn bind_render_table(&self, it: &mut Interp, stages: MTLRenderStages) {
         let same = it.tab_bound & stages.0 == stages.0;
         crate::calls::set(crate::calls::K::BindRender, same);
-        if !(same && bind_diet()) {
+        if !(same && table_diet()) {
             it.enc.as_ref().unwrap().setArgumentTable_atStages(&self.table, stages);
             it.tab_bound |= stages.0;
         }
     }
 
-    /// Binds `table` to the open compute encoder (`it.cenc`), unless it is bound already (M4DX_BIND_DIET).
+    /// Binds `table` to the open compute encoder (`it.cenc`), unless it is bound already (M4DX_TABLE_DIET).
     fn bind_compute_table(&self, it: &mut Interp, enc: &ProtocolObject<dyn MTL4ComputeCommandEncoder>) {
         crate::calls::set(crate::calls::K::BindCompute, it.ctab_bound);
-        if !(it.ctab_bound && bind_diet()) {
+        if !(it.ctab_bound && table_diet()) {
             enc.setArgumentTable(Some(&self.table));
             it.ctab_bound = true;
         }
@@ -6258,7 +6442,7 @@ struct Interp {
     /// A transition into UNORDERED_ACCESS of something the open pass's vertex shaders may have read went into the pass.
     geo_war: bool,
     /// Render stages (MTLRenderStages bits) the open render encoder has `Encoder::table` bound at, and
-    /// whether the open compute encoder has it (M4DX_BIND_DIET; reset when an encoder opens).
+    /// whether the open compute encoder has it (M4DX_TABLE_DIET; reset when an encoder opens).
     tab_bound: usize,
     ctab_bound: bool,
     /// QueryOps wrote slot 0 of the same table behind `Encoder::tset`'s back.
@@ -6266,7 +6450,7 @@ struct Interp {
     /// The last root-argument upload per kind (M4DX_BIND_DIET reuses it for the same bytes in the
     /// same command buffer; M4DX_STATS_CALLS counts such uploads).
     root_up: [RootUpload; 2],
-    /// M4DX_STATS_CALLS: render state set on the open render encoder, to count redundant sets.
+    /// Render state set on the open render encoder (M4DX_STATE_DIET, M4DX_STATS_CALLS).
     rshadow: RenderShadow,
     /// The pipeline whose state the open compute encoder has set by encode_dispatch (None after any
     /// other compute pipeline state was set on it).
@@ -6275,6 +6459,10 @@ struct Interp {
     ecl_cenc: bool,
     /// M4DX_TS_INLINE: a timestamp went into the open ExecuteCommandLists encoder, which stayed open (stamp_inline).
     ecl_stamped: bool,
+    /// M4DX_TS_MERGE=pass: timestamps recorded while the render pass was open, written when it ends.
+    held: Option<crate::timestamps::Held>,
+    /// One of them came after the pass's last draw.
+    stamped: bool,
 }
 
 #[derive(Default)]
@@ -6298,6 +6486,9 @@ struct RenderShadow {
     stencil: Option<(u32, u32)>,
     viewports: Vec<u8>,
     scissors: Vec<u8>,
+    /// The encoder has the viewports and scissor rects of the last records (Encoder::set_views). False for a new or
+    /// continued encoder and after either record.
+    views: bool,
 }
 
 /// Records `v` in `last`; true if it was there already.
@@ -6339,6 +6530,10 @@ pub(crate) struct Carry {
     draws: u32,
     /// Interp::dstore.
     dstore: Vec<crate::discard::PendingStore>,
+    /// Interp::held.
+    held: Option<crate::timestamps::Held>,
+    /// Interp::stamped.
+    stamped: bool,
 }
 
 impl Carry {
@@ -6346,6 +6541,9 @@ impl Carry {
     fn end(mut self, scan: &crate::discard::Scan, pos: u32, undef: &mut crate::discard::Undef) {
         crate::stats::pass_end(crate::stats::PASS_END_LIST);
         crate::passlog::ev(|| format!("r {} {}", self.draws, crate::stats::pass_end_name(crate::stats::PASS_END_LIST)));
+        if let Some(h) = self.held.take() {
+            h.write(&self.enc);
+        }
         resolve_stores(&self.enc, std::mem::take(&mut self.dstore), scan, pos, undef);
         self.sync.end(ProtocolObject::from_ref(&*self.enc), Sync::RENDER);
         self.enc.endEncoding();
@@ -6424,6 +6622,18 @@ impl RootState {
 }
 
 impl Interp {
+    /// The only writers of `viewports` and `scissors`: the next draw sets both again (RenderShadow::views), as the
+    /// scissor rects are cut to the viewports.
+    fn record_viewports(&mut self, c: wire::m4dx_cmd_set_viewports) {
+        self.viewports = Some(c);
+        self.rshadow.views = false;
+    }
+
+    fn record_scissors(&mut self, c: wire::m4dx_cmd_set_scissors) {
+        self.scissors = Some(c);
+        self.rshadow.views = false;
+    }
+
     /// Sync::in_pass's `split` for the open pass (M4DX_INPASS_SPLIT): a draw of it may have written UAVs.
     fn inpass_split(&self) -> bool {
         inpass_split() && self.pass_uav
@@ -6574,6 +6784,9 @@ impl Interp {
             crate::stats::pass_end(self.op);
             crate::passlog::ev(|| format!("r {} {}", self.pl_draws, crate::stats::pass_end_name(self.op)));
             let t = crate::stats::ops_enabled().then(std::time::Instant::now);
+            if let Some(h) = self.held.take() {
+                h.write(&e);
+            }
             if !self.dstore.is_empty() {
                 resolve_stores(&e, std::mem::take(&mut self.dstore), &self.scan, self.pos, &mut self.undef);
             }
@@ -6652,6 +6865,25 @@ impl Interp {
             }
         }
     }
+}
+
+/// SET_VERTEX_BUFFERS: copies the views the record sets into the slots, not all 32 it has room for. D3D12: size 0 is a
+/// null view, its address is ignored.
+fn set_vertex_buffers(vbs: &mut [wire::m4dx_vertex_buffer_view; 32], rec: &[u8]) -> Result<(), &'static str> {
+    type C = wire::m4dx_cmd_set_vertex_buffers;
+    if rec.len() < size_of::<C>() {
+        return Err("short command record");
+    }
+    let c = rec.as_ptr() as *const C;
+    let (start, count) = unsafe { (std::ptr::read_unaligned(&raw const (*c).start) as usize, std::ptr::read_unaligned(&raw const (*c).count).min(32) as usize) };
+    for i in 0..count.min(vbs.len().saturating_sub(start)) {
+        let mut vb = unsafe { std::ptr::read_unaligned((&raw const (*c).vb).cast::<wire::m4dx_vertex_buffer_view>().add(i)) };
+        if vb.size == 0 {
+            vb.gpu_va = 0;
+        }
+        vbs[start + i] = vb;
+    }
+    Ok(())
 }
 
 fn read<T: Copy>(rec: &[u8]) -> Result<T, &'static str> {
@@ -7969,7 +8201,8 @@ impl Sync {
 
     /// The list's pending barrier, applied to the render pass it continues (Interp::adopt_carry, when
     /// no draw of the pass wrote UAVs): queue barriers for its draws; compute stages stay pending.
-    fn carry_in(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>) {
+    /// `both`: with an encoder barrier too, as keep_in_pass has it.
+    fn carry_in(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, both: bool) {
         self.geo_recent = MTLStages::empty();
         self.recent_other = false;
         if let Some((after, before)) = self.view(1) {
@@ -7977,6 +8210,11 @@ impl Sync {
             if !render.is_empty() {
                 crate::passlog::ev(|| format!("q {:x} {:x}", after.0, render.0));
                 barrier("carry", enc, after, render);
+                if both && barrier_mode() != 2 {
+                    crate::passlog::ev(|| "qe".to_string());
+                    crate::stats::barrier_kind("enc_carry", MTLStages::Fragment.bits() as u64, render.bits() as u64);
+                    enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Fragment, render, MTL4VisibilityOptions::Device);
+                }
             }
             if render.intersects(MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh) {
                 self.geo_drawn = false;
@@ -8240,7 +8478,7 @@ fn narrow_stages() -> bool {
 /// exactly.
 fn inpass_split() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    test_switches() || *V.get_or_init(|| std::env::var("M4DX_INPASS_SPLIT").is_ok_and(|v| v.trim() == "1"))
+    test_switches() || joined_with("M4DX_INPASS_SPLIT") || *V.get_or_init(|| std::env::var("M4DX_INPASS_SPLIT").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// M4DX_PASS_KEEP=1 (the default): a resource transition recorded while a render pass is open, that no draw
@@ -8282,7 +8520,7 @@ fn clear_fold_mode() -> u8 {
 /// a list stays the same.
 fn copy_tail() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    test_switches() || *V.get_or_init(|| std::env::var("M4DX_COPY_TAIL").is_ok_and(|v| v.trim() == "1"))
+    test_switches() || joined_with("M4DX_COPY_TAIL") || *V.get_or_init(|| std::env::var("M4DX_COPY_TAIL").is_ok_and(|v| v.trim() == "1"))
 }
 
 fn clear_batch() -> bool {
@@ -8369,7 +8607,7 @@ fn relax(bit: u8) -> bool {
 /// transitions before it waited for, where no work has taken that wait yet (Unmet).
 fn sync_chain() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    test_switches() || *V.get_or_init(|| std::env::var("M4DX_SYNC_CHAIN").is_ok_and(|v| v.trim() == "1"))
+    test_switches() || joined_with("M4DX_SYNC_CHAIN") || *V.get_or_init(|| std::env::var("M4DX_SYNC_CHAIN").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Draws after a transition to `after` may write the resource from their shaders or as stream output. COMMON: a buffer is
@@ -8385,7 +8623,7 @@ fn uav_writable(after: u32) -> bool {
 /// barrier. Use the two together only.
 fn pass_war() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    test_switches() || *V.get_or_init(|| std::env::var("M4DX_PASS_WAR").is_ok_and(|v| v.trim() == "1"))
+    test_switches() || joined_with("M4DX_PASS_WAR") || *V.get_or_init(|| std::env::var("M4DX_PASS_WAR").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Unmet entries kept at most (Sync::note_unmet).
@@ -8406,6 +8644,59 @@ fn test_switches() -> bool {
 #[cfg(test)]
 thread_local! {
     static ALL_SWITCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static JOINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static JOIN_WITHOUT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    static JOINED_AUTO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Render passes that went on with an ExecuteIndirect, and timestamps held in an open pass, on this thread.
+    static JOINS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// M4DX_TS_MERGE=pass and M4DX_EI_CARRY=1 (or =auto, `Joined::auto`) with the switches of JOIN_NEEDS and no others, for what this thread encodes while it lives.
+#[cfg(test)]
+struct Joined;
+
+/// `Joined` lives on this thread and turns this sync switch on.
+#[cfg(test)]
+fn joined_with(name: &str) -> bool {
+    JOINED.get() && JOIN_WITHOUT.get() != name && JOIN_NEEDS.iter().any(|n| n.0 == name)
+}
+#[cfg(not(test))]
+#[inline(always)]
+fn joined_with(_: &str) -> bool {
+    false
+}
+
+#[cfg(test)]
+impl Joined {
+    fn on() -> Joined {
+        Joined::without("")
+    }
+
+    /// One switch of the list left out.
+    fn without(name: &'static str) -> Joined {
+        JOINED.set(true);
+        JOIN_WITHOUT.set(name);
+        JOINS.set((0, 0));
+        Joined
+    }
+
+    /// M4DX_TS_MERGE=auto instead, without M4DX_EI_CARRY.
+    fn auto() -> Joined {
+        JOINED_AUTO.set(true);
+        Joined::on()
+    }
+}
+
+#[cfg(test)]
+impl Drop for Joined {
+    fn drop(&mut self) {
+        JOINED.set(false);
+        JOINED_AUTO.set(false);
+    }
 }
 
 /// The four switches on, for what this thread encodes while it lives.
@@ -8711,6 +9002,48 @@ mod tests {
         ops.iter().flat_map(|&o| rec(o)).collect()
     }
 
+    /// Viewports and scissor rects are set again after either record, and on a new encoder.
+    #[test]
+    fn views_are_stale_after_a_record() {
+        let mut it = Interp::default();
+        assert!(!it.rshadow.views);
+        it.rshadow.views = true;
+        it.record_viewports(unsafe { std::mem::zeroed() });
+        assert!(!it.rshadow.views && it.viewports.is_some());
+        it.rshadow.views = true;
+        it.record_scissors(unsafe { std::mem::zeroed() });
+        assert!(!it.rshadow.views && it.scissors.is_some());
+        assert!(!RenderShadow::default().views);
+    }
+
+    /// SET_VERTEX_BUFFERS sets exactly the slots of the record, never past the end, and refuses a short record.
+    #[test]
+    fn vertex_buffer_records() {
+        let mut c: wire::m4dx_cmd_set_vertex_buffers = unsafe { std::mem::zeroed() };
+        for i in 0..32 {
+            c.vb[i].gpu_va = 100 + i as u64;
+            c.vb[i].stride = i as u32;
+            c.vb[i].size = (i != 4) as u32; // view 4 is a null view
+        }
+        let run = |start: u32, count: u32, cut: usize| {
+            let mut c = c;
+            (c.start, c.count) = (start, count);
+            let rec = unsafe { std::slice::from_raw_parts(&c as *const _ as *const u8, size_of_val(&c) - cut) };
+            let mut vbs: [wire::m4dx_vertex_buffer_view; 32] = unsafe { std::mem::zeroed() };
+            vbs.iter_mut().for_each(|v| v.gpu_va = 7);
+            set_vertex_buffers(&mut vbs, rec).map(|_| vbs.map(|v| (v.gpu_va, v.stride)))
+        };
+        for (start, count) in [(0, 0), (0, 1), (3, 5), (30, 5), (0, 32), (0, 99), (31, 1), (32, 1), (u32::MAX, 2)] {
+            let v = run(start, count, 0).unwrap();
+            for (slot, got) in v.iter().enumerate() {
+                let i = slot as i64 - start as i64;
+                let want = if i >= 0 && i < count.min(32) as i64 { (if i == 4 { 0 } else { 100 + i as u64 }, i as u32) } else { (7, 0) };
+                assert_eq!(*got, want, "start {start} count {count} slot {slot}");
+            }
+        }
+        assert!(run(0, 1, 1).is_err());
+    }
+
     fn bytes<T>(v: &T) -> &[u8] {
         unsafe { std::slice::from_raw_parts(v as *const T as *const u8, size_of::<T>()) }
     }
@@ -8728,6 +9061,8 @@ mod tests {
     thread_local! {
         /// (address, size) of the index buffer of each indexed indirect draw this thread encoded.
         pub(super) static INDEX_BUFFERS: std::cell::RefCell<Vec<(u64, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// (slot, address, stride) of each write that reached Metal's argument table on this thread.
+        pub(super) static TABLE_WRITES: std::cell::RefCell<Vec<(usize, u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     #[test]
@@ -8750,7 +9085,7 @@ mod tests {
         assert_eq!(data, [0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 12, 13, 14, 15, 16, 17, 18, 19, 0, 0, 0, 0]);
     }
 
-    /// What the next three tests draw with: encoded only, nothing is committed.
+    /// What the next four tests draw with: encoded only, nothing is committed.
     struct Rig {
         dev: Arc<Device>,
         ctx: EncodeContext,
@@ -8828,8 +9163,12 @@ mod tests {
         }
 
         fn vb(slot: u32, gpu_va: u64, size: u32) -> Vec<u8> {
+            Rig::vb_stride(slot, gpu_va, size, 16)
+        }
+
+        fn vb_stride(slot: u32, gpu_va: u64, size: u32, stride: u32) -> Vec<u8> {
             let mut views: [wire::m4dx_vertex_buffer_view; 32] = unsafe { std::mem::zeroed() };
-            views[0] = wire::m4dx_vertex_buffer_view { gpu_va, size, stride: 16 };
+            views[0] = wire::m4dx_vertex_buffer_view { gpu_va, size, stride };
             cmd!(m4dx_cmd_set_vertex_buffers, wire::M4DX_OP_SET_VERTEX_BUFFERS, start: slot, count: 1, vb: views)
         }
 
@@ -8890,6 +9229,31 @@ mod tests {
         assert_eq!((r.slot(VERTEX_BUFFER_BASE), r.slot(VERTEX_BUFFER_BASE + 1)), (zeros, r.va));
     }
 
+    /// M4DX_TABLE_DIET with null views: Metal's table gets a write exactly when a slot's address or stride changes.
+    #[test]
+    fn the_table_diet_skips_only_unchanged_vertex_buffers() {
+        let mut r = Rig::new();
+        let (va, zeros) = (r.va, r.dev.null_vertices().unwrap());
+        const B: usize = VERTEX_BUFFER_BASE;
+        // Encodes `cmds` and a draw as one list: the writes to the two vertex-buffer slots.
+        let mut writes = |cmds: &[Vec<u8>]| {
+            TABLE_WRITES.with(|w| w.borrow_mut().clear());
+            r.list(&[cmds.concat(), Rig::draw()]);
+            TABLE_WRITES.with(|w| w.borrow().iter().copied().filter(|w| (B..B + 2).contains(&w.0)).collect::<Vec<_>>())
+        };
+        let (a, b) = (Rig::vb(0, va, 256), Rig::vb(1, va + 256, 256));
+        assert_eq!(writes(&[a.clone(), b.clone()]), [(B, va, 16), (B + 1, va + 256, 16)], "the first draw");
+        assert_eq!(writes(&[a.clone(), b.clone()]), [], "the same buffers");
+        // Slot 1 unbound (a list starts without views), then unbound by a null view with some address: zeros, once.
+        assert_eq!(writes(&[a.clone()]), [(B + 1, zeros, 0)], "a buffer becomes null");
+        assert_eq!(writes(&[a.clone(), Rig::vb(1, va + 256, 0)]), [], "null stays null, whatever its address");
+        assert_eq!(writes(&[a.clone(), b.clone()]), [(B + 1, va + 256, 16)], "null becomes the buffer from before");
+        assert_eq!(writes(&[a.clone(), Rig::vb_stride(1, va + 256, 256, 32)]), [(B + 1, va + 256, 32)], "another stride only");
+        // Inside one list and one pass: buffer, null, buffer.
+        let l = [a.clone(), b.clone(), Rig::draw(), Rig::vb(0, va, 0), Rig::draw(), Rig::draw(), a];
+        assert_eq!(writes(&l), [(B + 1, va + 256, 16), (B, zeros, 0), (B, va, 16)], "within a list");
+    }
+
     #[test]
     fn an_indexed_indirect_draw_without_index_buffer_reads_index_0() {
         let mut r = Rig::new();
@@ -8920,13 +9284,61 @@ mod tests {
     fn chunk_cut_rules() {
         use wire::*;
         // A list whose last command other than state, discards and barriers is a draw may leave its pass open.
-        assert!(may_leave_pass(&list(&[M4DX_OP_DISPATCH, M4DX_OP_DRAW, M4DX_OP_BARRIER, M4DX_OP_SET_PIPELINE, M4DX_OP_DISCARD])));
-        assert!(!may_leave_pass(&list(&[M4DX_OP_DRAW, M4DX_OP_DISPATCH, M4DX_OP_BARRIER])));
-        assert!(!may_leave_pass(&list(&[M4DX_OP_DRAW_INDEXED, M4DX_OP_WRITE_QUERY])));
-        assert!(!may_leave_pass(&list(&[M4DX_OP_SET_PIPELINE])));
+        assert!(may_leave_pass(&list(&[M4DX_OP_DISPATCH, M4DX_OP_DRAW, M4DX_OP_BARRIER, M4DX_OP_SET_PIPELINE, M4DX_OP_DISCARD]), CutRules::default()));
+        assert!(!may_leave_pass(&list(&[M4DX_OP_DRAW, M4DX_OP_DISPATCH, M4DX_OP_BARRIER]), CutRules::default()));
+        assert!(!may_leave_pass(&list(&[M4DX_OP_DRAW_INDEXED, M4DX_OP_WRITE_QUERY]), CutRules::default()));
+        assert!(!may_leave_pass(&list(&[M4DX_OP_SET_PIPELINE]), CutRules::default()));
         // A list may continue a pass if a draw comes before anything but state and barriers.
-        assert!(may_adopt_carry(&list(&[M4DX_OP_BARRIER, M4DX_OP_SET_PIPELINE, M4DX_OP_DRAW_INDEXED])));
-        assert!(!may_adopt_carry(&list(&[M4DX_OP_BARRIER, M4DX_OP_CLEAR_RTV, M4DX_OP_DRAW])));
+        assert!(may_adopt_carry(&list(&[M4DX_OP_BARRIER, M4DX_OP_SET_PIPELINE, M4DX_OP_DRAW_INDEXED]), CutRules::default()));
+        assert!(!may_adopt_carry(&list(&[M4DX_OP_BARRIER, M4DX_OP_CLEAR_RTV, M4DX_OP_DRAW]), CutRules::default()));
+        // M4DX_TS_MERGE=pass: a timestamp neither ends a pass nor keeps the next list from continuing it.
+        let ts = |kind: u32| {
+            let size = size_of::<m4dx_cmd_write_query>();
+            let mut c: m4dx_cmd_write_query = unsafe { std::mem::zeroed() };
+            c.h.op = M4DX_OP_WRITE_QUERY as _;
+            c.h.size = size as _;
+            c.kind = kind;
+            unsafe { std::slice::from_raw_parts(&c as *const _ as *const u8, size) }.to_vec()
+        };
+        for (kind, held, want) in [(M4DX_QUERY_TIMESTAMP, true, true), (M4DX_QUERY_TIMESTAMP, false, false), (M4DX_QUERY_OCCLUSION_END, true, false)] {
+            assert_eq!(may_leave_pass(&[rec(M4DX_OP_DRAW), ts(kind)].concat(), CutRules { ts_held: held, ..Default::default() }), want);
+            assert_eq!(may_adopt_carry(&[ts(kind), rec(M4DX_OP_SET_PIPELINE), rec(M4DX_OP_DRAW)].concat(), CutRules { ts_held: held, ..Default::default() }), want);
+        }
+        // M4DX_EI_CARRY: an ExecuteIndirect of draws continues a pass, unless it needs a kernel first (count buffer, root arguments).
+        let ei = |kind: u32, count_buffer: u64, npatch: u32| {
+            let size = size_of::<m4dx_cmd_execute_indirect>();
+            let mut c: m4dx_cmd_execute_indirect = unsafe { std::mem::zeroed() };
+            c.h.op = M4DX_OP_EXECUTE_INDIRECT as _;
+            c.h.size = size as _;
+            (c.kind, c.count_buffer, c.npatch) = (kind, count_buffer, npatch);
+            unsafe { std::slice::from_raw_parts(&c as *const _ as *const u8, size) }.to_vec()
+        };
+        let on = CutRules { ei_carry: true, ..Default::default() };
+        for (kind, count, npatch, adopt, leave) in [
+            (M4DX_INDIRECT_DRAW_INDEXED, 0, 0, true, true),
+            (M4DX_INDIRECT_DRAW, 1, 0, false, true),
+            (M4DX_INDIRECT_DRAW, 0, 1, false, true),
+            (M4DX_INDIRECT_DISPATCH, 0, 0, false, false),
+        ] {
+            let r = ei(kind, count, npatch);
+            assert_eq!((may_adopt_carry(&r, on), may_leave_pass(&r, on)), (adopt, leave));
+            assert_eq!((may_adopt_carry(&r, CutRules::default()), may_leave_pass(&r, CutRules::default())), (false, false));
+            // With held timestamps a list that ends with one leaves its pass open.
+            assert_eq!(may_leave_pass(&r, CutRules { ts_held: true, ..Default::default() }), leave);
+        }
+        // M4DX_TS_MERGE=auto: a timestamp between the last draw of a list and the first of the next one, not one before or after them.
+        let (t, d) = (ts(M4DX_QUERY_TIMESTAMP), ei(M4DX_INDIRECT_DRAW, 0, 0));
+        let (b, x) = (rec(M4DX_OP_BARRIER), rec(M4DX_OP_DISPATCH));
+        let cat = |v: &[&[u8]]| v.concat();
+        for (prev, next, want) in [
+            (cat(&[&d, &t, &b]), cat(&[&b, &d]), true),
+            (cat(&[&d]), cat(&[&b, &t, &d]), true),
+            (cat(&[&t, &d, &b]), cat(&[&d, &t]), false),
+            (cat(&[&d, &t, &x]), cat(&[&d]), false),
+            (cat(&[&d]), cat(&[&x, &t, &d]), false),
+        ] {
+            assert_eq!(stamp_between(&prev, &next), want);
+        }
     }
 
     #[test]
