@@ -94,7 +94,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 </details>
 
 <details>
-<summary><b>Speed, smoothness and display</b> (31)</summary>
+<summary><b>Speed, smoothness and display</b> (33)</summary>
 
 | Flag | Values | Default | What it does | When to use it, or the risk | Added |
 |---|---|---|---|---|---|
@@ -122,6 +122,8 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 | `M4DX_DISCARD` | 1, 0, 2 | 1 | Doesn't load contents the game has discarded. 2: also after aliasing barriers | 0 loads everything: try it if old or garbled pixels show up | #211, 2026-12-06 |
 | `M4DX_TS_MODE` | cpu, cb, now | cpu | How GPU timestamps are read back | The others are slower | #243, 2026-12-06 |
 | `M4DX_TS_INLINE` | 1, 0 | 1 | Writes timestamps inside the running encoder | 0 is slower | #269, 2026-12-07 |
+| `M4DX_TS_MERGE` | 0, auto, reuse, pass | 0 | Render passes go on over GPU timestamps the game takes between draws. `reuse`, `pass`: for measuring | `auto`: about 8 % less GPU time in one Unreal 5 game. Only works together with `M4DX_ECL_WIDE`, `M4DX_COPY_TAIL`, `M4DX_INPASS_SPLIT`, `M4DX_PASS_WAR` and `M4DX_SYNC_CHAIN`, all set to 1 | #370, 2026-12-26 |
+| `M4DX_EI_CARRY` | 0, 1 | 0 | A command list that starts with an indirect draw may continue the previous list's pass | For measuring with `M4DX_TS_MERGE=pass`; `auto` has its own rule. Needs the same five flags | #370, 2026-12-26 |
 | `M4DX_RT_COMPRESS` | 1, 0, 2, 3 | 1 | Keeps more render targets compressed, learned per game from earlier runs. 2: also on GPUs that don't need it | 0 if a picture is wrong. 3 ignores what was learned: testing only | #292, 2026-12-08 |
 | `M4DX_TEX_USAGE_NARROW` | 1, 0, 2, 3 | 1 | Keeps textures compressed by not asking for format views | 2 and 3 can give wrong pictures | #267, 2026-12-07 |
 | `M4DX_TEX_NARROW_SRGB` | 1, 0 | 1 | The same for textures that differ only by sRGB | 0 is slower | #305, 2026-12-10 |

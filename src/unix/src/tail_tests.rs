@@ -60,6 +60,13 @@ fragment float4 ps_see(V v [[stage_in]], device const uint *x [[buffer(0)]]) {
     uint i = uint(v.p.y) * 1024 + uint(v.p.x);
     return float4((x[(N * 16 - 1 - i) % N] & 7) == 7, 0, 0, 1);
 }
+// Depth: the picture before is 0.25, the new one 0.75, with a few slow tiles.
+struct Depth { float d [[depth(any)]]; };
+fragment Depth ps_depth_old(V v [[stage_in]]) { return { 0.25 }; }
+fragment Depth ps_depth(V v [[stage_in]]) { uint2 t = uint2(v.p.xy) / 32; uint n = spin(uint(v.p.x), (t.x * 7 + t.y * 13) % 16 == 0 ? 20000 : 1); return { n == 1 ? 0.5 : 0.75 }; }
+fragment float4 ps_see_depth(V v [[stage_in]], device const uint *x [[buffer(0)]]) {
+    return float4((*(device const Tex *)(x + 2 * N - 2)).t.read(1023 - uint2(v.p.xy)).x == 0.75, 0, 0, 1);
+}
 fragment float4 ps_over(V v [[stage_in]], device uint *x [[buffer(0)]]) {
     uint i = uint(v.p.y) * 1024 + uint(v.p.x);
     if (i < N) x[i] = 9;
@@ -142,8 +149,25 @@ fn scaler_barriers() {
     on_the_gpu(Cases::ScalerOffline);
 }
 
+/// M4DX_TS_MERGE=auto: two lists that draw with ExecuteIndirect share a pass only if a timestamp stands between the draws. Only encoded.
+#[test]
+fn join_only_at_a_timestamp() {
+    on_the_gpu(Cases::JoinRule);
+}
+
+/// A list continues the previous one's render pass and reads what an earlier pass or dispatch of the call wrote: is the queue barrier in
+/// the middle of the pass (Sync::carry_in) enough for it?
+///   cargo test --release --lib carried_pass_on_the_gpu -- --ignored --nocapture
+#[test]
+#[ignore = "commits GPU work"]
+fn carried_pass_on_the_gpu() {
+    on_the_gpu(Cases::Carried);
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Cases {
+    JoinRule,
+    Carried,
     Scaler,
     ScalerOffline,
     Tail,
@@ -176,11 +200,19 @@ fn on_the_gpu(which: Cases) {
         let d = MTLRenderPipelineDescriptor::new();
         d.setVertexFunction(Some(&f(vs)));
         d.setFragmentFunction(Some(&f(ps)));
-        unsafe { d.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        let depth = ps.starts_with("ps_depth");
+        if depth {
+            d.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+        } else {
+            unsafe { d.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        }
+        let ds = MTLDepthStencilDescriptor::new();
+        ds.setDepthWriteEnabled(true);
+        let ds = depth.then(|| Mtl(device.mtl.newDepthStencilStateWithDescriptor(&ds).expect("depth state")));
         into_handle(Object::Pipeline(Arc::new(crate::pipeline::Pipeline {
             device: device.clone(),
             state: crate::pso_defer::Lazy::ready(device.mtl.newRenderPipelineStateWithDescriptor_error(&d).expect("pipeline")),
-            depth_stencil: [None, None, None, None],
+            depth_stencil: [ds, None, None, None],
             cull: MTLCullMode::None,
             front_ccw: false,
             fill: MTLTriangleFillMode::Fill,
@@ -190,7 +222,7 @@ fn on_the_gpu(which: Cases) {
             needs_draw_params: false,
             vb_slots: 0,
             skip: false,
-            rt_formats: [28, 0, 0, 0, 0, 0, 0, 0],
+            rt_formats: [if depth { 0 } else { 28 }, 0, 0, 0, 0, 0, 0, 0],
             sample_count: 1,
             emu: None,
             so: None,
@@ -239,6 +271,20 @@ fn on_the_gpu(which: Cases) {
         [heap(va), cmd(M4DX_OP_SET_RENDER_TARGETS, t), cmd(M4DX_OP_SET_SCISSORS, r), cmd(M4DX_OP_SET_PIPELINE, s), cmd(M4DX_OP_DRAW, c)].concat()
     };
     let draw = |p: u64| draw_to(p, rt);
+    // Carried: X's last words name `depth_tex` instead of the colour texture in the cases that read it.
+    let depth_tex = Arc::new(crate::device::Texture::create(&device, SIZE, SIZE, 40, M4DX_TEXTURE_DEPTH_STENCIL, 1, 1).expect("texture"));
+    let depth_id: [u32; 2] = unsafe { std::mem::transmute(depth_tex.mtl.gpuResourceID()) };
+    let depth = into_handle(Object::Texture(depth_tex));
+    let draw_depth = |ps: &str| {
+        let mut b = draw_to(render("vs", ps, false), 0);
+        let mut t: m4dx_cmd_set_render_targets = zero();
+        t.has_depth = 1;
+        t.depth = m4dx_rt_view { texture: depth, format: 40, mip: 0, slice: 0, slices: 1 };
+        let at = heap(va).len();
+        let t = cmd(M4DX_OP_SET_RENDER_TARGETS, t);
+        b[at..at + t.len()].copy_from_slice(&t);
+        b
+    };
     let clear = {
         let mut c: m4dx_cmd_clear_uav = zero();
         (c.buffer_va, c.buffer_size, c.values, c.comp) = (va, 4 * N as u64, [7; 4], M4DX_CLEAR_UINT);
@@ -307,7 +353,22 @@ fn on_the_gpu(which: Cases) {
         ("draw to a target, target to PIXEL and NON_PIXEL at the start of the next call, pixel shader reads it", vec![draw_to(paint_slow, colour), call.clone(), [barrier(colour, 4, 0xc0), draw(render("vs", "ps_tex", false))].concat()], See::Red),
         ("the same in one call", vec![[draw(write), barrier(xh, 8, 0x80)].concat(), draw(render("vs", "ps_see", false))], See::Red),
         ("the first in one call", vec![[draw(write), to_read.clone()].concat(), draw(read)], See::Red),
-    ] } else if matches!(which, Cases::Scaler | Cases::ScalerOffline) {
+    ] } else if which == Cases::Carried {
+        let (see, tex) = (|| draw(render("vs", "ps_see", false)), || draw(render("vs", "ps_tex", false)));
+        let two = |w: Vec<u8>, b: Vec<u8>, r: Vec<u8>| vec![[w, draw(paint)].concat(), [b, r].concat()];
+        vec![
+            ("target drawn before the pass, read in its second part", two(draw_to(paint_slow, colour), barrier(colour, 4, 0x80), tex()), See::Red),
+            ("the same, transition before the first part", vec![[draw_to(paint_slow, colour), barrier(colour, 4, 0x80), draw(paint)].concat(), tex()], See::Red),
+            ("depth drawn before the pass, read in its second part", two(draw_depth("ps_depth"), barrier(depth, 0x10, 0x80), draw(render("vs", "ps_see_depth", false))), See::Red),
+            ("depth, to DEPTH_READ and PIXEL", two(draw_depth("ps_depth"), barrier(depth, 0x10, 0xa0), draw(render("vs", "ps_see_depth", false))), See::Red),
+            ("X written by a pixel shader before the pass, read by a pixel shader in its second part", two(draw_to(write, colour), barrier(xh, 8, 0x80), see()), See::Red),
+            ("X written by a dispatch, read by a pixel shader", two(dispatch(slow), barrier(xh, 8, 0x80), see()), See::Red),
+            ("X written by a dispatch, read by a vertex shader", two(dispatch(slow), to_read.clone(), draw(read)), See::Red),
+            ("control: the target without a transition", two(draw_to(paint_slow, colour), Vec::new(), tex()), See::Red),
+            ("control: depth without a transition", two(draw_depth("ps_depth"), Vec::new(), draw(render("vs", "ps_see_depth", false))), See::Red),
+            ("control: X without a transition", two(dispatch(slow), Vec::new(), see()), See::Red),
+        ]
+    } else if matches!(which, Cases::Scaler | Cases::ScalerOffline) {
         let x_then_scale = [draw(write), to_read.clone(), scale.clone()].concat();
         let scaled = [draw_to(paint_slow, colour), scale.clone()].concat();
         let (out_read, see) = (barrier(bigh, 8, 0x40), || draw(render("vs_scaled", "ps", true)));
@@ -374,6 +435,59 @@ fn on_the_gpu(which: Cases) {
         }
         return;
     }
+    if which == Cases::JoinRule {
+        let ei = {
+            let mut b = draw(paint);
+            b.truncate(b.len() - size_of::<m4dx_cmd_draw>());
+            let mut c: m4dx_cmd_execute_indirect = zero();
+            (c.args, c.stride, c.max_count, c.kind) = (other[0], 16, 1, M4DX_INDIRECT_DRAW);
+            [b, cmd(M4DX_OP_EXECUTE_INDIRECT, c)].concat()
+        };
+        let stamp = {
+            let mut c: m4dx_cmd_write_query = zero();
+            (c.buffer, c.size, c.kind) = (xh, 8, M4DX_QUERY_TIMESTAMP);
+            cmd(M4DX_OP_WRITE_QUERY, c)
+        };
+        let mut ctx = EncodeContext::create(&device).expect("encode context");
+        let _on = Joined::auto();
+        // A dispatch or copy that continues the call's barrier encoder (M4DX_ENC_FOLD) lies between two timestamps.
+        for (name, first, want) in [("timestamp | timestamp", stamp.clone(), 1), ("timestamp, dispatch | timestamp", [stamp.clone(), dispatch(quick)].concat(), 0), ("timestamp, copy | timestamp", [stamp.clone(), small()].concat(), 0)] {
+            let before = crate::timestamps::REUSES.get();
+            let r = objc2::rc::autoreleasepool(|_| {
+                let cb = device.mtl.newCommandBuffer().expect("command buffer");
+                let alloc = device.mtl.newCommandAllocator().expect("allocator");
+                cb.beginCommandBufferWithAllocator(&alloc);
+                crate::timestamps::begin(&cb);
+                ecl_open(&cb).expect("barrier encoder");
+                let begin = || Err("no split expected");
+                let mut sink = CollectSink { begin: &begin, window: (1, 1), out: Vec::new() };
+                let mut tail = Some(SyncTail::default());
+                let mut cur = cb;
+                for l in [&first, &stamp] {
+                    cur = ctx.enc.encode_stream_carry(&mut ctx.up, &mut sink, cur, l, None, Some(&mut tail), None, None)?;
+                }
+                crate::timestamps::end(&cur);
+                Ok::<(), &'static str>(())
+            });
+            assert!(r.is_ok(), "{name}: {:?}", r.err());
+            assert_eq!(crate::timestamps::REUSES.get() - before, want, "{name}: shared stamps");
+        }
+        for (name, lists, want) in [
+            ("EI | EI", [ei.clone(), ei.clone()], 0),
+            ("EI, timestamp | EI", [[ei.clone(), stamp.clone()].concat(), ei.clone()], 1),
+            ("EI | timestamp, EI", [ei.clone(), [stamp.clone(), ei.clone()].concat()], 1),
+            ("timestamp, EI | EI, timestamp", [[stamp.clone(), ei.clone()].concat(), [ei.clone(), stamp.clone()].concat()], 0),
+            ("EI, timestamp, EI | EI", [[ei.clone(), stamp.clone(), ei.clone()].concat(), ei.clone()], 0),
+        ] {
+            let before = JOINS.get().0;
+            let lists: Vec<&[u8]> = lists.iter().map(|l| &l[..]).collect();
+            let ecl = crate::discard::Ecl { scan: crate::discard::Scan::build(&lists), ..Default::default() };
+            let r = objc2::rc::autoreleasepool(|_| ctx.encode_lists(&lists, (1, 1), Some(SyncTail::default()), Some(ecl), true));
+            assert!(r.is_ok(), "{name}: {:?}", r.err());
+            assert_eq!(JOINS.get().0 - before, want, "{name}: joins");
+        }
+        return;
+    }
     let runs: usize = std::env::var("TAIL_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
     let mut failed = Vec::new();
     for (i, (name, lists, see)) in cases.iter().enumerate() {
@@ -386,10 +500,11 @@ fn on_the_gpu(which: Cases) {
                 (words[2 * N as usize - 2], words[2 * N as usize - 1]) = (big_id[0], big_id[1]);
                 submit(&[[draw_to(paint, colour), scale.clone()].concat()]);
             }
-            if calls {
-                (words[2 * N as usize - 2], words[2 * N as usize - 1]) = (colour_id[0], colour_id[1]);
+            if calls || which == Cases::Carried {
+                let id = if name.contains("depth") { depth_id } else { colour_id };
+                (words[2 * N as usize - 2], words[2 * N as usize - 1]) = (id[0], id[1]);
                 let before = busy.get();
-                submit(&[draw_to(paint, colour)]);
+                submit(&[draw_to(paint, colour), draw_depth("ps_depth_old")]);
                 busy.set(before);
             }
             let trace = which == Cases::Scaler && std::env::var_os("FX_TRACE").is_some();
@@ -412,7 +527,8 @@ fn on_the_gpu(which: Cases) {
             wrong += !ok as usize;
         }
         println!("{wrong:4} of {runs} wrong: {name}{}", if calls { format!(" ({} call barriers)", busy.take()) } else { String::new() });
-        if wrong > 0 {
+        // Carried's controls have no barrier: they should be wrong, or the case is too quick to show anything.
+        if wrong > 0 && !(which == Cases::Carried && name.starts_with("control")) {
             failed.push(*name);
         }
     }
