@@ -428,10 +428,10 @@ index 0000000..fd0f3f8
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
 new file mode 100644
-index 0000000..0a7c174
+index 0000000..70566e2
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
-@@ -0,0 +1,2142 @@
+@@ -0,0 +1,2241 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -573,6 +573,7 @@ index 0000000..0a7c174
 +#include "dxc/Support/Global.h"
 +
 +#include "llvm/Bitcode/ReaderWriter.h"
++#include "llvm/IR/CFG.h"
 +#include "llvm/IR/Constants.h"
 +#include "llvm/IR/Dominators.h"
 +#include "llvm/IR/IRBuilder.h"
@@ -2354,6 +2355,101 @@ index 0000000..0a7c174
 +          RecursivelyDeleteTriviallyDeadInstructions(I);
 +    return changed;
 +  }
++
++  // ---- typed UAVs that are read and then written ----------------------------------------------
++  // Metal doesn't keep a read of a read_write texture or texture buffer ahead of a later write of the same texel by the
++  // same thread: now and then the read returns the new value (bench/uavorder.m). A fence on the texture between the two
++  // orders them. MSC emits one before every such read and none before a write, so a read nobody uses goes before the
++  // write, for its fence. MSC keeps the read too, but it is readonly there, so Metal's compiler can drop it.
++  // What a handle names: its UAV range, or for a descriptor-heap handle the index value. Null kind: not a typed UAV.
++  struct TypedUav {
++    bool ok = false;
++    unsigned id = 0;
++    Value *heapIndex = nullptr;
++    bool operator==(const TypedUav &o) const { return ok && o.ok && id == o.id && heapIndex == o.heapIndex; }
++  };
++  static bool typedKind(DXIL::ResourceKind K) {
++    switch (K) {
++    case DXIL::ResourceKind::TypedBuffer:
++    case DXIL::ResourceKind::Texture1D:
++    case DXIL::ResourceKind::Texture1DArray:
++    case DXIL::ResourceKind::Texture2D:
++    case DXIL::ResourceKind::Texture2DArray:
++    case DXIL::ResourceKind::Texture3D:
++      return true;
++    default:
++      return false;
++    }
++  }
++  TypedUav typedUav(Value *h) {
++    TypedUav r;
++    if (isOp(h, DXIL::OpCode::CreateHandle)) {
++      DxilInst_CreateHandle ch(cast<CallInst>(h));
++      ConstantInt *cls = dyn_cast<ConstantInt>(ch.get_resourceClass());
++      ConstantInt *rid = dyn_cast<ConstantInt>(ch.get_rangeId());
++      if (!cls || !rid || cls->getZExtValue() != (unsigned)DXIL::ResourceClass::UAV || rid->getZExtValue() >= DM.GetUAVs().size())
++        return r;
++      r.id = (unsigned)rid->getZExtValue();
++      r.ok = typedKind(DM.GetUAV(r.id).GetKind());
++    } else if (isOp(h, DXIL::OpCode::AnnotateHandle)) {
++      DxilInst_AnnotateHandle ah(cast<CallInst>(h));
++      Constant *pc = dyn_cast<Constant>(ah.get_props());
++      if (!pc)
++        return r;
++      DxilResourceProperties P = resource_helper::loadPropsFromConstant(*pc);
++      if (P.getResourceClass() != DXIL::ResourceClass::UAV || !typedKind(P.getResourceKind()))
++        return r;
++      Value *src = ah.get_res();
++      if (isOp(src, DXIL::OpCode::CreateHandleFromBinding)) {
++        Constant *bc = dyn_cast<Constant>(DxilInst_CreateHandleFromBinding(cast<CallInst>(src)).get_bind());
++        int id = bc ? resourceByBinding(DM.GetUAVs(), resource_helper::loadBindingFromConstant(*bc)) : -1;
++        r.ok = id >= 0;
++        r.id = (unsigned)id;
++      } else if (isOp(src, DXIL::OpCode::CreateHandleFromHeap)) {
++        r.ok = true;
++        r.heapIndex = DxilInst_CreateHandleFromHeap(cast<CallInst>(src)).get_index();
++      }
++    }
++    return r;
++  }
++  std::set<Value *> orderReads; // the added reads
++  // Whether a read of `U` can come before the end of `BB` (or before `at` in it) with no added read in between.
++  bool readBefore(const TypedUav &U, BasicBlock *BB, Instruction *at, std::set<BasicBlock *> &seen) {
++    for (BasicBlock::iterator it = at ? BasicBlock::iterator(at) : BB->end(); it != BB->begin();) {
++      Instruction *I = &*--it;
++      if (!isOp(I, DXIL::OpCode::BufferLoad) && !isOp(I, DXIL::OpCode::TextureLoad))
++        continue;
++      if (typedUav(cast<CallInst>(I)->getArgOperand(1)) == U)
++        return !orderReads.count(I);
++    }
++    for (pred_iterator p = pred_begin(BB), e = pred_end(BB); p != e; ++p)
++      if (seen.insert(*p).second && readBefore(U, *p, nullptr, seen))
++        return true;
++    return false;
++  }
++  bool uavOrder() {
++    for (DXIL::OpCode opc : {DXIL::OpCode::BufferStore, DXIL::OpCode::TextureStore})
++      for (CallInst *S : callsOf(M, opc)) {
++        Value *h = S->getArgOperand(1);
++        TypedUav U = typedUav(h);
++        std::set<BasicBlock *> seen;
++        if (!U.ok || !readBefore(U, S->getParent(), S, seen))
++          continue;
++        IRBuilder<> B(S);
++        Value *u32 = UndefValue::get(i32());
++        CallInst *R;
++        if (opc == DXIL::OpCode::BufferStore) {
++          Function *F = op->GetOpFunc(DXIL::OpCode::BufferLoad, S->getArgOperand(4)->getType());
++          R = B.CreateCall(F, {op->GetU32Const((unsigned)DXIL::OpCode::BufferLoad), h, S->getArgOperand(2), u32}, "m4dx.order");
++        } else {
++          Function *F = op->GetOpFunc(DXIL::OpCode::TextureLoad, S->getArgOperand(5)->getType());
++          R = B.CreateCall(F, {op->GetU32Const((unsigned)DXIL::OpCode::TextureLoad), h, u32, S->getArgOperand(2), S->getArgOperand(3),
++                               S->getArgOperand(4), u32, u32, u32}, "m4dx.order");
++        }
++        orderReads.insert(R);
++      }
++    return !orderReads.empty();
++  }
 +};
 +
 +// ---- SV_RenderTargetArrayIndex / SV_ViewportArrayIndex inputs of HS/DS/GS --------------------
@@ -2427,7 +2523,7 @@ index 0000000..0a7c174
 +         M4DX_REWRITE_CUSTOM_BORDER | M4DX_REWRITE_TYPED_BOUNDS | M4DX_REWRITE_TYPED_UNTYPED |
 +         M4DX_REWRITE_HOIST_DERIVS | M4DX_REWRITE_STAGE_IO_SV | M4DX_REWRITE_STEREO_SHIFT |
 +         M4DX_REWRITE_STEREO_PREV | M4DX_REWRITE_RAW_LITE | M4DX_REWRITE_STEREO_REL |
-+         M4DX_REWRITE_FAST_DIV;
++         M4DX_REWRITE_FAST_DIV | M4DX_REWRITE_UAV_ORDER;
 +}
 +
 +/// Runs the rewrites selected by `flags` (M4DX_REWRITE_*) on a DXIL container.
@@ -2516,6 +2612,9 @@ index 0000000..0a7c174
 +      m4dx_typed_pad_module(*M, DM, &unsup, (flags & M4DX_REWRITE_TYPED_BOUNDS) != 0,
 +                            (flags & M4DX_REWRITE_TYPED_UNTYPED) != 0))
 +    done |= M4DX_REWRITE_TYPED_PAD | (flags & (M4DX_REWRITE_TYPED_BOUNDS | M4DX_REWRITE_TYPED_UNTYPED));
++  // After the typed pad: the added read has the index of the write, as the pad left it.
++  if ((flags & M4DX_REWRITE_UAV_ORDER) && X.uavOrder())
++    done |= M4DX_REWRITE_UAV_ORDER;
 +  // Last: edits the signature metadata (see the header comment).
 +  if ((flags & M4DX_REWRITE_STAGE_IO_SV) && stageIOSV(*M, DM))
 +    done |= M4DX_REWRITE_STAGE_IO_SV;
@@ -2576,10 +2675,10 @@ index 0000000..0a7c174
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
 new file mode 100644
-index 0000000..6b52cf1
+index 0000000..80c783e
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,62 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3 (see m4dx_rewrite.cpp).
 +#pragma once
@@ -2615,6 +2714,7 @@ index 0000000..6b52cf1
 +                                        // (previous frame's, for velocity); *diag names them on success
 +  M4DX_REWRITE_RAW_LITE = 1u << 27,     // with RAW_BOUNDS: structured loads left to MSC, straddling structured
 +                                        // stores dropped whole (exact for matching strides)
++  M4DX_REWRITE_UAV_ORDER = 1u << 30,    // typed UAVs (buffers, textures): a fence between a read and a later write of the same UAV
 +  M4DX_REWRITE_FAST_DIV = 1u << 29,     // divisions as a * (1/b), rsqrt as the hardware instruction (D3D's precision)
 +  M4DX_REWRITE_STEREO_REL = 1u << 28,   // caps only: STEREO_SHIFT takes zpd < 0 as depth-relative (zpd times the
 +                                        // near plane, from the vertex's clip z; pop < 0 flags standard depth)

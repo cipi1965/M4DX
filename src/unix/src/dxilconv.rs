@@ -302,6 +302,9 @@ pub mod rw {
     /// DXBC shaders only: divisions without fast-math flags (`precise` maths) as a * (1/b) instead of MSC's IEEE division,
     /// and `rsq` as the hardware instruction, as D3D allows for DXBC (D3D11.3 functional spec 3.1.3.2, 22.10.19).
     pub const FAST_DIV: u32 = 1 << 29;
+    /// A fence between a read of a typed UAV (texture or typed buffer) and a later write of the same UAV in the same shader:
+    /// without it Metal now and then lets the read return the new value (research/uav_order.md).
+    pub const UAV_ORDER: u32 = 1 << 30;
     pub const ALL: u32 = TYPED_PAD
         | VIEW_ID
         | CALC_LOD
@@ -316,11 +319,12 @@ pub mod rw {
         | TYPED_UNTYPED
         | HOIST_DERIVS
         | STAGE_IO_SV
-        | FAST_DIV;
+        | FAST_DIV
+        | UAV_ORDER;
     /// Rewrites that cost GPU time in every shader using the feature they fix, for behaviour few
     /// games rely on: off unless their switch (`OPT_IN_ENV`) is `1`, or an explicit
     /// `M4DX_DXIL_REWRITE` mask names them.
-    pub const OPT_IN: u32 = MIN_LOD | CUSTOM_BORDER | TYPED_BOUNDS | TYPED_UNTYPED | FAST_DIV;
+    pub const OPT_IN: u32 = MIN_LOD | CUSTOM_BORDER | TYPED_BOUNDS | TYPED_UNTYPED | FAST_DIV | UAV_ORDER;
     /// The environment switch of each OPT_IN rewrite.
     pub const OPT_IN_ENV: &[(u32, &str)] = &[
         (MIN_LOD, "M4DX_MIN_LOD"),
@@ -329,6 +333,7 @@ pub mod rw {
         (TYPED_UNTYPED, "M4DX_TYPED_UNTYPED"),
         // Not a costly rewrite: opt-in until it has been played (same pictures in the replays).
         (FAST_DIV, "M4DX_FAST_DIV"),
+        (UAV_ORDER, "M4DX_UAV_ORDER"),
     ];
     /// Register-space offset of CUSTOM_BORDER's hidden resources (M4DX_BORDER_SPACE).
     pub const BORDER_SPACE: u32 = 0x2000_0000;
@@ -649,6 +654,36 @@ O main(float3 p : POSITION, float2 uv : TEXCOORD0, float4 c : COLOR0) {
             assert_eq!(flags_for_stages(rw::FAST_DIV | rw::F16_RTZ, &dxil, true), rw::F16_RTZ, "native DXIL keeps its divisions");
             let r = rewrite(&dxil, rw::FAST_DIV, &[]).expect("rewrite");
             assert_eq!(r.as_ref().is_some_and(|r| r.1 & rw::FAST_DIV != 0), want, "{q}");
+            if let (Some((out, _)), Ok(m)) = (r, crate::msc::get()) {
+                m.convert_with(&out, None, &crate::msc::Options { no_cache: true, ..Default::default() }).expect("MSC takes the rewrite");
+            }
+        }
+    }
+
+    /// Only a write that a read of the same typed UAV can precede gets the fence, in straight code, over a branch and round a loop.
+    #[test]
+    fn uav_order_only_after_a_read() {
+        if !get().is_ok_and(|c| c.rewrite.is_some() && c.caps & rw::UAV_ORDER != 0) {
+            eprintln!("skip: the loaded dxilconv has no UAV_ORDER");
+            return;
+        }
+        for (what, body, want) in [
+            ("buffer, read then write", "uint v = b[i]; b[i] = v + 1;", true),
+            ("texture, read then write", "uint v = t[i.xx]; t[i.xx] = v + 1;", true),
+            ("read in another block", "uint v = 0; if (i & 1) v = b[i]; b[0] = v;", true),
+            ("round a loop", "uint v = 0; for (uint n = 0; n < i; n++) { b[n] = v; v += b[n + 1]; }", true),
+            ("write only", "b[i] = i; t[i.xx] = i;", false),
+            ("write then read", "b[i] = i; r.Store(0, b[i + 1]);", false),
+            ("another UAV", "uint v = b[i]; t[i.xx] = v;", false),
+            ("raw buffer", "uint v = r.Load(i * 4); r.Store(i * 4, v + 1);", false),
+        ] {
+            let src = format!("RWBuffer<uint> b : register(u0); RWTexture2D<uint> t : register(u1); RWByteAddressBuffer r : register(u2);\n[numthreads(8, 1, 1)] void main(uint i : SV_DispatchThreadID) {{ {body} }}");
+            let Ok(dxil) = crate::dxc::compile(&src, "cs_6_0") else {
+                eprintln!("skip: no dxcompiler");
+                return;
+            };
+            let r = rewrite(&dxil, rw::UAV_ORDER, &[]).expect("rewrite");
+            assert_eq!(r.as_ref().is_some_and(|r| r.1 & rw::UAV_ORDER != 0), want, "{what}");
             if let (Some((out, _)), Ok(m)) = (r, crate::msc::get()) {
                 m.convert_with(&out, None, &crate::msc::Options { no_cache: true, ..Default::default() }).expect("MSC takes the rewrite");
             }

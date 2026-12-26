@@ -263,3 +263,7 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
   the barriers around it (upscale.rs).
 - None of these orders is missing in six recorded captures or in part of a Returnal pass log. GPU cost none to 0.6 %. Suggested: all on by default but `SYNC_CHAIN`, after a run of each
   game. Verdict per kind, documentation, cost: research/lost_waits.md. `cargo test` runs with the shipped defaults.
+
+## 2026-12-26: a read of a typed UAV can return what the same shader writes later (`M4DX_UAV_ORDER`, opt-in)
+- Metal needs a texture fence between a read of a `read_write` texture or texture buffer and a later write of the same texel by the same thread. MSC emits none there.
+  M5 Max, macOS 27.2.1: about 1 in 850 dispatches read the new value, 0 with the fence. The switch adds it. Numbers, limits: `research/uav_order.md`, `bench/uavorder.m`.
