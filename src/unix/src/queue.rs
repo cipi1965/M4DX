@@ -3099,6 +3099,7 @@ impl Encoder {
                                     let e = e.clone();
                                     it.sync.app_continue(ProtocolObject::from_ref(&*e), None);
                                     it.pl_cops += 1;
+                                    crate::timestamps::work(); // no shared stamp across this (M4DX_TS_MERGE)
                                     e
                                 }
                                 None => {
@@ -4432,6 +4433,7 @@ impl Encoder {
                 let e = e.clone();
                 it.sync.app_continue(ProtocolObject::from_ref(&*e), access.as_ref());
                 it.pl_cops += 1;
+                crate::timestamps::work(); // no shared stamp across this (M4DX_TS_MERGE)
                 e
             }
             None => {
@@ -4821,6 +4823,7 @@ impl Encoder {
                 crate::passlog::ev(|| format!("T {} n", crate::stats::pass_end_name(it.op)));
                 it.sync.copy(ProtocolObject::from_ref(&*e), true, &acc);
                 it.pl_cops += 1;
+                crate::timestamps::work(); // no shared stamp across this (M4DX_TS_MERGE)
                 it.cpso = None;
                 return Ok(e);
             }
@@ -4838,6 +4841,7 @@ impl Encoder {
             crate::passlog::ev(|| format!("T {}", crate::stats::pass_end_name(it.op)));
             it.sync.transfer_continue(ProtocolObject::from_ref(&*e), &acc);
             it.pl_cops += 1;
+            crate::timestamps::work(); // no shared stamp across this (M4DX_TS_MERGE)
             it.cpso = None;
             return Ok(e);
         }

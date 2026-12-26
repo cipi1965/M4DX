@@ -450,6 +450,28 @@ fn on_the_gpu(which: Cases) {
         };
         let mut ctx = EncodeContext::create(&device).expect("encode context");
         let _on = Joined::auto();
+        // A dispatch or copy that continues the call's barrier encoder (M4DX_ENC_FOLD) lies between two timestamps.
+        for (name, first, want) in [("timestamp | timestamp", stamp.clone(), 1), ("timestamp, dispatch | timestamp", [stamp.clone(), dispatch(quick)].concat(), 0), ("timestamp, copy | timestamp", [stamp.clone(), small()].concat(), 0)] {
+            let before = crate::timestamps::REUSES.get();
+            let r = objc2::rc::autoreleasepool(|_| {
+                let cb = device.mtl.newCommandBuffer().expect("command buffer");
+                let alloc = device.mtl.newCommandAllocator().expect("allocator");
+                cb.beginCommandBufferWithAllocator(&alloc);
+                crate::timestamps::begin(&cb);
+                ecl_open(&cb).expect("barrier encoder");
+                let begin = || Err("no split expected");
+                let mut sink = CollectSink { begin: &begin, window: (1, 1), out: Vec::new() };
+                let mut tail = Some(SyncTail::default());
+                let mut cur = cb;
+                for l in [&first, &stamp] {
+                    cur = ctx.enc.encode_stream_carry(&mut ctx.up, &mut sink, cur, l, None, Some(&mut tail), None, None)?;
+                }
+                crate::timestamps::end(&cur);
+                Ok::<(), &'static str>(())
+            });
+            assert!(r.is_ok(), "{name}: {:?}", r.err());
+            assert_eq!(crate::timestamps::REUSES.get() - before, want, "{name}: shared stamps");
+        }
         for (name, lists, want) in [
             ("EI | EI", [ei.clone(), ei.clone()], 0),
             ("EI, timestamp | EI", [[ei.clone(), stamp.clone()].concat(), ei.clone()], 1),

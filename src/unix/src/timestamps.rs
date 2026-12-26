@@ -215,7 +215,13 @@ thread_local! {
     static LAST: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
 }
 
-/// GPU work other than a stamp's own is about to be encoded on this thread (queue.rs: every encoder it opens).
+#[cfg(test)]
+thread_local! {
+    /// Timestamps that shared the previous slot, on this thread.
+    pub(crate) static REUSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// GPU work other than a stamp's own is about to be encoded on this thread (queue.rs: every encoder it opens, and work that continues an open compute encoder).
 pub fn work() {
     LAST.with(|l| l.set(None));
 }
@@ -514,6 +520,8 @@ impl Timestamps {
     pub fn reuse(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, dst: &Arc<Buffer>, offset: u64) -> Result<bool, &'static str> {
         let Some(slot) = last_slot(key(cb)) else { return Ok(false) };
         crate::stats::count(crate::stats::TS_REUSED, 1);
+        #[cfg(test)]
+        REUSES.set(REUSES.get() + 1);
         self.wrote(cb, slot, dst, offset).map(|_| true)
     }
 
