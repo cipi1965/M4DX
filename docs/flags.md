@@ -86,7 +86,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 | `M4DX_MIN_LOD` | 0, 1 | 0 | Applies a view's minimum mip level to every kind of read | For games that need it. About 1 % more GPU time measured in one game | #158, 2026-12-05 |
 | `M4DX_CUSTOM_BORDER` | 0, 1 | 0 | Exact sampler border colours that Metal lacks | For games with wrong colours at texture borders. Costs GPU time | #168, 2026-12-05 |
 | `M4DX_TYPED_BOUNDS` | 0, 1 | 0 | Exact bounds for typed buffers | For games that rely on them. About 1 % more GPU time | #159, 2026-12-05 |
-| `M4DX_FAST_DIV` | 0, 1, 2 | 0 | Shorter divisions in older (DXBC) shaders, as precise as D3D asks. 1: compute shaders, 2: all | Less GPU time. Last digits can differ | #368, 2026-12-25 |
+| `M4DX_FAST_DIV` | 2, 1, 0 | 2 | Shorter divisions in older (DXBC) shaders, as precise as D3D asks. 1: compute shaders only, 0: off | 0 costs GPU time. Last digits can differ | #368, 2026-12-25 |
 | `M4DX_TYPED_UNTYPED` | 0, 1 | 0 | Typed reads of untyped buffer views return data instead of 0 | For games that rely on undefined behaviour. About 2 % more GPU time | #166, 2026-12-05 |
 | `M4DX_DXIL_REWRITE` | bit mask, decimal or 0x hex | all but the four above | Which shader corrections run | **UNSAFE:** a mask can leave out bounds checks | #145, 2026-12-05 |
 | `M4DX_MSC_FLAGS` | bit mask, decimal | 525 | Compatibility flags for Apple's shader converter | **UNSAFE:** without bit 0 there are no bounds checks | #26, 2026-12-04 |
