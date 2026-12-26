@@ -47,7 +47,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 - `not set` means: the flag does nothing until you give it a value.
 
 <details>
-<summary><b>Correctness: barriers, waits, shader behaviour</b> (37)</summary>
+<summary><b>Correctness: barriers, waits, shader behaviour</b> (38)</summary>
 
 | Flag | Values | Default | What it does | When to use it, or the risk | Added |
 |---|---|---|---|---|---|
@@ -86,6 +86,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 | `M4DX_MIN_LOD` | 0, 1 | 0 | Applies a view's minimum mip level to every kind of read | For games that need it. About 1 % more GPU time measured in one game | #158, 2026-12-05 |
 | `M4DX_CUSTOM_BORDER` | 0, 1 | 0 | Exact sampler border colours that Metal lacks | For games with wrong colours at texture borders. Costs GPU time | #168, 2026-12-05 |
 | `M4DX_TYPED_BOUNDS` | 0, 1 | 0 | Exact bounds for typed buffers | For games that rely on them. About 1 % more GPU time | #159, 2026-12-05 |
+| `M4DX_FAST_DIV` | 0, 1, 2 | 0 | Shorter divisions in older (DXBC) shaders, as precise as D3D asks. 1: compute shaders, 2: all | Less GPU time. Last digits can differ | #368, 2026-12-25 |
 | `M4DX_TYPED_UNTYPED` | 0, 1 | 0 | Typed reads of untyped buffer views return data instead of 0 | For games that rely on undefined behaviour. About 2 % more GPU time | #166, 2026-12-05 |
 | `M4DX_DXIL_REWRITE` | bit mask, decimal or 0x hex | all but the four above | Which shader corrections run | **UNSAFE:** a mask can leave out bounds checks | #145, 2026-12-05 |
 | `M4DX_MSC_FLAGS` | bit mask, decimal | 525 | Compatibility flags for Apple's shader converter | **UNSAFE:** without bit 0 there are no bounds checks | #26, 2026-12-04 |
@@ -93,7 +94,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 </details>
 
 <details>
-<summary><b>Speed, smoothness and display</b> (29)</summary>
+<summary><b>Speed, smoothness and display</b> (31)</summary>
 
 | Flag | Values | Default | What it does | When to use it, or the risk | Added |
 |---|---|---|---|---|---|
@@ -109,6 +110,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 | `M4DX_WAIT_GATE` | 0, 1, owner, hold | 0 | Holds a queue's wait on the processor until the GPU can get past it | Mixed: about 4 % faster in one game, 15 % slower in another | #257, 2026-12-07 |
 | `M4DX_WAIT_SKIP_REACHED` | 0, 1 | 0 | A wait for a value that is already reached returns at once | No gain shown yet | #230, 2026-12-06 |
 | `M4DX_QUEUE_THREADS` | 1 to 16 | 2 | Threads that encode one submission | More than 2 has shown no clear gain | #212, 2026-12-06 |
+| `M4DX_TUNE` | 0, 1 | 0 | The helper thread of `M4DX_QUEUE_THREADS` only gets work that is usually of use | Less processor time in the three games measured, same frame rate | #362, 2026-12-25 |
 | `M4DX_QUEUE_CHUNK` | number, 0 | 8 | Sends work to the GPU after this many encoders | 0 sends everything at once: slower in tests | #210, 2026-12-05 |
 | `M4DX_QUEUE_PAR_CHUNKS` | 1 to 64 | 2 | Pieces of work per encoding thread | Not compared yet | #212, 2026-12-06 |
 | `M4DX_ENCODE_ASYNC` | queue, 0, 1 to 32 | queue | Where command lists are translated: on a queue thread, when the list is closed (0), or in a pool of n threads | Others are slower, and change the defaults of `M4DX_UAV_TRACK` and `M4DX_TS_MODE` | #208, 2026-12-05 |
@@ -126,6 +128,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 | `M4DX_GS_PASSTHRU` | 1, 0 | 1 | Runs simple geometry shaders as vertex shaders | 0 is slower | #307, 2026-12-11 |
 | `M4DX_PSO_CACHE` | 1, 0 | 1 | Finds converted shaders sooner and shares equal pipelines | 0 lengthens loading | #200, 2026-12-05 |
 | `M4DX_PSO_ARCHIVE` | 0, 1, or a folder | 0 | Also keeps finished pipelines on disk (1: `~/Library/Caches/M4DX/pso`) | Helps when Metal's own cache is empty. About 70 KB per pipeline; the first run is slower | #200, 2026-12-05 |
+| `M4DX_PSO_PRIO` | 0, 1, or -1 to -31 | 0 | Raises low-priority threads while they create a pipeline (1: to -20) | For games that compile shaders on their lowest-priority threads | #354, 2026-12-25 |
 
 </details>
 

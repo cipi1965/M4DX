@@ -90,8 +90,9 @@ pub struct QueueState {
     inflight: Vec<(Arc<Encoded>, u64)>,
     /// M4DX_QUEUE_THREADS: the state the chunk of a call starting at a list began with last time a
     /// call with as many lists was cut there, keyed by (lists, first list): a helper thread encodes the
-    /// chunk from it (`ChunkIn`), and the chunk is committed only if the actual state matches.
-    chunk_hist: std::collections::HashMap<(usize, usize), ChunkIn>,
+    /// chunk from it (`ChunkIn`), and the chunk is committed only if the actual state matches. With M4DX_TUNE=1
+    /// only the cuts where it usually does go to a helper (tune.rs).
+    chunk_hist: crate::tune::Cuts<ChunkIn>,
     /// M4DX_WAIT_CHECK=1: an event this queue signals right after each Wait, and its last value (`wait_check`).
     wait_probe: Option<(Mtl<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
     /// Fence events this queue encoded a Wait or Signal on, kept alive until the GPU is past the operation (`hold`).
@@ -353,7 +354,7 @@ impl Queue {
             enc: Encoder::create(device)?,
             deferred: Arc::new(Deferred::default()),
             idle: Default::default(),
-            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, own_wait: 0, tl_signalled: 0, next_value: 0, texinit: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new(), wait_probe: None, held: Vec::new() }),
+            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, own_wait: 0, tl_signalled: 0, next_value: 0, texinit: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: crate::tune::Cuts::new(crate::tune::on()), wait_probe: None, held: Vec::new() }),
         })
     }
 
@@ -1050,22 +1051,26 @@ impl Queue {
         };
         let ecl_at = |undef: crate::discard::Undef, list: usize| scan.as_ref().map(|s| crate::discard::Ecl { undef, scan: s.clone(), base: bases[list] });
         let fresh = || ChunkIn { tail: tailed.then(SyncTail::default), undef: crate::discard::Undef::default() };
+        let n = streams.len();
+        let last = ranges.len() - 1;
+        // Per chunk after the first: the start state for a helper, None if this thread encodes it (M4DX_TUNE).
+        let guesses: Vec<Option<ChunkIn>> = ranges[1..].iter().map(|r| st.chunk_hist.guess((n, r.start), fresh)).collect();
         // Every context first: once a job is queued this call must not return before taking it back.
-        let mut ctxs: Vec<EncodeContext> = Vec::with_capacity(ranges.len() - 1);
-        while ctxs.len() < ranges.len() - 1 {
+        let sent = guesses.iter().flatten().count();
+        let mut ctxs: Vec<EncodeContext> = Vec::with_capacity(sent);
+        while ctxs.len() < sent {
             match st.ctxs.iter().position(|(_, r)| *r <= done) {
                 Some(i) => ctxs.push(st.ctxs.swap_remove(i).0),
                 None => ctxs.push(EncodeContext::create(&self.device).ok_or("no encode context")?),
             }
         }
-        let n = streams.len();
-        let last = ranges.len() - 1;
-        let jobs: Vec<Arc<ChunkJob>> = ranges[1..]
+        let mut ctxs = ctxs.into_iter();
+        let jobs: Vec<Option<Arc<ChunkJob>>> = ranges[1..]
             .iter()
             .enumerate()
-            .zip(ctxs)
-            .map(|((k, r), ctx)| {
-                let guess = st.chunk_hist.get(&(n, r.start)).cloned().unwrap_or_else(fresh);
+            .zip(guesses)
+            .map(|((k, r), guess)| {
+                let (guess, ctx) = (guess?, ctxs.next()?);
                 let job = Arc::new(ChunkJob {
                     st: Mutex::new(ChunkState::Queued(ctx)),
                     cv: std::sync::Condvar::new(),
@@ -1077,7 +1082,7 @@ impl Queue {
                 });
                 let j = job.clone();
                 crate::encode_pool::helper(Box::new(move || j.run()));
-                job
+                Some(job)
             })
             .collect();
         crate::stats::count(crate::stats::QUEUE_CHUNKS, jobs.len() as u64);
@@ -1086,8 +1091,8 @@ impl Queue {
         let first = fresh();
         let mut err = self.encode_chunk_here(&mut st, &streams[ranges[0].clone()], ecl_barrier, first.tail, ecl_at(first.undef, 0), false);
         let mut back: Vec<EncodeContext> = Vec::with_capacity(jobs.len());
-        for (job, r) in jobs.iter().zip(&ranges[1..]) {
-            let taken = {
+        for (k, (job, r)) in jobs.iter().zip(&ranges[1..]).enumerate() {
+            let taken = job.as_ref().map(|job| {
                 let mut g = job.st.lock().unwrap_or_else(|e| e.into_inner());
                 if matches!(*g, ChunkState::Running) {
                     let t = std::time::Instant::now();
@@ -1098,25 +1103,37 @@ impl Queue {
                     crate::stats::add_time(crate::stats::QUEUE_PAR_WAIT, t.elapsed().as_nanos() as u64);
                 }
                 std::mem::replace(&mut *g, ChunkState::Taken)
+            });
+            let (res, ts, held) = match taken {
+                None => (None, None, None),
+                Some(ChunkState::Queued(ctx)) => {
+                    back.push(ctx);
+                    (None, None, None)
+                }
+                Some(ChunkState::Done(ctx, res, ts, held)) => {
+                    back.push(ctx);
+                    (Some(res), ts, Some(held))
+                }
+                Some(ChunkState::Running | ChunkState::Taken) => continue,
             };
-            let (ctx, res, ts, held) = match taken {
-                ChunkState::Queued(ctx) => (ctx, None, None, None),
-                ChunkState::Done(ctx, res, ts, held) => (ctx, Some(res), ts, Some(held)),
-                ChunkState::Running | ChunkState::Taken => continue,
-            };
-            back.push(ctx);
             let Ok(prev) = err else { continue };
             // What this chunk actually starts from: the previous chunk's end state.
             let input = ChunkIn { tail: prev.tail, undef: prev.undef };
-            st.chunk_hist.insert((n, r.start), input.clone());
             let here = |q: &Queue, st: &mut QueueState, input: ChunkIn| {
-                q.encode_chunk_here(st, &streams[r.clone()], false, input.tail, ecl_at(input.undef, r.start), job.last)
+                q.encode_chunk_here(st, &streams[r.clone()], false, input.tail, ecl_at(input.undef, r.start), k + 1 == last)
             };
             // M4DX_TS_MODE=cpu: the chunk's timestamp work applied in queue order, if it still holds.
-            let spec_ok = matches!(res, Some(Ok(_))) && !prev.carried && input == job.input && crate::timestamps::spec_apply(ts);
-            if matches!(res, Some(Ok(_))) && !spec_ok {
-                crate::stats::barrier_kind(Self::spec_miss_why(prev.carried, &input, &job.input), 0, 0);
+            let encoded = job.as_ref().filter(|_| matches!(res, Some(Ok(_))));
+            let spec_ok = encoded.is_some_and(|j| !prev.carried && input == j.input) && crate::timestamps::spec_apply(ts);
+            if let Some(j) = encoded.filter(|_| !spec_ok) {
+                crate::stats::barrier_kind(Self::spec_miss_why(prev.carried, &input, &j.input), 0, 0);
             }
+            // M4DX_TUNE: was the guess right, sent or not?
+            let right = !prev.carried && st.chunk_hist.expected((n, r.start), &input);
+            if job.is_none() {
+                crate::stats::count(if right { crate::stats::TUNE_KEPT_RIGHT } else { crate::stats::TUNE_KEPT_WRONG }, 1);
+            }
+            st.chunk_hist.learn((n, r.start), input.clone(), right, right && res.is_some() && !spec_ok);
             // M4DX_STATS: count the helper's encode only if it is committed.
             match held {
                 Some(h) if spec_ok => h.apply(),

@@ -202,6 +202,16 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
 - Fix: `UploadRing::hold` keeps those chunks until the later command buffer is done. Test: `occlusiontest`, "list split by a predicate"
   (occlusion counters only; the SO counters and the indirect arguments were checked in a CPU model, not by a test).
 - With M4DX_BIND_DIET=1 (opt-in), a list could also start with a stale descriptor heap slot after query work at the end of the list before.
+## 2026-12-25: M4DX_TUNE=1, the helper thread only gets chunks that are usually of use (opt-in)
+- `M4DX_QUEUE_THREADS=2`: a helper encodes later chunks of a call from a guessed start state; a wrong guess is thrown away. `M4DX_TUNE=1` (tune.rs)
+  keeps the last 8 outcomes of each cut (lists in the call, first list) and sends its chunks from 6 right ones on, until fewer than 4 are right. The guess
+  is compared with the real state even when the chunk wasn't sent, so a cut that turns good gets its helper back after 6 right guesses, without trials.
+- Same cuts, commits and commands with and without. `tune_kept_right` / `tune_kept_wrong` (M4DX_STATS): kept chunks the helper could / couldn't have done.
+- Live, M2 Pro, macOS 27.2.1, 2 runs per arm, off -> on, ms per frame: helper CPU Artisan 1.7 -> 0, Satisfactory first save 3.3 -> 0.26, megabase 4.8 -> 0.85.
+  Submit thread, CPU: 5.14 -> 5.07, 6.34 -> 6.69, 7.99 -> 8.18; wall: 5.14 -> 5.06, 7.47 -> 7.02, 9.86 -> 8.71 (it no longer waits for lost chunks). fps
+  equal within the noise. These runs used an earlier build of the same rule.
+- Recorded frames, same Mac, Rosetta, looped: CPU instructions HZD -5.2 % +- 0.3, Artisan -4.2 % +- 0.3, Satisfactory first save -12.3 % +- 2.3, megabase
+  -19.4 % +- 0.8 (more than in play: recorded cuts come up too seldom to earn their helper), Hellblade unchanged (it has no such chunks). GPU cycles unchanged.
 
 ## 2026-12-24: a copy at the end of a list lost waits for the next list (`M4DX_COPY_TAIL`, opt-in)
 - After a copy, UAV clear or another pass of M4DX's own, `Sync::pending_all` replaces the barrier state with a wait of its own on everything.

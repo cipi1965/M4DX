@@ -61,6 +61,7 @@ pub mod swapchain;
 pub mod texinit;
 pub mod faultlog;
 pub mod timestamps;
+pub mod tune;
 pub mod uavres;
 
 /// Debug switches read once: `env::var_os` takes a lock and copies (~95 ns under Rosetta), too

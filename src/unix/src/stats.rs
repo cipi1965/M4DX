@@ -189,7 +189,11 @@ pub const PSO_DEDUPE_WAIT: usize = 97;
 // Count only: conversions hard-linked over from the path-and-mtime layout (they count
 // as msc_cache_hit too).
 pub const MSC_CACHE_LINKED: usize = 98;
-// 99 to 102 are kept for other open pull requests (empty names below).
+// 99 and 100 are kept for another open pull request (empty names below).
+// M4DX_TUNE=1: chunks the queue thread kept from the helper (count only), by what became of the start state the helper would
+// have got: right = work the helper could have done, wrong = work it would have done for nothing.
+pub const TUNE_KEPT_RIGHT: usize = 101;
+pub const TUNE_KEPT_WRONG: usize = 102;
 /// Pipeline creations that ran at a raised thread priority (`M4DX_PSO_PRIO`).
 pub const PSO_PRIO: usize = 103;
 const N_SLOTS: usize = 104;
@@ -209,8 +213,8 @@ const NAMES: [&str; N_SLOTS] = [
     "gate_reached", "gate_encoded", "gate_released", "gate_refused_holding", "gate_refused_ahead", "gate_late_hold", "gate_yielded",
     "own_waits", "waits_reached",
     "pso_archive_open", "pso_dedupe_wait", "msc_cache_linked",
-    "", "", "", "", // see above
-    "pso_prio",
+    "", "", // see above
+    "tune_kept_right", "tune_kept_wrong", "pso_prio",
 ];
 
 struct Slot {
