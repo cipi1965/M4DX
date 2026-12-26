@@ -320,15 +320,13 @@ pub mod rw {
     /// Rewrites that cost GPU time in every shader using the feature they fix, for behaviour few
     /// games rely on: off unless their switch (`OPT_IN_ENV`) is `1`, or an explicit
     /// `M4DX_DXIL_REWRITE` mask names them.
-    pub const OPT_IN: u32 = MIN_LOD | CUSTOM_BORDER | TYPED_BOUNDS | TYPED_UNTYPED | FAST_DIV;
+    pub const OPT_IN: u32 = MIN_LOD | CUSTOM_BORDER | TYPED_BOUNDS | TYPED_UNTYPED;
     /// The environment switch of each OPT_IN rewrite.
     pub const OPT_IN_ENV: &[(u32, &str)] = &[
         (MIN_LOD, "M4DX_MIN_LOD"),
         (CUSTOM_BORDER, "M4DX_CUSTOM_BORDER"),
         (TYPED_BOUNDS, "M4DX_TYPED_BOUNDS"),
         (TYPED_UNTYPED, "M4DX_TYPED_UNTYPED"),
-        // Not a costly rewrite: opt-in until it has been played (same pictures in the replays).
-        (FAST_DIV, "M4DX_FAST_DIV"),
     ];
     /// Register-space offset of CUSTOM_BORDER's hidden resources (M4DX_BORDER_SPACE).
     pub const BORDER_SPACE: u32 = 0x2000_0000;
@@ -339,16 +337,32 @@ pub mod rw {
 }
 
 /// `flags` without the rewrites that don't fit the application's bytecode. FAST_DIV: D3D lets any DXBC division be a * (1/b), but
-/// in DXIL only one with fast-math flags, which MSC already shortens. `M4DX_FAST_DIV=1` takes compute shaders only, `=2` every stage. With
-/// `=1`, positions can only change through a buffer that a compute shader wrote; every pass that reads it sees the same values. Counts and
-/// indices computed with a division can shift too (41 * (1/41) < 1, so a floor may be one lower): D3D allows that.
+/// in DXIL only one with fast-math flags, which MSC already shortens. Shaders without a division go without the flag, so they keep their
+/// converted copies in the cache. `M4DX_FAST_DIV=0` turns it off, `=1` leaves only compute shaders. Counts and indices computed with a division
+/// can shift (41 * (1/41) < 1, so a floor may be one lower): D3D allows that.
 pub fn flags_for(flags: u32, code: &[u8]) -> u32 {
-    static ALL_STAGES: OnceLock<bool> = OnceLock::new();
-    flags_for_stages(flags, code, *ALL_STAGES.get_or_init(|| std::env::var("M4DX_FAST_DIV").is_ok_and(|v| v == "2")))
+    static STAGES: OnceLock<DivStages> = OnceLock::new();
+    flags_for_stages(flags, code, *STAGES.get_or_init(|| match std::env::var("M4DX_FAST_DIV").as_deref().map(str::trim) {
+        Ok("0") => DivStages::None,
+        Ok("1") => DivStages::Compute,
+        _ => DivStages::All,
+    }))
 }
 
-fn flags_for_stages(flags: u32, code: &[u8], all_stages: bool) -> u32 {
-    if is_dxbc_bytecode(code) && (all_stages || is_dxbc_compute(code)) { flags } else { flags & !rw::FAST_DIV }
+#[derive(Clone, Copy, PartialEq)]
+enum DivStages {
+    None,
+    Compute,
+    All,
+}
+
+fn flags_for_stages(flags: u32, code: &[u8], stages: DivStages) -> u32 {
+    let fits = match stages {
+        DivStages::None => false,
+        DivStages::Compute => is_dxbc_compute(code),
+        DivStages::All => true,
+    };
+    if flags & rw::FAST_DIV != 0 && fits && is_dxbc_bytecode(code) && crate::dxbc_scan::divides(code) { flags } else { flags & !rw::FAST_DIV }
 }
 
 /// The program type of SM 4/5 bytecode is the upper half of its version token; 5 = compute.
@@ -370,7 +384,7 @@ pub fn rewrite_flags() -> u32 {
         let Ok(c) = get() else { return 0 };
         let opt_in = rw::OPT_IN_ENV
             .iter()
-            .filter(|(bit, env)| std::env::var(env).is_ok_and(|v| v == "1" || (*bit == rw::FAST_DIV && v == "2")))
+            .filter(|(_, env)| std::env::var(env).is_ok_and(|v| v == "1"))
             .fold(0, |f, (bit, _)| f | bit);
         let default = (rw::ALL & !rw::OPT_IN) | opt_in;
         let mut f = match std::env::var("M4DX_DXIL_REWRITE") {
@@ -646,7 +660,7 @@ O main(float3 p : POSITION, float2 uv : TEXCOORD0, float4 c : COLOR0) {
                 eprintln!("skip: no dxcompiler");
                 return;
             };
-            assert_eq!(flags_for_stages(rw::FAST_DIV | rw::F16_RTZ, &dxil, true), rw::F16_RTZ, "native DXIL keeps its divisions");
+            assert_eq!(flags_for_stages(rw::FAST_DIV | rw::F16_RTZ, &dxil, DivStages::All), rw::F16_RTZ, "native DXIL keeps its divisions");
             let r = rewrite(&dxil, rw::FAST_DIV, &[]).expect("rewrite");
             assert_eq!(r.as_ref().is_some_and(|r| r.1 & rw::FAST_DIV != 0), want, "{q}");
             if let (Some((out, _)), Ok(m)) = (r, crate::msc::get()) {
@@ -657,23 +671,26 @@ O main(float3 p : POSITION, float2 uv : TEXCOORD0, float4 c : COLOR0) {
 
     #[test]
     fn fast_div_stages() {
-        // A container with one SHEX part: version token 5.0 and the program type (0 pixel, 1 vertex, 5 compute).
-        let dxbc = |kind: u8| {
+        // A container with one SHEX part: version token 5.0, the program type (0 pixel, 1 vertex, 5 compute) and one instruction.
+        let dxbc = |kind: u8, op: u8| {
             let mut c = b"DXBC".to_vec();
             c.extend_from_slice(&[0; 16]);
-            for v in [1u32, 52, 1, 36] {
+            for v in [1u32, 56, 1, 36] {
                 c.extend_from_slice(&v.to_le_bytes());
             }
             c.extend_from_slice(b"SHEX");
-            c.extend_from_slice(&8u32.to_le_bytes());
-            c.extend_from_slice(&[0x50, 0, kind, 0, 2, 0, 0, 0]);
+            c.extend_from_slice(&12u32.to_le_bytes());
+            c.extend_from_slice(&[0x50, 0, kind, 0, 3, 0, 0, 0, op, 0, 0, 1]);
             c
         };
         let f = rw::FAST_DIV | rw::F16_RTZ;
         for (kind, one, two) in [(0, rw::F16_RTZ, f), (1, rw::F16_RTZ, f), (5, f, f)] {
-            assert!(is_dxbc_bytecode(&dxbc(kind)));
-            assert_eq!(flags_for_stages(f, &dxbc(kind), false), one, "=1, type {kind}");
-            assert_eq!(flags_for_stages(f, &dxbc(kind), true), two, "=2, type {kind}");
+            let div = dxbc(kind, 14);
+            assert!(is_dxbc_bytecode(&div));
+            assert_eq!(flags_for_stages(f, &div, DivStages::None), rw::F16_RTZ, "=0, type {kind}");
+            assert_eq!(flags_for_stages(f, &div, DivStages::Compute), one, "=1, type {kind}");
+            assert_eq!(flags_for_stages(f, &div, DivStages::All), two, "default, type {kind}");
+            assert_eq!(flags_for_stages(f, &dxbc(kind, 62), DivStages::All), rw::F16_RTZ, "no division, type {kind}");
         }
     }
 
