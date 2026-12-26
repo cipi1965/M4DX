@@ -22,8 +22,10 @@
 
 #include "com.h"
 #include "m4dx_private.h"
+#include "copy_math.h"
 #include "rootsig.h"
 #include "null_ps.h"
+#include "input_layout.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -1768,6 +1770,10 @@ public:
                 ClearDepthStencilView(ds->cpuDescriptor, (D3D12_CLEAR_FLAGS)flags, ds->DepthBeginningAccess.Clear.ClearValue.DepthStencil.Depth,
                                       ds->StencilBeginningAccess.Clear.ClearValue.DepthStencil.Stencil, 0, nullptr);
             queue_resolve(ds->DepthEndingAccess);
+            /* The stencil plane has its own ending access (its subresources name plane 1). */
+            auto *d = reinterpret_cast<const Descriptor *>(ds->cpuDescriptor.ptr);
+            if (d && format_planes((DXGI_FORMAT)d->format) == 2)
+                queue_resolve(ds->StencilEndingAccess);
         }
     }
     void STDMETHODCALLTYPE EndRenderPass() override
@@ -2272,7 +2278,18 @@ public:
         } else {
             /* texture box -> buffer footprint at (x, y, z) */
             c.src_offset += (uint64_t)z * c.row_pitch * c.rows_per_image + (uint64_t)(y / ti.block) * c.row_pitch + (uint64_t)(x / ti.block) * ti.bytes;
-            if (box) {
+            if (!box) {
+                /* The whole subresource, which can be smaller than the footprint (an atlas in the buffer). */
+                D3D12_RESOURCE_DESC td = t->desc();
+                if (t->video()) {
+                    uint32_t mip, slice, plane;
+                    subresource(td, tl->SubresourceIndex, &mip, &slice, &plane);
+                    td = video_plane_desc(td, plane);
+                }
+                c.w = copy_math::whole_extent(c.w, td.Width, c.mip, tti.block);
+                c.hgt = copy_math::whole_extent(c.hgt, td.Height, c.mip, tti.block);
+                c.d = td.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? copy_math::whole_extent(c.d, td.DepthOrArraySize, c.mip, 1) : 1;
+            } else {
                 c.x = box->left; c.y = box->top; c.z = box->front;
                 c.w = box->right - box->left; c.hgt = box->bottom - box->top; c.d = box->back - box->front;
             }
@@ -2404,13 +2421,23 @@ private:
             c.buffer_va = info.buffer_va;
             c.buffer_size = info.buffer_size;
         }
-        if (!info.texture || !rects) {
+        if (!rects) {
             append(M4DX_OP_CLEAR_UAV, &c, sizeof(c));
             return;
         }
         for (UINT r = 0; r < rects; r++) {
-            const D3D12_RECT &rc = rect_list[r];
-            if (rc.right <= rc.left || rc.bottom <= rc.top)
+            copy_math::Rect rc = { rect_list[r].left, rect_list[r].top, rect_list[r].right, rect_list[r].bottom };
+            if (!info.texture) {
+                /* Elements of the view; 32-bit words of raw and structured views, as they are cleared. */
+                uint64_t offset, bytes;
+                if (!copy_math::buffer_span(info.buffer_size, c.elem_bytes ? c.elem_bytes : 4, rc, &offset, &bytes))
+                    continue;
+                c.buffer_va = info.buffer_va + offset;
+                c.buffer_size = bytes;
+                append(M4DX_OP_CLEAR_UAV, &c, sizeof(c));
+                continue;
+            }
+            if (!copy_math::clip_low(rc))
                 continue;
             c.x = rc.left; c.y = rc.top;
             c.rect_w = rc.right - rc.left; c.rect_h = rc.bottom - rc.top;
@@ -2479,7 +2506,9 @@ private:
             const auto &p = r.pSubresourceParameters[i];
             D3D12_RESOURCE_DESC sd;
             r.pSrcResource->GetDesc(&sd);
-            bool full = !p.SrcRect.left && !p.SrcRect.top && (UINT64)p.SrcRect.right >= sd.Width && (UINT)p.SrcRect.bottom >= sd.Height;
+            /* An all-zero rect means the whole subresource (as in vkd3d-proton). */
+            bool zero = !p.SrcRect.left && !p.SrcRect.top && !p.SrcRect.right && !p.SrcRect.bottom;
+            bool full = zero || (!p.SrcRect.left && !p.SrcRect.top && (UINT64)p.SrcRect.right >= sd.Width && (UINT)p.SrcRect.bottom >= sd.Height);
             pass_resolves_.push_back({ r.pSrcResource, r.pDstResource, p.SrcSubresource, p.DstSubresource, p.DstX, p.DstY, p.SrcRect, full,
                                        r.Format, r.ResolveMode });
         }
@@ -2667,19 +2696,6 @@ private:
 };
 
 /* ---------------------------------------------------------------- helpers */
-
-static UINT format_size(DXGI_FORMAT f)
-{
-    switch (f) {
-    case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT: return 16;
-    case DXGI_FORMAT_R32G32B32_FLOAT: case DXGI_FORMAT_R32G32B32_UINT: case DXGI_FORMAT_R32G32B32_SINT: return 12;
-    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_SNORM:
-    case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT: return 8;
-    case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16_SNORM: case DXGI_FORMAT_R16G16_UINT:
-        return 4;
-    default: return 4;
-    }
-}
 
 /* Flattens a parsed root signature for M4DX_CALL_ROOTSIG_CREATE. */
 static bool create_unix_rootsig(uint64_t device, const RootSignatureData &rs, uint64_t *out)
@@ -3579,8 +3595,8 @@ public:
                 *c = (char)std::tolower((unsigned char)*c);
             q.format = e.Format;
             q.slot = e.InputSlot < 32 ? e.InputSlot : 31;
-            q.offset = e.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT ? next_offset[q.slot] : e.AlignedByteOffset;
-            next_offset[q.slot] = q.offset + format_size(e.Format);
+            q.offset = e.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT ? input_layout::append_offset(next_offset[q.slot], e.Format) : e.AlignedByteOffset;
+            next_offset[q.slot] = q.offset + input_layout::element_size(e.Format);
             q.per_instance = e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
             q.step_rate = e.InstanceDataStepRate;
             q.semantic_index = e.SemanticIndex;
@@ -4104,17 +4120,22 @@ public:
             bool depth = fmt == DXGI_FORMAT_D32_FLOAT || fmt == DXGI_FORMAT_D16_UNORM || fmt == DXGI_FORMAT_D24_UNORM_S8_UINT ||
                          fmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
             bool bc = fmt >= DXGI_FORMAT_BC1_TYPELESS && fmt <= DXGI_FORMAT_BC5_SNORM || fmt >= DXGI_FORMAT_BC6H_TYPELESS && fmt <= DXGI_FORMAT_BC7_UNORM_SRGB;
+            /* Metal's only 4-bit format has the channels in another order; a sampled view can swizzle them, an attachment or a UAV can't
+             * (both optional in D3D12). */
+            bool bgra4 = fmt == DXGI_FORMAT_B4G4R4A4_UNORM;
             f->Support1 = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_TEXTURE3D | D3D12_FORMAT_SUPPORT1_TEXTURECUBE |
                           D3D12_FORMAT_SUPPORT1_SHADER_LOAD | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE | D3D12_FORMAT_SUPPORT1_MIP;
             if (depth)
                 f->Support1 = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_TEXTURECUBE | D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL |
                               D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON | D3D12_FORMAT_SUPPORT1_MIP;
-            else if (!bc)
+            else if (!bc && !bgra4)
                 f->Support1 |= D3D12_FORMAT_SUPPORT1_TEXTURE1D | D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_BLENDABLE |
                                D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET |
                                D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE |
                                D3D12_FORMAT_SUPPORT1_DISPLAY | D3D12_FORMAT_SUPPORT1_BUFFER;
-            if (!depth && !bc)
+            else if (bgra4)
+                f->Support1 |= D3D12_FORMAT_SUPPORT1_TEXTURE1D | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE;
+            if (!depth && !bc && !bgra4)
                 f->Support2 = D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
             /* Typed UAV loads are Metal read_write textures, which only exist for these formats (tier 2).
              * Claiming more (MiniEngine's R11G11B10 scene colour) makes engines read garbage instead of

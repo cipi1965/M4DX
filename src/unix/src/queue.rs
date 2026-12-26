@@ -2413,6 +2413,9 @@ impl Encoder {
             // ExecuteIndirect with an emulated (mesh) pipeline: (records in upload memory, count,
             // stride, kind), drawn one by one after a GPU round trip.
             let mut emu_indirect: Option<(*const u32, u64, u32, u64, u32)> = None;
+            // Its per-command root arguments, if the signature sets any: (upload memory, gpu address, stride) of the
+            // copies the indirect_multi kernel made, and the patched parts of one.
+            let mut emu_roots: Option<(*const u8, u64, u64, Vec<(u32, u32, u32)>)> = None;
             it.op = h.op as u32;
             if !it.pending_clears.is_empty() && !clear_neutral(h.op as u32) {
                 let keep = h.op as u32 == wire::M4DX_OP_BARRIER && {
@@ -2992,6 +2995,7 @@ impl Encoder {
                     let (mut base, mut stride) = (args.gpu_va + c.args_offset + c.draw_offset as u64, c.stride as u64);
                     let mut src: (Retained<ProtocolObject<dyn MTLBuffer>>, u64) = (args.mtl.0.clone(), c.args_offset + c.draw_offset as u64);
                     let mut tlabs: Option<(u64, u64)> = None;
+                    let mut tlab_src: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u64)> = None;
                     let counted = c.count_buffer != 0;
                     if c.max_count > 0 && (counted || !patches.is_empty()) {
                         let count_va = if counted {
@@ -3019,6 +3023,7 @@ impl Encoder {
                             let (tbuf, toff) = up.scratch(&self.device, max * rw as u64 * 4, done, retire).ok_or("scratch")?;
                             tlab_va = tbuf.gpuAddress() + toff;
                             tlabs = Some((tlab_va, rw as u64 * 4));
+                            tlab_src = Some((tbuf, toff));
                         }
                         let mut a = Vec::with_capacity(192);
                         for v in [args.gpu_va + c.args_offset, dst, count_va, root_va, tlab_va] {
@@ -3104,12 +3109,31 @@ impl Encoder {
                         it.end_encoder();
                         let n = c.max_count.min(4096);
                         let bytes_n = (n as u64 * stride).max(4);
-                        if n > 0 && bytes_n <= UPLOAD_CHUNK {
+                        let roots_n = tlabs.map_or(0, |(_, ts)| n as u64 * ts);
+                        let fits = bytes_n <= UPLOAD_CHUNK && roots_n <= UPLOAD_CHUNK;
+                        if !fits || c.max_count > n {
+                            let hashes = it.pipeline.as_ref().map_or([0; 2], |p| p.shader_hashes);
+                            if first_drop(hashes) {
+                                let read = if fits { n } else { 0 };
+                                eprintln!(
+                                    "m4dx: ExecuteIndirect with GS/tessellation pipeline {:016x}/{:016x}: {read} of at most {} commands are drawn, any others are dropped",
+                                    hashes[0], hashes[1], c.max_count
+                                );
+                            }
+                        }
+                        if n > 0 && fits {
                             let (cpu, gpu) = up.alloc(&self.device, bytes_n, done, retire).ok_or("upload ring")?;
                             let (chunk, off) = up.last();
                             let enc = new_cenc(cb, "ei_emu").ok_or("no compute encoder")?;
                             it.sync.internal(ProtocolObject::from_ref(&*enc));
                             unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&src.0, src.1 as _, &chunk, off as _, bytes_n as _) };
+                            // Reading them back from `it.root` would find them zeroed (below).
+                            if let (Some((_, ts)), Some((tbuf, toff))) = (tlabs, &tlab_src) {
+                                let (rcpu, rgpu) = up.alloc(&self.device, roots_n, done, retire).ok_or("upload ring")?;
+                                let (chunk, off) = up.last();
+                                unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(tbuf, *toff as _, &chunk, off as _, roots_n as _) };
+                                emu_roots = Some((rcpu as *const u8, rgpu, ts, patches.clone()));
+                            }
                             enc.endEncoding();
                             emu_indirect = Some((cpu as *const u32, gpu, n, stride, c.kind));
                         }
@@ -3164,11 +3188,7 @@ impl Encoder {
                     // Root arguments an ExecuteIndirect changed are undefined afterwards; zero them,
                     // as native drivers leave them (vkd3d-proton execute_indirect_multi_dispatch_*).
                     if !patches.is_empty() {
-                        let r = &mut it.root[which];
-                        for &(_, d, w) in &patches {
-                            let (s, e) = (d as usize * 4, (d + w) as usize * 4);
-                            r.data[s..e].fill(0);
-                        }
+                        zero_root(&mut it.root[which].data, &patches);
                     }
                 }
                 wire::M4DX_OP_WRITE_IMMEDIATE => {
@@ -3738,11 +3758,20 @@ impl Encoder {
                 (done, retire) = sink.window();
                 it.hold_counters(up, retire);
                 up.hold(gpu, retire); // read below, between the draws' own uploads
+                if let Some((_, gpu, ..)) = &emu_roots {
+                    up.hold(*gpu, retire);
+                }
                 let emu = it.pipeline.as_ref().and_then(|p| p.emu);
                 for i in 0..n as usize {
                     let w = |k: usize| unsafe { std::ptr::read_volatile((ptr as *const u8).add(i * stride as usize + k * 4) as *const u32) };
                     let Some(emu) = emu else { break };
                     it.so_draw = (w(0), w(1));
+                    if let Some((roots, _, ts, patches)) = &emu_roots {
+                        let args = unsafe { std::slice::from_raw_parts(roots.add(i * *ts as usize), *ts as usize) };
+                        patch_root(&mut it.root[0].data, args, patches);
+                    }
+                    #[cfg(test)]
+                    tests::EMU_ROOTS.lock().unwrap().push(it.root[0].data.clone());
                     if !self.prepare_draw(&cur, &mut it, up, done, retire) {
                         break;
                     }
@@ -3760,6 +3789,10 @@ impl Encoder {
                     } else {
                         self.emu_draw(&cur, &mut it, up, done, retire, emu, None, w(0), w(1), w(2), w(3))?;
                     }
+                }
+                // Zero again, as after any ExecuteIndirect that changes them.
+                if let Some((.., patches)) = &emu_roots {
+                    zero_root(&mut it.root[0].data, patches);
                 }
             }
             if let Some((ptr, op)) = predicate {
@@ -3990,7 +4023,8 @@ impl Encoder {
             let stencil_fmt = if has_stencil { fmt } else { MTLPixelFormat::Invalid };
             let p = rc.pipeline(&self.device, MTLPixelFormat::Invalid, fmt, stencil_fmt, samples).ok_or("rect clear pipeline")?;
             let ds = rc.depth_state(&self.device, c.flags & 1 != 0, has_stencil && c.flags & 2 != 0).ok_or("rect clear depth state")?;
-            (p, Some(ds), c.stencil, crate::clear::rect_args([0.0; 4], false, c.depth))
+            // Clamped here: a triangle outside [0, 1] would be clipped and clear nothing.
+            (p, Some(ds), c.stencil, crate::clear::rect_args([0.0; 4], false, c.depth.clamp(0.0, 1.0)))
         };
         let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
@@ -5177,6 +5211,8 @@ impl Encoder {
             if let Some(tex) = unsafe { handles::texture(rts.depth.texture) } {
                 let da = rp.depthAttachment();
                 da.setTexture(Some(&tex.mtl));
+                let dmip = rts.depth.mip.min(tex.mips.max(1) - 1);
+                da.setLevel(dmip as _);
                 da.setSlice(rts.depth.slice as _);
                 layers = layers.min(rts.depth.slices.max(1));
                 da.setLoadAction(MTLLoadAction::Load);
@@ -5186,13 +5222,13 @@ impl Encoder {
                 if has_stencil {
                     let sa = rp.stencilAttachment();
                     sa.setTexture(Some(&tex.mtl));
+                    sa.setLevel(dmip as _);
                     sa.setSlice(rts.depth.slice as _);
                     sa.setLoadAction(MTLLoadAction::Load);
                     sa.setStoreAction(MTLStoreAction::Store);
                 }
-                // Undefined planes (DiscardResource / aliasing barrier): nothing to load. The depth
-                // attachment is always level 0 here, so only views of mip 0 qualify (and a view of
-                // another mip writes level 0 too).
+                // Undefined planes (DiscardResource / aliasing barrier): nothing to load. Only looked up
+                // for views of mip 0; the others always load.
                 let d = &rts.depth;
                 if !it.undef.is_empty() {
                     let planes = if has_stencil { 3 } else { 1 };
@@ -5207,10 +5243,7 @@ impl Encoder {
                             crate::passlog::ev(|| format!("N {plane} {:x} {} {} {}x{} 0/{}", d.texture, src, tex.mtl.pixelFormat().0, tex.width, tex.height, d.slice));
                         }
                     }
-                    it.undef.written(d.texture, 0, d.slice, d.slices, planes);
-                    if d.mip != 0 {
-                        it.undef.written(d.texture, d.mip, d.slice, d.slices, planes);
-                    }
+                    it.undef.written(d.texture, d.mip, d.slice, d.slices, planes);
                 }
                 if d.mip == 0 && !it.scan.is_empty() && crate::discard::stores() && it.scan.later(d.texture, it.pos) {
                     da.setStoreAction(MTLStoreAction::Unknown);
@@ -5238,8 +5271,8 @@ impl Encoder {
                         }
                     }
                 }
-                w = w.min(tex.width);
-                h = h.min(tex.height);
+                w = w.min((tex.width >> dmip).max(1));
+                h = h.min((tex.height >> dmip).max(1));
             }
         }
         // A Clear load action clears only the render area: a view larger than the pass (another
@@ -6310,6 +6343,30 @@ fn resolve_stores(
         if why == 1 {
             undef.mark(&p);
         }
+    }
+}
+
+/// Whether this is the first ExecuteIndirect of the pipeline with these shaders that may lose draws (logged once each).
+fn first_drop(hashes: [u64; 2]) -> bool {
+    static SEEN: Mutex<std::collections::BTreeSet<[u64; 2]>> = Mutex::new(std::collections::BTreeSet::new());
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(hashes)
+}
+
+/// Bytes of a top-level argument buffer an ExecuteIndirect patch (source word, destination word, words) sets.
+fn patched((_, dst, words): (u32, u32, u32)) -> std::ops::Range<usize> {
+    dst as usize * 4..(dst + words) as usize * 4
+}
+
+/// Root arguments `data` with the parts one ExecuteIndirect command sets, from its copy `args`.
+fn patch_root(data: &mut [u8], args: &[u8], patches: &[(u32, u32, u32)]) {
+    for r in patches.iter().map(|p| patched(*p)) {
+        data[r.clone()].copy_from_slice(&args[r]);
+    }
+}
+
+fn zero_root(data: &mut [u8], patches: &[(u32, u32, u32)]) {
+    for p in patches {
+        data[patched(*p)].fill(0);
     }
 }
 
@@ -8636,6 +8693,26 @@ mod tests {
     thread_local! {
         /// (address, size) of the index buffer of each indexed indirect draw this thread encoded.
         pub(super) static INDEX_BUFFERS: std::cell::RefCell<Vec<(u64, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    #[test]
+    fn dropped_draws_are_logged_once_per_pipeline() {
+        assert!(first_drop([0xd0, 1]) && first_drop([0xd0, 2]));
+        assert!(!first_drop([0xd0, 1]) && !first_drop([0xd0, 2]));
+    }
+
+    /// The root arguments of each emulated indirect draw (written on the queue's thread).
+    pub(super) static EMU_ROOTS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+    #[test]
+    fn indirect_root_patches() {
+        let mut data: Vec<u8> = (0..24).collect();
+        let args: Vec<u8> = (100..132).collect(); // padded to 16 bytes
+        let p = [(0, 1, 2), (2, 5, 1)];
+        patch_root(&mut data, &args, &p);
+        assert_eq!(data, [0, 1, 2, 3, 104, 105, 106, 107, 108, 109, 110, 111, 12, 13, 14, 15, 16, 17, 18, 19, 120, 121, 122, 123]);
+        zero_root(&mut data, &p);
+        assert_eq!(data, [0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 12, 13, 14, 15, 16, 17, 18, 19, 0, 0, 0, 0]);
     }
 
     /// What the next three tests draw with: encoded only, nothing is committed.
