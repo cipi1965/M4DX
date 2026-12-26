@@ -121,6 +121,9 @@ with no table change at all), and on HZD it can't be avoided.
 
 ## 5. Changes
 
+Since 2026-12-25 `M4DX_STATE_DIET` is on by default, and so is the argument-table part of item 1, as `M4DX_TABLE_DIET`
+(`=0` turns either off); `M4DX_BIND_DIET=1` keeps the rest of item 1. Numbers: section 10.
+
 1. **`M4DX_BIND_DIET=1` (opt-in, queue.rs):** `Encoder` mirrors what its argument table holds (`tab`, every write
    goes through `tset`/`tset_stride_diet`; QueryOps' write to slot 0 marks it unknown), and with the flag skips
    writes of the value a slot holds (heaps, VBs, root), binding the table to an encoder that has it (Metal reads the
@@ -205,3 +208,20 @@ Note also that QT=1 + TS_MODE=cpu encodes with 2.9-3.0 ms of CPU per frame again
    TS_MODE=cpu off. Worth a live look at whether the parallelism still pays once encoding is cheaper.
 4. **RR_NARROW's resolve** (`buffer_at`, 2.4 %), if RR_NARROW becomes the default.
 5. **Argument-table diet** (`M4DX_BIND_DIET`): ~5,400 calls/frame fewer, within noise (−0.2 % beyond B). Keep opt-in.
+
+## 10. On by default (2026-12-25, M2 Pro 16-core GPU, macOS 27.2.1)
+
+Recorded frames, encoded without GPU work (x86_64 under Rosetta, one encoding thread). Submit thread per frame against main 6aa486a,
+95 % intervals, 4 runs per arm in the megabase and 3 in the others. The replayer's own stand-in command buffers are left out.
+
+| capture | instructions | cycles |
+|---|---|---|
+| Satisfactory, large save ("megabase") | 61.3 -> 44.5 M, -27.4 % +-0.5 | 18.4 -> 15.4 M, -15.9 % +-10.6 |
+| Artisan | 39.6 -> 29.3 M, -26.2 % +-0.3 | -15.6 % +-22.7 (not certain) |
+| HZD | 35.5 -> 30.0 M, -15.4 % +-0.5 | 12.4 -> 11.4 M, -8.0 % +-3.0 |
+| Hellblade | 20.7 -> 18.7 M, -9.8 % +-0.5 | -5.1 % +-5.3 (not certain) |
+
+Megabase, instructions: render state -21.1 %; slot 3 and the command records -3.4 %; argument table -3.0 %.
+Share of the megabase's calls that set what was set already: pipeline 92 %, depth-stencil 99 %, raster 97 %, scissors 98 %, heap slots 99 %,
+table binds 98 %, vertex buffer slots 33 %; root arguments with the same bytes 11 %, so that part stays opt-in.
+Not measured in a running game yet. Where the GPU is the limit, expect less processor time, not more fps.

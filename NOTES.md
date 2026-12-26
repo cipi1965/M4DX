@@ -232,6 +232,12 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
 - Recorded frames, same Mac, Rosetta, looped: CPU instructions HZD -5.2 % +- 0.3, Artisan -4.2 % +- 0.3, Satisfactory first save -12.3 % +- 2.3, megabase
   -19.4 % +- 0.8 (more than in play: recorded cuts come up too seldom to earn their helper), Hellblade unchanged (it has no such chunks). GPU cycles unchanged.
 
+## Submit thread: state the encoder has is not set again, by default (2026-12-25)
+- `M4DX_STATE_DIET` is on by default and so is `M4DX_TABLE_DIET`, the argument-table part of `M4DX_BIND_DIET` (`=0` turns either off). Viewports and
+  scissor rects are computed only after one of their records or on a new or continued encoder. Argument slot 3 is written only for emulated pipelines.
+- M2 Pro, macOS 27.2.1, recorded frames without GPU work: submit thread -10 to -27 % instructions; cycles -16 % +-11 in Satisfactory's large save,
+  -8 % +-3 in HZD. No live run yet. Details: research/metal_call_diet.md, section 10.
+- `M4DX_STATS` prints `submit_kinstr` and `submit_kcyc`: thousands of instructions and cycles of the queue thread in the window.
 ## 2026-12-24: a copy at the end of a list lost waits for the next list (`M4DX_COPY_TAIL`, opt-in)
 - After a copy, UAV clear or another pass of M4DX's own, `Sync::pending_all` replaces the barrier state with a wait of its own on everything.
   That wait ends with the list, so if no encoder took it, the next list of the call (`SyncTail`) didn't know what it had covered.
