@@ -46,12 +46,8 @@
 //! uncompressed for good. D3D12 forbids such a read (RENDER_TARGET is a write-only state), but games do it.
 //! - Before a draw into a compressed target: may one of its shader stages read the bound mip and slices? Bindings that
 //!   can't be resolved count as yes. Lists are encoded after ExecuteCommandLists, so the descriptors are final.
-//! - That check reads the draw's descriptors, which costs CPU time (`Rtc::watch`): every draw is checked only for targets
-//!   marked as read by such a draw, in this session or an earlier one. The others: the first FEEDBACK_CHECKS draws of the
-//!   session, then one draw of SAMPLE, another one each frame, so that every draw of a repeating frame is met within SAMPLE
-//!   frames. The first hit marks the target. A game without such draws pays next to nothing, without a setting. A texture is
-//!   never compressed in its first session, which is watched too, so the marks usually exist before they are needed. What is
-//!   left: a read that begins after the first draws of a later session may misrender for up to SAMPLE frames, once.
+//! - Every draw into a compressed target is checked, so nothing is guessed. That is cheap: descriptor heaps are cached memory, and the
+//!   draw's view IDs are compared with the few IDs of the bound targets (`ids_of`), collected once per set of targets.
 //! - If so, the open pass ends, the subresource is copied into the twin and the pass draws into the twin; when the pass ends
 //!   the twin is copied back before anything else runs (queue.rs `self_reads`, `redirect`). The draw's reads see the
 //!   target as it was before the pass, never half-written tiles, and nothing it reads is being written.
@@ -265,11 +261,6 @@ fn heavy(events: u32, frames: u32) -> bool {
     frames >= AGE_MIN && events.saturating_mul(8) >= frames
 }
 
-/// Whether draw `n` of frame `frame` into an unmarked target is checked: each `n` once in SAMPLE frames.
-fn sampled(n: u32, frame: u32) -> bool {
-    n.wrapping_add(frame % SAMPLE) % SAMPLE == 0
-}
-
 /// Whether an ExecuteCommandLists call at `now` counts as a frame: only for an application that doesn't present.
 fn frame_without_present(now: u64, last_present: u64, last_frame: u64) -> bool {
     now.saturating_sub(last_present) >= NO_PRESENT_MS && now.saturating_sub(last_frame) >= FRAME_MS
@@ -468,9 +459,6 @@ pub struct Rtc {
     frames: Arc<AtomicU32>,
     last_used: AtomicU32,
     last_event: AtomicU32,
-    /// M4DX_RT_COMPRESS_SELF: the profile has it as read by a draw that renders into it; draws into it this frame (`watch`).
-    marked: bool,
-    draws: AtomicU32,
 }
 
 /// Draws rendering into a texture that are checked for feedback: a few frames of a busy target, many of a
@@ -495,7 +483,7 @@ pub fn decide(dev: &ProtocolObject<dyn MTLDevice>, s: &TexShape) -> Option<Rtc> 
     let key = Key::of(s);
     let forced = FORCE.swap(0, Ordering::Relaxed);
     if forced != 0 {
-        return Some(Rtc { key, ord: u32::MAX, shape: *s, compressed: forced == 2, twin: OnceLock::new(), noted: AtomicU8::new(0), checks: AtomicU32::new(0), born: FRAME.load(Ordering::Relaxed), twin_views: Default::default(), frames: Default::default(), last_used: AtomicU32::new(0), last_event: AtomicU32::new(0), marked: false, draws: AtomicU32::new(0) });
+        return Some(Rtc { key, ord: u32::MAX, shape: *s, compressed: forced == 2, twin: OnceLock::new(), noted: AtomicU8::new(0), checks: AtomicU32::new(0), born: FRAME.load(Ordering::Relaxed), twin_views: Default::default(), frames: Default::default(), last_used: AtomicU32::new(0), last_event: AtomicU32::new(0) });
     }
     let mut p = profile().lock().unwrap_or_else(|e| e.into_inner());
     let ord = {
@@ -537,7 +525,7 @@ pub fn decide(dev: &ProtocolObject<dyn MTLDevice>, s: &TexShape) -> Option<Rtc> 
             if a.0 == b.0 { " (same: this GPU keeps compression with ShaderWrite)" } else { "" },
         );
     }
-    Some(Rtc { key, ord, shape: *s, compressed, twin: OnceLock::new(), noted: AtomicU8::new(0), checks: AtomicU32::new(0), born: FRAME.load(Ordering::Relaxed), twin_views: Default::default(), frames: Default::default(), last_used: AtomicU32::new(0), last_event: AtomicU32::new(0), marked: bits & FB != 0, draws: AtomicU32::new(0) })
+    Some(Rtc { key, ord, shape: *s, compressed, twin: OnceLock::new(), noted: AtomicU8::new(0), checks: AtomicU32::new(0), born: FRAME.load(Ordering::Relaxed), twin_views: Default::default(), frames: Default::default(), last_used: AtomicU32::new(0), last_event: AtomicU32::new(0) })
 }
 
 impl Rtc {
@@ -670,21 +658,8 @@ impl Rtc {
             let f = FRAME.load(Ordering::Relaxed).wrapping_add(1);
             if self.last_used.swap(f, Ordering::Relaxed) != f {
                 self.frames.fetch_add(1, Ordering::Relaxed);
-                self.draws.store(0, Ordering::Relaxed);
             }
         }
-    }
-
-    /// M4DX_RT_COMPRESS_SELF: whether some draw is known to read the texture while rendering into it.
-    pub fn is_marked(&self) -> bool {
-        self.marked || self.noted.load(Ordering::Relaxed) & FB != 0
-    }
-
-    /// M4DX_RT_COMPRESS_SELF: whether to check this draw into the compressed texture for such a read (module doc).
-    pub fn watch(&self) -> bool {
-        self.is_marked()
-            || self.checks.load(Ordering::Relaxed) < FEEDBACK_CHECKS && self.checks.fetch_add(1, Ordering::Relaxed) < FEEDBACK_CHECKS
-            || sampled(self.draws.fetch_add(1, Ordering::Relaxed), FRAME.load(Ordering::Relaxed))
     }
 
     /// M4DX_RT_COMPRESS_SELF: this frame the texture needs (or, uncompressed, would have needed) its twin; counts as `n` frames.
@@ -704,7 +679,7 @@ impl Rtc {
     pub fn feedback_check(&self) -> bool {
         // M4DX_RT_COMPRESS_SELF: how often counts, not only whether.
         if self_on() {
-            return FRAME.load(Ordering::Relaxed).wrapping_sub(self.born) % SAMPLE == 0;
+            return FRAME.load(Ordering::Relaxed).wrapping_sub(self.born).wrapping_add(self.ord) % SAMPLE == 0;
         }
         self.noted.load(Ordering::Relaxed) & FB == 0 && self.checks.load(Ordering::Relaxed) < FEEDBACK_CHECKS && self.checks.fetch_add(1, Ordering::Relaxed) < FEEDBACK_CHECKS
     }
@@ -724,19 +699,64 @@ impl Rtc {
 /// Views (and whole-texture IDs) of candidate textures: resource ID -> (texture handle, first mip, mips,
 /// first layer, layers), for the subresource-exact feedback check.
 type ViewRange = (u64, u32, u32, u32, u32);
-fn views() -> &'static std::sync::RwLock<HashMap<u64, ViewRange>> {
-    static V: OnceLock<std::sync::RwLock<HashMap<u64, ViewRange>>> = OnceLock::new();
+fn views() -> &'static std::sync::RwLock<Views> {
+    static V: OnceLock<std::sync::RwLock<Views>> = OnceLock::new();
     V.get_or_init(Default::default)
+}
+
+/// The views by resource ID, and the IDs by texture handle.
+#[derive(Default)]
+struct Views {
+    range: HashMap<u64, ViewRange>,
+    of: HashMap<u64, Vec<u64>>,
+}
+
+impl Views {
+    fn remove(&mut self, id: u64) {
+        let Some((h, ..)) = self.range.remove(&id) else { return };
+        if let Some(v) = self.of.get_mut(&h) {
+            v.retain(|i| *i != id);
+            if v.is_empty() {
+                self.of.remove(&h);
+            }
+        }
+    }
+}
+
+/// Changes whenever a view is made or destroyed: answers of `ids_of` from before may be out of date.
+static VIEWS_GEN: AtomicU64 = AtomicU64::new(0);
+pub fn views_gen() -> u64 {
+    VIEWS_GEN.load(Ordering::Acquire)
+}
+
+fn overlaps(v: &ViewRange, handle: u64, mip: u32, layer: u32, layers: u32) -> bool {
+    let &(h, m0, nm, l0, nl) = v;
+    h == handle && mip >= m0 && mip < m0.saturating_add(nm) && layer < l0.saturating_add(nl) && l0 < layer.saturating_add(layers.max(1))
+}
+
+/// The resource IDs through which a shader could read texture `handle` at (mip, layer, layers).
+pub fn ids_of(handle: u64, mip: u32, layer: u32, layers: u32, mut f: impl FnMut(u64)) {
+    let v = views().read().unwrap_or_else(|e| e.into_inner());
+    for id in v.of.get(&handle).into_iter().flatten() {
+        if overlaps(&v.range[id], handle, mip, layer, layers) {
+            f(*id);
+        }
+    }
 }
 
 /// A view (or the whole texture) with resource ID `id` of candidate texture `handle` was handed out.
 pub fn note_view(id: u64, handle: u64, mip: u32, mips: u32, layer: u32, layers: u32) {
-    views().write().unwrap_or_else(|e| e.into_inner()).insert(id, (handle, mip, mips.max(1), layer, layers.max(1)));
+    let mut v = views().write().unwrap_or_else(|e| e.into_inner());
+    v.remove(id);
+    v.range.insert(id, (handle, mip, mips.max(1), layer, layers.max(1)));
+    v.of.entry(handle).or_default().push(id);
+    VIEWS_GEN.fetch_add(1, Ordering::Release);
 }
 
 /// The resource ID is going away.
 pub fn forget_view(id: u64) {
-    views().write().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    views().write().unwrap_or_else(|e| e.into_inner()).remove(id);
+    VIEWS_GEN.fetch_add(1, Ordering::Release);
 }
 
 /// Whether one of the resource IDs `ids` (a draw's pixel-shader bindings, uavres::resolve_ids; ANY =
@@ -747,10 +767,7 @@ pub fn feedback(ids: &[u64], handle: u64, mip: u32, layer: u32, layers: u32) -> 
         return (true, false);
     }
     let v = views().read().unwrap_or_else(|e| e.into_inner());
-    let layers = layers.max(1);
-    let hit = ids.iter().any(|id| {
-        v.get(id).is_some_and(|&(h, m0, nm, l0, nl)| h == handle && mip >= m0 && mip < m0.saturating_add(nm) && layer < l0.saturating_add(nl) && l0 < layer.saturating_add(layers))
-    });
+    let hit = ids.iter().any(|id| v.range.get(id).is_some_and(|r| overlaps(r, handle, mip, layer, layers)));
     (false, hit)
 }
 
@@ -864,33 +881,22 @@ mod tests {
     }
 
     #[test]
-    fn unmarked_targets_are_sampled() {
-        // Every draw of a repeating frame is checked within SAMPLE frames, also for a target used in every second frame, and
-        // a frame checks no more than one draw in SAMPLE (+ 1).
-        for step in [1, 2] {
-            for n in [0, 1, 16, 17, 500] {
-                assert_eq!((0..SAMPLE).filter(|f| sampled(n, 40 + f * step)).count(), 1);
-            }
-        }
-        assert!((0..100).all(|f| (0..1000).filter(|n| sampled(*n, f)).count() <= 1000 / SAMPLE as usize + 1));
-    }
-
-    #[test]
-    fn a_hit_makes_every_draw_checked() {
-        let new = |marked, checks| Rtc {
-            key: Key { dxgi: 10, w: 64, h: 64, array: 1, mips: 1, flags: 3 }, ord: u32::MAX, shape: unsafe { std::mem::zeroed() }, compressed: true, twin: OnceLock::new(),
-            noted: AtomicU8::new(0), checks: AtomicU32::new(checks), born: 0, twin_views: Default::default(), frames: Default::default(),
-            last_used: AtomicU32::new(0), last_event: AtomicU32::new(0), marked, draws: AtomicU32::new(0),
+    fn ids_of_a_target() {
+        note_view(0x2001, 21, 0, 1, 0, 1);
+        note_view(0x2002, 21, 1, 2, 0, 6);
+        note_view(0x2003, 22, 0, 9, 0, 9);
+        let ids = |mip, layer| {
+            let mut v = Vec::new();
+            ids_of(21, mip, layer, 1, |id| v.push(id));
+            v
         };
-        // Marked by an earlier session: all. New: the first FEEDBACK_CHECKS, then few, all again after a hit.
-        let r = new(true, FEEDBACK_CHECKS);
-        assert!((0..10_000).all(|_| r.watch()));
-        let r = new(false, 0);
-        assert!((0..FEEDBACK_CHECKS).all(|_| r.watch()));
-        // (Other tests may advance FRAME meanwhile.)
-        assert!((1..=700).contains(&(0..1700).filter(|_| r.watch()).count()));
-        r.noted.fetch_or(FB, Ordering::Relaxed);
-        assert!((0..10_000).all(|_| r.watch()));
+        assert_eq!((ids(0, 0), ids(1, 5), ids(3, 0)), (vec![0x2001], vec![0x2002], vec![]));
+        // Views made or destroyed later count, and an ID can come back as another texture's.
+        let g = views_gen();
+        note_view(0x2001, 22, 0, 1, 0, 1);
+        assert!(views_gen() != g && ids(0, 0).is_empty());
+        forget_view(0x2002);
+        assert!(ids(1, 5).is_empty());
     }
 
     #[test]

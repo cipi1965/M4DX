@@ -224,11 +224,11 @@ texture (the twin) and copy. HZD on the M2 Pro: GPU busy 14.48 -> 13.92 ms, 49.6
 nothing: none of its 11 textures is read that way.
 
 - **Cause:** each draw into a compressed target read its descriptors to look for such a read, and descriptor heaps are write-combined, so each read is slow.
-- **Rule, no setting per game (Matteo, 2026-12-26):** all draws are checked only for targets marked as read that way, in this session or an earlier one. For the
-  others the first 4096 draws of a session are, then one draw in 17, a different one each frame. The first hit marks the target, and that draw is already right.
-- **What is left:** a read that begins after a target's first 4096 draws, in a target no session has marked, may misrender for up to 17 frames, once. Main has
-  the same gap without `SELF`, until the next session. A texture is never compressed in its first session, which looks for such reads too.
+- **Rule, no setting per game (Matteo, 2026-12-26):** every draw into a compressed target is checked, exactly, so no read is missed and nothing is
+  guessed. What made it slow is gone: descriptor heaps are cached memory (8 descriptors: 508 -> 13 ns through Rosetta, research/overhead.md), a draw looks
+  its heap up once, and compares view IDs with the few IDs of the bound targets, which are collected once per set of targets. (92fa55a
+  checked only one draw in 17 of a target no session had marked, and could miss a read that begins late or moves within the frame.)
 - Whether compression pays is decided per texture too, as before: one that needs its twin in at least one of eight frames that use it stays
   uncompressed for the next eight sessions.
 - **Checked:** unit tests of the rule; `rtc_self_read_on_the_gpu` (M5 Max, `M4DX_RT_COMPRESS=2`, 20 runs a case): 0 wrong with the switch in all 11 compressed cases,
-  18 of 20 wrong without it in the control; a read that begins late is found and kept. CPU time in Hellblade and HZD: not measured yet.
+  18 of 20 wrong without it in the control; a read that begins after 5000 draws goes through the twin from its first draw on (60 of 60). CPU time in Hellblade and HZD: not measured yet.

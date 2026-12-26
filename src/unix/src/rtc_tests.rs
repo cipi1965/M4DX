@@ -324,21 +324,21 @@ fn rtc_self_read_on_the_gpu() {
         if bad > 0 {
             failed.push("two targets read in turn");
         }
-        // A target no draw was seen reading, past the draws that are all checked: the read is found within 17 frames (Rtc::watch),
-        // and from then on every such draw goes to the twin.
+        // A target that thousands of draws didn't read: the first draw that does goes to the twin, and every later one.
         crate::rtc::FORCE.store(2, std::sync::atomic::Ordering::Relaxed);
         let late = Arc::new(crate::device::Texture::create(&device, SIZE, SIZE, T_FORMAT, M4DX_TEXTURE_RENDER_TARGET | M4DX_TEXTURE_UNORDERED, 1, 1).expect("texture"));
         let id = late.mtl.gpuResourceID().to_raw();
         unsafe { *(ids.cpu_ptr as *mut u64) = id };
         read_id.set(id);
-        let r = late.rtc.as_deref().unwrap();
-        for _ in 0..5000 {
-            r.watch();
-        }
-        assert!(!r.is_marked());
         let t = into_handle(Object::Texture(late.clone()));
         crate::rtc::note_view(id, t, 0, 1, 0, 1);
-        let list = [draw(render("ps_fill", &[T_FORMAT], false), &[(t, T_FORMAT)]), draw(render("ps_change", &[T_FORMAT, 28], false), &[(t, T_FORMAT), (see, 28)])].concat();
+        let fill = draw(render("ps_fill", &[T_FORMAT], false), &[(t, T_FORMAT)]);
+        TWIN_PASSES.store(0, std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..50 {
+            submit(&[fill.repeat(100)]);
+        }
+        assert_eq!(TWIN_PASSES.load(std::sync::atomic::Ordering::Relaxed), 0, "draws that read nothing stay in the target");
+        let list = [fill, draw(render("ps_change", &[T_FORMAT, 28], false), &[(t, T_FORMAT), (see, 28)])].concat();
         let seen: Vec<bool> = (0..60)
             .map(|_| {
                 TWIN_PASSES.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -347,9 +347,8 @@ fn rtc_self_read_on_the_gpu() {
                 TWIN_PASSES.load(std::sync::atomic::Ordering::Relaxed) > 0
             })
             .collect();
-        let first = seen.iter().position(|s| *s);
-        println!("compressed : a read that begins late: found in frame {first:?}");
-        if first.is_none_or(|f| f > 17 || !seen[f..].iter().all(|s| *s)) || !late.rtc.as_deref().unwrap().is_marked() {
+        println!("compressed : a read that begins late: {} of 60 draws through the twin", seen.iter().filter(|s| **s).count());
+        if seen.iter().any(|s| !*s) {
             failed.push("a read that begins late");
         }
     }

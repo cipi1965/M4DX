@@ -2487,8 +2487,7 @@ impl Encoder {
                     } else {
                         it.end_encoder();
                         it.rts = Some(c);
-                        it.rtc_rts = None;
-                        it.self_last = None;
+                        it.self_targets.views = None;
                     }
                 }
                 wire::M4DX_OP_SET_PIPELINE => {
@@ -4889,61 +4888,44 @@ impl Encoder {
     /// read at the mip and slices it renders to. Bindings that can't be resolved count as reading every attachment.
     fn self_reads(it: &mut Interp, p: &Arc<Pipeline>) -> u8 {
         let Some(rts) = it.rts.as_ref() else { return 0 };
-        let rtc = |i: usize, f: fn(&crate::rtc::Rtc) -> bool| {
-            let h = rts.rt[i].texture;
-            h != 0 && unsafe { handles::texture(h) }.is_some_and(|t| t.rtc.as_deref().is_some_and(f))
-        };
-        let (compressed, marked) = *it.rtc_rts.get_or_insert_with(|| {
-            let c = (0..rts.count.min(8) as usize).fold(0u8, |m, i| m | (rtc(i, |r| r.twin_if_created().is_some()) as u8) << i);
-            (c, (0..8).filter(|i| c & 1 << i != 0).fold(0u8, |m, i| m | (rtc(i, |r| r.is_marked()) as u8) << i))
-        });
-        let uses = [&p.rtc_ps, &p.rr_geo];
-        if compressed == 0 || !uses.iter().any(|u| u.access) {
-            return 0;
-        }
-        let bound = (0..8).fold(0u8, |m, i| if p.rt_formats[i] != 0 { m | 1 << i } else { m }) & compressed;
-        // Targets no draw is known to read while drawing into them: few draws are checked (Rtc::watch).
-        let slots = (0..8).filter(|i| bound & !marked & 1 << i != 0).fold(bound & marked, |m, i| m | (rtc(i, |r| r.watch()) as u8) << i);
-        if slots == 0 {
-            return 0;
-        }
-        let root = &it.root[0];
-        let (hash, data) = root.sig.as_ref().map_or((0, &[][..]), |s| (s.ir.1, &root.data[..]));
-        // The same pipeline, targets and descriptor tables as at the last check: the same answer (the descriptors
-        // don't change while a list runs).
-        let tables = || {
-            uses.iter().filter(|u| u.access).flat_map(|u| &u.slots).filter_map(|s| match s {
-                crate::uavres::UavSlot::Table(off, _) => Some(data.get(*off as usize..*off as usize + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()))),
-                crate::uavres::UavSlot::Root(_) => None,
-            })
-        };
-        if let Some(l) = it.self_last.as_ref().filter(|l| !it.rr_any_args && Arc::ptr_eq(&l.pipeline, p) && l.sig == hash && slots & !l.checked == 0) {
-            if tables().eq(l.tables.iter().copied()) {
-                return l.slots & slots;
-            }
-        }
-        let mut k = Vec::new();
-        if it.rr_any_args {
-            k.push(crate::uavres::ANY);
-        } else {
-            for u in uses {
-                crate::uavres::resolve_ids(u, hash, data, &mut k);
-            }
-        }
-        let mut hits = 0u8;
-        for i in (0..8).filter(|i| slots & 1 << i != 0) {
-            let v = &rts.rt[i];
-            let (any, hit) = crate::rtc::feedback(&k, v.texture, v.mip, v.slice, v.slices);
-            if any || hit {
-                hits |= 1 << i;
-                if let Some(t) = unsafe { handles::texture(v.texture) } {
-                    t.rtc.as_deref().unwrap().note_feedback(any);
+        // Views may have been made or destroyed since a pass that goes on over several calls began.
+        let views = crate::rtc::views_gen();
+        let c = &mut it.self_targets;
+        if c.views != Some(views) {
+            c.views = Some(views);
+            c.slots = 0;
+            c.ids.clear();
+            for (i, v) in rts.rt.iter().enumerate().take(rts.count.min(8) as usize) {
+                if v.texture != 0 && unsafe { handles::texture(v.texture) }.is_some_and(|t| t.rtc.as_deref().is_some_and(|r| r.twin_if_created().is_some())) {
+                    c.slots |= 1 << i;
+                    crate::rtc::ids_of(v.texture, v.mip, v.slice, v.slices, |id| c.ids.push((id, 1 << i)));
                 }
             }
         }
-        it.self_last = (!it.rr_any_args).then(|| SelfCheck { pipeline: p.clone(), sig: hash, tables: tables().collect(), checked: slots, slots: hits });
-        if hits & !marked != 0 {
-            it.rtc_rts = None; // newly marked: look again
+        let uses = [&p.rtc_ps, &p.rr_geo];
+        if c.slots == 0 || !uses.iter().any(|u| u.access) {
+            return 0;
+        }
+        let slots = (0..8).fold(0u8, |m, i| if p.rt_formats[i] != 0 { m | 1 << i } else { m }) & c.slots;
+        if slots == 0 {
+            return 0;
+        }
+        c.read.clear();
+        if it.rr_any_args {
+            c.read.push(crate::uavres::ANY);
+        } else {
+            let root = &it.root[0];
+            let (hash, data) = root.sig.as_ref().map_or((0, &[][..]), |s| (s.ir.1, &root.data[..]));
+            for u in uses {
+                crate::uavres::resolve_ids(u, hash, data, &mut c.read);
+            }
+        }
+        let any = c.read.contains(&crate::uavres::ANY);
+        let hits = if any { slots } else { c.ids.iter().filter(|(id, _)| c.read.contains(id)).fold(0, |m, (_, s)| m | s) & slots };
+        for i in (0..8).filter(|i| hits & 1 << i != 0) {
+            if let Some(t) = unsafe { handles::texture(rts.rt[i].texture) } {
+                t.rtc.as_deref().unwrap().note_feedback(any);
+            }
         }
         hits
     }
@@ -6384,20 +6366,23 @@ struct Interp {
     ecl_cenc: bool,
     /// M4DX_TS_INLINE: a timestamp went into the open ExecuteCommandLists encoder, which stayed open (stamp_inline).
     ecl_stamped: bool,
-    /// M4DX_RT_COMPRESS_SELF: slots of `rts` with a compressed texture, and those of them that are marked (None: not looked at yet), the last draw's check,
-    /// and the targets of the open pass that draw into their twins, with the command buffer for the copies back.
-    rtc_rts: Option<(u8, u8)>,
-    self_last: Option<SelfCheck>,
+    /// M4DX_RT_COMPRESS_SELF: the compressed targets among `rts`, and the targets of the open pass that draw into their twins, with the
+    /// command buffer for the copies back.
+    self_targets: SelfTargets,
     redirected: Option<(Retained<ProtocolObject<dyn MTL4CommandBuffer>>, Vec<Redirect>)>,
 }
 
-/// `Encoder::self_reads`: what the answer depended on, and the answer.
-struct SelfCheck {
-    pipeline: Arc<Pipeline>,
-    sig: u64,
-    tables: Vec<u64>,
-    checked: u8,
+/// `Encoder::self_reads`: the compressed targets that are bound, looked up once per set of targets.
+#[derive(Default)]
+struct SelfTargets {
+    /// rtc::views_gen() when it was made; None: other targets were bound since.
+    views: Option<u64>,
+    /// Colour slots with a compressed texture.
     slots: u8,
+    /// The view IDs that read what is bound, each with its slot's bit.
+    ids: Vec<(u64, u8)>,
+    /// The IDs the current draw may read (kept so that draws don't allocate).
+    read: Vec<u64>,
 }
 
 /// A colour slot of a render pass that draws into its texture's twin (`Encoder::redirect`).
