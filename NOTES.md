@@ -263,3 +263,7 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
   the barriers around it (upscale.rs).
 - None of these orders is missing in six recorded captures or in part of a Returnal pass log. GPU cost none to 0.6 %. Suggested: all on by default but `SYNC_CHAIN`, after a run of each
   game. Verdict per kind, documentation, cost: research/lost_waits.md. `cargo test` runs with the shipped defaults.
+
+## 2026-12-25: typed-buffer UAVs that a shader only reads (`M4DX_UAV_READS`, opt-in)
+- MSC puts a texture fence before every read of a typed-buffer UAV, also in shaders without a UAV write, where it orders nothing. The switch makes
+  the converter read those UAVs as SRVs through hidden ranges. Rule, tests and results: `research/uav_reads.md`. Test: `uavreadtest`.
