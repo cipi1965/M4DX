@@ -133,6 +133,38 @@ fn nserror_text(e: &objc2_foundation::NSError, depth: usize) -> String {
     s
 }
 
+/// A queue the app releases while its work runs. The test moves the timeline itself: no GPU work.
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+    use crate::handles::{Object, into_handle, release};
+
+    #[test]
+    fn a_released_queue_outlives_its_work() {
+        let device = Arc::new(Device::create().expect("Metal device"));
+        let q = Arc::new(Queue::create(&device).expect("queue"));
+        let alive = Arc::downgrade(&q);
+        let tl = {
+            let st = q.lock();
+            st.submitted.store(1, std::sync::atomic::Ordering::Release); // one commit, not finished
+            q.timeline(&st)
+        };
+        unsafe { release(into_handle(Object::Queue(q))) };
+        assert!(alive.upgrade().is_some(), "freed with work still running");
+        device.reap_released();
+        assert!(alive.upgrade().is_some(), "freed by the next submit with work still running");
+        tl.complete(1);
+        device.reap_released();
+        assert!(alive.upgrade().is_none(), "kept after its work finished");
+
+        // With nothing running it goes at once.
+        let q = Arc::new(Queue::create(&device).expect("queue"));
+        let alive = Arc::downgrade(&q);
+        unsafe { release(into_handle(Object::Queue(q))) };
+        assert!(alive.upgrade().is_none(), "an idle queue is kept");
+    }
+}
+
 #[cfg(test)]
 mod nserror_tests {
     use objc2_foundation::{NSDictionary, NSError, NSString, NSUnderlyingErrorKey};
