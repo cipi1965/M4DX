@@ -937,7 +937,7 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
         Some(b) => Some(new_lib(b)?),
         None => None,
     };
-    if std::env::var_os("M4DX_DUMP_REFLECTION").is_some() {
+    if crate::env_on("M4DX_DUMP_REFLECTION") {
         eprintln!("m4dx: reflection {hash:016x} {}: {}", c.entry_point, c.reflection_json);
     }
     let reflection = serde_json::from_str(&c.reflection_json).unwrap_or(serde_json::Value::Null);

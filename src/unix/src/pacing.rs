@@ -351,7 +351,7 @@ pub fn report_props(layer: &CAMetalLayer, when: &str, props_too: bool) {
             eprintln!("m4dx pacing: layer (main thread, model): {}", props(&l));
         }
         eprintln!("m4dx pacing: window (main thread): {}", window_state(&l));
-        if props_too && std::env::var_os("M4DX_PRESENT_TRACE_PRES").is_some() {
+        if props_too && crate::env_on("M4DX_PRESENT_TRACE_PRES") {
             eprintln!("m4dx pacing: reading the presentation layer");
             match unsafe { l.presentationLayer() } {
                 Some(p) => match p.downcast::<CAMetalLayer>() {

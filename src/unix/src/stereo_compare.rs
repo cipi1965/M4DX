@@ -223,7 +223,7 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
 
     let mut srcs: Vec<(String, &ProtocolObject<dyn MTLTexture>, u32)> = vec![("left".into(), &back.mtl, w), ("sbs".into(), &twin.mtl, w), ("reproject".into(), &off, w * 2)];
     // M4DX_STEREO_COMPARE_TWINS=1: every eye-sized game texture and its right-eye twin, as they are at present.
-    let pairs = if std::env::var_os("M4DX_STEREO_COMPARE_TWINS").is_some() { crate::stereo_sbs::twin_pairs() } else { Vec::new() };
+    let pairs = if crate::env_on("M4DX_STEREO_COMPARE_TWINS") { crate::stereo_sbs::twin_pairs() } else { Vec::new() };
     for (i, (o, t)) in pairs.iter().enumerate() {
         if o.mtl.textureType() != MTLTextureType::Type2D || o.mtl.sampleCount() != 1 {
             continue;
