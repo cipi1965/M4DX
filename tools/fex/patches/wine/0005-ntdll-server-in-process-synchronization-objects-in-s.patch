@@ -17,10 +17,11 @@ Written by the M2 Pro sessions of M4DX, 2026-12-24. Licence: LGPL-2.1-or-later, 
  dlls/ntdll/unix/sync.c         | 166 ++++++++++++-
  dlls/ntdll/unix/thread.c       |   2 +
  dlls/ntdll/unix/unix_private.h |   3 +
+ include/Makefile.in            |   1 +
  include/wine/shmsync.h         | 435 +++++++++++++++++++++++++++++++++
  server/inproc_sync.c           | 264 ++++++++++++++++++++
  server/thread.c                |   4 +
- 7 files changed, 876 insertions(+), 1 deletion(-)
+ 8 files changed, 877 insertions(+), 1 deletion(-)
  create mode 100644 include/wine/shmsync.h
 
 diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
@@ -269,6 +270,18 @@ index 996620b..3cb26cb 100644
  extern timeout_t server_start_time;
  extern sigset_t server_block_set;
  extern pthread_mutex_t fd_cache_mutex;
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 793a296..b65f9a1 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1146,6 +1146,7 @@ SOURCES = \
+ 	wine/schrpc.idl \
+ 	wine/server.h \
+ 	wine/server_protocol.h \
++	wine/shmsync.h \
+ 	wine/strmbase.h \
+ 	wine/svcctl.idl \
+ 	wine/test.h \
 diff --git a/include/wine/shmsync.h b/include/wine/shmsync.h
 new file mode 100644
 index 0000000..fd0c395

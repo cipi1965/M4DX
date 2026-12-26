@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless422 <54172631+Shadowless422@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 04:29:36 +0100
+Subject: [PATCH] ntdll, server: WINE_SHMSYNC: recover a wakeup lost with a
+ killed process, keep a mutex with its new owner
+
+A sleeping thread looks at its objects again after a second at the latest. A process that was killed after the kernel had woken one
+of its threads, or between changing an object and the wakeup, could not pass the wakeup on, and the next sleeper stayed asleep.
+
+shmsync_release_mutex and shmsync_abandon_mutex checked the owner only before the first compare and swap. The server gives up the
+mutexes of a thread while the thread may still run; if another thread took the mutex in between, the retry released it for that thread.
+
+Written by the M2 Pro session of M4DX, 2026-12-26.
+---
+ include/wine/shmsync.h | 57 +++++++++++++++++++++++++++++-------------
+ 1 file changed, 40 insertions(+), 17 deletions(-)
+
+diff --git a/include/wine/shmsync.h b/include/wine/shmsync.h
+index 3202e6a..8f92c30 100644
+--- a/include/wine/shmsync.h
++++ b/include/wine/shmsync.h
+@@ -35,7 +35,9 @@
+  *   then reads "sleepers". All four are sequentially consistent, so at least one of the two sees the other. A thread that is killed
+  *   while it sleeps leaves the number too high, which costs needless wakeups of that counter but never loses one.
+  * - Optionally (WINE_SHMSYNC_SPIN) a wait watches its address for a moment before it announces itself and sleeps.
+- * There are no lists and no locks in shared memory, so a process that is killed at any point leaves nothing behind.
++ * There are no lists and no locks in shared memory. A process that is killed at any point can leave a missed wakeup behind; a sleeping
++ * thread looks at its objects again after a second at the latest (shmsync_sleep). Not covered: a thread that is killed in the
++ * middle of a wait for all of several objects may keep some of them.
+  *
+  * Differences from Windows, the same as in other implementations of this kind (esync, fsync, msync):
+  * - two SetEvent calls on an auto-reset event may release one waiter only, if it has not run in between;
+@@ -228,14 +230,23 @@ static inline int shmsync_release_semaphore( struct shmsync_memory *mem, int id,
+ static inline int shmsync_release_mutex( struct shmsync_memory *mem, int id, uint32_t tid, uint64_t flags, uint32_t *prev )
+ {
+     uint64_t gen, state;
++    uint32_t count;
+     struct shmsync_object *obj = shmsync_get( mem, id, &gen );
+ 
+     state = atomic_load( &obj->state );
+-    if ((state & STATE_GEN_MASK) != gen) return ESTALE;
+-    if (!tid || STATE_VALUE( state ) != tid) return EPERM;
+-    if (prev) *prev = obj->count;
+-    if (--obj->count) return 0;
+-    while (!atomic_compare_exchange_weak( &obj->state, &state, (STATE_WITH_VALUE( state, 0 ) & ~STATE_WAITERS) | flags )) {}
++    do
++    {
++        /* look at the owner every time: the server gives up the mutexes of a killed thread while the thread may still run */
++        if ((state & STATE_GEN_MASK) != gen) return ESTALE;
++        if (!tid || STATE_VALUE( state ) != tid) return EPERM;
++        count = obj->count;
++        if (prev) *prev = count;
++        if (count > 1)
++        {
++            obj->count = count - 1;
++            return 0;
++        }
++    } while (!atomic_compare_exchange_weak( &obj->state, &state, (STATE_WITH_VALUE( state, 0 ) & ~STATE_WAITERS) | flags ));
+     shmsync_wake( mem, obj, state, 0 );
+     return 0;
+ }
+@@ -247,9 +258,11 @@ static inline void shmsync_abandon_mutex( struct shmsync_memory *mem, int id, ui
+     struct shmsync_object *obj = shmsync_get( mem, id, &gen );
+ 
+     state = atomic_load( &obj->state );
+-    if ((state & STATE_GEN_MASK) != gen || !tid || STATE_VALUE( state ) != tid) return;
+-    obj->count = 0;
+-    while (!atomic_compare_exchange_weak( &obj->state, &state, (STATE_WITH_VALUE( state, 0 ) & ~STATE_WAITERS) | STATE_ABANDONED )) {}
++    do
++    {
++        /* "count" is left alone, it may belong to the next owner already */
++        if ((state & STATE_GEN_MASK) != gen || !tid || STATE_VALUE( state ) != tid) return;
++    } while (!atomic_compare_exchange_weak( &obj->state, &state, (STATE_WITH_VALUE( state, 0 ) & ~STATE_WAITERS) | STATE_ABANDONED ));
+     shmsync_wake( mem, obj, state, 0 );
+ }
+ 
+@@ -310,18 +323,28 @@ static inline void shmsync_undo_acquire( struct shmsync_memory *mem, struct shms
+     }
+ }
+ 
+-/* sleep until the value at the address is no longer "value", a wakeup, a signal or the deadline (0 = none).
+- * Returns ETIMEDOUT or 0. */
++/* sleep until the value at the address is no longer "value", a wakeup, a signal, the deadline (0 = none) or one second has passed.
++ * Returns ETIMEDOUT if the deadline is over, otherwise 0: the caller has to look at its objects again.
++ * The second is for a process that was killed between a change of an object and the wakeup, or after it was woken itself: it could
++ * not pass the wakeup on. */
+ static inline int shmsync_sleep( void *addr, uint64_t value, size_t size, uint64_t deadline )
+ {
++    static _Atomic(uint64_t) second;
++    uint64_t ticks = atomic_load_explicit( &second, memory_order_relaxed ), limit;
+     int ret;
+ 
+-    if (deadline)
+-        ret = os_sync_wait_on_address_with_deadline( addr, value, size, OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+-                                                     OS_CLOCK_MACH_ABSOLUTE_TIME, deadline );
+-    else
+-        ret = os_sync_wait_on_address( addr, value, size, OS_SYNC_WAIT_ON_ADDRESS_SHARED );
+-    return ret < 0 && errno == ETIMEDOUT ? ETIMEDOUT : 0;
++    if (!ticks)
++    {
++        mach_timebase_info_data_t base;
++        mach_timebase_info( &base );
++        ticks = (uint64_t)1000000000 * base.denom / base.numer;
++        atomic_store_explicit( &second, ticks, memory_order_relaxed );
++    }
++    limit = mach_absolute_time() + ticks;
++    if (deadline && deadline <= limit) limit = deadline;
++    ret = os_sync_wait_on_address_with_deadline( addr, value, size, OS_SYNC_WAIT_ON_ADDRESS_SHARED,
++                                                 OS_CLOCK_MACH_ABSOLUTE_TIME, limit );
++    return ret < 0 && errno == ETIMEDOUT && limit == deadline ? ETIMEDOUT : 0;
+ }
+ 
+ /* sleep until the counter is no longer "value", see shmsync_sleep */
+-- 
+2.54.0 (Apple Git-157)
+

@@ -104,3 +104,22 @@ Whole programs, time relative to plain FEX (below 1 = faster):
 
 The Rosetta column comes from a separate series. `FEX_ECFASTTRANSITIONS=1` makes a callback 2.4 times cheaper (238 -> 101 ns) and the programs
 above 0-3 % slower. `FEX_VOLATILEMETADATAFULLRANGE=1` shows no gain here (0-2 % slower).
+
+### 26 Dec: upstream fixes, two more faults of `WINE_SHMSYNC`, clean build (Wine 0009-0015, FEX 0006-0007)
+M2 Pro, macOS 27.2.1. Built from an empty folder with `build.sh` (about 9 minutes). That failed before: patch 0005 didn't list `shmsync.h` in
+`include/Makefile.in`. `build.sh` now also builds FEX's macOS library `libarm64ecfex.so`, which FEX's disk cache (`FEX_DISKCACHE=1`) maps its files with, and
+a fetch that was interrupted starts again instead of passing for complete.
+
+- **Upstream Wine** (author and text kept, without the changes to Wine's tests): 066cdbd, 91c8ca4, 45d4eab, 5981c27, 42f7a51, fede0b8. Context and unwinding
+  fixes for ARM64EC. They have not been tested one by one. **Upstream FEX**: 0188aff, 430bc73.
+- `tests/cpus.c`: GetSystemInfo reported 11 processors on this Mac, now 10 like CPUID and the processor information (0188aff).
+- **0015, a mutex taken from its new owner.** The server gives up the mutexes of a killed thread while the thread may still run; its release then freed the mutex
+  for whoever had taken it since. `tests/shmsync-steal.c`, 3 s, 3 runs each: 3784 to 5089 times before, 0 after.
+- **0015, a wakeup lost with a killed process.** A process killed after the kernel had woken one of its threads left the next sleeper asleep for good. Sleeping
+  threads now look again after a second at the latest: in the test it goes on 0.85 s after the release; before, it slept until its own time limit of 3 s.
+  Cost: one wakeup per sleeping thread and second.
+
+Old (0001-0008) against new, in turn, 3 rounds, on the efficiency cores beside a game: ntdll's sync tests clean in all runs; kernel32's failed on the same
+timing lines in 5 of 6 runs of the old and 3 of 6 of the new build; no hang in 15 runs each of the killed-thread programs. No game has run with this build yet.
+
+The build signs `wine.app` ad hoc, and macOS refuses that one. It needs a signature with the entitlement `com.apple.developer.cross-architecture-support`.
