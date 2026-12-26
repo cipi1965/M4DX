@@ -51,11 +51,11 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 
 | Flag | Values | Default | What it does | When to use it, or the risk | Added |
 |---|---|---|---|---|---|
-| `M4DX_ECL_WIDE` | 0, 1 | 0 | The barrier between two submissions names every stage, so later draws really wait | Adds waits that can get lost. For wrong or flickering pixels: turn on this and the next four together | #360, 2026-12-25 |
-| `M4DX_COPY_TAIL` | 0, 1 | 0 | Waits survive when a command list ends with one of M4DX's own copies or clears | As above | #356, 2026-12-25 |
-| `M4DX_INPASS_SPLIT` | 0, 1 | 0 | Ends a render pass when a later draw needs what an earlier draw wrote from a shader | As above | #263, 2026-12-07 |
-| `M4DX_PASS_WAR` | 0, 1 | 0 | Ends a render pass when a later draw overwrites what an earlier one reads | As above. Incomplete without `M4DX_INPASS_SPLIT=1` | #360, 2026-12-25 |
-| `M4DX_SYNC_CHAIN` | 0, 1 | 0 | A resource transition also takes over the unmet waits of the transitions before it | As above | #360, 2026-12-25 |
+| `M4DX_ECL_WIDE` | 1, 0 | 1 | The barrier between two submissions names every stage, so later draws really wait | 0 (this and the next four) only for comparison: waits can get lost, with wrong or flickering pixels | #360, 2026-12-25 |
+| `M4DX_COPY_TAIL` | 1, 0 | 1 | Waits survive when a command list ends with one of M4DX's own copies or clears | As above | #356, 2026-12-25 |
+| `M4DX_INPASS_SPLIT` | 1, 0 | 1 | Ends a render pass when a later draw needs what an earlier draw wrote from a shader | As above | #263, 2026-12-07 |
+| `M4DX_PASS_WAR` | 1, 0 | 1 | Ends a render pass when a later draw overwrites what an earlier one reads | As above. Belongs together with `M4DX_INPASS_SPLIT` | #360, 2026-12-25 |
+| `M4DX_SYNC_CHAIN` | 1, 0 | 1 | A resource transition also takes over the unmet waits of the transitions before it | As above | #360, 2026-12-25 |
 | `M4DX_BARRIERS` | full, always, novis, none | full | Which barriers are sent to the GPU | `always` is slow and safe, for finding a missing barrier. **UNSAFE:** `novis`, `none` | #71, 2026-12-04 |
 | `M4DX_BARRIER_RELAX` | 1, 0, or letters of `qcf` | 1 | Leaves out barriers that order nothing new | 0 adds them back: slower, for narrowing down a wrong picture | #308, 2026-12-12 |
 | `M4DX_BARRIER_STAGES` | narrow, full | narrow | Vertex work waits only where vertex shaders read something | `full` adds waits, for narrowing down a wrong picture | #204, 2026-12-05 |

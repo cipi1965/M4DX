@@ -278,3 +278,8 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
 - Recorded frames, M2 Pro 16-core GPU, macOS 27.2.1, GPU time: Satisfactory hub -8.0 % +- 0.5, first save -8.5 % +- 0.2, Artisan +0.1 % +- 0.2. HZD and Hellblade: nothing to join.
 - Needs the five sync switches of #360, otherwise it stays off with one line in the log. Two timestamps inside one joined pass read the same value (difference 0).
 - Not a default: live, more finished pictures were put up late. Details: research/timestamp_pass.md.
+
+## 2026-12-26: the wait fixes are the default
+- `M4DX_ECL_WIDE`, `COPY_TAIL`, `INPASS_SPLIT`, `PASS_WAR` and `SYNC_CHAIN` are on; `=0` is for comparison only. Four act only where the resource states or the draws of a pass show the
+  pattern, `ECL_WIDE` always names all stages. `sync_fuzz_order_default`: programs that lack an order 353 -> 0 of 3000, also with `FUZZ_DOC=1` (Metal as documented).
+- Cost measured before (research/lost_waits.md): GPU none to 0.6 %. Still missing: a run of each game with the defaults.
