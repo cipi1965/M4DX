@@ -1529,6 +1529,15 @@ fn spec_miss_why(carried: bool, actual: &ChunkIn, guess: &ChunkIn) -> &'static s
 
 }
 
+impl Drop for Queue {
+    /// Ends the queue's submit thread, which waits for ops and holds only a weak reference. The lock: it may be between its
+    /// last look at the reference count and the wait.
+    fn drop(&mut self) {
+        drop(self.deferred.st.lock().unwrap_or_else(|e| e.into_inner()));
+        self.deferred.cv.notify_all();
+    }
+}
+
 thread_local! {
     /// Encoders of application work begun on this thread (Sync::app/pass, full_barrier): the queue thread's
     /// chunk size (M4DX_QUEUE_CHUNK).
@@ -8787,6 +8796,21 @@ mod tests {
         r.list(&l);
         let zeros = r.dev.null_vertices().unwrap();
         assert_eq!(INDEX_BUFFERS.with(|v| v.borrow().clone()), [(zeros, 4), (zeros, 4), (va, 64)]);
+    }
+
+    /// No GPU work: the queued call has no lists.
+    #[test]
+    fn a_dropped_queue_ends_its_submit_thread() {
+        let q = Arc::new(Queue::create(&Arc::new(Device::create().expect("device"))).expect("queue"));
+        q.enqueue(DeferredOp::Submit(Vec::new()));
+        q.drain();
+        let d = Arc::downgrade(&q.deferred);
+        drop(q);
+        let t = std::time::Instant::now();
+        while d.strong_count() != 0 {
+            assert!(t.elapsed().as_secs() < 5, "the submit thread is still there");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     #[test]

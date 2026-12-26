@@ -112,6 +112,9 @@ struct TimelineState {
     /// (`take_unsignalled_forwards`): each is signalled on the GPU at most once.
     registered: u64,
     gpu_signalled: u64,
+    /// A thread is landing forwards it took off `fwd` (`complete`). Only one at a time, and it takes what becomes due
+    /// meanwhile, so fence values become visible in the order of their Signals.
+    landing: bool,
 }
 
 impl Timeline {
@@ -168,27 +171,39 @@ impl Timeline {
             done += 1;
         }
         self.done.store(done, Ordering::Release);
-        let mut ready = Vec::new();
-        while st.fwd.front().is_some_and(|f| f.at <= done) {
-            ready.extend(st.fwd.pop_front());
+        if st.landing {
+            return; // that thread lands the forwards due now too, after its own
         }
-        drop(st);
-        // Forwards first: a `wait` that returns (a rewind's wait_idle) finds them landed.
-        for f in ready {
-            // The GPU signal that took this forward over has landed already: an app may have seen the value and rewound the
-            // fence before this feedback came, and must not get the old value back.
-            let late = f.gpu_at != 0 && self.ev.signaledValue() >= f.gpu_at;
-            crate::device::Fence::forward_landed(&f.fence, f.value, late);
+        st.landing = true;
+        loop {
+            let done = self.done.load(Ordering::Relaxed);
+            let mut ready = Vec::new();
+            while st.fwd.front().is_some_and(|f| f.at <= done) {
+                ready.extend(st.fwd.pop_front());
+            }
+            if ready.is_empty() {
+                // Forwards first: a `wait` that returns (a rewind's wait_idle) finds them landed.
+                self.landed.store(done, Ordering::Release);
+                st.landing = false;
+                self.cv.notify_all();
+                return;
+            }
+            drop(st);
+            for f in ready {
+                // The GPU signal that took this forward over has landed already: an app may have seen the value and rewound the
+                // fence before this feedback came, and must not get the old value back.
+                let late = f.gpu_at != 0 && self.ev.signaledValue() >= f.gpu_at;
+                crate::device::Fence::forward_landed(&f.fence, f.value, late);
+            }
+            st = self.lock();
         }
-        self.landed.fetch_max(done, Ordering::AcqRel);
-        let _g = self.lock();
-        self.cv.notify_all();
     }
 
-    /// Sets the fence's shared event to `value` once this timeline reaches `at` (at once if it has).
+    /// Sets the fence's shared event to `value` once this timeline reaches `at` (at once if it has and every forward
+    /// before this one has landed; `landed` only changes under the lock).
     pub fn forward(&self, at: u64, f: FenceTarget, value: u64) {
         let mut st = self.lock();
-        if self.done.load(Ordering::Acquire) >= at {
+        if self.landed.load(Ordering::Acquire) >= at {
             drop(st);
             crate::device::Fence::forward_landed(&f, value, false);
             return;
@@ -208,6 +223,11 @@ impl Timeline {
     /// Wait), could land after another queue had taken the fence higher and lower it again.
     pub fn take_unsignalled_forwards(&self, at: u64) -> Vec<(FenceTarget, u64)> {
         let mut st = self.lock();
+        // Forwards being landed are off the list, so the GPU signals encoded next could overtake them: a few µs at most (it
+        // takes fence locks only, and callers hold none).
+        while st.landing {
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
         let skip = st.fwd.len().saturating_sub((st.registered - st.gpu_signalled) as usize);
         st.gpu_signalled = st.registered;
         let mut out: Vec<(FenceTarget, u64)> = Vec::new();

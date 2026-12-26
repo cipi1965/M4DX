@@ -513,16 +513,7 @@ unsafe extern "C" fn fence_wait(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_fence_wait_params| {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
         let ms = if p.timeout_ms == u32::MAX { u64::MAX } else { p.timeout_ms as u64 };
-        // A rewind during the wait swaps the event (and releases the old one): wait again on the new one.
-        stats::timed(stats::FENCE_WAIT, || loop {
-            let e = f.event();
-            let reached = e.waitUntilSignaledValue_timeoutMS(p.value, ms);
-            let current = f.event();
-            if !reached || std::ptr::eq(&*e, &*current) || current.signaledValue() >= p.value {
-                p.reached = (reached && current.signaledValue() >= p.value) as u32;
-                break;
-            }
-        });
+        p.reached = stats::timed(stats::FENCE_WAIT, || f.cpu_wait(p.value, ms)) as u32;
         timestamps::drain();
         if p.reached != 0 { STATUS_SUCCESS } else { STATUS_TIMEOUT }
     })
