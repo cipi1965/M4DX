@@ -23,7 +23,7 @@ M4DX reads its flags while the game starts. After a change, quit the game and st
 
 - **In a launcher script:** put `export M4DX_HDR=1` before the line that starts the game. If the game is started through Steam, quit Steam first: a Steam that is already running passes on its old settings.
 
-To go back to the default, remove the flag. Where the grid says "any value", even `0` turns the flag on.
+To go back to the default, remove the flag. Where the grid says "any value", even `0` turns the flag on; everywhere else `0` is off.
 
 ## Flags you may want
 
@@ -77,7 +77,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 | `M4DX_GPU_EVENT_WAITS` | 1 | off | Queue waits go back to non-shared events, as before #367. For measuring only | **UNSAFE:** the game can stand still for 4 s, and work behind the wait then runs too early | #367, 2026-12-25 |
 | `M4DX_FORWARD_ORDER` | 1, 0 | 1 | A fence signal goes out only after the queue's older ones | **UNSAFE:** 0 | #291, 2026-12-08 |
 | `M4DX_LIST_SYNC` | 0, 1 | 0 | Every command list waits for all earlier work | 1 is slow; shows whether a fault is missing synchronisation | #169, 2026-12-05 |
-| `M4DX_SYNC` | any value | not set | Waits for the GPU after every submission | Very slow; for the same question | #26, 2026-12-04 |
+| `M4DX_SYNC` | 0, 1 | 0 | Waits for the GPU after every submission | Very slow; for the same question | #26, 2026-12-04 |
 | `M4DX_TEX_ZERO` | 1, 0 | 1 | Clears new colour and depth targets once | 0 can show garbage or leave the picture black | #338, 2026-12-23 |
 | `M4DX_CALL_POOL` | 1, 0 | 1 | Frees Metal's temporary objects after every call | **UNSAFE:** 0 can break GPU waits, in other programs too | #258, 2026-12-07 |
 | `M4DX_SAMPLER_REDUCTION` | 1, 0 | 1 | Minimum and maximum samplers | 0 filters them as ordinary samplers: wrong results | #150, 2026-12-05 |
@@ -210,24 +210,24 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 | Flag | Values | Default | What it does | When to use it, or the risk | Added |
 |---|---|---|---|---|---|
 | `M4DX_FAULTLOG` | on, 0, or a file | on | Keeps a history of GPU memory and writes it after a GPU error or a stall (`~/Library/Caches/M4DX/gpufault`) | Attach the file to a bug report. Costs next to nothing | #337, 2026-12-23 |
-| `M4DX_STATS` | any value, 2 | not set | Counters every 2 seconds. 2: also time per operation | Small processor cost | #71, 2026-12-04 |
+| `M4DX_STATS` | 0, 1, 2 | 0 | Counters every 2 seconds. 2: also time per operation | Small processor cost | #71, 2026-12-04 |
 | `M4DX_STATS_OPS` | 1 | 0 | Time per operation, with `M4DX_STATS` | As above | #196, 2026-12-05 |
 | `M4DX_STATS_CALLS` | 1 | 0 | Counts Metal calls, with `M4DX_STATS` | As above | #253, 2026-12-07 |
 | `M4DX_STATS_GPUFREQ` | 1 | 0 | GPU clock, with `M4DX_STATS` | As above | #241, 2026-12-06 |
 | `M4DX_PASSLOG` | file | not set | Every pass and barrier, for `tools/replay/passlog.py` | Slows the game and grows fast | #189, 2026-12-05 |
-| `M4DX_TRACE` | any value | not set | Text log of M4DX's work | Slow | #17, 2026-12-04 |
-| `M4DX_TRACE_VIEW` | any value | not set | Logs the window's views |  | #71, 2026-12-04 |
+| `M4DX_TRACE` | 0, 1 | 0 | Text log of M4DX's work | Slow | #17, 2026-12-04 |
+| `M4DX_TRACE_VIEW` | 0, 1 | 0 | Logs the window's views |  | #71, 2026-12-04 |
 | `M4DX_IDLE_PROBE` | 0, 1, 2, 3 | 0 | Finds out what the GPU was waiting for. 2 and 3 say more |  | #235, 2026-12-06 |
 | `M4DX_IDLE_PROBE_US` | microseconds | 20 | Shortest gap it counts | With `M4DX_IDLE_PROBE` | #235, 2026-12-06 |
 | `M4DX_WAIT_CHECK` | 0, 1 | 0 | Reports queue waits that never end | Changes the timing | #257, 2026-12-07 |
 | `M4DX_PRESENT_LOG` | 0, 1 | 0 | When pictures reached the display, and how many never did |  | #314, 2026-12-13 |
 | `M4DX_PRESENT_TRACE` | 0, 1 | 0 | Display timing every 2 seconds |  | #260, 2026-12-18 |
-| `M4DX_PRESENT_TRACE_PRES` | any value | not set | Adds the presentation layer to it | With `M4DX_PRESENT_TRACE` | #260, 2026-12-18 |
+| `M4DX_PRESENT_TRACE_PRES` | 0, 1 | 0 | Adds the presentation layer to it | With `M4DX_PRESENT_TRACE` | #260, 2026-12-18 |
 | `M4DX_PRESENT_VERIFY` | 0, 1 | 0 | Checks that frames are shown in order | Test programs only | #237, 2026-12-06 |
 | `M4DX_HDR_LOG` | 0, 1 | 0 | Logs HDR decisions |  | #312, 2026-12-13 |
 | `M4DX_NGX_LOG` | 0, 1 | 0 | Logs the DLSS bridge |  | #331, 2026-12-23 |
 | `M4DX_RT_COMPRESS_LOG` | 0, 1 | 0 | Logs every decision of `M4DX_RT_COMPRESS` |  | #292, 2026-12-08 |
-| `M4DX_VERIFY_COPIES` | any value | not set | Compares copies with their source | Very slow | #26, 2026-12-04 |
+| `M4DX_VERIFY_COPIES` | 0, 1 | 0 | Compares copies with their source | Very slow | #26, 2026-12-04 |
 | `M4DX_CAPTURE` | folder | not set | Records frames for `m4dx-replay` | Large files; contains the game's data, don't share it | #176, 2026-12-05 |
 | `M4DX_CAPTURE_START` | number | 600 | First recorded frame | With `M4DX_CAPTURE` | #176, 2026-12-05 |
 | `M4DX_CAPTURE_FRAMES` | number | 60 | How many | With `M4DX_CAPTURE` | #176, 2026-12-05 |
@@ -235,9 +235,9 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 | `M4DX_CAPTURE_FRAME` | number | not set | Saves this one frame as a picture |  | #21, 2026-12-04 |
 | `M4DX_DUMP_TEXTURES` | folder | not set | Also saves all textures of one size | With `M4DX_CAPTURE_FRAME` | #26, 2026-12-04 |
 | `M4DX_DUMP_SIZE` | WxH | size of the picture | That size | With `M4DX_DUMP_TEXTURES` | #26, 2026-12-04 |
-| `M4DX_DUMP_REFLECTION` | any value | not set | Prints what the shader converter reports |  | #17, 2026-12-04 |
+| `M4DX_DUMP_REFLECTION` | 0, 1 | 0 | Prints what the shader converter reports |  | #17, 2026-12-04 |
 | `M4DX_SHADER_DUMP` | existing folder | not set | Saves the game's shaders | Don't share them | #26, 2026-12-04 |
-| `M4DX_SO_GS_DUMP` | any value | not set | Prints geometry shaders changed for stream output | Don't share them | #146, 2026-12-05 |
+| `M4DX_SO_GS_DUMP` | 0, 1 | 0 | Prints geometry shaders changed for stream output | Don't share them | #146, 2026-12-05 |
 | `M4DX_SHADER_REPLACE` | folder | not set | Uses shaders from this folder instead | Changes the picture | #26, 2026-12-04 |
 | `M4DX_TYPED_PAD_DUMP` | existing folder | not set | Saves shaders before and after M4DX's corrections | Don't share them | #142, 2026-12-05 |
 | `M4DX_MSC_DUMP` | folder | not set | Saves converted shaders and lists of them | Don't share them | #252, 2026-12-07 |
@@ -255,7 +255,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 | `M4DX_DIAG_STALL_FILE` | Windows path | not set | One pause as soon as this file exists | To provoke a hitch | #281, 2026-12-08 |
 | `M4DX_DIAG_STALL_MS` | milliseconds | 3000 | Length of that pause | With `M4DX_DIAG_STALL_FILE` | #281, 2026-12-08 |
 | `M4DX_ALLOW_MIXED_BUILDS` | 0, 1 | 0 | Lets the Windows and macOS halves come from different builds | Development only; can crash | #183, 2026-12-05 |
-| `M4DX_STEREO_LOG` | any value | not set | 3D log |  | #276, 2026-12-07 |
+| `M4DX_STEREO_LOG` | 0, 1 | 0 | 3D log |  | #276, 2026-12-07 |
 | `M4DX_STEREO_DEBUG` | 0, 1, 5, 8 | 0 | Shows shift, menu mask or snapshots instead of the picture |  | #275, 2026-12-07 |
 | `M4DX_STEREO_TRACE` | number | not set | Logs the passes of every n-th frame |  | #273, 2026-12-07 |
 | `M4DX_STEREO_TRACE_PATH` | path prefix | /tmp/m4dx-stereo-trace | Where to | With `M4DX_STEREO_TRACE` | #273, 2026-12-07 |
@@ -269,7 +269,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 | `M4DX_STEREO_COMPARE_COUNT` | number | 1 | How many frames | With `M4DX_STEREO_COMPARE` | #325, 2026-12-19 |
 | `M4DX_STEREO_COMPARE_EVERY` | number | 1 | Every n-th frame | With `M4DX_STEREO_COMPARE` | #325, 2026-12-19 |
 | `M4DX_STEREO_COMPARE_TRIGGER` | file | not set | Starts once this file exists | With `M4DX_STEREO_COMPARE` | #325, 2026-12-19 |
-| `M4DX_STEREO_COMPARE_TWINS` | any value | not set | Also saves the textures of both eyes | With `M4DX_STEREO_COMPARE` | #325, 2026-12-19 |
+| `M4DX_STEREO_COMPARE_TWINS` | 0, 1 | 0 | Also saves the textures of both eyes | With `M4DX_STEREO_COMPARE` | #325, 2026-12-19 |
 | `M4DX_STEREO_COMPARE_MAX_MB` | MB | 4096 | Memory limit | With `M4DX_STEREO_COMPARE` | #345, 2026-12-25 |
 | `M4DX_STEREO_COMPARE_PATH` | path prefix | /tmp/m4dx-stereo-compare | Where to | With `M4DX_STEREO_COMPARE` | #295, 2026-12-09 |
 
