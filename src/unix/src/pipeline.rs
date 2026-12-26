@@ -384,6 +384,27 @@ fn border_ranges(r: &[wire::m4dx_root_range], v: &mut Vec<IRDescriptorRange1>) {
     }
 }
 
+/// The hidden ranges of the UAV_READS rewrite (dxilconv::rw::UAV_READS): each UAV range of a table again as an SRV range in
+/// register space + UAV_READS_SPACE, over the same descriptors. Flags: without a data flag a UAV range is DATA_VOLATILE
+/// but an SRV range is static while set, so that one is spelled out.
+fn uav_read_ranges(r: &[wire::m4dx_root_range], v: &mut Vec<IRDescriptorRange1>) {
+    let mut next = 0u32; // resolves D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND
+    for d in r {
+        let off = if d.offset == u32::MAX { next } else { d.offset };
+        next = if d.count == u32::MAX { u32::MAX } else { off.saturating_add(d.count) };
+        if d.type_ == 1 && d.space < crate::dxilconv::rw::BORDER_SPACE {
+            v.push(IRDescriptorRange1 {
+                RangeType: IRDescriptorRangeTypeSRV,
+                NumDescriptors: msc::range_count(d.base_register, d.count),
+                BaseShaderRegister: d.base_register,
+                RegisterSpace: d.space + crate::dxilconv::rw::UAV_READS_SPACE,
+                Flags: if d.flags & 0xe == 0 { d.flags | 2 } else { d.flags } as _,
+                OffsetInDescriptorsFromTableStart: off,
+            });
+        }
+    }
+}
+
 /// Creates the sampler states of a root signature's static samplers and the descriptor table MSC
 /// reads them from: per sampler { gpuResourceID, 0, MipLODBias bits }.
 fn static_sampler_table(device: &Arc<Device>, samplers: &[wire::m4dx_static_sampler]) -> Result<(crate::device::Buffer, Vec<crate::device::Sampler>), String> {
@@ -423,6 +444,7 @@ impl RootSig {
         let samplers: &[wire::m4dx_static_sampler] = slice(p.samplers, p.sampler_count);
         let mut ir_ranges: Vec<Vec<IRDescriptorRange1>> = Vec::new();
         let border = crate::dxilconv::rewrite_flags() & crate::dxilconv::rw::CUSTOM_BORDER != 0;
+        let uav_reads = crate::dxilconv::rewrite_flags() & crate::dxilconv::rw::UAV_READS != 0;
         for rp in params {
             let mut v = Vec::new();
             if rp.type_ == 0 {
@@ -439,6 +461,9 @@ impl RootSig {
                 }
                 if border {
                     border_ranges(r, &mut v);
+                }
+                if uav_reads {
+                    uav_read_ranges(r, &mut v);
                 }
             }
             ir_ranges.push(v);
@@ -858,9 +883,9 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     let roots = match rootsig {
         Some(r) => r.root_descriptors(),
         None => {
-            // Both need the root signature: raw bounds its root descriptors, custom borders its
-            // hidden table ranges.
-            flags &= !(crate::dxilconv::rw::RAW_BOUNDS | crate::dxilconv::rw::RAW_LITE | crate::dxilconv::rw::CUSTOM_BORDER);
+            // These need the root signature: raw bounds its root descriptors, custom borders and UAV reads
+            // their hidden table ranges.
+            flags &= !(crate::dxilconv::rw::RAW_BOUNDS | crate::dxilconv::rw::RAW_LITE | crate::dxilconv::rw::CUSTOM_BORDER | crate::dxilconv::rw::UAV_READS);
             Vec::new()
         }
     };
@@ -1822,5 +1847,27 @@ impl ComputePipeline {
             uav,
             srv,
         })
+    }
+}
+
+#[cfg(test)]
+mod uav_reads_tests {
+    use super::*;
+
+    /// Only UAV ranges are repeated, at the offset they have in the table (OFFSET_APPEND resolved), volatile unless told otherwise.
+    #[test]
+    fn uav_ranges_again_as_srvs() {
+        let range = |type_, base_register, space, count, flags, offset| {
+            // SAFETY: a plain-data wire record.
+            let mut r: wire::m4dx_root_range = unsafe { std::mem::zeroed() };
+            (r.type_, r.base_register, r.space, r.count, r.flags, r.offset) = (type_, base_register, space, count, flags, offset);
+            r
+        };
+        let mut v = Vec::new();
+        uav_read_ranges(&[range(1, 0, 0, 2, 0, u32::MAX), range(0, 0, 0, 1, 0, u32::MAX), range(1, 3, 1, 4, 8, u32::MAX), range(1, 9, 2, 1, 1, 20)], &mut v);
+        let got: Vec<_> = v.iter().map(|r| (r.BaseShaderRegister, r.RegisterSpace, r.NumDescriptors, r.Flags as u32, r.OffsetInDescriptorsFromTableStart)).collect();
+        let s = crate::dxilconv::rw::UAV_READS_SPACE;
+        assert_eq!(got, [(0, s, 2, 2, 0), (3, s + 1, 4, 8, 3), (9, s + 2, 1, 3, 20)]);
+        assert!(v.iter().all(|r| r.RangeType == IRDescriptorRangeTypeSRV));
     }
 }

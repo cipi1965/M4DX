@@ -162,6 +162,9 @@ check layertest-passthru env M4DX_GS_PASSTHRU=1 "$RUN" "$T/layertest.exe" "Z:$RO
 check nullviewtest  "$RUN" "$T/nullviewtest.exe"
 check typedtest     "$RUN" "$T/typedtest.exe" "Z:$ROOT/tests/typed"
 check typedtest-unaligned env TYPED_FIRST=7 "$RUN" "$T/typedtest.exe" "Z:$ROOT/tests/typed"
+# Typed-buffer UAVs that shaders only read, as MSC converts them and as SRVs (M4DX_UAV_READS=1).
+check uavreadtest   env M4DX_UAV_READS=0 "$RUN" "$T/uavreadtest.exe" "Z:$ROOT/tests/uavread"
+check uavreadtest-srv env M4DX_UAV_READS=1 "$RUN" "$T/uavreadtest.exe" "Z:$ROOT/tests/uavread"
 check bctest        "$RUN" "$T/bctest.exe" "Z:$ROOT/tests/bc"
 check packtest      "$RUN" "$T/packtest.exe" "Z:$ROOT/tests/pack"
 check gathertest    "$RUN" "$T/gathertest.exe" "Z:$ROOT/tests/gather"
