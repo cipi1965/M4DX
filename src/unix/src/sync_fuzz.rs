@@ -1381,21 +1381,18 @@ fn all_ordered(vertex: u64) {
     assert!(failing.is_empty(), "{} programs with a missing order", failing.len());
 }
 
-/// The shipped defaults: expected failures. The programs with a missing order are the known ones (research/lost_waits.md),
-/// as many as before, and the four switches fix each. A change of the default encoding that loses one more, or fewer, shows here.
+/// The shipped defaults, without this file's own switches: no program lacks an order. (353 did until 2026-12-26, when the wait fixes became
+/// the default: research/lost_waits.md.)
 #[test]
 fn sync_fuzz_order_default() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    if env("FUZZ_ENV", 0) != 0 || copy_tail() || sync_chain() || pass_war() || inpass_split() || env("FUZZ_DOC", 0) != 0 {
+    if env("FUZZ_ENV", 0) != 0 || !(copy_tail() && sync_chain() && pass_war() && inpass_split()) || env("FUZZ_DOC", 0) != 0 {
         return println!("skipped: not the shipped defaults");
     }
     let known = order(3000, false, 0).len();
-    println!("expected failures: {known} of 3000 programs lack an order with the defaults (known: {KNOWN_DEFAULT})");
-    assert_eq!(known, KNOWN_DEFAULT, "a wait was lost or gained in the default encoding: if gained, lower KNOWN_DEFAULT");
+    println!("{known} of 3000 programs lack an order with the defaults");
+    assert_eq!(known, 0, "a wait was lost in the default encoding");
 }
-/// Of seeds 1..=3000, 24 operations (main 6aa486a and since).
-const KNOWN_DEFAULT: usize = 353;
-
 /// The seeds of the programs with a missing order.
 fn order(runs: u64, reduced: bool, vertex: u64) -> Vec<u64> {
     let Some(w) = World::new() else {

@@ -1751,14 +1751,14 @@ fn new_cenc(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &'static str) -> Op
     cb.computeCommandEncoder()
 }
 
-/// M4DX_ECL_WIDE=1 (opt-in): the ExecuteCommandLists barrier names every stage on both of its sides. Without it its two
+/// M4DX_ECL_WIDE (on since 2026-12-26; `=0` for comparison): the ExecuteCommandLists barrier names every stage on both of its sides. Without it its two
 /// barriers meet in the compute stages of an encoder that is mostly empty, and Metal doesn't combine barriers through a
 /// stage without work: on an M2 Pro the next call's vertex shaders then don't wait for the calls before
 /// (research/lost_waits.md, bench/relaybarrier.m). The same for the barrier at the end of a list encoded on its own
 /// (`encode_tail_barrier`) and for the encoders around MetalFX's scaler (upscale.rs).
 fn ecl_wide() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("M4DX_ECL_WIDE").is_ok_and(|v| v.trim() == "1"))
+    *V.get_or_init(|| std::env::var("M4DX_ECL_WIDE").map_or(true, |v| v.trim() != "0"))
 }
 
 pub(crate) fn ecl_stages() -> MTLStages {
@@ -8388,7 +8388,7 @@ fn narrow_stages() -> bool {
 /// exactly.
 fn inpass_split() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    test_switches() || *V.get_or_init(|| std::env::var("M4DX_INPASS_SPLIT").is_ok_and(|v| v.trim() == "1"))
+    test_switches() || *V.get_or_init(|| std::env::var("M4DX_INPASS_SPLIT").map_or(true, |v| v.trim() != "0"))
 }
 
 /// M4DX_PASS_KEEP=1 (the default): a resource transition recorded while a render pass is open, that no draw
@@ -8423,14 +8423,14 @@ fn clear_fold_mode() -> u8 {
     } * defer_clears() as u8)
 }
 
-/// M4DX_COPY_TAIL=1 (opt-in): a copy, UAV clear or another pass of M4DX's own at the
+/// M4DX_COPY_TAIL (on since 2026-12-26; `=0` for comparison): a copy, UAV clear or another pass of M4DX's own at the
 /// end of a list doesn't drop what the list hands on (SyncTail, Sync::tail). M4DX makes everything later wait for such
 /// a pass, but only within the list (SyncTail leaves its own waits out), and forgot what that wait covered: barriers
 /// recorded before it, render targets written, deferred geometry waits and UAV accesses (HeldTail). The encoding inside
 /// a list stays the same.
 fn copy_tail() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    test_switches() || *V.get_or_init(|| std::env::var("M4DX_COPY_TAIL").is_ok_and(|v| v.trim() == "1"))
+    test_switches() || *V.get_or_init(|| std::env::var("M4DX_COPY_TAIL").map_or(true, |v| v.trim() != "0"))
 }
 
 fn clear_batch() -> bool {
@@ -8513,11 +8513,11 @@ fn relax(bit: u8) -> bool {
     v & bit != 0 && barrier_mode() == 0 && !list_sync_full()
 }
 
-/// M4DX_SYNC_CHAIN=1 (opt-in): a transition also waits for what the resource's
+/// M4DX_SYNC_CHAIN (on since 2026-12-26; `=0` for comparison): a transition also waits for what the resource's
 /// transitions before it waited for, where no work has taken that wait yet (Unmet).
 fn sync_chain() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    test_switches() || *V.get_or_init(|| std::env::var("M4DX_SYNC_CHAIN").is_ok_and(|v| v.trim() == "1"))
+    test_switches() || *V.get_or_init(|| std::env::var("M4DX_SYNC_CHAIN").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Draws after a transition to `after` may write the resource from their shaders or as stream output. COMMON: a buffer is
@@ -8526,14 +8526,14 @@ fn uav_writable(after: u32) -> bool {
     after == 0 || after & (0x8 | 0x100) != 0
 }
 
-/// M4DX_PASS_WAR=1 (opt-in): ends a render pass where one of its draws may write as a
+/// M4DX_PASS_WAR (on since 2026-12-26; `=0` for comparison): ends a render pass where one of its draws may write as a
 /// UAV what an earlier one reads (a pass continued from the previous list, or vertex shaders on both sides), and where
 /// one may read in the vertex shader what an earlier one wrote (after more than one transition, or some lists later).
 /// Incomplete on its own: a pass whose draws already wrote UAVs is left to M4DX_INPASS_SPLIT=1, which ends it at the
 /// barrier. Use the two together only.
 fn pass_war() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    test_switches() || *V.get_or_init(|| std::env::var("M4DX_PASS_WAR").is_ok_and(|v| v.trim() == "1"))
+    test_switches() || *V.get_or_init(|| std::env::var("M4DX_PASS_WAR").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Unmet entries kept at most (Sync::note_unmet).
