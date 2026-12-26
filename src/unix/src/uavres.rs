@@ -154,10 +154,22 @@ impl Registry {
         found
     }
 
+    /// `buffer_at` as (start, end, cpu), with the last answer in `last`: a draw's tables are nearly always in one heap. It is
+    /// kept only if no aliasing buffer overlaps it, so it gives the same answers.
+    fn range_at(&self, va: u64, last: &mut Option<(u64, u64, u64)>) -> Option<(u64, u64, u64)> {
+        if let Some(l) = last.filter(|l| l.0 <= va && va < l.1) {
+            return Some(l);
+        }
+        let (_, start, end, cpu) = self.buffer_at(va)?;
+        if !self.aliased.iter().any(|&(s, e, ..)| s < end && start < e) {
+            *last = Some((start, end, cpu));
+        }
+        Some((start, end, cpu))
+    }
+
     /// The descriptor at `p` (MSC's IRDescriptorTableEntry: GPU address, texture view ID, metadata): its
     /// resource, or with `raw` its view ID; u64::MAX for nothing (null, or a buffer with `raw`), None if unknown.
-    /// Descriptor heaps are write-combined, so every word read is slow (bench/descread.m): the ID first, the
-    /// address only when there is no ID.
+    /// The ID first, the address only when there is no ID.
     ///
     /// # Safety
     /// `p` points to at least two readable u64.
@@ -209,6 +221,7 @@ fn resolve_with(u: &UavUse, sig_hash: u64, data: &[u8], out: &mut Vec<u64>, raw:
     }
     let rd64 = |o: u32| data.get(o as usize..o as usize + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
     let r = reg().read().unwrap();
+    let mut last = None;
     for s in &u.slots {
         let key = match *s {
             UavSlot::Root(off) => match rd64(off) {
@@ -220,7 +233,7 @@ fn resolve_with(u: &UavUse, sig_hash: u64, data: &[u8], out: &mut Vec<u64>, raw:
             UavSlot::Table(off, index) => (|| {
                 let table = rd64(off)?;
                 let va = table.checked_add(index as u64 * 24)?;
-                let (_, start, end, cpu) = r.buffer_at(va)?;
+                let (start, end, cpu) = r.range_at(va, &mut last)?;
                 if cpu == 0 || va + 24 > end {
                     return None;
                 }
@@ -242,6 +255,18 @@ fn resolve_with(u: &UavUse, sig_hash: u64, data: &[u8], out: &mut Vec<u64>, raw:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembered_range_gives_the_same_answers() {
+        let mut r = Registry::default();
+        r.vas.insert(0x1000, (0x2000, 1, 0x10));
+        r.vas.insert(0x3000, (0x4000, 2, 0x20));
+        r.aliased.push((0x3800, 0x3900, 3, 0x30));
+        let mut last = None;
+        for va in [0x1000, 0x1800, 0x1fff, 0x2000, 0x3000, 0x3800, 0x3900, 0x1000, 0xfff, 0x3fff] {
+            assert_eq!(r.range_at(va, &mut last), r.buffer_at(va).map(|b| (b.1, b.2, b.3)), "{va:#x}");
+        }
+    }
 
     #[test]
     fn buffer_lookup() {
