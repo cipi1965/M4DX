@@ -867,6 +867,7 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     if !opts.cull_to_clip {
         flags &= !crate::dxilconv::rw::CULL_TO_CLIP;
     }
+    flags = crate::dxilconv::flags_for(flags, code);
     match opts.rt_samples {
         Some(n) if flags & crate::dxilconv::rw::RT_SAMPLES != 0 => flags |= crate::dxilconv::rw::rt_samples(n),
         _ => flags &= !crate::dxilconv::rw::RT_SAMPLES,

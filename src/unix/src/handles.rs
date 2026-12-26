@@ -116,6 +116,8 @@ pub(crate) unsafe fn release_now(h: u64) {
     }
     // GPU resources may still be in use by submitted work: the device frees them later.
     let device = match &obj {
+        // Its command allocators and upload memory go with it, and Metal 4 doesn't keep them for committed work.
+        Object::Queue(q) => Some(q.device.clone()),
         Object::Buffer(b) => Some(b.device.clone()),
         Object::Texture(t) => Some(t.device.clone()),
         Object::Heap(hp) => Some(hp.device.clone()),

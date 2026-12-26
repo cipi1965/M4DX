@@ -40,6 +40,7 @@ pub mod passlog;
 pub mod pipeline;
 pub mod pso_cache;
 pub mod pso_defer;
+pub mod pso_prio;
 pub mod queue;
 #[cfg(test)]
 mod queue_fuzz;
@@ -61,6 +62,7 @@ pub mod swapchain;
 pub mod texinit;
 pub mod faultlog;
 pub mod timestamps;
+pub mod tune;
 pub mod uavres;
 
 /// Debug switches read once: `env::var_os` takes a lock and copies (~95 ns under Rosetta), too
@@ -595,6 +597,7 @@ unsafe extern "C" fn pipeline_create_graphics(args: *mut c_void) -> NTSTATUS {
         let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
         let rs = if p.rootsig != 0 { unsafe { handles::rootsig(p.rootsig) } } else { None };
         let sbs_rs = stereo_sbs::enabled().then(|| rs.clone());
+        let _prio = pso_prio::raise();
         match stats::timed(stats::PSO_GRAPHICS, || pipeline::Pipeline::create(&dev, p, rs)) {
             Ok(pl) => {
                 p.pipeline = handles::into_handle(Object::Pipeline(Arc::new(pl)));
@@ -670,6 +673,7 @@ unsafe extern "C" fn pipeline_create_compute(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_pipeline_create_compute_params| {
         let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
         let rs = if p.rootsig != 0 { unsafe { handles::rootsig(p.rootsig) } } else { None };
+        let _prio = pso_prio::raise();
         match stats::timed(stats::PSO_COMPUTE, || pipeline::ComputePipeline::create(&dev, p, rs)) {
             Ok(pl) => {
                 p.pipeline = handles::into_handle(Object::ComputePipeline(Arc::new(pl)));
