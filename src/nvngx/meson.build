@@ -7,5 +7,5 @@ nvngx_dll = shared_library('nvngx', 'nvngx_main.cpp',
   link_args : ['-ldxguid'],
   vs_module_defs : 'nvngx.def',
   install : true,
-  install_dir : windows_dir,
+  install_dir : pe_install_dir,
 )

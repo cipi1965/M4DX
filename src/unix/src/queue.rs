@@ -90,8 +90,9 @@ pub struct QueueState {
     inflight: Vec<(Arc<Encoded>, u64)>,
     /// M4DX_QUEUE_THREADS: the state the chunk of a call starting at a list began with last time a
     /// call with as many lists was cut there, keyed by (lists, first list): a helper thread encodes the
-    /// chunk from it (`ChunkIn`), and the chunk is committed only if the actual state matches.
-    chunk_hist: std::collections::HashMap<(usize, usize), ChunkIn>,
+    /// chunk from it (`ChunkIn`), and the chunk is committed only if the actual state matches. With M4DX_TUNE=1
+    /// only the cuts where it usually does go to a helper (tune.rs).
+    chunk_hist: crate::tune::Cuts<ChunkIn>,
     /// M4DX_WAIT_CHECK=1: an event this queue signals right after each Wait, and its last value (`wait_check`).
     wait_probe: Option<(Mtl<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
     /// Fence events this queue encoded a Wait or Signal on, kept alive until the GPU is past the operation (`hold`).
@@ -130,6 +131,38 @@ fn nserror_text(e: &objc2_foundation::NSError, depth: usize) -> String {
         }
     }
     s
+}
+
+/// A queue the app releases while its work runs. The test moves the timeline itself: no GPU work.
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+    use crate::handles::{Object, into_handle, release};
+
+    #[test]
+    fn a_released_queue_outlives_its_work() {
+        let device = Arc::new(Device::create().expect("Metal device"));
+        let q = Arc::new(Queue::create(&device).expect("queue"));
+        let alive = Arc::downgrade(&q);
+        let tl = {
+            let st = q.lock();
+            st.submitted.store(1, std::sync::atomic::Ordering::Release); // one commit, not finished
+            q.timeline(&st)
+        };
+        unsafe { release(into_handle(Object::Queue(q))) };
+        assert!(alive.upgrade().is_some(), "freed with work still running");
+        device.reap_released();
+        assert!(alive.upgrade().is_some(), "freed by the next submit with work still running");
+        tl.complete(1);
+        device.reap_released();
+        assert!(alive.upgrade().is_none(), "kept after its work finished");
+
+        // With nothing running it goes at once.
+        let q = Arc::new(Queue::create(&device).expect("queue"));
+        let alive = Arc::downgrade(&q);
+        unsafe { release(into_handle(Object::Queue(q))) };
+        assert!(alive.upgrade().is_none(), "an idle queue is kept");
+    }
 }
 
 #[cfg(test)]
@@ -281,6 +314,19 @@ impl UploadRing {
         self.temps.push((t, retire));
     }
 
+    /// CPU-visible scratch of any size: (cpu pointer, gpu address), valid for the command buffer
+    /// being recorded.
+    fn alloc_any(&mut self, device: &Arc<Device>, size: u64, done: u64, retire: u64) -> Option<(*mut u8, u64)> {
+        if size <= UPLOAD_CHUNK {
+            return self.alloc(device, size, done, retire);
+        }
+        self.big.retain(|(_, r)| *r > done);
+        let b = Buffer::create(device, size.next_multiple_of(4096), wire::M4DX_HEAP_UPLOAD)?;
+        let r = (b.cpu_ptr as *mut u8, b.gpu_va);
+        self.big.push((b, retire));
+        Some(r)
+    }
+
     /// GPU scratch memory for staged copies: (buffer, offset), valid for the command buffer being recorded.
     fn scratch(&mut self, device: &Arc<Device>, size: u64, done: u64, retire: u64) -> Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u64)> {
         if size <= UPLOAD_CHUNK {
@@ -321,7 +367,7 @@ impl Queue {
             enc: Encoder::create(device)?,
             deferred: Arc::new(Deferred::default()),
             idle: Default::default(),
-            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, own_wait: 0, tl_signalled: 0, next_value: 0, texinit: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: std::collections::HashMap::new(), wait_probe: None, held: Vec::new() }),
+            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, own_wait: 0, tl_signalled: 0, next_value: 0, texinit: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: crate::tune::Cuts::new(crate::tune::on()), wait_probe: None, held: Vec::new() }),
         })
     }
 
@@ -1018,22 +1064,26 @@ impl Queue {
         };
         let ecl_at = |undef: crate::discard::Undef, list: usize| scan.as_ref().map(|s| crate::discard::Ecl { undef, scan: s.clone(), base: bases[list] });
         let fresh = || ChunkIn { tail: tailed.then(SyncTail::default), undef: crate::discard::Undef::default() };
+        let n = streams.len();
+        let last = ranges.len() - 1;
+        // Per chunk after the first: the start state for a helper, None if this thread encodes it (M4DX_TUNE).
+        let guesses: Vec<Option<ChunkIn>> = ranges[1..].iter().map(|r| st.chunk_hist.guess((n, r.start), fresh)).collect();
         // Every context first: once a job is queued this call must not return before taking it back.
-        let mut ctxs: Vec<EncodeContext> = Vec::with_capacity(ranges.len() - 1);
-        while ctxs.len() < ranges.len() - 1 {
+        let sent = guesses.iter().flatten().count();
+        let mut ctxs: Vec<EncodeContext> = Vec::with_capacity(sent);
+        while ctxs.len() < sent {
             match st.ctxs.iter().position(|(_, r)| *r <= done) {
                 Some(i) => ctxs.push(st.ctxs.swap_remove(i).0),
                 None => ctxs.push(EncodeContext::create(&self.device).ok_or("no encode context")?),
             }
         }
-        let n = streams.len();
-        let last = ranges.len() - 1;
-        let jobs: Vec<Arc<ChunkJob>> = ranges[1..]
+        let mut ctxs = ctxs.into_iter();
+        let jobs: Vec<Option<Arc<ChunkJob>>> = ranges[1..]
             .iter()
             .enumerate()
-            .zip(ctxs)
-            .map(|((k, r), ctx)| {
-                let guess = st.chunk_hist.get(&(n, r.start)).cloned().unwrap_or_else(fresh);
+            .zip(guesses)
+            .map(|((k, r), guess)| {
+                let (guess, ctx) = (guess?, ctxs.next()?);
                 let job = Arc::new(ChunkJob {
                     st: Mutex::new(ChunkState::Queued(ctx)),
                     cv: std::sync::Condvar::new(),
@@ -1045,7 +1095,7 @@ impl Queue {
                 });
                 let j = job.clone();
                 crate::encode_pool::helper(Box::new(move || j.run()));
-                job
+                Some(job)
             })
             .collect();
         crate::stats::count(crate::stats::QUEUE_CHUNKS, jobs.len() as u64);
@@ -1054,8 +1104,8 @@ impl Queue {
         let first = fresh();
         let mut err = self.encode_chunk_here(&mut st, &streams[ranges[0].clone()], ecl_barrier, first.tail, ecl_at(first.undef, 0), false);
         let mut back: Vec<EncodeContext> = Vec::with_capacity(jobs.len());
-        for (job, r) in jobs.iter().zip(&ranges[1..]) {
-            let taken = {
+        for (k, (job, r)) in jobs.iter().zip(&ranges[1..]).enumerate() {
+            let taken = job.as_ref().map(|job| {
                 let mut g = job.st.lock().unwrap_or_else(|e| e.into_inner());
                 if matches!(*g, ChunkState::Running) {
                     let t = std::time::Instant::now();
@@ -1066,25 +1116,37 @@ impl Queue {
                     crate::stats::add_time(crate::stats::QUEUE_PAR_WAIT, t.elapsed().as_nanos() as u64);
                 }
                 std::mem::replace(&mut *g, ChunkState::Taken)
+            });
+            let (res, ts, held) = match taken {
+                None => (None, None, None),
+                Some(ChunkState::Queued(ctx)) => {
+                    back.push(ctx);
+                    (None, None, None)
+                }
+                Some(ChunkState::Done(ctx, res, ts, held)) => {
+                    back.push(ctx);
+                    (Some(res), ts, Some(held))
+                }
+                Some(ChunkState::Running | ChunkState::Taken) => continue,
             };
-            let (ctx, res, ts, held) = match taken {
-                ChunkState::Queued(ctx) => (ctx, None, None, None),
-                ChunkState::Done(ctx, res, ts, held) => (ctx, Some(res), ts, Some(held)),
-                ChunkState::Running | ChunkState::Taken => continue,
-            };
-            back.push(ctx);
             let Ok(prev) = err else { continue };
             // What this chunk actually starts from: the previous chunk's end state.
             let input = ChunkIn { tail: prev.tail, undef: prev.undef };
-            st.chunk_hist.insert((n, r.start), input.clone());
             let here = |q: &Queue, st: &mut QueueState, input: ChunkIn| {
-                q.encode_chunk_here(st, &streams[r.clone()], false, input.tail, ecl_at(input.undef, r.start), job.last)
+                q.encode_chunk_here(st, &streams[r.clone()], false, input.tail, ecl_at(input.undef, r.start), k + 1 == last)
             };
             // M4DX_TS_MODE=cpu: the chunk's timestamp work applied in queue order, if it still holds.
-            let spec_ok = matches!(res, Some(Ok(_))) && !prev.carried && input == job.input && crate::timestamps::spec_apply(ts);
-            if matches!(res, Some(Ok(_))) && !spec_ok {
-                crate::stats::barrier_kind(Self::spec_miss_why(prev.carried, &input, &job.input), 0, 0);
+            let encoded = job.as_ref().filter(|_| matches!(res, Some(Ok(_))));
+            let spec_ok = encoded.is_some_and(|j| !prev.carried && input == j.input) && crate::timestamps::spec_apply(ts);
+            if let Some(j) = encoded.filter(|_| !spec_ok) {
+                crate::stats::barrier_kind(Self::spec_miss_why(prev.carried, &input, &j.input), 0, 0);
             }
+            // M4DX_TUNE: was the guess right, sent or not?
+            let right = !prev.carried && st.chunk_hist.expected((n, r.start), &input);
+            if job.is_none() {
+                crate::stats::count(if right { crate::stats::TUNE_KEPT_RIGHT } else { crate::stats::TUNE_KEPT_WRONG }, 1);
+            }
+            st.chunk_hist.learn((n, r.start), input.clone(), right, right && res.is_some() && !spec_ok);
             // M4DX_STATS: count the helper's encode only if it is committed.
             match held {
                 Some(h) if spec_ok => h.apply(),
@@ -2570,12 +2632,14 @@ impl Encoder {
                 }
                 wire::M4DX_OP_DRAW => {
                     let c = read::<wire::m4dx_cmd_draw>(rec)?;
+                    it.so_draw = (c.vertex_count, c.instance_count);
                     if self.prepare_draw(cb, &mut it, up, done, retire) {
                         if let Some(emu) = it.pipeline.as_ref().and_then(|p| p.emu) {
                             self.emu_draw(cb, &mut it, up, done, retire, emu, None, c.vertex_count, c.instance_count, c.start_vertex, c.start_instance)?;
                             bytes = &bytes[size..];
                             continue;
                         }
+                        it.pstats_draw(c.vertex_count, c.instance_count);
                         self.bind_draw_params(&mut it, up, done, retire, [c.vertex_count, c.instance_count, c.start_vertex, c.start_instance, 0], 0);
                         let enc = it.enc.as_ref().unwrap();
                         let t = crate::stats::ops_enabled().then(std::time::Instant::now);
@@ -2609,6 +2673,7 @@ impl Encoder {
                             }
                         }
                     }
+                    it.so_draw = (c.index_count, c.instance_count);
                     if ib.gpu_va != 0 && self.prepare_draw(cb, &mut it, up, done, retire) {
                         if let Some(emu) = it.pipeline.as_ref().and_then(|p| p.emu) {
                             let indexed = Some((index_is_32(ib.format), ib.gpu_va, c.start_index, c.base_vertex as i32));
@@ -2616,6 +2681,7 @@ impl Encoder {
                             bytes = &bytes[size..];
                             continue;
                         }
+                        it.pstats_draw(c.index_count, c.instance_count);
                         let (ty, isz) = if !index_is_32(ib.format) { (MTLIndexType::UInt16, 2u64) } else { (MTLIndexType::UInt32, 4u64) };
                         self.bind_draw_params(
                             &mut it, up, done, retire,
@@ -2899,6 +2965,11 @@ impl Encoder {
                         }
                     }
                     it.end_encoder();
+                    if c.kind == wire::M4DX_QUERY_PSTATS_BEGIN || c.kind == wire::M4DX_QUERY_PSTATS_END {
+                        self.pstats_query(cb, &mut it, up, done, retire, &c, &dst)?;
+                        bytes = &bytes[size..];
+                        continue;
+                    }
                     if c.kind == wire::M4DX_QUERY_SO_BEGIN || c.kind == wire::M4DX_QUERY_SO_END {
                         // BeginQuery snapshots the list's SO counters into the slot; EndQuery stores
                         // counters minus that snapshot.
@@ -3085,6 +3156,20 @@ impl Encoder {
                         enc.endEncoding();
                         (base, stride) = (dst, rec_w as u64 * 4);
                         src = (abuf.clone(), aoff);
+                    }
+                    // Emulated (mesh) pipelines draw the records from the CPU (emu_indirect), and emu_draw counts them.
+                    let emu = c.kind != wire::M4DX_INDIRECT_DISPATCH && it.pipeline.as_ref().is_some_and(|p| p.emu.is_some());
+                    if !it.pstats.is_empty() && c.max_count > 0 && !emu {
+                        // Records rewritten by indirect_multi have their count applied already.
+                        let count_va = if counted && base == args.gpu_va + c.args_offset + c.draw_offset as u64 {
+                            unsafe { handles::buffer(c.count_buffer) }.map_or(0, |b| b.gpu_va + c.count_offset)
+                        } else {
+                            0
+                        };
+                        let dispatch = c.kind == wire::M4DX_INDIRECT_DISPATCH;
+                        let tg = it.compute.as_ref().filter(|_| dispatch).map_or(0, |p| (p.tg_size.width * p.tg_size.height * p.tg_size.depth) as u32);
+                        let (mode, flags) = if dispatch { (2u32, 0u32) } else { (0, it.pstats_flags()) };
+                        self.pstats_indirect(cb, &mut it, up, done, retire, base, count_va, (stride / 4) as u32, c.max_count, mode, flags, tg)?;
                     }
                     if c.kind == wire::M4DX_INDIRECT_DISPATCH {
                         it.end_render();
@@ -3771,6 +3856,7 @@ impl Encoder {
                 for i in 0..n as usize {
                     let w = |k: usize| unsafe { std::ptr::read_volatile((ptr as *const u8).add(i * stride as usize + k * 4) as *const u32) };
                     let Some(emu) = emu else { break };
+                    it.so_draw = (w(0), w(1));
                     if !self.prepare_draw(&cur, &mut it, up, done, retire) {
                         break;
                     }
@@ -4447,6 +4533,10 @@ impl Encoder {
                 e
             }
         };
+        if !it.pstats.is_empty() {
+            let t = p.tg_size;
+            it.pstats_cpu[10] += c.x as u64 * c.y as u64 * c.z as u64 * (t.width * t.height * t.depth) as u64; // CSInvocations
+        }
         crate::passlog::ev(|| format!("D {:x} {}", p.hash, c.x as u64 * c.y as u64 * c.z as u64));
         crate::faultlog::dispatch(cb, p.hash, c.x as u64 * c.y as u64 * c.z as u64);
         // M4DX_BIND_DIET: not again for the pipeline the encoder has (`cpso` holds it, so its address
@@ -4548,6 +4638,96 @@ impl Encoder {
         enc.setArgumentTable(Some(&self.table));
         enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: count as _, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
         Ok(Some(wire::m4dx_cmd_set_index_buffer { gpu_va: dst, size: n as _, format: 42, ..*ib }))
+    }
+
+    /// Begin/EndQuery of a pipeline-statistics query (no encoder is open). BeginQuery zeroes the
+    /// slot and makes slot + 56 (PSInvocations) an occlusion address, so the samples render passes
+    /// count while it is active land there: Metal has no fragment-invocation counter, and passed
+    /// samples are the closest it has (no helper lanes, counts discarded and late-Z-failed pixels
+    /// out). EndQuery adds the counts known at encode time since BeginQuery.
+    #[allow(clippy::too_many_arguments)]
+    fn pstats_query(
+        &self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64, c: &wire::m4dx_cmd_write_query,
+        dst: &crate::device::Buffer,
+    ) -> Result<(), &'static str> {
+        let slot = dst.gpu_va + c.offset;
+        let words = (c.size / 8).clamp(11, 14);
+        let ps = slot + 56;
+        self.close_occlusion_segment(cb, it, up, done, retire)?;
+        let begun = it.pstats.iter().position(|q| q.0 == slot).map(|i| it.pstats.remove(i).2);
+        it.occlusion.retain(|&q| q != ps);
+        if c.kind == wire::M4DX_QUERY_PSTATS_BEGIN {
+            let n = words as usize * 8;
+            let (cpu, _) = up.alloc(&self.device, n as u64, done, retire).ok_or("upload ring")?;
+            let (chunk, off) = up.last();
+            unsafe { std::ptr::write_bytes(cpu, 0, n) };
+            let enc = new_cenc(cb, "query_pstats").ok_or("no compute encoder")?;
+            it.sync.internal(ProtocolObject::from_ref(&*enc));
+            unsafe { enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&chunk, off as _, &dst.mtl, c.offset as _, n as _) };
+            enc.endEncoding();
+            it.occlusion_seen = true;
+            it.occlusion.push(ps);
+            it.pstats.push((slot, words, it.pstats_cpu));
+        }
+        if c.kind == wire::M4DX_QUERY_PSTATS_END {
+            if let Some(begin) = begun {
+                let mut delta = [0u8; 14 * 8];
+                for i in 0..14 {
+                    delta[i * 8..i * 8 + 8].copy_from_slice(&it.pstats_cpu[i].wrapping_sub(begin[i]).to_le_bytes());
+                }
+                let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
+                let Ok(k) = k else { return Err("query kernels") };
+                let p = k.pipeline(&self.device, "pstats_add").ok_or("pstats kernel")?;
+                let (dcpu, dgpu) = up.alloc(&self.device, delta.len() as u64, done, retire).ok_or("upload ring")?;
+                unsafe { std::ptr::copy_nonoverlapping(delta.as_ptr(), dcpu, delta.len()) };
+                let mut args = [0u8; 24];
+                args[..8].copy_from_slice(&dgpu.to_le_bytes());
+                args[8..16].copy_from_slice(&slot.to_le_bytes());
+                args[16..20].copy_from_slice(&words.to_le_bytes());
+                let (acpu, agpu) = up.alloc(&self.device, 24, done, retire).ok_or("upload ring")?;
+                unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), acpu, 24) };
+                let enc = new_cenc(cb, "query_pstats").ok_or("no compute encoder")?;
+                it.sync.internal(ProtocolObject::from_ref(&*enc));
+                enc.setComputePipelineState(&p);
+                self.tset(agpu, 0);
+                enc.setArgumentTable(Some(&self.table));
+                enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
+                enc.endEncoding();
+            }
+        }
+        self.open_occlusion_segment(it, up, done, retire)
+    }
+
+    /// ExecuteIndirect while pipeline-statistics queries are active: sums the records' counts into
+    /// each active query on the GPU (clear.rs pstats_indirect), before the commands run.
+    #[allow(clippy::too_many_arguments)]
+    fn pstats_indirect(
+        &self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64, rec: u64, count: u64, stride_words: u32,
+        n: u32, mode: u32, flags: u32, tg: u32,
+    ) -> Result<(), &'static str> {
+        let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
+        let Ok(k) = k else { return Err("query kernels") };
+        let p = k.pipeline(&self.device, "pstats_indirect").ok_or("pstats kernel")?;
+        it.end_encoder();
+        let enc = new_cenc(cb, "query_pstats_indirect").ok_or("no compute encoder")?;
+        it.sync.internal(ProtocolObject::from_ref(&*enc));
+        enc.setComputePipelineState(&p);
+        for &(slot, _, _) in &it.pstats {
+            let mut a = Vec::with_capacity(48);
+            for v in [rec, slot, count] {
+                a.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in [stride_words, n, mode, it.topology, flags, tg] {
+                a.extend_from_slice(&v.to_le_bytes());
+            }
+            let (cpu, gpu) = up.alloc(&self.device, a.len() as u64, done, retire).ok_or("upload ring")?;
+            unsafe { std::ptr::copy_nonoverlapping(a.as_ptr(), cpu, a.len()) };
+            self.tset(gpu, 0);
+            enc.setArgumentTable(Some(&self.table));
+            enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
+        }
+        enc.endEncoding();
+        Ok(())
     }
 
     /// Ends the current occlusion segment: adds its sample count to every active query.
@@ -4705,6 +4885,29 @@ impl Encoder {
         addrs[8] = igpu;
         // The index buffer, for strip cuts (emu_draw); 4-byte aligned, the rest in the start index.
         addrs[9] = if it.ib.gpu_va != 0 { it.ib.gpu_va & !3 } else { igpu };
+        // An instrumented application GS stages its vertices (sogs.rs); so_gather sorts them out.
+        it.so_staging = 0;
+        if let Some(g) = p.so.as_ref().and_then(|(s, _)| s.app_gs.as_ref()) {
+            let mut max_vertices = 0u64;
+            for k in 0..4 {
+                let v = &it.so[k];
+                if v.buffer_va != 0 && v.filled_size_va != 0 && p.so.as_ref().unwrap().0.strides[k] != 0 {
+                    max_vertices = max_vertices.max(v.size / p.so.as_ref().unwrap().0.strides[k] as u64);
+                }
+            }
+            // Split draws (emu_draw) stage one instance at a time.
+            let (count, instances) = it.so_draw;
+            let instances = if p.so.as_ref().unwrap().0.split_instances { 1 } else { instances.max(1) };
+            let draw_max = (!matches!(p.emu, Some(crate::pipeline::Emu::Tessellation(_))))
+                .then(|| crate::so::gs_input_prims(it.topology, count) as u64 * instances as u64 * g.max_records as u64);
+            let cap = crate::sogs::capacity(max_vertices, draw_max);
+            let (scpu, sgpu) = up.alloc_any(&self.device, crate::sogs::staging_bytes(cap, g.record_bytes), done, retire).ok_or("SO staging")?;
+            unsafe { std::ptr::copy_nonoverlapping([0u32, 0, cap, 0].as_ptr() as *const u8, scpu, 16) };
+            addrs[10] = sgpu;
+            it.so_staging = sgpu;
+        } else {
+            addrs[10] = igpu;
+        }
         for (k, a) in addrs.iter().enumerate() {
             if let Some(&off) = rs.offsets.get(app_n + k) {
                 data[off as usize..off as usize + 8].copy_from_slice(&a.to_le_bytes());
@@ -4856,11 +5059,33 @@ impl Encoder {
         Ok(e)
     }
 
-    /// An emulated draw (prepare_draw done), plus stream output's bookkeeping. SV_PrimitiveID
-    /// restarts per instance and the GS can't see the instance, so instanced SO draws set the
-    /// info buffer's instanced flag: the GS then takes primitive slots from an atomic counter.
+    /// An emulated draw (prepare_draw done), plus stream output's bookkeeping.
     #[allow(clippy::too_many_arguments)]
     fn emu_draw(
+        &self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64, emu: crate::pipeline::Emu,
+        indexed: Option<(bool, u64, u32, i32)>, count: u32, instances: u32, start_vertex: u32, start_instance: u32,
+    ) -> Result<(), &'static str> {
+        // Instanced SO draws, one instance at a time (so.rs SoState::split_instances): SV_PrimitiveID
+        // restarts per instance and the GS can't see the instance, so this is how primitives land
+        // in instance order. The VS adds the info buffer's instance word to SV_InstanceID.
+        if instances > 1 && it.so_info != 0 && it.pipeline.as_ref().is_some_and(|p| p.so.as_ref().is_some_and(|(s, _)| s.split_instances)) {
+            for i in 0..instances {
+                if i > 0 && !self.prepare_draw(cb, it, up, done, retire) {
+                    return Ok(());
+                }
+                unsafe { std::ptr::write_unaligned((it.so_info as *mut u32).add(crate::so::INFO_INSTANCE_WORD as usize), i) };
+                self.emu_draw_one(cb, it, up, done, retire, emu, indexed, count, 1, start_vertex, start_instance + i)?;
+            }
+            return Ok(());
+        }
+        self.emu_draw_one(cb, it, up, done, retire, emu, indexed, count, instances, start_vertex, start_instance)
+    }
+
+    /// One emulated draw and its SO update. SV_PrimitiveID restarts per instance and the GS can't
+    /// see the instance, so instanced SO draws that aren't split set the info buffer's counted-slot
+    /// flag: the GS then takes primitive slots from an atomic counter (order unspecified).
+    #[allow(clippy::too_many_arguments)]
+    fn emu_draw_one(
         &self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, it: &mut Interp, up: &mut UploadRing, done: u64, retire: u64, emu: crate::pipeline::Emu,
         indexed: Option<(bool, u64, u32, i32)>, count: u32, instances: u32, start_vertex: u32, start_instance: u32,
     ) -> Result<(), &'static str> {
@@ -4878,6 +5103,7 @@ impl Encoder {
             }
             unsafe { std::ptr::write_unaligned(info.add(5), flags) };
         }
+        it.pstats_draw(count, instances);
         self.emulated_draw(it, up, done, retire, emu, indexed, count, instances, start_vertex, start_instance);
         self.so_after_draw(cb, it, up, done, retire, count, instances)
     }
@@ -4910,12 +5136,22 @@ impl Encoder {
         }
         let prims = crate::so::primitive_count(it.topology, count, instances);
         it.end_encoder();
-        let args = crate::so::update_args(filled, size, so.strides, prims, so.verts, mask, it.so_info_gpu, it.so_stats_gpu);
+        let (args, kernel) = match &so.app_gs {
+            Some(g) if it.so_staging != 0 => {
+                let mut bufs = [0u64; 4];
+                for (i, b) in bufs.iter_mut().enumerate() {
+                    *b = it.so[i].buffer_va;
+                }
+                (crate::so::gather_args(it.so_staging, filled, bufs, size, so.strides, mask, g, it.so_stats_gpu), k.gather())
+            }
+            Some(_) => return Ok(()),
+            None => (crate::so::update_args(filled, size, so.strides, prims, so.verts, mask, it.so_info_gpu, it.so_stats_gpu), k.update()),
+        };
         let (cpu, gpu) = up.alloc(&self.device, args.len() as u64, done, retire).ok_or("upload ring")?;
         unsafe { std::ptr::copy_nonoverlapping(args.as_ptr(), cpu, args.len()) };
         let enc = new_cenc(cb, "so_update").ok_or("no compute encoder")?;
         it.sync.internal(ProtocolObject::from_ref(&*enc));
-        enc.setComputePipelineState(k.update());
+        enc.setComputePipelineState(kernel);
         self.tset(gpu, 0);
         enc.setArgumentTable(Some(&self.table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
@@ -5972,6 +6208,23 @@ fn clear_neutral(op: u32) -> bool {
     )
 }
 
+/// Primitives a draw of `n` vertices assembles (D3D_PRIMITIVE_TOPOLOGY; clear.rs pstats_prims).
+fn pstats_prims(topology: u32, n: u32) -> u32 {
+    match topology {
+        1 => n,
+        2 => n / 2,
+        3 => n.saturating_sub(1),
+        4 => n / 3,
+        5 => n.saturating_sub(2),
+        10 => n / 4,
+        11 => n.saturating_sub(3),
+        12 => n / 6,
+        13 => if n >= 6 { (n - 4) / 2 } else { 0 },
+        33..=64 => n / (topology - 32),
+        _ => 0,
+    }
+}
+
 /// Per-command-list state of the reference interpreter.
 #[derive(Default)]
 struct Interp {
@@ -6036,7 +6289,17 @@ struct Interp {
     /// SO statistics counters of this list (u64 written, u64 needed; GPU address), from the first
     /// SO_STATISTICS BeginQuery on.
     so_stats_gpu: u64,
+    /// Vertex or index count and instances of the draw being prepared (sizes the SO staging buffer).
+    so_draw: (u32, u32),
+    /// SO after an application GS: the current draw's staging buffer (GPU address; sogs.rs).
+    so_staging: u64,
     so_stats: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u64)>,
+    /// Active pipeline-statistics queries: (slot GPU address, u64 words, `pstats_cpu` at BeginQuery).
+    /// PSInvocations comes from the occlusion machinery (slot + 56 is an active occlusion address);
+    /// counts known at encode time accumulate in `pstats_cpu` and are added at EndQuery; indirect
+    /// draws and dispatches add theirs on the GPU (pstats_indirect).
+    pstats: Vec<(u64, u32, [u64; 14])>,
+    pstats_cpu: [u64; 14],
     /// Synchronisation between this list's encoders.
     sync: Sync,
     /// Opcode being encoded (or a stats::PASS_END_* reason): what ended a render pass, for M4DX_STATS.
@@ -6284,6 +6547,35 @@ impl Interp {
             && barrier_mode() == 0
             && !Sync::full()
             && !list_sync_full()
+    }
+
+    /// A draw's pipeline-statistics counts, when a query is active (see `pstats`).
+    fn pstats_draw(&mut self, count: u32, instances: u32) {
+        if self.pstats.is_empty() {
+            return;
+        }
+        let (v, p) = (count as u64 * instances as u64, pstats_prims(self.topology, count) as u64 * instances as u64);
+        let emu = self.pipeline.as_ref().and_then(|p| p.emu);
+        let q = &mut self.pstats_cpu;
+        q[0] += v; // IAVertices
+        q[1] += p; // IAPrimitives
+        q[2] += v; // VSInvocations
+        match emu {
+            Some(crate::pipeline::Emu::Geometry(_)) => q[3] += p, // GSInvocations
+            Some(crate::pipeline::Emu::Tessellation(_)) => q[8] += p, // HSInvocations (patches)
+            None => {}
+        }
+        q[5] += p; // CInvocations
+        q[6] += p; // CPrimitives
+    }
+
+    /// pstats_indirect's flags for the bound graphics pipeline.
+    fn pstats_flags(&self) -> u32 {
+        match self.pipeline.as_ref().and_then(|p| p.emu) {
+            Some(crate::pipeline::Emu::Geometry(_)) => 1,
+            Some(crate::pipeline::Emu::Tessellation(_)) => 2,
+            None => 0,
+        }
     }
 
     fn prim(&self) -> MTLPrimitiveType {
