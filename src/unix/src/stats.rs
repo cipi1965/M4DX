@@ -189,7 +189,10 @@ pub const PSO_DEDUPE_WAIT: usize = 97;
 // Count only: conversions hard-linked over from the path-and-mtime layout (they count
 // as msc_cache_hit too).
 pub const MSC_CACHE_LINKED: usize = 98;
-const N_SLOTS: usize = 99;
+// 99 to 102 are kept for other open pull requests (empty names below).
+/// Pipeline creations that ran at a raised thread priority (`M4DX_PSO_PRIO`).
+pub const PSO_PRIO: usize = 103;
+const N_SLOTS: usize = 104;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -206,6 +209,8 @@ const NAMES: [&str; N_SLOTS] = [
     "gate_reached", "gate_encoded", "gate_released", "gate_refused_holding", "gate_refused_ahead", "gate_late_hold", "gate_yielded",
     "own_waits", "waits_reached",
     "pso_archive_open", "pso_dedupe_wait", "msc_cache_linked",
+    "", "", "", "", // see above
+    "pso_prio",
 ];
 
 struct Slot {
