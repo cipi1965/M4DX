@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless422 <54172631+Shadowless422@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 20:00:44 +0100
+Subject: [PATCH] ntdll: optional user-mode performance counter on arm64 macOS
+
+With WINE_USER_QPC=1, RtlQueryPerformanceCounter reads CNTVCT_EL0 instead of making a system call. The first call checks that both
+give the same value; if they don't, the system call stays in use. Off by default.
+
+Written by the M2 Pro sessions of M4DX, 2026-12-24. Licence: LGPL-2.1-or-later, like Wine.
+---
+ dlls/ntdll/time.c | 58 +++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 58 insertions(+)
+
+diff --git a/dlls/ntdll/time.c b/dlls/ntdll/time.c
+index 5a96a1e..6597666 100644
+--- a/dlls/ntdll/time.c
++++ b/dlls/ntdll/time.c
+@@ -376,11 +376,69 @@ LONGLONG WINAPI RtlGetSystemTimePrecise( void )
+     return ret;
+ }
+ 
++#if defined(__aarch64__) || defined(__arm64ec__)
++
++/* M4DX, only with WINE_USER_QPC=1: compute the counter in user mode instead of with a system call. The Unix side returns
++ * mach_continuous_time() in units of 100 ns, and on Apple silicon that is CNTVCT_EL0 (it also counts while the machine
++ * sleeps). The first call checks that both give the same value; if not, the system call stays in use. */
++static ULONGLONG user_qpc(void)
++{
++    static ULONGLONG freq;
++    ULONGLONG count;
++
++    if (!freq) __asm__ volatile( "mrs %0, CNTFRQ_EL0" : "=r" (freq) );
++    __asm__ volatile( "isb\n\tmrs %0, CNTVCT_EL0" : "=r" (count) );
++    if (freq == 24000000) return count * 5 / 12;
++    return count / freq * TICKSPERSEC + count % freq * TICKSPERSEC / freq;
++}
++
++static BOOL use_user_qpc(void)
++{
++    static LONG state;  /* 0 = not checked, 1 = system call, 2 = user mode */
++    UNICODE_STRING name = RTL_CONSTANT_STRING( L"WINE_USER_QPC" ), value;
++    WCHAR buffer[4] = {0};
++    int i;
++
++    if (state) return state == 2;
++    value.Buffer = buffer;
++    value.Length = 0;
++    value.MaximumLength = sizeof(buffer);
++    if (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) && buffer[0] == '1')
++    {
++        for (i = 0; i < 8; i++)
++        {
++            ULONGLONG before = user_qpc(), after;
++            LARGE_INTEGER counter;
++
++            NtQueryPerformanceCounter( &counter, NULL );
++            after = user_qpc();
++            if (counter.QuadPart < before || counter.QuadPart > after) break;
++        }
++        if (i == 8)
++        {
++            state = 2;
++            return TRUE;
++        }
++        WARN( "the counter and the system call differ, using the system call\n" );
++    }
++    state = 1;
++    return FALSE;
++}
++
++#endif  /* __aarch64__ || __arm64ec__ */
++
+ /******************************************************************************
+  *  RtlQueryPerformanceCounter   [NTDLL.@]
+  */
+ BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter )
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    if (use_user_qpc())
++    {
++        counter->QuadPart = user_qpc();
++        return TRUE;
++    }
++#endif
+     NtQueryPerformanceCounter( counter, NULL );
+     return TRUE;
+ }
+-- 
+2.54.0 (Apple Git-157)
+

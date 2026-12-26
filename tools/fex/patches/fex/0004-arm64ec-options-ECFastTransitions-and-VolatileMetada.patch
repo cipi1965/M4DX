@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless422 <54172631+Shadowless422@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 20:00:44 +0100
+Subject: [PATCH] arm64ec: options ECFastTransitions and
+ VolatileMetadataFullRange
+
+ECFastTransitions: calls from ARM64EC into x86-64 code look in the L1 block cache first, and CPUs without AFP skip the FPCR write on the
+way out. VolatileMetadataFullRange: code that a module's volatile metadata covers without listing an instruction runs without TSO.
+Both are off by default.
+
+Written by the M2 Pro sessions of M4DX, 2026-12-24.
+---
+ .../Source/Interface/Config/Config.json.in    | 19 +++++++++++++++
+ FEXCore/Source/Interface/Context/Context.h    |  2 ++
+ FEXCore/Source/Interface/Core/Core.cpp        |  5 ++++
+ .../Interface/Core/Dispatcher/Dispatcher.cpp  | 24 ++++++++++++++++++-
+ Source/Windows/ARM64EC/Module.S               |  4 ++++
+ Source/Windows/ARM64EC/Module.cpp             |  7 +++++-
+ 6 files changed, 59 insertions(+), 2 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 6bd89a1..4201bd0 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -734,6 +734,25 @@
+           "Disables inline syscalls in order to support seccomp handling"
+         ]
+       },
++      "ECFastTransitions": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "false",
++        "Desc": [
++          "M4DX: cheaper calls between x86-64 code and ARM64EC code. Looks up the L1 block cache on the way into x86-64 code",
++          "instead of going to the C++ lookup, keeps ARM64EC call targets in the L1 cache, and leaves FPCR alone on the way out",
++          "when the CPU has no AFP. Only implemented for arm64ec."
++        ]
++      },
++      "VolatileMetadataFullRange": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "M4DX: volatile metadata (and ExtendedVolatileMetadata) also turns TSO off in covered code blocks that hold no listed",
++          "instruction. Without this option such blocks keep full TSO emulation, which is most of a module's code."
++        ]
++      },
+       "ExtendedVolatileMetadata": {
+         "Type": "str",
+         "Default": "",
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index cce4d51..360fc23 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -373,6 +373,8 @@ public:
+     FEX_CONFIG_OPT(StrictInProcessSplitLocks, STRICTINPROCESSSPLITLOCKS);
+     FEX_CONFIG_OPT(MonoHacks, MONOHACKS);
+     FEX_CONFIG_OPT(JITFeatures, JITFEATURES);
++    FEX_CONFIG_OPT(VolatileMetadataFullRange, VOLATILEMETADATAFULLRANGE);
++    FEX_CONFIG_OPT(ECFastTransitions, ECFASTTRANSITIONS);
+   } Config;
+ 
+   bool SoftwareRNGEnabled() const {
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 1946dc9..18e98cb 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -585,6 +585,9 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+         if (auto It = ForceTSOInstructions.lower_bound(Block.Entry); It != ForceTSOInstructions.end() && *It < Block.Entry + Block.Size) {
+           InstForceTSOIt = It;
+           BlockInForceTSOValidRange = true;
++        } else if (Config.VolatileMetadataFullRange()) {
++          // The metadata covers this block and lists none of its instructions: none of them needs TSO.
++          BlockInForceTSOValidRange = true;
+         }
+       }
+ 
+@@ -681,6 +684,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+           if (BlockInForceTSOValidRange) {
+             if (InstForceTSOIt != ForceTSOInstructions.end() && *InstForceTSOIt == InstAddress) {
+               ForceTSO = IR::ForceTSOMode::ForceEnabled;
++            } else if (Config.VolatileMetadataFullRange() && (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO)) {
++              ForceTSO = IR::ForceTSOMode::ForceEnabled;
+             } else {
+               ForceTSO = IR::ForceTSOMode::ForceDisabled;
+             }
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 1fb812a..d34432c 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -129,12 +129,34 @@ void Dispatcher::EmitDispatcher() {
+   ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
+   // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
+   sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
+-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
++  ARMEmitter::ForwardLabel l_EnterECNotReturn;
++  if (CTX->Config.ECFastTransitions()) {
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_EnterECNotReturn);
++  } else {
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
++  }
+ 
+   // If the entry at the TOS is for the target address, pop it and return to the JIT code
+   add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
+   ret(TMP2);
+ 
++  if (CTX->Config.ECFastTransitions()) {
++    // A call from ARM64EC code (callback, method of an x86-64 object): try the L1 block cache as ExitFunction does, before
++    // the loop top, which goes straight to the C++ lookup when the L2 cache is off. ARM64EC addresses are never in the L1
++    // cache, and the caller has checked the EC bitmap. A block compiled without single stepping must not run with TF set.
++    (void)Bind(&l_EnterECNotReturn);
++    ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
++    (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &LoopTop);
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
++    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, EC_CALL_CHECKER_PC_REG, ARMEmitter::ShiftType::LSL,
++         FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++    add(TMP1, TMP1, TMP2);
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
++    sub(TMP1, TMP1, EC_CALL_CHECKER_PC_REG);
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
++    br(TMP2);
++  }
++
+   // Enter JIT
+ #endif
+ 
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index ce36c1d..4561369 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -59,6 +59,10 @@ ExitFunctionEC:
+   mrs x17, fpcr
+   and x17, x17, #~6 // NEP + AH
+   msr fpcr, x17
++
++  // Entry for CPUs without AFP, where FEX never sets those bits.
++.global ExitFunctionECNoAFP
++ExitFunctionECNoAFP:
+   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+   ldr x17, [x17, #0x20] // ChpeV2CpuAreaInfo->SuspendDoorbell
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 274b65c..8c72c1a 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -71,6 +71,7 @@ extern "C" {
+ extern IMAGE_DOS_HEADER __ImageBase; // Provided by the linker
+ 
+ extern void* ExitFunctionEC;
++extern void* ExitFunctionECNoAFP;
+ extern void* CheckCall;
+ extern void* ExitFunctionSuspendPoint;
+ extern void* ExitFunctionSuspendResumePoint;
+@@ -154,6 +155,7 @@ std::optional<FEX::Windows::CPUFeatures> CPUFeatures;
+ std::optional<FEX::Windows::OvercommitTracker> OvercommitTracker;
+ std::optional<FEX::Windows::ImageTracker> ImageTracker;
+ 
++bool HostHasAFP {true}; // Without AFP, FEX never sets FPCR.NEP and FPCR.AH
+ std::recursive_mutex ThreadCreationMutex;
+ // Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing
+ std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
+@@ -774,6 +776,7 @@ NTSTATUS ProcessInit() {
+   {
+     auto HostFeatures =
+       FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Arm64ec, FEX::Windows::UnixLib::GetPID());
++    HostHasAFP = HostFeatures.SupportsAFP;
+     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+     CTX->SetCPUIDHostFeatures(FEX::Windows::FetchCPUFeatures().GetCPUIDFeatureRegisters());
+   }
+@@ -1265,7 +1268,9 @@ NTSTATUS ThreadInit() {
+   Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(GDT);
+ 
+   FEX::Windows::CallRetStack::InitializeThread(Thread);
+-  Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(&ExitFunctionEC);
++  FEX_CONFIG_OPT(ECFastTransitions, ECFASTTRANSITIONS);
++  Thread->CurrentFrame->Pointers.ExitFunctionEC =
++    reinterpret_cast<uintptr_t>(ECFastTransitions() && !HostHasAFP ? &ExitFunctionECNoAFP : &ExitFunctionEC);
+   Thread->CurrentFrame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>(&Exception::SynchronousExceptionHandler);
+   CPUArea.StateFrame() = Thread->CurrentFrame;
+ 
+-- 
+2.54.0 (Apple Git-157)
+

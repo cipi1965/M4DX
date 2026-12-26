@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ryan Houdek <Sonicadvance1@gmail.com>
+Date: Wed, 23 Dec 2026 16:22:12 -0800
+Subject: [PATCH] Utils: Add returns_twice to long jump
+
+Not expecting this to be used elsewhere, so no need for an attribute
+define. Really didn't need paragraphs of LLM output to show that this
+was a problem.
+
+Fixes #6254
+---
+ FEXCore/include/FEXCore/Utils/LongJump.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/FEXCore/include/FEXCore/Utils/LongJump.h b/FEXCore/include/FEXCore/Utils/LongJump.h
+index df8e4b7..666a4ac 100644
+--- a/FEXCore/include/FEXCore/Utils/LongJump.h
++++ b/FEXCore/include/FEXCore/Utils/LongJump.h
+@@ -34,6 +34,6 @@ struct JumpBuf {
+ #endif
+ 
+ [[nodiscard]] FEX_DEFAULT_VISIBILITY uint64_t SetJump(JumpBuf& Buffer);
+-[[noreturn]] FEX_DEFAULT_VISIBILITY void LongJump(const JumpBuf& Buffer, uint64_t Value);
++[[noreturn]] FEX_DEFAULT_VISIBILITY __attribute__((returns_twice)) void LongJump(const JumpBuf& Buffer, uint64_t Value);
+ FEX_DEFAULT_VISIBILITY void ManuallyLoadJumpBuf(const JumpBuf& Buffer, uint64_t Value, uint64_t* GPRs, __uint128_t* FPRs, uint64_t* PC);
+ } // namespace FEXCore::UncheckedLongJump
+-- 
+2.54.0 (Apple Git-157)
+

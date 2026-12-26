@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless422 <54172631+Shadowless422@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:29:39 +0100
+Subject: [PATCH] ntdll: emulate EL0 reads of the arm64 ID registers on macOS
+
+macOS traps mrs of ID_AA64*_EL1, MIDR_EL1 and CTR_EL0 in user mode; Linux and Windows let programs read them. FEX's libarm64ecfex.dll reads them at start, directly or through the HARDWARE\DESCRIPTION CP registry values. Build the values from the hw.optional.arm.* sysctls, use them in the SIGILL handler and for the registry.
+
+FEAT_AFP and FEAT_RPRES are not reported (both are absent on the M2 Pro; check sysctl on newer chips).
+
+Written by the M5 Max session of M4DX, 2026-12-21 (was winepatch-m5.py). Licence: LGPL-2.1-or-later, like Wine.
+---
+ dlls/ntdll/unix/signal_arm64.c | 15 ++++++
+ dlls/ntdll/unix/system.c       | 86 ++++++++++++++++++++++++++++++++++
+ dlls/ntdll/unix/unix_private.h |  3 ++
+ 3 files changed, 104 insertions(+)
+
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index a6c693b..f8f16e2 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1289,6 +1289,21 @@ static void ill_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+         !(PC_sig( sigcontext ) & 3))
+     {
+         ULONG instr = *(ULONG *)PC_sig( sigcontext );
++#ifdef __APPLE__
++        /* M4DX local patch: macOS traps EL0 mrs of the ID registers and CTR_EL0, which Linux and Windows allow */
++        if ((instr & 0xfff00000) == 0xd5300000)
++        {
++            ULONG64 value;
++            if (macos_arm64_id_reg( (instr >> 5) & 0x7fff, &value ))
++            {
++                ULONG reg = instr & 0x1f;
++                if (reg != 31) REGn_sig(reg, sigcontext) = value;
++                PC_sig(sigcontext) += 4;
++                leave_handler( data, sigcontext );
++                return;
++            }
++        }
++#endif
+         /* emulate mrs xN, CurrentEL */
+         if ((instr & ~0x1f) == 0xd5384240) {
+             ULONG reg = instr & 0x1f;
+diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
+index 83084b8..09d6b0a 100644
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -2121,6 +2121,92 @@ static DWORD get_core_id_regs_arm64( struct smbios_wine_id_reg_value_arm64 *regs
+     return regidx;
+ }
+ 
++#elif defined(__APPLE__)
++
++/* M4DX local patch (2026-12-21): macOS traps EL0 reads of the ID registers (Linux emulates them), and Windows
++ * code such as FEX's libarm64ecfex.dll reads them, directly or through these registry values. Synthesize them
++ * from the hw.optional.arm.* sysctls; also used by the SIGILL handler to emulate mrs (signal_arm64.c). */
++static int macos_arm_feat( const char *name )
++{
++    char buf[96];
++    int v = 0;
++    size_t size = sizeof(v);
++    snprintf( buf, sizeof(buf), "hw.optional.arm.%s", name );
++    if (sysctlbyname( buf, &v, &size, NULL, 0 )) return 0;
++    return v;
++}
++
++BOOL macos_arm64_id_reg( unsigned int id, ULONG64 *value )
++{
++#define F(n) (macos_arm_feat( #n ) ? 1ull : 0ull)
++    ULONG64 v = 0;
++    switch (id)
++    {
++    case 0x4000: /* MIDR_EL1: Apple, architecture "defined by CPUID scheme" */
++        v = 0x610f0000;
++        break;
++    case 0x4020: /* ID_AA64PFR0_EL1 */
++        v = 1 | (1 << 4) | (F(FEAT_FP16) << 16) | (F(FEAT_FP16) << 20) |
++            (F(FEAT_DIT) << 48) | (F(FEAT_CSV2) << 56) | (F(FEAT_CSV3) << 60);
++        break;
++    case 0x4021: /* ID_AA64PFR1_EL1 */
++        v = F(FEAT_BTI) | ((F(FEAT_SSBS) ? 2ull : 0ull) << 4);
++        break;
++    case 0x4030: /* ID_AA64ISAR0_EL1 */
++        v = ((F(FEAT_PMULL) ? 2ull : F(FEAT_AES)) << 4) | (F(FEAT_SHA1) << 8) |
++            ((F(FEAT_SHA512) ? 2ull : F(FEAT_SHA256)) << 12) | (F(FEAT_CRC32) << 16) |
++            ((F(FEAT_LSE) ? 2ull : 0ull) << 20) | (F(FEAT_RDM) << 28) | (F(FEAT_SHA3) << 32) |
++            (F(FEAT_DotProd) << 44) | (F(FEAT_FHM) << 48) | ((F(FEAT_FlagM2) ? 2ull : F(FEAT_FlagM)) << 52);
++        break;
++    case 0x4031: /* ID_AA64ISAR1_EL1 (pointer authentication fields left 0) */
++        v = (F(FEAT_DPB2) ? 2ull : F(FEAT_DPB)) | (F(FEAT_JSCVT) << 12) | (F(FEAT_FCMA) << 16) |
++            ((F(FEAT_LRCPC2) ? 2ull : F(FEAT_LRCPC)) << 20) | (F(FEAT_FRINTTS) << 32) | (F(FEAT_SB) << 36) |
++            (F(FEAT_BF16) << 44) | (F(FEAT_I8MM) << 52);
++        break;
++    case 0x4032: /* ID_AA64ISAR2_EL1 */
++        v = (F(FEAT_WFxT) ? 2ull : 0ull) | (F(FEAT_CSSC) << 52);
++        break;
++    case 0x4038: /* ID_AA64MMFR0_EL1 */
++        v = F(FEAT_ECV) << 60;
++        break;
++    case 0x403a: /* ID_AA64MMFR2_EL1 */
++        v = F(FEAT_LSE2) << 32;
++        break;
++    case 0x4024: case 0x4025: case 0x4028: case 0x4029: case 0x402c: case 0x402d: case 0x4039:
++        v = 0;
++        break;
++    case 0x5801: /* CTR_EL0: PIPT L1I (64-byte lines), D line, CWG and ERG from hw.cachelinesize, no DIC/IDC */
++    {
++        int line = 128;
++        size_t size = sizeof(line);
++        unsigned int dl = 5;
++        if (!sysctlbyname( "hw.cachelinesize", &line, &size, NULL, 0 ) && line >= 16)
++            for (dl = 0; (4u << dl) < (unsigned int)line; dl++);
++        v = (1ull << 31) | ((ULONG64)dl << 24) | ((ULONG64)dl << 20) | ((ULONG64)dl << 16) | (3ull << 14) | 4;
++        break;
++    }
++    default:
++        return FALSE;
++    }
++#undef F
++    *value = v;
++    return TRUE;
++}
++
++static DWORD get_core_id_regs_arm64( struct smbios_wine_id_reg_value_arm64 *regs,
++                                     WORD logical_thread_id )
++{
++    static const WORD ids[] = { 0x4000, 0x4020, 0x4021, 0x4024, 0x4025, 0x4028, 0x4029, 0x402c, 0x402d,
++                                0x4030, 0x4031, 0x4032, 0x4038, 0x4039, 0x403a, 0x5801 };
++    DWORD i, n = 0;
++    ULONG64 value;
++
++    for (i = 0; i < ARRAY_SIZE(ids); i++)
++        if (macos_arm64_id_reg( ids[i], &value ))
++            regs[n++] = (struct smbios_wine_id_reg_value_arm64){ ids[i], value };
++    return n;
++}
++
+ #else
+ 
+ static DWORD get_core_id_regs_arm64( struct smbios_wine_id_reg_value_arm64 *regs,
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 81b5471..996620b 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -51,6 +51,9 @@ static const WORD current_machine = IMAGE_FILE_MACHINE_ARMNT;
+ static const WORD current_machine = IMAGE_FILE_MACHINE_ARM64;
+ #endif
+ extern WORD native_machine;
++#if defined(__aarch64__) && defined(__APPLE__)
++extern BOOL macos_arm64_id_reg( unsigned int id, ULONG64 *value );
++#endif
+ extern ULONG cpu_count;
+ 
+ static const BOOL is_win64 = (sizeof(void *) > sizeof(int));
+-- 
+2.54.0 (Apple Git-157)
+

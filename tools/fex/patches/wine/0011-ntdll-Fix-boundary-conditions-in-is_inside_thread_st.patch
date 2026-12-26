@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alexandre Julliard <julliard@winehq.org>
+Date: Mon, 14 Dec 2026 16:15:17 +0100
+Subject: [PATCH] ntdll: Fix boundary conditions in is_inside_thread_stack().
+
+Fixes de89ce1bfedeb386baddd047884dc73dfe6f70bf.
+
+Wine-Bug: https://bugs.winehq.org/show_bug.cgi?id=60892
+---
+ dlls/ntdll/unix/virtual.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index b2df50a..d5c7390 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4498,7 +4498,7 @@ static BOOL is_inside_thread_stack( struct thread_data *data, void *ptr, struct
+     stack->end   = teb->Tib.StackBase;
+     stack->guaranteed = max( teb->GuaranteedStackBytes, min_guaranteed );
+     stack->is_wow = FALSE;
+-    if ((char *)ptr > stack->start && (char *)ptr <= stack->end) return TRUE;
++    if ((char *)ptr >= stack->start && (char *)ptr < stack->end) return TRUE;
+ 
+     if (!(wow_teb = get_wow_teb( teb ))) return FALSE;
+     stack->start = ULongToPtr( wow_teb->DeallocationStack );
+@@ -4506,7 +4506,7 @@ static BOOL is_inside_thread_stack( struct thread_data *data, void *ptr, struct
+     stack->end   = ULongToPtr( wow_teb->Tib.StackBase );
+     stack->guaranteed = max( wow_teb->GuaranteedStackBytes, min_guaranteed );
+     stack->is_wow = TRUE;
+-    return ((char *)ptr > stack->start && (char *)ptr <= stack->end);
++    return ((char *)ptr >= stack->start && (char *)ptr < stack->end);
+ }
+ 
+ 
+-- 
+2.54.0 (Apple Git-157)
+

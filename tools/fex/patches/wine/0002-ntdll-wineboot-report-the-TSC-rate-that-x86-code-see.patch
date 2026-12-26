@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless422 <54172631+Shadowless422@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:29:39 +0100
+Subject: [PATCH] ntdll, wineboot: report the TSC rate that x86 code sees under
+ FEX
+
+FEX doubles the 24 MHz counter until it is at least 1 GHz (SmallTSCScale), so RDTSC runs at 1536 MHz on Apple chips, while Wine reported ~MHz = 24 and a power information maximum of 1000 MHz. Games that calibrate RDTSC with one of them ran at the wrong speed (Horizon Zero Dawn 64 times too fast). FEX_SMALLTSCSCALE=0 keeps the unscaled rate on both sides.
+
+Written by the M5 Max session of M4DX, 2026-12-21 (was winepatch-tsc.py). Licence: LGPL-2.1-or-later, like Wine.
+---
+ dlls/ntdll/unix/system.c     | 13 +++++++++++++
+ programs/wineboot/wineboot.c |  5 +++++
+ 2 files changed, 18 insertions(+)
+
+diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
+index 09d6b0a..c04eab0 100644
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -4861,8 +4861,21 @@ NTSTATUS WINAPI NtPowerInformation( POWER_INFORMATION_LEVEL level, void *input,
+             valSize = sizeof(currentMhz);
+             if (!sysctlbyname("hw.cpufrequency", &currentMhz, &valSize, NULL, 0))
+                 currentMhz /= 1000000;
++#ifdef __aarch64__
++            else
++            {
++                /* Apple silicon has no hw.cpufrequency: report the TSC rate x86 code sees under FEX
++                 * (CNTFRQ doubled until >= 1 GHz unless FEX_SMALLTSCSCALE=0), as ~MHz does */
++                const char *scale = getenv( "FEX_SMALLTSCSCALE" );
++                unsigned long long f;
++                __asm__ volatile( "mrs %0, CNTFRQ_EL0" : "=r" (f) );
++                if (!(scale && scale[0] == '0')) while (f && f < 1000000000) f <<= 1;
++                currentMhz = f ? f / 1000000 : cannedMHz;
++            }
++#else
+             else
+                 currentMhz = cannedMHz;
++#endif
+ 
+             valSize = sizeof(maxMhz);
+             if (!sysctlbyname("hw.cpufrequency_max", &maxMhz, &valSize, NULL, 0))
+diff --git a/programs/wineboot/wineboot.c b/programs/wineboot/wineboot.c
+index 65b402e..f58e308 100644
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -324,7 +324,12 @@ static UINT64 read_tsc_frequency(void)
+ static UINT64 read_tsc_frequency(void)
+ {
+     UINT64 tsc_frequency;
++    WCHAR scale[8];
+     __asm__ volatile( "mrs %[Res], CNTFRQ_EL0" : [Res] "=r" (tsc_frequency) );
++    /* x86 code under FEX sees the counter doubled until >= 1 GHz (SmallTSCScale, default on) */
++    if (GetEnvironmentVariableW( L"FEX_SMALLTSCSCALE", scale, ARRAY_SIZE(scale) ) && scale[0] == '0')
++        return tsc_frequency;
++    while (tsc_frequency && tsc_frequency < 1000000000) tsc_frequency <<= 1;
+     return tsc_frequency;
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

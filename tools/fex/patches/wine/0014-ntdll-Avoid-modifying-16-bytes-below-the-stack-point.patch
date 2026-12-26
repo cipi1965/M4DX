@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jacek Caban <jacek@codeweavers.com>
+Date: Sun, 20 Dec 2026 02:08:22 +0100
+Subject: [PATCH] ntdll: Avoid modifying 16 bytes below the stack pointer when
+ returning to KiUserEmulationDispatcher.
+
+Although it's not allowed by the ABI, applications may temporarily store data there.
+Windows leaves 16 bytes below the stack pointer untouched. Fixes Mono Boehm GC, which
+may suspend in the middle of a trampoline thunk that pops the stack before jumping
+to an address that's still on the stack.
+---
+ dlls/ntdll/unix/signal_arm64.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index 9aaf917..108045d 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -379,7 +379,7 @@ static void restore_context( struct thread_data *data, const CONTEXT *context, u
+ 
+     if (is_emulated_code( context->Pc ))
+     {
+-        CONTEXT *user_context = (CONTEXT *)((context->Sp - sizeof(CONTEXT)) & ~15);
++        CONTEXT *user_context = (CONTEXT *)((context->Sp - sizeof(CONTEXT) - 16) & ~15);
+ 
+         data->teb->ChpeV2CpuAreaInfo->InSimulation = 1;
+         *user_context = *context;
+@@ -1635,7 +1635,7 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ 
+     if (is_emulated_code( frame->pc ))
+     {
+-        CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT)) & ~15);
++        CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT) - 16) & ~15);
+ 
+         data->teb->ChpeV2CpuAreaInfo->InSimulation = 1;
+         user_context->ContextFlags = CONTEXT_FULL;
+-- 
+2.54.0 (Apple Git-157)
+

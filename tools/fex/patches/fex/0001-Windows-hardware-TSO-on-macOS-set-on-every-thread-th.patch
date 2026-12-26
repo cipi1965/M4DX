@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless422 <54172631+Shadowless422@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 20:00:44 +0100
+Subject: [PATCH] Windows: hardware TSO on macOS, set on every thread
+ (thread_set_x86_64_compat)
+
+---
+ Source/Windows/ARM64EC/Module.cpp        |  1 +
+ Source/Windows/Common/FEXUnixLib.cpp     |  2 +-
+ Source/Windows/Common/TSOHandlerConfig.h | 10 ++++++
+ Source/Windows/UnixLib/FEXUnixLib.cpp    |  1 +
+ Source/Windows/UnixLib/FEXUnixLib.h      |  2 ++
+ Source/Windows/UnixLib/FEXUnixLibMac.c   | 40 ++++++++++++++++++++++++
+ 6 files changed, 55 insertions(+), 1 deletion(-)
+ create mode 100644 Source/Windows/UnixLib/FEXUnixLibMac.c
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 476f972..274b65c 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1235,6 +1235,7 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+ NTSTATUS ThreadInit() {
+   std::scoped_lock Lock(ThreadCreationMutex);
+   FEX::Windows::InitCRTThread();
++  Exception::HandlerConfig->InitThread();
+   const auto CPUArea = GetCPUArea();
+ 
+   static constexpr size_t EmulatorStackSize = 0x40000;
+diff --git a/Source/Windows/Common/FEXUnixLib.cpp b/Source/Windows/Common/FEXUnixLib.cpp
+index 061431a..072db2f 100644
+--- a/Source/Windows/Common/FEXUnixLib.cpp
++++ b/Source/Windows/Common/FEXUnixLib.cpp
+@@ -105,7 +105,7 @@ bool TryEnableHardwareTSO() {
+     .Enable = true,
+   };
+ 
+-  return Call(FEXUnixLibFunctions::SetHardwareTSOControl, &Args) == STATUS_SUCCESS;
++  return Call(FEXUnixLibFunctions::SetThreadHardwareTSOControl, &Args) == STATUS_SUCCESS;
+ }
+ 
+ bool SetKernelUnalignedAtomicControl(uint64_t Flags) {
+diff --git a/Source/Windows/Common/TSOHandlerConfig.h b/Source/Windows/Common/TSOHandlerConfig.h
+index f63478d..b80c5d1 100644
+--- a/Source/Windows/Common/TSOHandlerConfig.h
++++ b/Source/Windows/Common/TSOHandlerConfig.h
+@@ -19,6 +19,7 @@ public:
+ 
+     if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
+       CTX.SetHardwareTSOSupport(true);
++      HardwareTSO = true;
+     }
+ 
+     uint64_t Flags = (StrictInProcessSplitLocks() ? FEX_UNALIGN_ATOMIC_STRICT_SPLIT_LOCKS : 0) |
+@@ -33,7 +34,16 @@ public:
+     return UnalignedHandlerType;
+   }
+ 
++  // macOS sets hardware TSO per thread and new threads don't inherit it (Linux's prctl is inherited). The JIT emits plain
++  // loads and stores once it is on, so a thread that can't have it must not run guest code.
++  void InitThread() const {
++    if (HardwareTSO && !FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
++      ERROR_AND_DIE_FMT("FEX: couldn't enable hardware TSO on a new thread");
++    }
++  }
++
+ private:
++  bool HardwareTSO {};
+   FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
+   FEX_CONFIG_OPT(HalfBarrierTSOEnabled, HALFBARRIERTSOENABLED);
+   FEX_CONFIG_OPT(StrictInProcessSplitLocks, STRICTINPROCESSSPLITLOCKS);
+diff --git a/Source/Windows/UnixLib/FEXUnixLib.cpp b/Source/Windows/UnixLib/FEXUnixLib.cpp
+index d195357..36961a1 100644
+--- a/Source/Windows/UnixLib/FEXUnixLib.cpp
++++ b/Source/Windows/UnixLib/FEXUnixLib.cpp
+@@ -202,6 +202,7 @@ extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
+   FEXUnixLib_MapFileHandler,
+   FEXUnixLib_GetPIDHandler,
+   FEXUnixLib_CheckSupportsTPIDRRO_CPUHandler,
++  FEXUnixLib_SetHardwareTSOControlHandler,
+ };
+ 
+ static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ToUnderlying(FEXUnixLibFunctions::MAX));
+diff --git a/Source/Windows/UnixLib/FEXUnixLib.h b/Source/Windows/UnixLib/FEXUnixLib.h
+index e24502f..b6d59fb 100644
+--- a/Source/Windows/UnixLib/FEXUnixLib.h
++++ b/Source/Windows/UnixLib/FEXUnixLib.h
+@@ -13,6 +13,8 @@ enum class FEXUnixLibFunctions : uint32_t {
+   MapFile,
+   GetPID,
+   CheckSupportsTPIDRRO_CPU,
++  // Hardware TSO for the calling thread only. A caller that uses it calls it on every thread.
++  SetThreadHardwareTSOControl,
+   MAX,
+ };
+ 
+diff --git a/Source/Windows/UnixLib/FEXUnixLibMac.c b/Source/Windows/UnixLib/FEXUnixLibMac.c
+new file mode 100644
+index 0000000..339e703
+--- /dev/null
++++ b/Source/Windows/UnixLib/FEXUnixLibMac.c
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: MIT
++// macOS unix side of FEX's Windows build (libarm64ecfex.so), same table as Source/Windows/UnixLib/FEXUnixLib.h.
++// Hardware TSO: thread_set_x86_64_compat, per thread and not inherited by new threads. It needs the
++// com.apple.developer.cross-architecture-support entitlement on the main executable (Wine's wine.app).
++// FEX_MACOS_HWTSO=0: report it as unsupported, so FEX emulates TSO with atomics as without this library.
++#include <mach/mach.h>
++#include <mach/mach_traps.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#define STATUS_SUCCESS 0
++#define STATUS_NOT_SUPPORTED ((int32_t)0xC00000BB)
++#define STATUS_INTERNAL_ERROR ((int32_t)0xC00000E5)
++
++static int32_t set_hardware_tso(void *args) {
++    const char *e = getenv("FEX_MACOS_HWTSO");
++    if (e && !strcmp(e, "0")) return STATUS_NOT_SUPPORTED;
++    return thread_set_x86_64_compat(*(const uint8_t *)args ? 1 : 0) == KERN_SUCCESS ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
++}
++// Linux only: unaligned atomics control, madvise (Linux advice values), VMA names, shared-memory stats.
++static int32_t unsupported(void *args) { return STATUS_NOT_SUPPORTED; }
++
++struct map_file { int32_t fd; uint64_t size; void *result; };
++static int32_t map_file(void *args) {
++    struct map_file *a = args; // the fd is already a duplicate
++    void *p = mmap(NULL, a->size, PROT_READ, MAP_SHARED | MAP_NORESERVE, a->fd, 0);
++    close(a->fd);
++    a->result = p == MAP_FAILED ? NULL : p;
++    return a->result ? STATUS_SUCCESS : STATUS_INTERNAL_ERROR;
++}
++static int32_t get_pid(void *args) { *(uint32_t *)args = getpid(); return STATUS_SUCCESS; }
++static int32_t tpidrro_cpu(void *args) { *(uint32_t *)args = 0; return STATUS_SUCCESS; }
++
++__attribute__((visibility("default"))) int32_t (*const __wine_unix_call_funcs[])(void *) = {
++    unsupported /* process-wide TSO: a FEX that only calls this one would leave its other threads without TSO */, unsupported /* unaligned atomics */, unsupported /* madvise */, unsupported /* VMA name */,
++    unsupported /* get SHM stats */, unsupported /* delete SHM stats */, map_file, get_pid, tpidrro_cpu, set_hardware_tso,
++};
+-- 
+2.54.0 (Apple Git-157)
+

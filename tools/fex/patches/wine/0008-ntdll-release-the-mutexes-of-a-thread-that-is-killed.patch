@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless422 <54172631+Shadowless422@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 08:35:27 +0100
+Subject: [PATCH] ntdll: release the mutexes of a thread that is killed in a
+ server request
+
+TerminateThread makes the server close the thread's pipes. If the thread is in a request inside an uninterrupted section at that moment, it
+leaves through abort_thread with fd_cache_mutex or virtual_mutex locked, and every other thread that needs a handle or a mapping waits for
+ever. Note the mutexes of these sections in the thread data and unlock them in abort_thread.
+
+Not solved: a thread killed inside malloc can leave the heap of macOS damaged.
+
+Written by the M2 Pro sessions of M4DX, 2026-12-25.
+---
+ dlls/ntdll/unix/server.c       | 26 ++++++++++++++++++++++++++
+ dlls/ntdll/unix/thread.c       |  1 +
+ dlls/ntdll/unix/unix_private.h |  3 +++
+ 3 files changed, 30 insertions(+)
+
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 068101e..a3112a1 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -326,8 +326,15 @@ NTSTATUS unixcall_wine_server_call( void *args )
+  */
+ void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset )
+ {
++    struct thread_data *data = thread_data_key ? get_thread_data() : NULL;
++
+     pthread_sigmask( SIG_BLOCK, &server_block_set, sigset );
+     mutex_lock( mutex );
++    if (data)
++    {
++        if (data->held_mutex_count < ARRAY_SIZE(data->held_mutexes)) data->held_mutexes[data->held_mutex_count] = mutex;
++        data->held_mutex_count++;
++    }
+ }
+ 
+ 
+@@ -336,11 +343,30 @@ void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigse
+  */
+ void server_leave_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset )
+ {
++    struct thread_data *data = thread_data_key ? get_thread_data() : NULL;
++
++    if (data && data->held_mutex_count) data->held_mutex_count--;
+     mutex_unlock( mutex );
+     pthread_sigmask( SIG_SETMASK, sigset, NULL );
+ }
+ 
+ 
++/***********************************************************************
++ *           server_release_held_mutexes
++ *
++ * The thread was killed and noticed it during a server request inside an uninterrupted section: nobody
++ * else would ever unlock the mutex. Signals are blocked in the section, so the thread can only end at a
++ * request, not while it changes the lists. What it had just opened or mapped for the request stays behind.
++ */
++void server_release_held_mutexes( struct thread_data *data )
++{
++    unsigned int count = min( data->held_mutex_count, ARRAY_SIZE(data->held_mutexes) );
++
++    data->held_mutex_count = 0;
++    while (count--) mutex_unlock( data->held_mutexes[count] );
++}
++
++
+ /***********************************************************************
+  *              wait_select_reply
+  *
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 4693502..1832e39 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1542,6 +1542,7 @@ NTSTATUS WINAPI PsCreateSystemThread( HANDLE *handle, ACCESS_MASK access, OBJECT
+ void abort_thread( int status )
+ {
+     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
++    server_release_held_mutexes( get_thread_data() );
+ #ifdef __APPLE__
+     shmsync_abort_thread( get_thread_data() );
+ #endif
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 17a6c19..2901665 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -124,6 +124,8 @@ struct thread_data
+     const int   *shmsync_ids;       /* objects of the current wait, see wine/shmsync.h */
+     unsigned int shmsync_count;     /* number of these objects, 0 = not waiting */
+ #endif
++    pthread_mutex_t *held_mutexes[4]; /* mutexes of the uninterrupted sections that this thread is in, see abort_thread */
++    unsigned int held_mutex_count;  /* number of these mutexes */
+     DWORD        tid;               /* thread id */
+     BOOL         allow_writes;      /* ThreadAllowWrites flags */
+     BOOL         suspend;           /* suspend on startup */
+@@ -265,6 +267,7 @@ extern void start_server( BOOL debug );
+ 
+ extern unsigned int server_call_unlocked( void *req_ptr );
+ extern void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
++extern void server_release_held_mutexes( struct thread_data *data );
+ extern void server_leave_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
+ extern unsigned int server_select( const union select_op *select_op, data_size_t size, UINT flags,
+                                    timeout_t abs_timeout, struct context_data *context, struct user_apc *user_apc );
+-- 
+2.54.0 (Apple Git-157)
+
