@@ -268,3 +268,7 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
 - `M4DX_ECL_WIDE`, `COPY_TAIL`, `INPASS_SPLIT`, `PASS_WAR` and `SYNC_CHAIN` are on; `=0` is for comparison only. Four act only where the resource states or the draws of a pass show the
   pattern, `ECL_WIDE` always names all stages. `sync_fuzz_order_default`: programs that lack an order 353 -> 0 of 3000, also with `FUZZ_DOC=1` (Metal as documented).
 - Cost measured before (research/lost_waits.md): GPU none to 0.6 %. Still missing: a run of each game with the defaults.
+
+## 2026-12-26: `M4DX_FAST_DIV` is the default
+- On for every DXBC shader with a division (`=1` compute only, `=0` off). `dxbc_scan::divides` looks for div, rcp, rsq, resinfo and sample_info, so that the other shaders keep
+  their converted copies in the cache. Gain measured before in replays: Satisfactory megabase -3 to -4 % GPU time. No live run yet.
