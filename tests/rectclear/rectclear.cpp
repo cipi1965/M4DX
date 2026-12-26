@@ -2,7 +2,7 @@
 /*
  * ClearRenderTargetView / ClearDepthStencilView with rects. A 64x64 RGBA8 target is cleared to
  * red, then two rects to green and blue (one partly outside the target); a 64x64 D32_FLOAT target
- * is cleared to 1.0, then one rect to 0.25. Both are copied to a readback buffer and checked texel by texel.
+ * is cleared to 1.0, then one rect to 0.25 and one to -1 (clamped to 0). Both are copied to a readback buffer and checked texel by texel.
  */
 #include <windows.h>
 #include <d3d12.h>
@@ -47,12 +47,13 @@ int main()
     ID3D12CommandAllocator *alloc; CHECK(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void **)&alloc));
     ID3D12GraphicsCommandList *list; CHECK(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, __uuidof(ID3D12GraphicsCommandList), (void **)&list));
     const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 }, blue[4] = { 0, 0, 1, 1 };
-    const D3D12_RECT g = { 8, 8, 24, 24 }, b[2] = { { 40, 40, 80, 80 }, { 0, 56, 8, 64 } }, z = { 16, 16, 48, 48 };
+    const D3D12_RECT g = { 8, 8, 24, 24 }, b[2] = { { 40, 40, 80, 80 }, { 0, 56, 8, 64 } }, z = { 16, 16, 48, 48 }, far_rect = { 0, 0, 8, 8 };
     list->ClearRenderTargetView(rtvs->GetCPUDescriptorHandleForHeapStart(), red, 0, nullptr);
     list->ClearRenderTargetView(rtvs->GetCPUDescriptorHandleForHeapStart(), green, 1, &g);
     list->ClearRenderTargetView(rtvs->GetCPUDescriptorHandleForHeapStart(), blue, 2, b);
     list->ClearDepthStencilView(dsvs->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
     list->ClearDepthStencilView(dsvs->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, 0.25f, 0, 1, &z);
+    list->ClearDepthStencilView(dsvs->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, -1.0f, 0, 1, &far_rect); /* clamped to 0 */
     D3D12_RESOURCE_BARRIER br[2] = {};
     br[0].Transition = { rt, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
     br[1].Transition = { ds, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE };
@@ -84,7 +85,7 @@ int main()
             uint32_t got; std::memcpy(&got, m + y * 256 + x * 4, 4);
             if (got != want && bad_c++ < 4) std::printf("  colour %d,%d = %08x, expected %08x\n", x, y, got, want);
             float d; std::memcpy(&d, m + 64 * 256 + y * 256 + x * 4, 4);
-            float wd = inside(x, y, z) ? 0.25f : 1.0f;
+            float wd = inside(x, y, far_rect) ? 0.0f : inside(x, y, z) ? 0.25f : 1.0f;
             if (d != wd && bad_d++ < 4) std::printf("  depth %d,%d = %g, expected %g\n", x, y, d, wd);
         }
     rb->Unmap(0, nullptr);
