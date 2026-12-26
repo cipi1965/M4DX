@@ -167,6 +167,7 @@ check packtest      "$RUN" "$T/packtest.exe" "Z:$ROOT/tests/pack"
 check gathertest    "$RUN" "$T/gathertest.exe" "Z:$ROOT/tests/gather"
 check ldstest       "$RUN" "$T/ldstest.exe" "Z:$ROOT/tests/lds"
 check rectcleartest "$RUN" "$T/rectcleartest.exe"
+check copycleartest "$RUN" "$T/copycleartest.exe"
 # M4DX_CLEAR_FOLD (opt-in): batched clear passes (b) and clears handed on to the next list (l); also with
 # one queue thread and with a chunk commit after every list (the carry must hold chunk boundaries back).
 check clearfoldtest env M4DX_CLEAR_FOLD=0 "$RUN" "$T/clearfoldtest.exe"

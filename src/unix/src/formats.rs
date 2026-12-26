@@ -94,6 +94,26 @@ pub fn texture_format(dxgi: u32, depth_stencil: bool) -> Option<F> {
     mtl_format(dxgi)
 }
 
+/// The component mapping (D3D12 Shader4ComponentMapping, 0 = default) an SRV in `dxgi` needs on top of the
+/// app's `mapping`, where the Metal format doesn't hold the components D3D12 reads:
+/// - B8G8R8X8 has no alpha, D3D12 reads 1; Metal's BGRA8 returns the X byte.
+/// - B4G4R4A4 is B, G, R, A from the low bits up; the only 4-bit Metal format is ABGR4 (A, B, G, R), so D3D12's
+///   R, G, B, A are in Metal's G, B, A, R. Not for `render_target` textures: the GPU writes those in Metal's
+///   order, and an attachment can't be swizzled.
+pub fn srv_mapping(dxgi: u32, mapping: u32, render_target: bool) -> u32 {
+    const DEFAULT: u32 = 0x1688;
+    let from: [u32; 4] = match dxgi {
+        88 | 93 => [0, 1, 2, 5],
+        115 if !render_target => [1, 2, 3, 0],
+        _ => return mapping,
+    };
+    let m = if mapping == 0 { DEFAULT } else { mapping };
+    (0..4).fold(m & !0xfff, |out, c| {
+        let v = (m >> (3 * c)) & 7;
+        out | from.get(v as usize).copied().unwrap_or(v) << (3 * c)
+    })
+}
+
 pub fn is_depth(f: F) -> bool {
     matches!(f, F::Depth32Float | F::Depth16Unorm | F::Depth32Float_Stencil8 | F::X32_Stencil8)
 }
@@ -347,6 +367,20 @@ mod tests {
         assert!(same(F::BC1_RGBA_sRGB, 71) && same(F::BC7_RGBAUnorm, 99) && same(F::BC4_RUnorm, 81) && same(F::RGBA8Unorm, 42));
         // HZD under CPU load: a BC7 view of a BC1 texture; also block compressed against plain.
         assert!(!same(F::BC1_RGBA_sRGB, 99) && !same(F::RGBA8Unorm, 98) && !same(F::BC1_RGBA, 28));
+    }
+
+    #[test]
+    fn srv_mappings() {
+        let map = |c: [u32; 4]| 0x1000 | c[0] | c[1] << 3 | c[2] << 6 | c[3] << 9;
+        // Other formats keep the app's mapping (0 = default).
+        assert_eq!((srv_mapping(87, 0, false), srv_mapping(28, map([2, 1, 0, 3]), false)), (0, map([2, 1, 0, 3])));
+        // B8G8R8X8: alpha reads 1, wherever the app routes it.
+        assert_eq!(srv_mapping(88, 0, false), map([0, 1, 2, 5]));
+        assert_eq!(srv_mapping(93, map([3, 3, 4, 0]), true), map([5, 5, 4, 0]));
+        // B4G4R4A4 in Metal's ABGR4.
+        assert_eq!(srv_mapping(115, 0, false), map([1, 2, 3, 0]));
+        assert_eq!(srv_mapping(115, map([2, 1, 0, 5]), false), map([3, 2, 1, 5]));
+        assert_eq!(srv_mapping(115, 0, true), 0);
     }
 
     #[test]
