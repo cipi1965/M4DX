@@ -544,7 +544,9 @@ impl Texture {
         let alone = heap.is_none_or(|(h, off)| {
             let len = device.mtl.heapTextureSizeAndAlignWithDescriptor(&desc).size as u64;
             let target = s.flags & (wire::M4DX_TEXTURE_RENDER_TARGET | wire::M4DX_TEXTURE_DEPTH_STENCIL) != 0;
-            let free = target && h.is_free(off, len);
+            // Not in CPU-visible heaps: the CPU may write there, through a buffer placed over the texture later, before the
+            // clear runs. Shared textures aren't compressed, so their zeroed memory reads as zeros without it.
+            let free = target && h.kind == wire::M4DX_HEAP_DEFAULT && h.is_free(off, len);
             h.occupy(&*tex as *const _ as *const u8 as usize, off, len);
             free
         });
