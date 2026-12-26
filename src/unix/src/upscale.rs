@@ -213,6 +213,13 @@ pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, 
     r
 }
 
+/// Whether the scaler for `new` takes changing input sizes: also at full size once the feature has used a smaller one. A
+/// new scaler has no history, so without this the picture starts over each time a game's dynamic resolution reaches or
+/// leaves full size.
+fn stays_dynamic(old: Option<&Key>, new: &Key) -> bool {
+    new.dynamic || old.is_some_and(|o| o.dynamic && *o == Key { dynamic: true, ..*new })
+}
+
 fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, c: &wire::m4dx_cmd_upscale, pre: &Cenc, pre_open: &mut bool) -> Result<(), &'static str> {
     let ((jx, jy), (mx, my), on) = *knobs();
     if !on {
@@ -232,6 +239,7 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
         Some("0") => false,
         _ => content_w != in_w || content_h != in_h,
     };
+    let forced = std::env::var("M4DX_FX_DYNAMIC").is_ok_and(|v| v.trim() == "0");
     // The output is a UAV write (NGX/FSR require the output in UNORDERED_ACCESS). An M4DX_RT_COMPRESS candidate: the
     // profile learns the UAV use, and a compressed one is written through its ShaderWrite twin, which is what the
     // transition out of UNORDERED_ACCESS copies back (queue.rs rtc_barrier). Writing the texture itself would be
@@ -242,7 +250,7 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
     }
     let twin = output.rtc.as_deref().and_then(|r| r.twin(device));
     let out_tex: &ProtocolObject<dyn MTLTexture> = twin.unwrap_or(&output.mtl);
-    let key = Key {
+    let mut key = Key {
         color: color.mtl.pixelFormat(),
         depth: depth.mtl.pixelFormat(),
         motion: motion.mtl.pixelFormat(),
@@ -256,6 +264,10 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
     };
     let mut g = SCALERS.lock().unwrap();
     let map = g.get_or_insert_with(HashMap::new);
+    if !forced {
+        key.dynamic = stays_dynamic(map.get(&c.feature).map(|s| &s.key), &key);
+    }
+    let dynamic = key.dynamic;
     let fresh = !map.get(&c.feature).is_some_and(|s| s.key == key);
     if fresh {
         map.insert(c.feature, make_scaler(device, &key)?);
@@ -331,4 +343,21 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
     close_sync(&post);
     crate::stats::count(crate::stats::UPSCALES, 1);
     Ok(())
+}
+
+#[cfg(test)]
+mod dynamic_tests {
+    use super::*;
+
+    #[test]
+    fn full_size_keeps_a_dynamic_scaler() {
+        let f = MTLPixelFormat::RGBA16Float;
+        let k = |in_w, dynamic| Key { color: f, depth: f, motion: f, output: f, in_w, in_h: 720, out_w: 2560, out_h: 1440, flags: 0, dynamic };
+        // Never smaller than full size: the cheaper kind. From the first smaller frame on: the one that takes both.
+        assert!(!stays_dynamic(None, &k(1280, false)) && !stays_dynamic(Some(&k(1280, false)), &k(1280, false)));
+        assert!(stays_dynamic(Some(&k(1280, false)), &k(1280, true)));
+        assert!(stays_dynamic(Some(&k(1280, true)), &k(1280, false)));
+        // Another quality mode is another scaler anyway: it starts with the cheaper kind.
+        assert!(!stays_dynamic(Some(&k(1280, true)), &k(1706, false)));
+    }
 }

@@ -826,9 +826,16 @@ public:
         if (n != max_latency_)
             M4DX_LOG("swapchain: SetMaximumFrameLatency(%u)%s", n, waitable_ ? " (waitable)" : "");
         AcquireSRWLockExclusive(&latency_lock_);
-        if (waitable_ && n > max_latency_)
-            ReleaseSemaphore(waitable_, (LONG)(n - max_latency_), nullptr);
-        max_latency_ = n; /* a smaller value takes effect as the extra slots are used up */
+        if (waitable_) {
+            /* A smaller value: the next slots to come back are kept (retire_thread). A larger one gives those back
+             * first, then new ones. */
+            owed_ += (LONG)max_latency_ - (LONG)n;
+            if (owed_ < 0) {
+                ReleaseSemaphore(waitable_, -owed_, nullptr);
+                owed_ = 0;
+            }
+        }
+        max_latency_ = n;
         ReleaseSRWLockExclusive(&latency_lock_);
         return S_OK;
     }
@@ -937,7 +944,13 @@ private:
                 WaitForSingleObject(done, 100);
                 continue;
             }
-            ReleaseSemaphore(sc->waitable_, (LONG)(completed - retired), nullptr);
+            LONG back = (LONG)(completed - retired);
+            AcquireSRWLockExclusive(&sc->latency_lock_);
+            LONG kept = back < sc->owed_ ? back : sc->owed_;
+            sc->owed_ -= kept;
+            if (back > kept)
+                ReleaseSemaphore(sc->waitable_, back - kept, nullptr);
+            ReleaseSRWLockExclusive(&sc->latency_lock_);
             retired = completed;
         }
         CloseHandle(done);
@@ -947,6 +960,7 @@ private:
     ID3D12Fence *frame_fence_ = nullptr;
     std::atomic<UINT64> presented_{ 0 };
     UINT max_latency_ = 3;
+    LONG owed_ = 0; /* waitable slots to keep since the latency was lowered; under latency_lock_ */
     SRWLOCK latency_lock_ = SRWLOCK_INIT;
     HANDLE waitable_ = nullptr, kick_ = nullptr, retire_ = nullptr;
     std::atomic<bool> stop_{ false };

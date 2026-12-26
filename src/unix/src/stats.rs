@@ -234,7 +234,7 @@ static LAST: AtomicU64 = AtomicU64::new(0);
 fn start() -> Option<&'static Instant> {
     static T0: OnceLock<Option<Instant>> = OnceLock::new();
     T0.get_or_init(|| {
-        std::env::var_os("M4DX_STATS").map(|_| {
+        crate::env_on("M4DX_STATS").then(|| {
             crate::gpufreq::enabled(); // M4DX_STATS_GPUFREQ: first sample (baseline of the first window)
             Instant::now()
         })

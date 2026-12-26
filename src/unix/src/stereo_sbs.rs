@@ -306,7 +306,7 @@ impl State {
         let t = t.clone();
         let tw = if eligible(&t, &self.aspects, make) { make_twin(&t) } else { None };
         let Some(tw) = tw else {
-            if std::env::var_os("M4DX_STEREO_LOG").is_some() && t.width >= 256 {
+            if crate::env_on("M4DX_STEREO_LOG") && t.width >= 256 {
                 eprintln!("m4dx: stereo sbs: shared {}x{}x{} f{} ty {:?} usage {:?}", t.width, t.height, t.array, t.dxgi_format, t.ty, t.mtl.usage());
             }
             self.twins.insert(key, None);
@@ -314,7 +314,7 @@ impl State {
         };
         let bytes = MTLAllocation::allocatedSize(&*tw.mtl.0) as u64;
         let total = TWIN_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        if std::env::var_os("M4DX_STEREO_LOG").is_some() {
+        if crate::env_on("M4DX_STEREO_LOG") {
             eprintln!("m4dx: stereo sbs: twin of {}x{} f{} ({} MB twins)", t.width, t.height, t.dxgi_format, total >> 20);
         }
         self.ids.insert(t.mtl.gpuResourceID().to_raw(), tw.mtl.gpuResourceID().to_raw());
@@ -1201,7 +1201,7 @@ pub fn extend(q: &crate::queue::Queue, lists: &[wire::m4dx_cmd_list]) -> Option<
 /// M4DX_STEREO_LOG=1: every 600 calls, what the right eye ran (render passes twice / once, draws with
 /// the shifted variant / without one yet, dispatches).
 fn note_counts(n: Counts, lists: usize) {
-    if std::env::var_os("M4DX_STEREO_LOG").is_none() {
+    if !crate::env_on("M4DX_STEREO_LOG") {
         return;
     }
     static ACC: Mutex<(u64, Counts, u64)> = Mutex::new((0, Counts { passes_twice: 0, passes_once: 0, draws_shifted: 0, draws_unshifted: 0, draws_failed: 0, dispatches: 0 }, 0));

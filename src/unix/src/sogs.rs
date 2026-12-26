@@ -164,7 +164,7 @@ pub fn instrument(container: &[u8], entries: &[wire::m4dx_so_entry], strides: &[
     let dxil = if crate::dxilconv::is_dxbc_bytecode(container) { crate::dxilconv::convert(container)? } else { container.to_vec() };
     let text = crate::dxc::disassemble(&dxil)?;
     instrument_text(&text, entries, strides).and_then(|(t, mut r)| {
-        if std::env::var_os("M4DX_SO_GS_DUMP").is_some() {
+        if crate::env_on("M4DX_SO_GS_DUMP") {
             eprintln!("m4dx: instrumented SO GS:\n{t}");
         }
         r.dxil = crate::dxc::assemble(&t)?;
