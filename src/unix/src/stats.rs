@@ -471,12 +471,36 @@ pub fn timed_cpu<R>(slot: usize, cpu_slot: usize, f: impl FnOnce() -> R) -> R {
     if start().is_none() {
         return f();
     }
-    let c0 = thread_cpu_ns();
+    let (c0, k0) = (thread_cpu_ns(), thread_counts());
     let r = timed(slot, f);
+    if slot == SUBMIT_THREAD {
+        let k = thread_counts();
+        SUBMIT_COUNTS[0].fetch_add(k[0].saturating_sub(k0[0]), Relaxed);
+        SUBMIT_COUNTS[1].fetch_add(k[1].saturating_sub(k0[1]), Relaxed);
+    }
     let s = &SLOTS[cpu_slot];
     s.n.fetch_add(1, Relaxed);
     s.ns.fetch_add(thread_cpu_ns().saturating_sub(c0), Relaxed);
     r
+}
+
+/// Instructions and cycles of the queue threads' ops (submit_thread), printed as `submit_kinstr` and `submit_kcyc`.
+static SUBMIT_COUNTS: [AtomicU64; 2] = [ZERO_N; 2];
+
+/// The calling thread's (instructions, cycles) so far: libsystem_kernel's thread_selfcounts, looked up at run time; zeros
+/// where it is missing. Unlike the CPU time, the instruction count hardly depends on what else the Mac is doing.
+fn thread_counts() -> [u64; 2] {
+    type F = unsafe extern "C" fn(i32, *mut u64, usize) -> i32;
+    static SYM: OnceLock<Option<F>> = OnceLock::new();
+    let f = SYM.get_or_init(|| {
+        let lib = libloading::os::unix::Library::this();
+        unsafe { lib.get::<F>(b"thread_selfcounts\0") }.ok().map(|s| *s)
+    });
+    let mut c = [0u64; 2];
+    match f {
+        Some(f) if unsafe { f(1, c.as_mut_ptr(), 16) } == 0 => c,
+        _ => [0; 2],
+    }
 }
 
 /// The calling thread's user + system CPU time in ns (THREAD_EXTENDED_INFO). Not
@@ -540,6 +564,12 @@ fn write_report(now: u64, last: u64) {
             } else {
                 line += &format!(" | {} n={}", NAMES[i], n);
             }
+        }
+    }
+    for (c, name) in SUBMIT_COUNTS.iter().zip(["submit_kinstr", "submit_kcyc"]) {
+        let n = (c.swap(0, Relaxed) as i64).max(0) / 1000;
+        if n > 0 {
+            line += &format!(" | {name} n={n}");
         }
     }
     if let Some(k) = KINDS.lock().unwrap().take() {

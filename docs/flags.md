@@ -114,7 +114,8 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 | `M4DX_QUEUE_CHUNK` | number, 0 | 8 | Sends work to the GPU after this many encoders | 0 sends everything at once: slower in tests | #210, 2026-12-05 |
 | `M4DX_QUEUE_PAR_CHUNKS` | 1 to 64 | 2 | Pieces of work per encoding thread | Not compared yet | #212, 2026-12-06 |
 | `M4DX_ENCODE_ASYNC` | queue, 0, 1 to 32 | queue | Where command lists are translated: on a queue thread, when the list is closed (0), or in a pool of n threads | Others are slower, and change the defaults of `M4DX_UAV_TRACK` and `M4DX_TS_MODE` | #208, 2026-12-05 |
-| `M4DX_STATE_DIET` | 0, 1 | 0 | Doesn't set render state again that is already set | Less processor work; no gain in frame rate shown yet | #255, 2026-12-07 |
+| `M4DX_STATE_DIET` | 0, 1 | 1 | Doesn't set render state again that is already set | Less processor work; no gain in frame rate shown yet | #255, 2026-12-07; on by default since #363 |
+| `M4DX_TABLE_DIET` | 0, 1 | 1 | Doesn't write a value again that the argument table already holds | Less processor work; no gain in frame rate shown yet | #363, 2026-12-25 |
 | `M4DX_CLEAR_FOLD` | 1, b, l, 0 | 1 | Clears become part of other passes. `b`: batches them. `l`: carries them to the next list | 0 is slower | #299, 2026-12-10 |
 | `M4DX_DEFER_CLEARS` | 1, 0 | 1 | A clear waits for the pass that can take it over | 0 is slower and turns `M4DX_CLEAR_FOLD` off | #188, 2026-12-05 |
 | `M4DX_SAME_RTS` | 1, 0 | 1 | Setting the same render targets again doesn't end the pass | 0 is slower | #209, 2026-12-06 |
