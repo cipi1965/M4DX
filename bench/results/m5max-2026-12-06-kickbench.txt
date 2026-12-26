@@ -1,0 +1,75 @@
+# kickbench (bench/kickbench.m), M5 Max 40-core GPU, macOS 27.2.1, CrossOver 26.3 (not involved), 2026-12-06
+# ./kickbench 40   then   ./kickbench 40 20000 2048 512 16   (GPU lock held, no other replay or vkd3d run active)
+# Gaps from MTL4CommitFeedback GPUStartTime/GPUEndTime. Under Instruments (Metal System Trace) the 2q wait gap reads ~55 us.
+
+kickbench: reps=40, producer 2048 groups x 64 x 20000 iters, consumer 64 groups x 2000 iters, chain n=16 of 64 groups
+
+pair case                             median       p10       p90       max   (gap = consumer start - producer end, us; last two rows: duration)
+1q none                             -1930.63  -1961.58  -1915.00  -1902.46
+1q qbarrier                             0.46      0.38      0.54      0.67
+1q qbar+timeline                        0.46      0.38      0.50      0.63
+1q fence                                0.46      0.38      0.50     12.12
+1q qbar+wait reached                    0.46      0.38      0.50      0.67
+2q wait (a)                            34.50     33.17     36.12     38.25
+2q wait, B committed first             34.37     32.79     38.21    112.58
+2q wait reached (b)                     0.46      0.38      0.54      0.58
+cpu wait+commit (d)                   161.04    142.58    214.42    266.00
+cpu spin+commit (d)                   155.62    130.75    220.33    262.88
+1q qbar on B (baseline for b/e)         0.42      0.38      0.50     48.25
+2q wait, signal done on GPU early (e)      0.42      0.37      0.50      0.62
+producer alone                       1937.62   1918.54   1985.67   1985.79
+consumer alone                         27.75     27.67     27.88     28.13
+
+chain case                                  wall med       p10       p90   (wall us; vs one-CB = (wall - wall of 'one CB of n encoders')/(n-1); gap = mean start(i+1)-end(i))
+chain: one small CB alone                      92.58     84.00    119.08
+chain: 1q n commits, qbarrier                 509.25    448.42    530.75   vs one-CB   -0.67 us/link   gap    0.48 us/link
+chain: 1q n commits, qbar+timeline            457.38    447.87    537.75   vs one-CB   -4.12 us/link   gap    0.46 us/link
+chain: 1q n commits, qbar+reached wait        524.67    510.87    558.25   vs one-CB   +0.36 us/link   gap    0.64 us/link
+chain: 1q n commits, no barrier               324.58    293.58    354.04   vs one-CB  -12.98 us/link   gap  -23.93 us/link
+chain: 1q one commit of n CBs, qbarrier       518.37    449.29    552.62   vs one-CB   -0.06 us/link
+chain: 1q one CB of n encoders, qbarrier      514.75    447.87    529.04   vs one-CB   +0.00 us/link
+chain: 1q n commits, fence                    466.92    448.17    549.25   vs one-CB   -3.19 us/link   gap    0.54 us/link
+chain: 2q ping-pong signal/wait               964.17    917.25   1013.04   vs one-CB  +29.96 us/link   gap   30.79 us/link
+chain: 2q ping-pong + timeline                992.50    966.17   1035.17   vs one-CB  +31.85 us/link   gap   31.84 us/link
+chain: one CB, + CB-level timestamp per link    527.46    455.96    551.08   vs one-CB   +0.85 us/link
+chain: one CB, + CB-level ts + resolve (M4DX)    998.75    966.13   1038.08   vs one-CB  +32.27 us/link
+chain: one CB, + encoder ts (relaxed) per link    517.87    448.88    542.33   vs one-CB   +0.21 us/link
+chain: one CB, + encoder ts + resolve at end    554.25    536.25    593.87   vs one-CB   +2.63 us/link
+chain: one CB, + CB-level ts, one resolve at end    564.13    552.25    610.54   vs one-CB   +3.29 us/link
+chain: one CB, + CB-level ts + resolve, no fence    987.71    903.38   1017.12   vs one-CB  +31.53 us/link
+
+kickbench: reps=40, producer 2048 groups x 64 x 20000 iters, consumer 512 groups x 2000 iters, chain n=16 of 512 groups
+
+pair case                             median       p10       p90       max   (gap = consumer start - producer end, us; last two rows: duration)
+1q none                             -1996.63  -2054.00  -1976.96  -1957.87
+1q qbarrier                             0.46      0.38      0.50      0.63
+1q qbar+timeline                        0.46      0.38      0.50      0.71
+1q fence                                0.46      0.42      0.54      0.71
+1q qbar+wait reached                    0.42      0.38      0.50      0.58
+2q wait (a)                            33.83     31.37     36.00     38.96
+2q wait, B committed first             34.71     33.75     38.46     42.21
+2q wait reached (b)                     0.46      0.38      0.50      0.58
+cpu wait+commit (d)                   149.25    138.33    194.21    240.88
+cpu spin+commit (d)                   141.87    129.75    202.37    243.21
+1q qbar on B (baseline for b/e)         0.46      0.38      0.50      0.75
+2q wait, signal done on GPU early (e)      0.46      0.37      0.54     83.87
+producer alone                       1940.62   1921.58   1985.63   2002.29
+consumer alone                         56.17     56.12     56.25     57.38
+
+chain case                                  wall med       p10       p90   (wall us; vs one-CB = (wall - wall of 'one CB of n encoders')/(n-1); gap = mean start(i+1)-end(i))
+chain: one small CB alone                     114.25    104.17    146.00
+chain: 1q n commits, qbarrier                 975.54    929.62   1009.38   vs one-CB   +0.43 us/link   gap    0.60 us/link
+chain: 1q n commits, qbar+timeline            903.75    903.38    906.38   vs one-CB   -4.36 us/link   gap    0.41 us/link
+chain: 1q n commits, qbar+reached wait        974.08    962.50    995.75   vs one-CB   +0.33 us/link   gap    0.62 us/link
+chain: 1q n commits, no barrier               842.25    818.17    880.04   vs one-CB   -8.46 us/link   gap  -59.42 us/link
+chain: 1q one commit of n CBs, qbarrier       967.46    904.17    999.08   vs one-CB   -0.11 us/link
+chain: 1q one CB of n encoders, qbarrier      962.38    901.54    991.25   vs one-CB   +0.00 us/link
+chain: 1q n commits, fence                    971.50    903.75    993.13   vs one-CB   +0.61 us/link   gap    0.57 us/link
+chain: 2q ping-pong signal/wait              1398.25   1382.17   1427.92   vs one-CB  +29.06 us/link   gap   29.28 us/link
+chain: 2q ping-pong + timeline               1442.00   1377.96   1469.75   vs one-CB  +31.97 us/link   gap   32.49 us/link
+chain: one CB, + CB-level timestamp per link    972.58    911.04    995.25   vs one-CB   +0.68 us/link
+chain: one CB, + CB-level ts + resolve (M4DX)   1436.58   1398.83   1479.38   vs one-CB  +31.61 us/link
+chain: one CB, + encoder ts (relaxed) per link    963.17    902.08   1007.00   vs one-CB   +0.05 us/link
+chain: one CB, + encoder ts + resolve at end    990.29    982.38   1024.08   vs one-CB   +1.86 us/link
+chain: one CB, + CB-level ts, one resolve at end   1021.25    993.33   1054.04   vs one-CB   +3.92 us/link
+chain: one CB, + CB-level ts + resolve, no fence   1434.00   1403.00   1469.17   vs one-CB  +31.44 us/link

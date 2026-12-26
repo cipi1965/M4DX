@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! M4DX_STATS=1: CPU time spent in the layer's entry points, printed every 2 s to stderr
 //! (`m4dx stats: <slot> n=<calls> ms=<total> max=<longest call>` per slot with calls in the window),
-//! plus `gpu busy_ms=<GPU busy time> ms_per_frame=<busy / presents>` from commit feedback, and the
+//! plus `gpu busy_ms=<GPU busy time> ms_per_frame=<busy / presents>` from commit feedback (union of the
+//! commits' intervals; ` late_ms` of it came out of order; ` no_start` commits have no start time and aren't in it, roughly ` no_start_ms`), and the
 //! render passes ended by kind (`pass_end`). With M4DX_STATS_GPUFREQ=1 also the GPU clock over the window
 //! (`gpu_clock mhz=.. active=..% at_max=..% ctrl=..`, gpufreq.rs; research/gpu_perfstate.md).
 //! M4DX_STATS=2 (or M4DX_STATS=1 with M4DX_STATS_OPS=1) also times every encoded opcode (`op_ms`). That
@@ -188,7 +189,14 @@ pub const PSO_DEDUPE_WAIT: usize = 97;
 // Count only: conversions hard-linked over from the path-and-mtime layout (they count
 // as msc_cache_hit too).
 pub const MSC_CACHE_LINKED: usize = 98;
-const N_SLOTS: usize = 99;
+// 99 and 100 are kept for another open pull request (empty names below).
+// M4DX_TUNE=1: chunks the queue thread kept from the helper (count only), by what became of the start state the helper would
+// have got: right = work the helper could have done, wrong = work it would have done for nothing.
+pub const TUNE_KEPT_RIGHT: usize = 101;
+pub const TUNE_KEPT_WRONG: usize = 102;
+/// Pipeline creations that ran at a raised thread priority (`M4DX_PSO_PRIO`).
+pub const PSO_PRIO: usize = 103;
+const N_SLOTS: usize = 104;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -205,6 +213,8 @@ const NAMES: [&str; N_SLOTS] = [
     "gate_reached", "gate_encoded", "gate_released", "gate_refused_holding", "gate_refused_ahead", "gate_late_hold", "gate_yielded",
     "own_waits", "waits_reached",
     "pso_archive_open", "pso_dedupe_wait", "msc_cache_linked",
+    "", "", // see above
+    "tune_kept_right", "tune_kept_wrong", "pso_prio",
 ];
 
 struct Slot {
@@ -358,21 +368,78 @@ pub fn enc_fold(src: &'static str) {
     }
 }
 
-/// GPU busy time: commit feedback reports each commit's GPU start and end (seconds, host clock).
-/// Spans are merged with the previous end so overlapping commits (several queues) count once;
-/// feedback arrives roughly in completion order, so this is a close approximation of busy time.
-static GPU: std::sync::Mutex<(f64, u64)> = std::sync::Mutex::new((0.0, 0)); // (last end, busy ns in window)
+/// GPU busy time: the union of the commits' GPU intervals from commit feedback (seconds, host clock), whatever the order it comes in.
+/// Metal holds feedback back while a later queue Wait is open and runs handlers on several threads, so a commit can report
+/// long after others that ended later.
+struct Busy {
+    /// The time covered so far, disjoint and sorted, in ns: the newest `KEEP` pieces.
+    seen: std::collections::VecDeque<(u64, u64)>,
+    /// What lies before it counts as covered: the end of the last piece forgotten.
+    floor: u64,
+    /// Newly covered since the last report.
+    ns: u64,
+    /// The part of `ns` before an end already seen: what counting only the time after the last end would miss.
+    late_ns: u64,
+    /// Commits Metal gave no start time for (idle.rs) since the last report. They aren't in `ns`.
+    no_start: u64,
+    /// The time not covered yet right before their ends: roughly this much of it is missing (it only sees the last gap) from `ns`.
+    no_start_ns: u64,
+}
+
+/// Touching pieces are joined, so this many gaps between commits have to come before anything is forgotten (seconds of a game).
+const KEEP: usize = 4096;
+static GPU: std::sync::Mutex<Busy> = std::sync::Mutex::new(Busy::new());
+
+impl Busy {
+    const fn new() -> Busy {
+        Busy { seen: std::collections::VecDeque::new(), floor: 0, ns: 0, late_ns: 0, no_start: 0, no_start_ns: 0 }
+    }
+
+    fn add(&mut self, start: u64, end: u64) {
+        let (s, e) = (start.max(self.floor), end);
+        if e <= s {
+            return;
+        }
+        let last = self.seen.back().map_or(self.floor, |x| x.1);
+        // The pieces that touch [s, e]: a..b.
+        let a = self.seen.partition_point(|x| x.1 < s);
+        let (mut b, mut covered, mut join) = (a, 0, (s, e));
+        while let Some(&(x, y)) = self.seen.get(b).filter(|x| x.0 <= e) {
+            covered += y.min(e) - x.max(s);
+            join = (join.0.min(x), join.1.max(y));
+            b += 1;
+        }
+        if b > a {
+            self.seen[a] = join;
+            self.seen.drain(a + 1..b);
+        } else {
+            self.seen.insert(a, join);
+        }
+        let new = e - s - covered;
+        self.ns += new;
+        self.late_ns += new - e.saturating_sub(s.max(last));
+        if self.seen.len() > KEEP {
+            self.floor = self.seen.pop_front().map_or(self.floor, |x| x.1);
+        }
+    }
+
+    fn add_without_start(&mut self, end: u64) {
+        self.no_start += 1;
+        let before = self.seen.partition_point(|x| x.0 < end);
+        let covered = if before > 0 { self.seen[before - 1].1 } else { self.floor };
+        if covered > 0 {
+            self.no_start_ns += end.saturating_sub(covered);
+        }
+    }
+}
 
 pub fn gpu_span(start: f64, end: f64) {
-    if !enabled() || !(end > start) || start <= 0.0 {
+    if !enabled() || !(end > start) {
         return;
     }
+    let (s, e) = ((start * 1e9) as u64, (end * 1e9) as u64);
     let mut g = GPU.lock().unwrap();
-    let s = start.max(g.0);
-    if end > s {
-        g.1 += ((end - s) * 1e9) as u64;
-    }
-    g.0 = g.0.max(end);
+    if start > 0.0 { g.add(s, e) } else { g.add_without_start(e) }
 }
 
 /// Adds a measured time to a timed slot.
@@ -458,7 +525,11 @@ pub fn flush() {
 fn write_report(now: u64, last: u64) {
     let mut line = format!("m4dx stats: t={:.1}s window={}ms", now as f64 / 1e3, now - last);
     let presents = SLOTS[PRESENT].n.load(Relaxed);
-    let gpu_ns = std::mem::take(&mut GPU.lock().unwrap().1);
+    let (gpu_ns, late_ns, no_start, no_start_ns) = {
+        use std::mem::take;
+        let mut g = GPU.lock().unwrap();
+        (take(&mut g.ns), take(&mut g.late_ns), take(&mut g.no_start), take(&mut g.no_start_ns))
+    };
     for (i, s) in SLOTS.iter().enumerate() {
         let n = s.n.swap(0, Relaxed);
         let ns = s.ns.swap(0, Relaxed);
@@ -502,6 +573,7 @@ fn write_report(now: u64, last: u64) {
         if presents > 0 {
             line += &format!(" ms_per_frame={:.2}", gpu_ns as f64 / 1e6 / presents as f64);
         }
+        line += &format!(" late_ms={:.1} no_start={no_start} no_start_ms={:.1}", late_ns as f64 / 1e6, no_start_ns as f64 / 1e6);
     }
     // M4DX_STATS_GPUFREQ: the GPU clock (DVFS state) over the window (gpufreq.rs).
     line += &crate::gpufreq::report();
@@ -633,6 +705,99 @@ pub fn pass_end_name(op: u32) -> String {
         _ => return format!("op{op}"),
     };
     n.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The length of the union, from all intervals at once.
+    fn union(v: &[(u64, u64)]) -> u64 {
+        let mut v = v.to_vec();
+        v.sort_unstable();
+        let (mut sum, mut end) = (0, 0);
+        for (s, e) in v {
+            sum += e.saturating_sub(s.max(end));
+            end = end.max(e);
+        }
+        sum
+    }
+
+    /// Only the time after the last end, as it was counted until 2026-12-25.
+    fn after_last_end(v: &[(u64, u64)]) -> u64 {
+        let (mut sum, mut end) = (0, 0);
+        for &(s, e) in v {
+            sum += e.saturating_sub(s.max(end));
+            end = end.max(e);
+        }
+        sum
+    }
+
+    fn busy(v: &[(u64, u64)]) -> Busy {
+        let mut b = Busy::new();
+        v.iter().for_each(|&(s, e)| b.add(s, e));
+        b
+    }
+
+    #[test]
+    fn a_late_report_counts() {
+        // One queue's commit in a gap of the other's, reported last.
+        let v = [(100, 200), (300, 400), (190, 310)];
+        assert_eq!((busy(&v).ns, busy(&v).late_ns, after_last_end(&v)), (300, 100, 200));
+        // Twice the same, inside, touching, empty.
+        assert_eq!(busy(&[(100, 200), (100, 200), (120, 150), (200, 250), (90, 100), (300, 300)]).ns, 160);
+    }
+
+    /// Three queues with gaps and overlaps; feedback in order, a little late, or one queue's held back for a long time.
+    #[test]
+    fn busy_time_is_the_union_in_any_order() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut missed = 0;
+        for round in 0..300 {
+            let mut v = Vec::new(); // (when it is reported, interval)
+            for q in 0..3 {
+                let mut t = 1_000_000 + rnd(1000);
+                for _ in 0..200 {
+                    let s = t + if rnd(2) == 0 { rnd(400) } else { 0 };
+                    t = s + 1 + rnd(300);
+                    let held = [0, rnd(500), if q == 0 { 20_000 } else { 0 }][round % 3];
+                    v.push((t + held, (s, t)));
+                }
+            }
+            v.sort_unstable();
+            let v: Vec<_> = v.into_iter().map(|x| x.1).collect();
+            let b = busy(&v);
+            assert_eq!(b.ns, union(&v), "round {round}");
+            assert_eq!(b.ns - b.late_ns, after_last_end(&v), "round {round}");
+            assert!(b.seen.iter().zip(b.seen.iter().skip(1)).all(|(a, b)| a.1 < b.0));
+            missed += b.late_ns;
+        }
+        assert!(missed > 0);
+    }
+
+    #[test]
+    fn it_forgets_only_the_oldest_and_never_counts_twice() {
+        let mut b = Busy::new();
+        let n = 3 * KEEP as u64;
+        (1..=n).for_each(|k| b.add(k * 10, k * 10 + 5));
+        assert_eq!((b.seen.len(), b.ns), (KEEP, n * 5));
+        b.add(0, n * 10 + 5); // fills the gaps still known, and what is forgotten counts as covered
+        assert_eq!(b.ns, n * 5 + KEEP as u64 * 5);
+    }
+
+    #[test]
+    fn commits_without_a_start_are_told_apart() {
+        let mut b = busy(&[(100, 200), (300, 400)]);
+        b.add_without_start(250); // 50 since the last covered time
+        b.add_without_start(350); // covered
+        assert_eq!((b.ns, b.no_start, b.no_start_ns), (200, 2, 50));
+    }
 }
 
 #[cfg(test)]
