@@ -107,6 +107,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 | `M4DX_MACVIEW` | auto, macdrv, appkit | auto | How the picture gets into the Wine window | Only if the window stays black | #251, 2026-12-06 |
 | `M4DX_PRESENT_PACE` | 1, 0 | 1 | Holds a game with V-sync to the display's rate even when the window is hidden | 0 lets a hidden game run at full power | #260, 2026-12-18 |
 | `M4DX_PRESENT_QUEUE` | thread, inline, 0 | thread | Shows pictures from a thread of its own. `inline`: from the game's thread. 0: the old way | 0 can hold a game to a fraction of the display's rate | #314, 2026-12-13 |
+| `M4DX_PRESENT_WAKE` | event, 0 | 0 | The present thread (`M4DX_PRESENT_QUEUE=thread`) learns from an event of its own that a frame is done, not from Metal's commit feedback, which can come late | One more GPU signal per frame. Fewer late pictures in one Unreal 5 game; other games not measured yet | branch, 2026-12-27 |
 | `M4DX_WAIT_GATE` | 0, 1, owner, hold | 0 | Holds a queue's wait on the processor until the GPU can get past it | Mixed: about 4 % faster in one game, 15 % slower in another | #257, 2026-12-07 |
 | `M4DX_WAIT_SKIP_REACHED` | 0, 1 | 0 | A wait for a value that is already reached returns at once | No gain shown yet | #230, 2026-12-06 |
 | `M4DX_QUEUE_THREADS` | 1 to 16 | 2 | Threads that encode one submission | More than 2 has shown no clear gain | #212, 2026-12-06 |
