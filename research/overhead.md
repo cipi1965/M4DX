@@ -48,6 +48,10 @@ Only in the first session after an install or a resolution change: `RT_COMPRESS`
 `bench/descread.m` on the M5 Max (2026-12-24, busy machine): one slot costs about 120 ns through Rosetta, 60 with only the ID word and 6 from cached
 memory; native arm64 about 65 ns.
 
+**Done for idea 3 (2026-12-26):** shader-visible heaps are cached shared memory now, and a draw looks its heap up once instead of once per slot. M5 Max, macOS 27.2.1,
+`bench/descread.m`, 8 slots, only the ID word: 508 -> 13 ns through Rosetta, 129 -> 27 ns on arm64. `bench/descheap.m`: writing a slot 0.44-0.46 -> 0.56-0.57 ns; GPU reads
+0.337 -> 0.375 ms and 0.199 -> 0.210 ms per 8 million slots, inside the quartiles of both. The Mac was busy with tests. Not measured in a game.
+
 ## Built already, waiting for a run or a decision
 
 | Item | What is known | Missing |
