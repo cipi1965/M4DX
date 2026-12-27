@@ -248,6 +248,18 @@ fn stays_dynamic(old: Option<&Key>, new: &Key) -> bool {
     new.dynamic || old.is_some_and(|o| o.dynamic && *o == Key { dynamic: true, ..*new })
 }
 
+/// The scaler's input size. DLSS lets a game render larger than the size the feature was created with, up to the output's (Dynamic.Max in
+/// nvngx's optimal settings; NVIDIA's DLSS guide, 3.2.2). The first such frame makes a scaler for the whole textures (at most the output's size),
+/// not just this frame's size, or every step of a growing size would start the history over; it stays that large.
+fn input_size(old: Option<(u32, u32)>, created: (u32, u32), content: (u32, u32), textures: (u32, u32), output: (u32, u32)) -> (u32, u32) {
+    let one = |old: u32, created: u32, content: u32, texture: u32, output: u32| {
+        let (content, old) = (content.min(texture), old.min(texture));
+        if content <= created.max(old) { created.max(old) } else { texture.min(output).max(content) }
+    };
+    let old = old.unwrap_or(created);
+    (one(old.0, created.0, content.0, textures.0, output.0), one(old.1, created.1, content.1, textures.1, output.1))
+}
+
 fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, c: &wire::m4dx_cmd_upscale, pre: &Cenc, pre_open: &mut bool) -> Result<(), &'static str> {
     let ((jx, jy), (mx, my), on) = *knobs();
     if !on {
@@ -261,8 +273,13 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
     let given_mask = tex(c.mask);
     let (in_w, in_h) = if c.in_w != 0 && c.in_h != 0 { (c.in_w, c.in_h) } else { (color.width, color.height) };
     let (out_w, out_h) = if c.out_w != 0 && c.out_h != 0 { (c.out_w, c.out_h) } else { (output.width, output.height) };
-    let content_w = if c.content_w != 0 { c.content_w.min(in_w) } else { in_w };
-    let content_h = if c.content_h != 0 { c.content_h.min(in_h) } else { in_h };
+    let created = (in_w, in_h);
+    let smallest = (color.width.min(depth.width), color.height.min(depth.height));
+    // The last scaler's input size counts only while it is the same feature with the same output.
+    let old = SCALERS.lock().unwrap().as_ref().and_then(|m| m.get(&c.feature)).map(|s| s.key).filter(|k| (k.out_w, k.out_h) == (out_w, out_h));
+    let (in_w, in_h) = input_size(old.map(|k| (k.in_w, k.in_h)), created, (c.content_w, c.content_h), smallest, (out_w, out_h));
+    let content_w = if c.content_w != 0 { c.content_w.min(in_w) } else { created.0 };
+    let content_h = if c.content_h != 0 { c.content_h.min(in_h) } else { created.1 };
     let dynamic = match std::env::var("M4DX_FX_DYNAMIC").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
@@ -293,7 +310,7 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
         mask: MTLPixelFormat::Invalid,
     };
     static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let mut mask = given_mask.as_ref().filter(|m| mask_on() && !REFUSED.load(std::sync::atomic::Ordering::Relaxed) && mask_fits((m.width, m.height), (in_w, in_h), m.mtl.pixelFormat()));
+    let mut mask = given_mask.as_ref().filter(|m| mask_on() && !REFUSED.load(std::sync::atomic::Ordering::Relaxed) && mask_fits((m.width, m.height), (color.width, color.height), m.mtl.pixelFormat()));
     if let Some(m) = mask {
         key.mask = m.mtl.pixelFormat();
     }
@@ -413,6 +430,22 @@ mod dynamic_tests {
         assert!(stays_dynamic(Some(&k(1280, true)), &k(1280, false)));
         // Another quality mode is another scaler anyway: it starts with the cheaper kind.
         assert!(!stays_dynamic(Some(&k(1280, true)), &k(1706, false)));
+    }
+
+    #[test]
+    fn a_render_size_above_the_first_one() {
+        let (made, out) = ((1280, 720), (1920, 1080));
+        let size = |old, content, textures| input_size(old, made, content, textures, out);
+        // At or below the size at creation (or none given): that size, whatever the textures have to spare.
+        assert_eq!(size(None, (1280, 720), made), made);
+        assert_eq!(size(None, (0, 0), out), made);
+        assert_eq!(size(None, (1000, 600), out), made);
+        // Above it: at once the textures' size, and it stays; never less than the frame, never more than the textures.
+        assert_eq!(size(None, (1400, 788), out), out);
+        assert_eq!(size(Some(out), (1000, 600), out), out);
+        assert_eq!(size(None, (1400, 788), (1500, 800)), (1500, 800));
+        assert_eq!(size(None, (1400, 788), made), made);
+        assert_eq!(size(None, (1400, 788), (2560, 1440)), out);
     }
 
     #[test]

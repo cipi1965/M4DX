@@ -164,6 +164,58 @@ fn carried_pass_on_the_gpu() {
     on_the_gpu(Cases::Carried);
 }
 
+/// A queue and textures for tests of the scaler's inputs.
+struct Fx {
+    device: Arc<Device>,
+    q: Queue,
+}
+
+impl Fx {
+    fn new() -> Option<Fx> {
+        let device = Device::create().map(Arc::new)?;
+        let q = Queue::create(&device).expect("queue");
+        Some(Fx { device, q })
+    }
+    fn tex(&self, size: u32, format: u32, flags: u32) -> (Arc<crate::device::Texture>, u64) {
+        let t = Arc::new(crate::device::Texture::create(&self.device, size, size, format, flags, 1, 1).expect("texture"));
+        (t.clone(), into_handle(Object::Texture(t)))
+    }
+    fn upload(&self, t: u64, size: u32, px: &[u8]) -> Vec<u8> {
+        let b = Arc::new(Buffer::create(&self.device, px.len() as u64, M4DX_HEAP_UPLOAD).expect("buffer"));
+        unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), b.mtl.contents().as_ptr() as *mut u8, px.len()) };
+        let mut c: m4dx_cmd_copy_buffer_to_texture = zero();
+        (c.src, c.dst, c.row_pitch, c.rows_per_image, c.w, c.hgt, c.d) = (into_handle(Object::Buffer(b)), t, px.len() as u32 / size, size, size, size, 1);
+        cmd(M4DX_OP_COPY_BUFFER_TO_TEXTURE, c)
+    }
+    fn submit(&self, l: &[Vec<u8>]) {
+        let l = l.concat();
+        let mut st = self.q.lock_now();
+        self.device.commit_residency();
+        let ecl = crate::discard::Ecl { scan: crate::discard::Scan::build(&[&l[..]]), ..Default::default() };
+        self.q.encode_chunk_here(&mut st, &[&l[..]], false, Some(SyncTail::default()), Some(ecl), true).expect("submit");
+    }
+    fn wait(&self) {
+        assert!(self.q.wait_idle(&self.q.lock_now()), "GPU timeout");
+    }
+    /// An upscale of `size` (still, no vectors) to twice that, with its output.
+    fn upscale(&self, feature: u64, size: u32) -> (m4dx_cmd_upscale, Arc<crate::device::Texture>) {
+        let mut c: m4dx_cmd_upscale = zero();
+        let out = self.tex(2 * size, 28, M4DX_TEXTURE_UNORDERED);
+        (c.feature, c.output) = (feature, out.1);
+        c.color = self.tex(size, 28, M4DX_TEXTURE_RENDER_TARGET).1;
+        c.depth = self.tex(size, 40, M4DX_TEXTURE_DEPTH_STENCIL).1;
+        c.motion = self.tex(size, 34, M4DX_TEXTURE_RENDER_TARGET).1;
+        (c.mv_scale_x, c.mv_scale_y, c.pre_exposure, c.flags) = (1.0, 1.0, 1.0, M4DX_UPSCALE_MV_LOW_RES);
+        self.submit(&[self.upload(c.motion, size, &vec![0; (size * size * 4) as usize])]);
+        self.wait();
+        (c, out.0)
+    }
+    fn read(&self, t: &crate::device::Texture) -> Vec<u8> {
+        let w = t.width as usize;
+        self.device.debug_read_region(t, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 }, MTLSize { width: w, height: w, depth: 1 }, w * 4, w).expect("read back")
+    }
+}
+
 /// M4DX_FX_MASK=1: stripes that move without motion vectors. Without the game's mask the scaler mixes in their old places, with
 /// it (1 everywhere) it must stay much closer to the current picture.
 ///   M4DX_FX_MASK=1 cargo test --release --lib scaler_mask_on_the_gpu -- --ignored --nocapture
@@ -172,44 +224,50 @@ fn carried_pass_on_the_gpu() {
 fn scaler_mask_on_the_gpu() {
     assert!(std::env::var("M4DX_FX_MASK").is_ok_and(|v| v == "1"), "set M4DX_FX_MASK=1");
     const S: u32 = 256;
-    let Some(device) = Device::create().map(Arc::new) else { return eprintln!("no Metal device") };
-    let q = Queue::create(&device).expect("queue");
-    let tex = |size, format, flags| Arc::new(crate::device::Texture::create(&device, size, size, format, flags, 1, 1).expect("texture"));
-    let handle = |t: &Arc<crate::device::Texture>| into_handle(Object::Texture(t.clone()));
-    let upload = |t: u64, bpp: u32, px: &[u8]| {
-        let b = Arc::new(Buffer::create(&device, px.len() as u64, M4DX_HEAP_UPLOAD).expect("buffer"));
-        unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), b.mtl.contents().as_ptr() as *mut u8, px.len()) };
-        let mut c: m4dx_cmd_copy_buffer_to_texture = zero();
-        (c.src, c.dst, c.row_pitch, c.rows_per_image, c.w, c.hgt, c.d) = (into_handle(Object::Buffer(b)), t, S * bpp, S, S, S, 1);
-        cmd(M4DX_OP_COPY_BUFFER_TO_TEXTURE, c)
-    };
-    let submit = |l: Vec<u8>| {
-        let mut st = q.lock_now();
-        device.commit_residency();
-        let ecl = crate::discard::Ecl { scan: crate::discard::Scan::build(&[&l[..]]), ..Default::default() };
-        q.encode_chunk_here(&mut st, &[&l[..]], false, Some(SyncTail::default()), Some(ecl), true).expect("submit");
-        assert!(q.wait_idle(&st), "GPU timeout");
-    };
+    let Some(fx) = Fx::new() else { return eprintln!("no Metal device") };
     let stripes = |f: u32| -> Vec<u8> { (0..S * S).flat_map(|i| if (i % S + 5 * f) % 16 < 3 { [255; 4] } else { [0, 0, 0, 255] }).collect() };
     let error = |feature: u64, masked: bool| {
-        let (colour, depth, motion, mask, out) =
-            (tex(S, 28, M4DX_TEXTURE_RENDER_TARGET), tex(S, 40, M4DX_TEXTURE_DEPTH_STENCIL), tex(S, 34, M4DX_TEXTURE_RENDER_TARGET), tex(S, 61, M4DX_TEXTURE_RENDER_TARGET), tex(2 * S, 28, M4DX_TEXTURE_UNORDERED));
-        let (ch, mh, kh) = (handle(&colour), handle(&motion), handle(&mask));
-        submit([upload(mh, 4, &vec![0; (S * S * 4) as usize]), upload(kh, 1, &vec![255; (S * S) as usize])].concat());
-        let mut c: m4dx_cmd_upscale = zero();
-        (c.feature, c.color, c.depth, c.motion, c.output) = (feature, ch, handle(&depth), mh, handle(&out));
-        (c.mv_scale_x, c.mv_scale_y, c.pre_exposure) = (1.0, 1.0, 1.0);
-        c.mask = if masked { kh } else { 0 };
-        for f in 0..12 {
-            submit([upload(ch, 4, &stripes(f)), cmd(M4DX_OP_UPSCALE, c)].concat());
+        let (mut c, out) = fx.upscale(feature, S);
+        if masked {
+            c.mask = fx.tex(S, 61, M4DX_TEXTURE_RENDER_TARGET).1;
+            fx.submit(&[fx.upload(c.mask, S, &vec![255; (S * S) as usize])]);
         }
-        let (w, now) = (2 * S as usize, stripes(11));
-        let got = device.debug_read_region(&out, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 }, MTLSize { width: w, height: w, depth: 1 }, w * 4, w).expect("read back");
+        for f in 0..12 {
+            fx.submit(&[fx.upload(c.color, S, &stripes(f)), cmd(M4DX_OP_UPSCALE, c)]);
+            fx.wait();
+        }
+        let (w, now, got) = (2 * S as usize, stripes(11), fx.read(&out));
         (0..w * w).map(|i| (got[i * 4] as f64 - now[(i / w / 2 * S as usize + i % w / 2) * 4] as f64).abs()).sum::<f64>() / (w * w) as f64
     };
     let (without, with) = (error(900, false), error(901, true));
     println!("mean error against the current picture: without the mask {without:.1}, with it {with:.1}");
     assert!(with < 0.7 * without, "the mask changes too little");
+}
+
+/// Dynamic resolution above the size the DLSS feature was created with: the whole picture is upscaled, not a corner of it.
+///   cargo test --release --lib scaler_above_its_first_size_on_the_gpu -- --ignored --nocapture
+#[test]
+#[ignore = "commits GPU work"]
+fn scaler_above_its_first_size_on_the_gpu() {
+    const S: u32 = 256;
+    let Some(fx) = Fx::new() else { return eprintln!("no Metal device") };
+    let (mut c, out) = fx.upscale(910, S);
+    // Created at 128, output 256; the textures are 256. Left half red, right half green, at 128 and then at 192.
+    let small = fx.tex(S, 28, M4DX_TEXTURE_UNORDERED);
+    (c.output, c.in_w, c.in_h, c.out_w, c.out_h) = (small.1, 128, 128, S, S);
+    drop(out);
+    for (content, frames) in [(128, 3), (192, 6)] {
+        let px: Vec<u8> = (0..S * S).flat_map(|i| if i % S >= content || i / S >= content { [0, 0, 255, 255] } else if i % S < content / 2 { [255, 0, 0, 255] } else { [0, 255, 0, 255] }).collect();
+        (c.content_w, c.content_h) = (content, content);
+        for _ in 0..frames {
+            fx.submit(&[fx.upload(c.color, S, &px), cmd(M4DX_OP_UPSCALE, c)]);
+            fx.wait();
+        }
+        let got = fx.read(&small.0);
+        let at = |x: usize| { let i = (100 * S as usize + x) * 4; [got[i], got[i + 1], got[i + 2]] };
+        println!("{content} of 128: left {:?}, right of the middle {:?}, right {:?}", at(96), at(160), at(230));
+        assert!(at(96)[0] > 200 && at(160)[1] > 200 && at(160)[0] < 60 && at(230)[1] > 200, "only a part of the {content} x {content} picture");
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
