@@ -67,9 +67,11 @@ static void frame(Gpu &g, UINT f, ID3D12Fence *fence)
 }
 
 /* Runs FRAMES frames on a new swapchain; returns the number of violations, or -1 on setup failure. */
-static int run(Gpu &g, IDXGIFactory2 *factory, HWND hwnd, bool waitable, UINT latency)
+static int run(Gpu &g, IDXGIFactory2 *factory, HWND hwnd, bool waitable, UINT latency, UINT lower = 0)
 {
-    const UINT FRAMES = 10;
+    /* With `lower`: that latency from frame 5 on. It holds once the frames of the old one are done. */
+    const UINT FRAMES = 14, LOWER_AT = 5;
+    const UINT first = latency;
     DXGI_SWAP_CHAIN_DESC1 sd = {};
     sd.Width = 320; sd.Height = 200; sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sd.SampleDesc.Count = 1;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = 3; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
@@ -96,6 +98,8 @@ static int run(Gpu &g, IDXGIFactory2 *factory, HWND hwnd, bool waitable, UINT la
     for (UINT f = 1; f <= FRAMES; f++) {
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        if (lower && f == LOWER_AT && FAILED(sc->SetMaximumFrameLatency(lower))) return -1;
+        if (lower && f == LOWER_AT + first) latency = lower;
         if (wait) {
             if (WaitForSingleObject(wait, 5000) != WAIT_OBJECT_0) { std::printf("  frame %u: waitable never signalled\n", f); return bad + 1; }
             UINT64 done = fence->GetCompletedValue();
@@ -172,17 +176,17 @@ int main(int argc, char **argv)
         g.list[i]->Close();
     }
 
-    struct { bool waitable; UINT latency; const char *name; } cases[] = {
-        { true, 1, "waitable, latency 1" }, { true, 2, "waitable, latency 2" }, { false, 3, "plain swapchain, latency 3" },
+    struct { bool waitable; UINT latency; const char *name; UINT lower; } cases[] = {
+        { true, 1, "waitable, latency 1" }, { true, 2, "waitable, latency 2" }, { true, 3, "waitable, latency 3, then 1", 1 }, { false, 3, "plain swapchain, latency 3" },
     };
     int bad = 0;
     for (auto &c : cases) {
-        int b = run(g, factory, hwnd, c.waitable, c.latency);
+        int b = run(g, factory, hwnd, c.waitable, c.latency, c.lower);
         if (b < 0) { std::printf("FAIL: swapchain setup (%s)\n", c.name); return 1; }
         if (b) std::printf("  %s: %d violations\n", c.name, b);
         bad += b;
     }
     if (bad) { std::printf("FAIL: frame latency not honoured\n"); return 1; }
-    std::printf("PASS: frame latency honoured (waitable 1 and 2, plain 3)\n");
+    std::printf("PASS: frame latency honoured (waitable 1, 2 and lowered from 3 to 1, plain 3)\n");
     return 0;
 }

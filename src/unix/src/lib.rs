@@ -67,10 +67,15 @@ pub mod uavres;
 
 /// Debug switches read once: `env::var_os` takes a lock and copies (~95 ns under Rosetta), too
 /// much for per-draw checks.
+/// Whether the switch `name` is on: set, and neither empty nor "0".
+pub(crate) fn env_on(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 pub mod env_flags {
     use std::sync::OnceLock;
     fn flag(cell: &'static OnceLock<bool>, name: &str) -> bool {
-        *cell.get_or_init(|| std::env::var_os(name).is_some())
+        *cell.get_or_init(|| crate::env_on(name))
     }
     pub fn trace() -> bool {
         static F: OnceLock<bool> = OnceLock::new();
@@ -282,7 +287,7 @@ unsafe extern "C" fn texture_create(args: *mut c_void) -> NTSTATUS {
         p.resource_id = t.mtl.gpuResourceID().to_raw();
         let t = Arc::new(t);
         let rtc_layers = t.rtc.is_some().then(|| t.mtl.arrayLength() as u32);
-        if std::env::var_os("M4DX_DUMP_TEXTURES").is_some() {
+        if crate::env_on("M4DX_DUMP_TEXTURES") {
             device::LIVE_TEXTURES.lock().unwrap().push(Arc::downgrade(&t));
         }
         texinit::created(&t, p.flags);
@@ -362,6 +367,7 @@ unsafe extern "C" fn swapchain_colorspace(args: *mut c_void) -> NTSTATUS {
 unsafe extern "C" fn swapchain_present(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_swapchain_present_params| {
         let Some(sc) = (unsafe { handles::swapchain(p.swapchain) }) else { return STATUS_INVALID_HANDLE };
+        rtc::present();
         match stats::timed(stats::PRESENT, || sc.present(p.index, p.sync_interval)) {
             Ok(()) => STATUS_SUCCESS,
             Err(e) => {
@@ -417,7 +423,7 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
         // M4DX_ENCODE_ASYNC=queue: after the queue's queued submissions, on its thread.
         // A value below the fence's current one is a rewind, decided now as without the thread; it runs
         // here once the queue's earlier operations have.
-        if encode_pool::deferred_submit() && !capture::on() && p.value >= f.event().signaledValue() {
+        if encode_pool::deferred_submit() && !capture::on() && p.value >= f.value() {
             // M4DX_GPU_EVENT: promised on the fence's GPU event now, so a Wait on another queue can wait there.
             let qa = Arc::as_ptr(&q) as usize;
             let op = move || {
@@ -459,7 +465,7 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
         // go up; a rewind swaps the event and is decided at its Signal call, before this one), so the
         // caller doesn't wait for the queue's thread to drain either. HZD calls ~6 Waits per frame on the
         // app's submitting thread, most of them on values already reached.
-        if wait_skip_reached() && f.event().signaledValue() >= p.value {
+        if wait_skip_reached() && f.value() >= p.value {
             stats::count(stats::WAIT_SKIPPED, 1);
             passlog::line(|| format!("W- {:x} {:x} {}", p.queue, p.fence, p.value));
             return STATUS_SUCCESS;
@@ -494,7 +500,7 @@ fn wait_skip_reached() -> bool {
 unsafe extern "C" fn fence_get(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_fence_get_params| {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
-        let ev = f.event();
+        let ev = f.peek();
         p.value = ev.signaledValue();
         // M4DX_TS_MODE=cpu: READBACK values of command buffers done before this value, written first; once
         // per (event, value) seen: a later read of the same pair finds those jobs already run.

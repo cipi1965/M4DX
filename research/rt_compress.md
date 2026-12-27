@@ -216,3 +216,19 @@ Hellblade and Returnal strip RDEF from their SM 5.0 shaders, so the feedback che
 shaders' bindings and flags almost every candidate (hb1 6 of 8). `M4DX_DXBC_BINDINGS` (opt-in) reads the bindings
 from the declarations instead, and keeps its RT_COMPRESS profile in a separate file (`<exe>.decl.txt`) so the
 sticky feedback bits learned without it don't carry over: research/dxbc_bindings.md.
+
+## 2026-12-26: `M4DX_RT_COMPRESS_SELF` decides by itself where to look
+
+`M4DX_RT_COMPRESS_SELF=1` (opt-in) keeps targets compressed that a draw reads while drawing into them, or that become UAVs: such passes draw into a second
+texture (the twin) and copy. HZD on the M2 Pro: GPU busy 14.48 -> 13.92 ms, 49.6 -> 51.0 fps (552e033). Hellblade: submit CPU 3.4 -> 4.1 ms per frame, for
+nothing: none of its 11 textures is read that way.
+
+- **Cause:** each draw into a compressed target read its descriptors to look for such a read, and descriptor heaps are write-combined, so each read is slow.
+- **Rule, no setting per game (Matteo, 2026-12-26):** every draw into a compressed target is checked, exactly, so no read is missed and nothing is
+  guessed. What made it slow is gone: descriptor heaps are cached memory (8 descriptors: 508 -> 13 ns through Rosetta, research/overhead.md), a draw looks
+  its heap up once, and compares view IDs with the few IDs of the bound targets, which are collected once per set of targets. (92fa55a
+  checked only one draw in 17 of a target no session had marked, and could miss a read that begins late or moves within the frame.)
+- Whether compression pays is decided per texture too, as before: one that needs its twin in at least one of eight frames that use it stays
+  uncompressed for the next eight sessions.
+- **Checked:** unit tests of the rule; `rtc_self_read_on_the_gpu` (M5 Max, `M4DX_RT_COMPRESS=2`, 20 runs a case): 0 wrong with the switch in all 11 compressed cases,
+  18 of 20 wrong without it in the control; a read that begins after 5000 draws goes through the twin from its first draw on (60 of 60). CPU time in Hellblade and HZD: not measured yet.

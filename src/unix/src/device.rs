@@ -3,6 +3,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
@@ -509,7 +510,20 @@ impl Texture {
     /// Committed (heap None) or placed texture.
     pub fn create_shaped(device: &std::sync::Arc<Device>, s: &TexShape, heap: Option<(&std::sync::Arc<Heap>, u64)>) -> Option<Texture> {
         // M4DX_RT_COMPRESS: candidates the profile says never become UAVs are created compressed.
-        let rtc = if crate::rtc::mode() != 0 { crate::rtc::decide(&device.mtl, s) } else { None };
+        let mut rtc = if crate::rtc::mode() != 0 { crate::rtc::decide(&device.mtl, s) } else { None };
+        let mut twin = None;
+        if let Some(r) = rtc.as_mut().filter(|_| crate::rtc::self_on()) {
+            r.twin_or_uncompressed(device);
+            twin = r.twin_if_created().map(|t| t.retain());
+        }
+        let t = Texture::create_with(device, s, heap, rtc);
+        if let (None, Some(w)) = (&t, twin) {
+            device.remove_resident(ProtocolObject::from_ref(&*w));
+        }
+        t
+    }
+
+    fn create_with(device: &std::sync::Arc<Device>, s: &TexShape, heap: Option<(&std::sync::Arc<Heap>, u64)>, rtc: Option<crate::rtc::Rtc>) -> Option<Texture> {
         let (desc, ty, array, depth) = s.descriptor_with(rtc.as_ref().is_some_and(|r| r.compressed))?;
         let tex = match heap {
             Some((h, off)) => {
@@ -698,6 +712,8 @@ pub struct Fence {
 
 pub struct FenceState {
     event: Mtl<ProtocolObject<dyn MTLSharedEvent>>,
+    /// `event` was handed out (`Fence::event`): a queue Wait may be called on it, so a rewind has to keep it going.
+    handed: bool,
     /// How many rewinds replaced `event`.
     epoch: u64,
     /// GPU signals of the fence's shared events, this one or a replaced one, that haven't landed yet (`settle`).
@@ -928,7 +944,7 @@ impl Fence {
         let event = device.newSharedEvent()?;
         FENCES_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         event.setSignaledValue(initial);
-        let st = FenceState { event: Mtl(event), epoch: 0, pending: Vec::new(), watches: Vec::new(), gpu: None, queue_waited: false, fwd: Vec::new(), gpu_waits: Vec::new(), retired: Vec::new(), queued: Vec::new(), cpu_waits: Vec::new() };
+        let st = FenceState { event: Mtl(event), handed: false, epoch: 0, pending: Vec::new(), watches: Vec::new(), gpu: None, queue_waited: false, fwd: Vec::new(), gpu_waits: Vec::new(), retired: Vec::new(), queued: Vec::new(), cpu_waits: Vec::new() };
         Some(Fence { state: std::sync::Arc::new(Mutex::new(st)), device: Mtl(device.clone()), drained: Default::default() })
     }
 
@@ -936,9 +952,21 @@ impl Fence {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The current event (GPU signals and waits are encoded against it).
+    /// The current event, for a queue Wait. Only to read the fence: `value`.
     pub fn event(&self) -> Retained<ProtocolObject<dyn MTLSharedEvent>> {
+        let mut st = self.lock();
+        st.handed = true;
+        st.event.0.clone()
+    }
+
+    /// The current event, not for a Wait.
+    pub fn peek(&self) -> Retained<ProtocolObject<dyn MTLSharedEvent>> {
         self.lock().event.0.clone()
+    }
+
+    /// The fence's value now.
+    pub fn value(&self) -> u64 {
+        self.lock().event.signaledValue()
     }
 
     /// A queue is about to encode a GPU signal of `value` right after its timeline event's signal of `at` (`tl`'s): returns
@@ -1161,7 +1189,8 @@ impl Fence {
     /// don't (a pending Signal behind a Wait only the release can end).
     pub fn release_waiters(&self) {
         crate::stats::count(crate::stats::FENCE_RELEASES, 1);
-        let st = self.lock();
+        let mut st = self.lock();
+        st.handed = true; // the listener below stays on this event
         let done = st.event.signaledValue();
         let last = st.pending.iter().map(|p| &p.value).chain(st.fwd.iter().map(|(v, _)| v)).chain(st.queued.iter().map(|(v, _)| v)).chain(st.gpu.iter().flat_map(|g| g.promised.iter().map(|(v, _)| v))).copied().filter(|&v| v > done).max();
         let Some(last) = last.filter(|&v| v != u64::MAX) else {
@@ -1273,6 +1302,7 @@ impl Fence {
         }
         fresh.setSignaledValue(value);
         let old = std::mem::replace(&mut st.event, Mtl(fresh));
+        self.drained.0.store(0, std::sync::atomic::Ordering::Release); // a later event may get the old one's address
         let epoch = st.epoch;
         st.epoch += 1;
         st.gpu_waits.clear();
@@ -1286,7 +1316,10 @@ impl Fence {
         for p in st.pending.iter().filter(|p| p.epoch == epoch) {
             Self::settle_after(&self.state, p);
         }
-        if !st.pending.is_empty() || !st.fwd.is_empty() || !st.queued.is_empty() {
+        // Kept only if a Wait may be on it, or a signal is known to have landed from this event alone. An app that rewinds a fence over and over
+        // while Signals are queued left thousands behind, and every later signal went through all of them.
+        let needed = std::mem::take(&mut st.handed) || st.pending.iter().any(|p| p.on.is_some() && p.epoch == epoch);
+        if needed && (!st.pending.is_empty() || !st.fwd.is_empty() || !st.queued.is_empty()) {
             st.retired.push(Retired { ev: old, epoch });
         } else {
             old.setSignaledValue(u64::MAX);
@@ -1782,6 +1815,7 @@ mod fence_tests {
         let d = mtl();
         let (f, q) = (Fence::with_mtl(&d, 0).unwrap(), queue(&d));
         let old = f.begin_gpu_signal(20, &q.tl, 1, false);
+        f.event(); // a Wait is called on it
         f.cpu_signal(5);
         f.cpu_signal(1);
         assert!(old.signaledValue() == 5 && f.event().signaledValue() == 1);
@@ -1860,6 +1894,7 @@ mod fence_tests {
         let d = mtl();
         let (f, q, q2) = (Fence::with_mtl(&d, 3).unwrap(), queue(&d), queue(&d));
         let old = f.begin_gpu_signal(5, &q.tl, 1, false);
+        f.event(); // a Wait is called on it
         f.cpu_signal(1);
         // A second queue's shared signal, on the fresh event.
         let new = f.begin_gpu_signal(9, &q2.tl, 1, false);
@@ -1891,6 +1926,7 @@ mod fence_tests {
         let (f, a, b) = (Fence::with_mtl(&d, 3).unwrap(), queue(&d), queue(&d));
         a.tl.forward(1, f.forward_target(14), 14);
         let old = f.begin_gpu_signal(13, &b.tl, 1, false);
+        f.event(); // a Wait is called on it
         f.cpu_signal(1);
         b.ev.setSignaledValue(1);
         until("the GPU signal lands", || f.event().signaledValue() == 13);
@@ -1901,12 +1937,37 @@ mod fence_tests {
         until("the old event is let go", || old.signaledValue() == u64::MAX);
     }
 
+    /// No Wait was called on them: replaced events aren't kept, however many Signals are queued. A Wait's is, and gets the value.
+    #[test]
+    fn rewinds_without_waits_leave_nothing_behind() {
+        let d = mtl();
+        let (f, q) = (Fence::with_mtl(&d, 0).unwrap(), queue(&d));
+        let waited = f.event();
+        for v in 1..=50 {
+            f.queued(v);
+        }
+        for _ in 0..200 {
+            f.cpu_signal(1);
+            f.peek();
+            f.cpu_signal(0);
+        }
+        assert_eq!((f.lock().retired.len(), waited.signaledValue()), (1, 1));
+        q.tl.forward(1, f.forward_target(50), 50);
+        q.tl.complete(1);
+        assert_eq!((f.value(), waited.signaledValue()), (50, 50));
+        for v in 1..=50 {
+            f.dequeued(v);
+        }
+        assert_eq!((f.lock().retired.len(), waited.signaledValue()), (0, u64::MAX));
+    }
+
     /// Rewound twice: the second event replaced has no signal of its own, but one from before the first rewind is to come.
     #[test]
     fn a_replaced_event_waits_for_signals_of_earlier_ones() {
         let d = mtl();
         let (f, q) = (Fence::with_mtl(&d, 3).unwrap(), queue(&d));
         let first = f.begin_gpu_signal(20, &q.tl, 1, false);
+        f.event(); // a Wait is called on it
         f.cpu_signal(2);
         let second = f.event();
         f.cpu_signal(1);
@@ -1981,6 +2042,7 @@ mod fence_tests {
         let (f, q) = (Fence::with_mtl(&d, 3).unwrap(), queue(&d));
         q.ev.setSignaledValue(1);
         let old = f.begin_gpu_signal(5, &q.tl, 1, true);
+        f.event(); // a Wait is called on it
         f.cpu_signal(1);
         f.cpu_signal(10);
         f.cpu_signal(2);

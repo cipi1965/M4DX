@@ -279,6 +279,14 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
 - Needs the five sync switches of #360, otherwise it stays off with one line in the log. Two timestamps inside one joined pass read the same value (difference 0).
 - Not a default: live, more finished pictures were put up late. Details: research/timestamp_pass.md.
 
+## 2026-12-26: the wait fixes are the default
+- `M4DX_ECL_WIDE`, `COPY_TAIL`, `INPASS_SPLIT`, `PASS_WAR` and `SYNC_CHAIN` are on; `=0` is for comparison only. Four act only where the resource states or the draws of a pass show the
+  pattern, `ECL_WIDE` always names all stages. `sync_fuzz_order_default`: programs that lack an order 353 -> 0 of 3000, also with `FUZZ_DOC=1` (Metal as documented).
+- Cost measured before (research/lost_waits.md): GPU none to 0.6 %.
+
 ## 2026-12-26: `M4DX_FAST_DIV` is the default
 - On for every DXBC shader with a division (`=1` compute only, `=0` off). `dxbc_scan::divides` looks for div, rcp, rsq, resinfo and sample_info, so that the other shaders keep
-  their converted copies in the cache. Gain measured before in replays: Satisfactory megabase -3 to -4 % GPU time. No live run yet.
+  their converted copies in the cache. Gain measured before in replays: Satisfactory megabase -3 to -4 % GPU time. Affected shaders get a new cache key and are converted once more after the update.
+- Live, both defaults with #381, #382 and #383 (04083c5) against main b1952fb, 2026-12-27, M2 Pro 16-core GPU, macOS 27.2.1, native, 6 runs per arm: Satisfactory megabase fps +4.0 +- 1.9 %
+  (cache filled; the first try, with shader builds, failed on long frames), first save +1.6 +- 0.6 %, HZD -0.44 +- 0.48 %, Hellblade +0.1 +- 1.6 % (not decided). Submit CPU: Satisfactory megabase
+  +4.6 +- 4.0 %, cause open, Hellblade -5.1 +- 0.9 %.

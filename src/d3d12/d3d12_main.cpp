@@ -438,7 +438,9 @@ public:
         m4dx_buffer_create_params b = {};
         b.device = device;
         b.size = (shadows ? kBorderColour + kBorderWhite : n) * kDescriptorSize;
-        b.heap = M4DX_HEAP_UPLOAD;
+        /* Cached memory, not upload's write-combined: M4DX reads descriptors back for most draws, which
+         * is 10-40 times faster; writes and GPU reads cost the same (bench/descread.m, descheap.m). */
+        b.heap = M4DX_HEAP_READBACK;
         if (call(M4DX_CALL_BUFFER_CREATE, &b))
             return false;
         buffer_ = b.buffer;
