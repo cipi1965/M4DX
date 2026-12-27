@@ -200,7 +200,15 @@ pub const TUNE_KEPT_WRONG: usize = 102;
 pub const PSO_PRIO: usize = 103;
 /// M4DX_RT_COMPRESS_SELF (count only): render passes whose draws may read a compressed target of the pass, and so drew into its second texture.
 pub const RTC_SELF_PASSES: usize = 104;
-const N_SLOTS: usize = 105;
+/// Present queue: from the GPU end of a frame's last commit to the GPU end of its present pass (`present_gap`), and how many of
+/// them were over 3 ms (count only): other work ran in between, so the picture is late by that much.
+pub const PRESENT_GAP: usize = 105;
+pub const PRESENT_GAP_LONG: usize = 106;
+/// Present thread (count only): presents committed before the frame's work was done; M4DX_PRESENT_QUEUE=auto: presents taken the
+/// default way because the display was behind.
+pub const PRESENT_EARLY: usize = 107;
+pub const PRESENT_AUTO_LATE: usize = 108;
+const N_SLOTS: usize = 109;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -219,6 +227,7 @@ const NAMES: [&str; N_SLOTS] = [
     "pso_archive_open", "pso_dedupe_wait", "msc_cache_linked",
     "ts_reused", "ts_held",
     "tune_kept_right", "tune_kept_wrong", "pso_prio", "rtc_self_passes",
+    "present_gap", "present_gap_long", "present_early", "present_auto_late",
 ];
 
 struct Slot {
@@ -444,6 +453,66 @@ pub fn gpu_span(start: f64, end: f64) {
     let (s, e) = ((start * 1e9) as u64, (end * 1e9) as u64);
     let mut g = GPU.lock().unwrap();
     if start > 0.0 { g.add(s, e) } else { g.add_without_start(e) }
+}
+
+/// GPU ends of the last commits, and presents whose frame hasn't reported yet (feedback comes in any order across queues).
+struct Gaps {
+    ends: std::collections::VecDeque<(usize, u64, u64)>,
+    presents: std::collections::VecDeque<(usize, u64, u64)>,
+}
+
+impl Gaps {
+    /// Commit `value` of `queue` ended at `end` (ns). Returns the gaps of the presents that waited for it.
+    fn commit(&mut self, queue: usize, value: u64, end: u64) -> Vec<u64> {
+        if self.ends.len() >= 512 {
+            self.ends.pop_front();
+        }
+        self.ends.push_back((queue, value, end));
+        let mut out = Vec::new();
+        self.presents.retain(|&(q, v, e)| {
+            let hit = (q, v) == (queue, value);
+            if hit {
+                out.push(e.saturating_sub(end));
+            }
+            !hit
+        });
+        out
+    }
+
+    /// The present of the frame that ends with commit `value` of `queue` ended at `end`: its gap, if that commit has reported.
+    fn present(&mut self, queue: usize, value: u64, end: u64) -> Option<u64> {
+        if let Some(&(_, _, e)) = self.ends.iter().rev().find(|&&(q, v, _)| (q, v) == (queue, value)) {
+            return Some(end.saturating_sub(e));
+        }
+        if self.presents.len() >= 16 {
+            self.presents.pop_front();
+        }
+        self.presents.push_back((queue, value, end));
+        None
+    }
+}
+
+static GAPS: std::sync::Mutex<Gaps> = std::sync::Mutex::new(Gaps { ends: std::collections::VecDeque::new(), presents: std::collections::VecDeque::new() });
+
+/// From the commit feedback, M4DX_STATS only: commit `value` of `queue` ended at `end` (seconds, 0: unknown). `after`: it is the
+/// present pass of the frame whose last commit is `after` (queue, value).
+pub fn gpu_end(queue: usize, value: u64, end: f64, after: Option<(usize, u64)>) {
+    if !enabled() || end <= 0.0 {
+        return;
+    }
+    let end = (end * 1e9) as u64;
+    let mut g = GAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let gaps = match after {
+        Some((q, v)) => g.present(q, v, end).into_iter().collect(),
+        None => g.commit(queue, value, end),
+    };
+    drop(g);
+    for ns in gaps {
+        add_time(PRESENT_GAP, ns);
+        if ns > 3_000_000 {
+            count(PRESENT_GAP_LONG, 1);
+        }
+    }
 }
 
 /// Adds a measured time to a timed slot.
@@ -837,6 +906,18 @@ mod tests {
 #[cfg(test)]
 mod slot_tests {
     use super::*;
+
+    #[test]
+    fn present_gaps_in_any_order_of_feedback() {
+        let mut g = Gaps { ends: Default::default(), presents: Default::default() };
+        assert!(g.commit(1, 7, 1000).is_empty());
+        assert_eq!(g.present(1, 7, 1500), Some(500));
+        // The present reports first; another queue's commit of the same value isn't the frame's.
+        assert_eq!(g.present(1, 8, 3000), None);
+        assert!(g.commit(2, 8, 2000).is_empty());
+        assert_eq!(g.commit(1, 8, 2900), vec![100]);
+        assert!(g.commit(1, 8, 2900).is_empty());
+    }
 
     /// The slot constants and NAMES are two lists: two branches that each add a counter can merge into code that compiles
     /// but uses a slot twice or prints a counter under another's name.

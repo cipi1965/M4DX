@@ -875,12 +875,19 @@ impl Queue {
     /// snapshot cost).
     pub fn end_and_commit_span(&self, st: &mut QueueState, cb: &ProtocolObject<dyn MTL4CommandBuffer>, slot: usize) {
         crate::timestamps::end(&cb);
-        self.commit_ended_span(st, &[cb], Some(slot));
+        self.commit_ended_span(st, &[cb], Some(slot), None);
+    }
+
+    /// `end_and_commit` of the present pass of the frame whose last commit is `after` (the app's queue, its timeline value):
+    /// M4DX_STATS measures how long after it the pass ran (`present_gap`). `slot`: as `end_and_commit_span`.
+    pub fn end_and_commit_present(&self, st: &mut QueueState, cb: &ProtocolObject<dyn MTL4CommandBuffer>, slot: Option<usize>, after: Option<(usize, u64)>) {
+        crate::timestamps::end(&cb);
+        self.commit_ended_span(st, &[cb], slot, after);
     }
 
     /// Commits ended command buffers, in order, with one commit call; then advances the timeline.
     fn commit_ended(&self, st: &mut QueueState, cbs: &[&ProtocolObject<dyn MTL4CommandBuffer>]) {
-        self.commit_ended_span(st, cbs, None)
+        self.commit_ended_span(st, cbs, None, None)
     }
 
     /// NULL_GPU: a command buffer with nothing in it. The last 256 stay alive, longer than any is in flight.
@@ -898,7 +905,7 @@ impl Queue {
         Some(cb)
     }
 
-    fn commit_ended_span(&self, st: &mut QueueState, cbs: &[&ProtocolObject<dyn MTL4CommandBuffer>], span: Option<usize>) {
+    fn commit_ended_span(&self, st: &mut QueueState, cbs: &[&ProtocolObject<dyn MTL4CommandBuffer>], span: Option<usize>, after: Option<(usize, u64)>) {
         if cbs.is_empty() {
             return;
         }
@@ -949,6 +956,7 @@ impl Queue {
             }
             let fb = unsafe { fb.as_ref() };
             crate::stats::gpu_span(fb.GPUStartTime(), fb.GPUEndTime());
+            crate::stats::gpu_end(who.0, who.1, fb.GPUEndTime(), after);
             if let Some(slot) = span {
                 crate::stats::add_time(slot, ((fb.GPUEndTime() - fb.GPUStartTime()).max(0.0) * 1e9) as u64);
             }
