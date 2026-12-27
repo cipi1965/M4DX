@@ -6,10 +6,13 @@
  *  2. Timestamp queries: EndQuery x2 + ResolveQueryData -> monotonic, non-zero.
  *  3. ExecuteIndirect with a dispatch signature, using compute_cs.dxil (out[i] += in[i] * k).
  *  4. D3D12CreateVersionedRootSignatureDeserializer round trip.
+ *  5. Heap properties of placed resources, allocation totals against offsets, 70 fences in one wait.
+ *  6. DXGI answers: driver version, budget event, and a swapchain's device and refresh rate (a window that is never shown).
  * Usage: misctest.exe <dir with compute_cs.dxil>
  */
 #include <windows.h>
 #include <d3d12.h>
+#include <dxgi1_6.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -39,6 +42,77 @@ static ID3D12Resource *buffer(ID3D12Device *dev, D3D12_HEAP_TYPE t, UINT64 size,
     ID3D12Resource *r = nullptr;
     dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), (void **)&r);
     return r;
+}
+
+static int api_answers(ID3D12Device *dev, ID3D12CommandQueue *queue)
+{
+    std::printf("resource, fence and DXGI answers\n");
+    D3D12_HEAP_DESC hd = {}; hd.SizeInBytes = 1 << 20; hd.Properties.Type = D3D12_HEAP_TYPE_UPLOAD; hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    ID3D12Heap *heap; CHECK(dev->CreateHeap(&hd, __uuidof(ID3D12Heap), (void **)&heap));
+    D3D12_RESOURCE_DESC bd = {}; bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = 4096; bd.Height = 1; bd.DepthOrArraySize = 1;
+    bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource *placed, *committed = buffer(dev, D3D12_HEAP_TYPE_READBACK, 4096);
+    CHECK(dev->CreatePlacedResource(heap, 0, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource), (void **)&placed));
+    D3D12_HEAP_PROPERTIES hp = {}; D3D12_HEAP_FLAGS hf = D3D12_HEAP_FLAG_NONE;
+    CHECK(placed->GetHeapProperties(&hp, &hf));
+    EXPECT(hp.Type == D3D12_HEAP_TYPE_UPLOAD && hf == D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
+    CHECK(committed->GetHeapProperties(&hp, nullptr));
+    EXPECT(hp.Type == D3D12_HEAP_TYPE_READBACK);
+    placed->Release(); committed->Release(); heap->Release();
+
+    ID3D12Device4 *dev4; CHECK(dev->QueryInterface(__uuidof(ID3D12Device4), (void **)&dev4));
+    D3D12_RESOURCE_DESC two[2] = {};
+    two[0].Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; two[0].Width = two[0].Height = 64; two[0].DepthOrArraySize = 1; two[0].MipLevels = 1;
+    two[0].Format = DXGI_FORMAT_R8G8B8A8_UNORM; two[0].SampleDesc.Count = 4; two[0].Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    two[1] = bd;
+    D3D12_RESOURCE_ALLOCATION_INFO1 in[2] = {}; D3D12_RESOURCE_ALLOCATION_INFO all;
+    dev4->GetResourceAllocationInfo1(&all, 0, 2, two, in);
+    std::printf("  total %llu, last offset %llu + %llu\n", (unsigned long long)all.SizeInBytes, (unsigned long long)in[1].Offset, (unsigned long long)in[1].SizeInBytes);
+    EXPECT(all.SizeInBytes >= in[1].Offset + in[1].SizeInBytes);
+    dev4->Release();
+
+    ID3D12Device1 *dev1; CHECK(dev->QueryInterface(__uuidof(ID3D12Device1), (void **)&dev1));
+    const UINT N = 70;
+    std::vector<ID3D12Fence *> f(N); std::vector<UINT64> v(N, 1);
+    for (auto &x : f) CHECK(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&x));
+    HANDLE e_all = CreateEventW(nullptr, TRUE, FALSE, nullptr), e_any = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    CHECK(dev1->SetEventOnMultipleFenceCompletion(f.data(), v.data(), N, D3D12_MULTIPLE_FENCE_WAIT_FLAG_ALL, e_all));
+    CHECK(dev1->SetEventOnMultipleFenceCompletion(f.data(), v.data(), N, D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY, e_any));
+    EXPECT(WaitForSingleObject(e_any, 50) == WAIT_TIMEOUT);
+    f[N - 1]->Signal(1);
+    EXPECT(WaitForSingleObject(e_any, 5000) == WAIT_OBJECT_0);
+    EXPECT(WaitForSingleObject(e_all, 50) == WAIT_TIMEOUT);
+    for (auto *x : f) x->Signal(1);
+    EXPECT(WaitForSingleObject(e_all, 5000) == WAIT_OBJECT_0);
+    for (auto *x : f) x->Release();
+    dev1->Release();
+
+    IDXGIFactory4 *fac; CHECK(CreateDXGIFactory2(0, __uuidof(IDXGIFactory4), (void **)&fac));
+    IDXGIAdapter1 *a1; CHECK(fac->EnumAdapters1(0, &a1));
+    IDXGIAdapter3 *a3; CHECK(a1->QueryInterface(__uuidof(IDXGIAdapter3), (void **)&a3));
+    LARGE_INTEGER ver = {};
+    EXPECT(a3->CheckInterfaceSupport(__uuidof(IDXGIDevice), &ver) == S_OK && ver.QuadPart);
+    EXPECT(a3->CheckInterfaceSupport(__uuidof(ID3D12Device), &ver) == DXGI_ERROR_UNSUPPORTED);
+    HANDLE budget = CreateEventW(nullptr, TRUE, FALSE, nullptr); DWORD cookie = 0;
+    EXPECT(a3->RegisterVideoMemoryBudgetChangeNotificationEvent(budget, &cookie) == S_OK && cookie && WaitForSingleObject(budget, 0) == WAIT_OBJECT_0);
+    a3->UnregisterVideoMemoryBudgetChangeNotification(cookie);
+
+    HWND hwnd = CreateWindowW(L"STATIC", L"M4DX answers (hidden)", WS_OVERLAPPEDWINDOW, 0, 0, 320, 240, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    DXGI_SWAP_CHAIN_DESC1 sd = {}; sd.Width = 320; sd.Height = 240; sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sd.SampleDesc.Count = 1;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = 2; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    DXGI_SWAP_CHAIN_FULLSCREEN_DESC fd = {}; fd.RefreshRate = { 120000, 1001 }; fd.Windowed = TRUE;
+    IDXGISwapChain1 *sc; CHECK(fac->CreateSwapChainForHwnd(queue, hwnd, &sd, &fd, nullptr, &sc));
+    ID3D12Device *got = nullptr; ID3D12CommandQueue *gq = nullptr;
+    EXPECT(sc->GetDevice(__uuidof(ID3D12Device), (void **)&got) == S_OK && got == dev);
+    EXPECT(sc->GetDevice(__uuidof(ID3D12CommandQueue), (void **)&gq) == S_OK && gq == queue);
+    if (got) got->Release();
+    if (gq) gq->Release();
+    DXGI_SWAP_CHAIN_FULLSCREEN_DESC back = {}; DXGI_SWAP_CHAIN_DESC old = {};
+    CHECK(sc->GetFullscreenDesc(&back)); CHECK(sc->GetDesc(&old));
+    EXPECT(back.RefreshRate.Numerator == 120000 && back.RefreshRate.Denominator == 1001 && back.Windowed);
+    EXPECT(old.BufferDesc.RefreshRate.Numerator == 120000 && old.Windowed);
+    sc->Release(); DestroyWindow(hwnd); a3->Release(); a1->Release(); fac->Release();
+    return 0;
 }
 
 int main(int argc, char **argv)
@@ -234,6 +308,8 @@ int main(int argc, char **argv)
     CHECK(ds->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_0, &v10));
     EXPECT(v10->Desc_1_0.NumParameters == 3 && v10->Desc_1_0.pParameters[1].DescriptorTable.NumDescriptorRanges == 1);
     ds->Release();
+
+    if (api_answers(dev, queue)) return 1;
 
     std::printf("%s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;

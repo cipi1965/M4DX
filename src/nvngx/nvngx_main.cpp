@@ -431,17 +431,22 @@ NGX_EXPORT NVSDK_NGX_D3D12_GetScratchBufferSize(int feature, const Params *, siz
 }
 
 /* NVSDK_NGX_FeatureRequirement: FeatureSupported (0 = supported), MinHWArchitecture, MinOSVersion[255]. */
+struct FeatureDiscovery { /* the start of NVSDK_NGX_FeatureDiscoveryInfo */
+    int sdk_version;
+    int feature;
+};
 struct FeatureRequirement {
     int supported;
     unsigned min_arch;
     char min_os[255];
 };
-NGX_EXPORT NVSDK_NGX_D3D12_GetFeatureRequirements(IDXGIAdapter *, const void *, FeatureRequirement *out)
+NGX_EXPORT NVSDK_NGX_D3D12_GetFeatureRequirements(IDXGIAdapter *, const FeatureDiscovery *info, FeatureRequirement *out)
 {
-    NLOG("D3D12_GetFeatureRequirements\n");
+    NLOG("D3D12_GetFeatureRequirements feature %d\n", info ? info->feature : -1);
     if (!out)
         return NGX_FAIL_INVALID_PARAMETER;
-    out->supported = 0;
+    /* Only what CreateFeature makes; frame generation, ray reconstruction and the rest: adapter unsupported. */
+    out->supported = !info || info->feature == NGX_FEATURE_SUPER_SAMPLING ? 0 : 4;
     out->min_arch = 0;
     out->min_os[0] = 0;
     return NGX_SUCCESS;
