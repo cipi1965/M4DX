@@ -842,6 +842,11 @@ impl Queue {
         if list_sync_full() || barrier_mode() == 2 {
             return false;
         }
+        // DIAGNOSTIC BRANCH, NOT FOR MERGING OR PLAY: what the barrier between two calls costs. Leaves out needed waits.
+        static NONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *NONE.get_or_init(|| std::env::var("M4DX_DIAG_NO_ECL").is_ok_and(|v| v.trim() == "1")) {
+            return false;
+        }
         let idle = ecl_idle_skip() && st.tl.value() >= st.next_value;
         #[cfg(test)]
         crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("list after {}: barrier {}", st.next_value, !idle));
