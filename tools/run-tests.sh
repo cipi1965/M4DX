@@ -138,7 +138,7 @@ check longwait-gate env M4DX_WAIT_GATE=1 "$RUN" "$T/longwait.exe" 6
 # thread signals next, with the gate off and on.
 for m in cpu cross present; do
   n=200; [ $m = present ] && n=30
-  check "gatepatterns-$m"      "$RUN" "$T/gatepatterns.exe" $m $n
+  check "gatepatterns-$m"      env M4DX_WAIT_GATE=0 "$RUN" "$T/gatepatterns.exe" $m $n
   check "gatepatterns-$m-gate" env M4DX_WAIT_GATE=1 "$RUN" "$T/gatepatterns.exe" $m $n
 done
 check fencelat      "$RUN" "$T/fencelat.exe" 8 20

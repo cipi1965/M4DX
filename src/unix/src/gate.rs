@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-//! `M4DX_WAIT_GATE` (default off; needs M4DX_ENCODE_ASYNC=queue, the default): ID3D12CommandQueue::Wait goes to the
+//! `M4DX_WAIT_GATE` (on by default, `0` = off; needs M4DX_ENCODE_ASYNC=queue, the default): ID3D12CommandQueue::Wait goes to the
 //! queue's thread like Signal and ExecuteCommandLists, which holds it (and everything queued after it) on the CPU until
 //! the GPU can get past it without the CPU's help, and only then encodes the GPU wait.
 //!
@@ -17,7 +17,7 @@
 //! - an app thread has been blocked on the hold for `drain_grace`, waiting for this queue's thread (a synchronous
 //!   Present, a queue release, a Signal with a lower value): that thread may be the one that signals the value next.
 //!
-//! `M4DX_WAIT_GATE=1` is the above. For A/B runs, `=owner` lets a Wait go on any promise of the owner's, whatever is queued
+//! `M4DX_WAIT_GATE=1` (the default) is the above: it holds a Wait only the CPU can end, and lets one on another queue's work go. For A/B runs, `=owner` lets a Wait go on any promise of the owner's, whatever is queued
 //! ahead of it, and `=hold` on none (every Wait whose value isn't reached or encoded is held).
 //!
 //! Measured before the second rule asked for more than the owner's thread not holding a Wait at that moment (M2 Pro, macOS
@@ -48,11 +48,11 @@ enum Release {
 }
 
 fn parse(v: Option<&str>) -> Option<Release> {
-    match v?.trim() {
-        "1" => Some(Release::Clear),
-        "owner" => Some(Release::Any),
-        "hold" => Some(Release::Never),
-        _ => None,
+    match v.map(str::trim) {
+        Some("0") => None,
+        Some("owner") => Some(Release::Any),
+        Some("hold") => Some(Release::Never),
+        _ => Some(Release::Clear),
     }
 }
 
@@ -413,9 +413,9 @@ mod tests {
 
     #[test]
     fn modes() {
-        assert_eq!(parse(None), None);
+        assert_eq!(parse(None), Some(Release::Clear));
         assert_eq!(parse(Some("0")), None);
-        assert_eq!(parse(Some("")), None);
+        assert_eq!(parse(Some("")), Some(Release::Clear));
         assert_eq!(parse(Some(" 1 ")), Some(Release::Clear));
         assert_eq!(parse(Some("owner")), Some(Release::Any));
         assert_eq!(parse(Some("hold")), Some(Release::Never));
