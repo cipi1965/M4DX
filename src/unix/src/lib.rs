@@ -67,10 +67,15 @@ pub mod uavres;
 
 /// Debug switches read once: `env::var_os` takes a lock and copies (~95 ns under Rosetta), too
 /// much for per-draw checks.
+/// Whether the switch `name` is on: set, and neither empty nor "0".
+pub(crate) fn env_on(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 pub mod env_flags {
     use std::sync::OnceLock;
     fn flag(cell: &'static OnceLock<bool>, name: &str) -> bool {
-        *cell.get_or_init(|| std::env::var_os(name).is_some())
+        *cell.get_or_init(|| crate::env_on(name))
     }
     pub fn trace() -> bool {
         static F: OnceLock<bool> = OnceLock::new();
@@ -282,7 +287,7 @@ unsafe extern "C" fn texture_create(args: *mut c_void) -> NTSTATUS {
         p.resource_id = t.mtl.gpuResourceID().to_raw();
         let t = Arc::new(t);
         let rtc_layers = t.rtc.is_some().then(|| t.mtl.arrayLength() as u32);
-        if std::env::var_os("M4DX_DUMP_TEXTURES").is_some() {
+        if crate::env_on("M4DX_DUMP_TEXTURES") {
             device::LIVE_TEXTURES.lock().unwrap().push(Arc::downgrade(&t));
         }
         texinit::created(&t, p.flags);
@@ -362,6 +367,7 @@ unsafe extern "C" fn swapchain_colorspace(args: *mut c_void) -> NTSTATUS {
 unsafe extern "C" fn swapchain_present(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_swapchain_present_params| {
         let Some(sc) = (unsafe { handles::swapchain(p.swapchain) }) else { return STATUS_INVALID_HANDLE };
+        rtc::present();
         match stats::timed(stats::PRESENT, || sc.present(p.index, p.sync_interval)) {
             Ok(()) => STATUS_SUCCESS,
             Err(e) => {

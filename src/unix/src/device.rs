@@ -3,6 +3,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
@@ -509,7 +510,20 @@ impl Texture {
     /// Committed (heap None) or placed texture.
     pub fn create_shaped(device: &std::sync::Arc<Device>, s: &TexShape, heap: Option<(&std::sync::Arc<Heap>, u64)>) -> Option<Texture> {
         // M4DX_RT_COMPRESS: candidates the profile says never become UAVs are created compressed.
-        let rtc = if crate::rtc::mode() != 0 { crate::rtc::decide(&device.mtl, s) } else { None };
+        let mut rtc = if crate::rtc::mode() != 0 { crate::rtc::decide(&device.mtl, s) } else { None };
+        let mut twin = None;
+        if let Some(r) = rtc.as_mut().filter(|_| crate::rtc::self_on()) {
+            r.twin_or_uncompressed(device);
+            twin = r.twin_if_created().map(|t| t.retain());
+        }
+        let t = Texture::create_with(device, s, heap, rtc);
+        if let (None, Some(w)) = (&t, twin) {
+            device.remove_resident(ProtocolObject::from_ref(&*w));
+        }
+        t
+    }
+
+    fn create_with(device: &std::sync::Arc<Device>, s: &TexShape, heap: Option<(&std::sync::Arc<Heap>, u64)>, rtc: Option<crate::rtc::Rtc>) -> Option<Texture> {
         let (desc, ty, array, depth) = s.descriptor_with(rtc.as_ref().is_some_and(|r| r.compressed))?;
         let tex = match heap {
             Some((h, off)) => {
