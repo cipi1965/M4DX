@@ -64,6 +64,9 @@ pub enum DeferredOp {
 // SAFETY: fences and streams are only used by the queue's thread once queued.
 unsafe impl Send for DeferredOp {}
 
+/// A Wait for a shared event to reach a value.
+pub(crate) type SharedWait = (Mtl<ProtocolObject<dyn MTLSharedEvent>>, u64);
+
 pub struct QueueState {
     /// GPU timeline of this queue: value N is signalled after the Nth commit completes.
     timeline: Mtl<ProtocolObject<dyn MTLSharedEvent>>,
@@ -71,6 +74,9 @@ pub struct QueueState {
     tl: Arc<crate::gpuevent::Timeline>,
     /// A queue Wait was encoded after the last commit.
     waited: bool,
+    /// `M4DX_PRESENT_QUEUE=early`: the app's Waits on shared events since the last Present that weren't reached when they were
+    /// encoded (`take_frame_waits`). None: this queue doesn't present that way.
+    frame_waits: Option<Vec<SharedWait>>,
     /// The next commit waits for `timeline` to reach this too (`Queue::order_across_wait`); 0: nothing to wait for.
     own_wait: u64,
     /// M4DX_GPU_EVENT: the last value `timeline` was signalled with (only for Signals that signal a fence's shared event).
@@ -367,7 +373,7 @@ impl Queue {
             enc: Encoder::create(device)?,
             deferred: Arc::new(Deferred::default()),
             idle: Default::default(),
-            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, own_wait: 0, tl_signalled: 0, next_value: 0, texinit: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: crate::tune::Cuts::new(crate::tune::on()), wait_probe: None, held: Vec::new() }),
+            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, frame_waits: None, own_wait: 0, tl_signalled: 0, next_value: 0, texinit: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: crate::tune::Cuts::new(crate::tune::on()), wait_probe: None, held: Vec::new() }),
         })
     }
 
@@ -546,6 +552,9 @@ impl Queue {
         crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("wait shared {:x} {value} (at {})", event as *const _ as *const u8 as usize & 0xffffff, event.signaledValue()));
         self.mtl.waitForEvent_value(ProtocolObject::from_ref(event), value);
         Self::hold(st, event, None);
+        if let Some(w) = st.frame_waits.as_mut() {
+            w.push((Mtl(event.retain()), value));
+        }
         if wait_check() {
             self.wait_check(st, f, event, value);
         }
@@ -645,6 +654,14 @@ impl Queue {
             }
             st.own_wait = st.next_value;
         }
+    }
+
+    /// The app's Waits since the last call that the CPU can't see reached yet (from the first call on): the ones that may be
+    /// stuck until the app itself signals.
+    pub(crate) fn take_frame_waits(st: &mut QueueState) -> Vec<SharedWait> {
+        let mut w = st.frame_waits.replace(Vec::new()).unwrap_or_default();
+        w.retain(|(ev, v)| ev.signaledValue() < *v);
+        w
     }
 
     /// The CPU's view of this queue's timeline (value N: the Nth commit has completed).
