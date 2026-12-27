@@ -388,7 +388,11 @@ impl Profile {
             }
             eprintln!(
                 "m4dx: M4DX_RT_COMPRESS_SELF: {}x{} dxgi {} #{} needs its twin in {} of {frames} frames: {}",
-                id.0.w, id.0.h, id.0.dxgi, id.1, u.events, if mark { "uncompressed from the next session" } else { "the mark is taken back" }
+                id.0.w, id.0.h, id.0.dxgi, id.1, u.events, match (mark, u.before.0) {
+                    (true, true) => "stays uncompressed",
+                    (true, false) => "uncompressed from the next session",
+                    _ => "the mark is taken back",
+                }
             );
         }
         changed
