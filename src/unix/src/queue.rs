@@ -654,8 +654,7 @@ impl Queue {
 
     /// ID3D12CommandQueue::Signal with the queue state locked.
     pub fn signal_locked(&self, st: &mut QueueState, f: &crate::device::Fence, value: u64) {
-        let ev = f.event();
-        if value < ev.signaledValue() {
+        if value < f.value() {
             // A GPU rewind: Metal can't lower an event, so let the queue's earlier work finish and
             // rewind on the CPU (rare: tests, and apps that reuse fences from 0).
             if !self.wait_idle(st) {

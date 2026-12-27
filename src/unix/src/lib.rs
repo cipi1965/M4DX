@@ -423,7 +423,7 @@ unsafe extern "C" fn queue_signal(args: *mut c_void) -> NTSTATUS {
         // M4DX_ENCODE_ASYNC=queue: after the queue's queued submissions, on its thread.
         // A value below the fence's current one is a rewind, decided now as without the thread; it runs
         // here once the queue's earlier operations have.
-        if encode_pool::deferred_submit() && !capture::on() && p.value >= f.event().signaledValue() {
+        if encode_pool::deferred_submit() && !capture::on() && p.value >= f.value() {
             // M4DX_GPU_EVENT: promised on the fence's GPU event now, so a Wait on another queue can wait there.
             let qa = Arc::as_ptr(&q) as usize;
             let op = move || {
@@ -465,7 +465,7 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
         // go up; a rewind swaps the event and is decided at its Signal call, before this one), so the
         // caller doesn't wait for the queue's thread to drain either. HZD calls ~6 Waits per frame on the
         // app's submitting thread, most of them on values already reached.
-        if wait_skip_reached() && f.event().signaledValue() >= p.value {
+        if wait_skip_reached() && f.value() >= p.value {
             stats::count(stats::WAIT_SKIPPED, 1);
             passlog::line(|| format!("W- {:x} {:x} {}", p.queue, p.fence, p.value));
             return STATUS_SUCCESS;
@@ -500,7 +500,7 @@ fn wait_skip_reached() -> bool {
 unsafe extern "C" fn fence_get(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_fence_get_params| {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
-        let ev = f.event();
+        let ev = f.peek();
         p.value = ev.signaledValue();
         // M4DX_TS_MODE=cpu: READBACK values of command buffers done before this value, written first; once
         // per (event, value) seen: a later read of the same pair finds those jobs already run.
