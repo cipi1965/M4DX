@@ -704,10 +704,10 @@ impl Drop for Texture {
 pub struct Fence {
     state: std::sync::Arc<Mutex<FenceState>>,
     device: Mtl<ProtocolObject<dyn MTLDevice>>,
-    /// M4DX_TS_MODE=cpu: the (event address, value) of the last FENCE_GET that ran `timestamps::drain` after
+    /// M4DX_TS_MODE=cpu: the (`epoch` + 1, value) of the last FENCE_GET that ran `timestamps::drain` after
     /// seeing it. The same pair seen again needs no drain (the jobs it covers ran then), so an app polling a
     /// fence (UE's RHI interrupt thread) doesn't take the timestamp lock on every poll (Satisfactory).
-    pub drained: (std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicU64),
+    pub drained: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64),
 }
 
 pub struct FenceState {
@@ -716,6 +716,8 @@ pub struct FenceState {
     handed: bool,
     /// How many rewinds replaced `event`.
     epoch: u64,
+    /// The highest value a rewind took back since `look` was last asked for it: SetEventOnCompletion's events for it are due.
+    passed: u64,
     /// GPU signals of the fence's shared events, this one or a replaced one, that haven't landed yet (`settle`).
     pending: Vec<GpuSignal>,
     /// Values with a waiter wake (FENCE_NOTIFY) pending on `event`, one entry per request (pruned
@@ -944,7 +946,7 @@ impl Fence {
         let event = device.newSharedEvent()?;
         FENCES_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         event.setSignaledValue(initial);
-        let st = FenceState { event: Mtl(event), handed: false, epoch: 0, pending: Vec::new(), watches: Vec::new(), gpu: None, queue_waited: false, fwd: Vec::new(), gpu_waits: Vec::new(), retired: Vec::new(), queued: Vec::new(), cpu_waits: Vec::new() };
+        let st = FenceState { event: Mtl(event), handed: false, epoch: 0, passed: 0, pending: Vec::new(), watches: Vec::new(), gpu: None, queue_waited: false, fwd: Vec::new(), gpu_waits: Vec::new(), retired: Vec::new(), queued: Vec::new(), cpu_waits: Vec::new() };
         Some(Fence { state: std::sync::Arc::new(Mutex::new(st)), device: Mtl(device.clone()), drained: Default::default() })
     }
 
@@ -959,9 +961,12 @@ impl Fence {
         st.event.0.clone()
     }
 
-    /// The current event, not for a Wait.
-    pub fn peek(&self) -> Retained<ProtocolObject<dyn MTLSharedEvent>> {
-        self.lock().event.0.clone()
+    /// The fence's value now, its `epoch`, and with `reached` (else 0) the highest value a rewind took back since the last
+    /// call with it: D3D12 sets an event when its value is reached, whatever the fence does before the event thread looks.
+    pub fn look(&self, reached: bool) -> (u64, u64, u64) {
+        let mut st = self.lock();
+        let passed = if reached { std::mem::take(&mut st.passed) } else { 0 };
+        (st.event.signaledValue(), st.epoch, passed)
     }
 
     /// The fence's value now.
@@ -1302,7 +1307,7 @@ impl Fence {
         }
         fresh.setSignaledValue(value);
         let old = std::mem::replace(&mut st.event, Mtl(fresh));
-        self.drained.0.store(0, std::sync::atomic::Ordering::Release); // a later event may get the old one's address
+        st.passed = st.passed.max(had);
         let epoch = st.epoch;
         st.epoch += 1;
         st.gpu_waits.clear();
@@ -1937,6 +1942,26 @@ mod fence_tests {
         until("the old event is let go", || old.signaledValue() == u64::MAX);
     }
 
+    /// A value reached and taken back before anyone looked is told once, whether the CPU or a queue brought it.
+    #[test]
+    fn a_rewind_tells_what_was_reached() {
+        let d = mtl();
+        let (f, q) = (Fence::with_mtl(&d, 0).unwrap(), queue(&d));
+        let look = |r| { let (value, _, passed) = f.look(r); (value, passed) };
+        assert_eq!(look(true), (0, 0));
+        f.cpu_signal(10);
+        f.cpu_signal(3);
+        f.cpu_signal(1);
+        assert_eq!([look(false), look(true), look(true)], [(1, 0), (1, 10), (1, 0)]);
+        q.tl.forward(1, f.forward_target(20), 20);
+        q.tl.complete(1);
+        f.cpu_signal(5);
+        assert_eq!([look(true), look(true)], [(5, 20), (5, 0)]);
+        // Going up takes nothing back.
+        f.cpu_signal(8);
+        assert_eq!(look(true), (8, 0));
+    }
+
     /// No Wait was called on them: replaced events aren't kept, however many Signals are queued. A Wait's is, and gets the value.
     #[test]
     fn rewinds_without_waits_leave_nothing_behind() {
@@ -1948,7 +1973,7 @@ mod fence_tests {
         }
         for _ in 0..200 {
             f.cpu_signal(1);
-            f.peek();
+            f.value();
             f.cpu_signal(0);
         }
         assert_eq!((f.lock().retired.len(), waited.signaledValue()), (1, 1));

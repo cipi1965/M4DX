@@ -301,9 +301,11 @@ struct m4dx_queue_fence_params {
 };
 
 /* M4DX_CALL_FENCE_GET */
+#define M4DX_FENCE_GET_REACHED 1u
 struct m4dx_fence_get_params {
     uint64_t fence;             /* in */
-    uint64_t value;             /* out: completed value */
+    uint64_t value;             /* in: 0, or M4DX_FENCE_GET_REACHED; out: completed value. With REACHED the highest value
+                                   the fence had since the last call with REACHED, if a rewind took it back since. */
 };
 
 /* M4DX_CALL_FENCE_WAIT: blocks the calling thread until the value is reached or timeout. */

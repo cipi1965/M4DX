@@ -1369,6 +1369,14 @@ public:
         call(M4DX_CALL_FENCE_GET, &p);
         return p.value;
     }
+    /* The highest value since the last call, also one a rewind (a Signal of a lower value) took back since: it was
+     * reached, so its events are due. Told once, so only fire_all asks. */
+    UINT64 reached()
+    {
+        m4dx_fence_get_params p = { fence_, M4DX_FENCE_GET_REACHED };
+        call(M4DX_CALL_FENCE_GET, &p);
+        return p.value;
+    }
     HRESULT STDMETHODCALLTYPE Signal(UINT64 value) override
     {
         m4dx_queue_fence_params p = { 0, fence_, value };
@@ -1387,7 +1395,8 @@ public:
                 fire_all();
             return S_OK;
         }
-        if (GetCompletedValue() >= value) {
+        fire_all(this); /* what the fence reached before this call must not set the new event */
+        if (completed() >= value) {
             SetEvent(event);
             return S_OK;
         }
@@ -1548,14 +1557,28 @@ private:
         }
         ReleaseSRWLockExclusive(&g_wait_lock);
     }
-    static size_t fire_all()
+    /* `also`: a fence whose reached value is asked for (and so forgotten) even if nothing waits on it. */
+    static size_t fire_all(Fence *also = nullptr)
     {
         size_t n = 0;
         std::vector<Fence *> drop;
         AcquireSRWLockExclusive(&g_wait_lock);
+        /* Objects opened from one shared handle have one unix fence, which tells a value taken back only once. */
+        std::vector<std::pair<uint64_t, UINT64>> shared;
+        auto reached = [&](Fence *f) {
+            for (auto &s : shared)
+                if (s.first == f->fence_)
+                    return s.second;
+            UINT64 v = f->reached();
+            if (f->shared_ || f == also)
+                shared.push_back({ f->fence_, v });
+            return v;
+        };
+        if (also)
+            reached(also);
         for (size_t i = 0; i < g_waiting.size();) {
             Fence *f = g_waiting[i];
-            n += f->fire_waiters(f->completed());
+            n += f->fire_waiters(reached(f));
             AcquireSRWLockShared(&f->lock_);
             bool empty = f->waiters_.empty();
             ReleaseSRWLockShared(&f->lock_);
