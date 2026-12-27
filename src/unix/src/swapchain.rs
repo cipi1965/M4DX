@@ -33,6 +33,10 @@
 //! (`present_inline`), on the present queue: the app's queue waits for `shown` = n - (buffers - 1), or = n for
 //! reproject and compare, which read per-frame snapshot textures the next frame rewrites.
 //! `M4DX_PRESENT_QUEUE=inline` uses that path for every swapchain (A/B: present queue without the thread).
+//! `M4DX_PRESENT_QUEUE=early` keeps the thread, but it doesn't wait for the frame's work: it takes the drawable and commits
+//! the present pass at once, and the present queue's wait for `ready` holds it back on the GPU, as in `inline`. A frame that
+//! ends just before a vblank then doesn't depend on a thread waking up, taking a drawable and encoding in time. The drawable
+//! is held while the frame renders.
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
@@ -142,14 +146,17 @@ pub enum PresentMode {
     Inline,
     /// Default: the present queue and thread.
     Thread,
+    /// `early`: as `Thread`, but the present is committed before the frame's work has completed.
+    Early,
 }
 
-/// `M4DX_PRESENT_QUEUE`: `0`, `inline`, or anything else / unset = the present thread. Read once.
+/// `M4DX_PRESENT_QUEUE`: `0`, `inline`, `early`, or anything else / unset = the present thread. Read once.
 pub fn present_mode() -> PresentMode {
     static M: std::sync::OnceLock<PresentMode> = std::sync::OnceLock::new();
     *M.get_or_init(|| match std::env::var("M4DX_PRESENT_QUEUE").as_deref().map(str::trim) {
         Ok("0") => PresentMode::Old,
         Ok("inline") => PresentMode::Inline,
+        Ok("early") => PresentMode::Early,
         _ => PresentMode::Thread,
     })
 }
@@ -255,7 +262,7 @@ impl Swapchain {
 
         let pq = if present_mode() != PresentMode::Old {
             // The thread presents mono frames only (module comment).
-            let threaded = present_mode() == PresentMode::Thread && crate::stereo::eyes() == 1 && crate::stereo_compare::frame().is_none() && !crate::capture::on();
+            let threaded = matches!(present_mode(), PresentMode::Thread | PresentMode::Early) && crate::stereo::eyes() == 1 && crate::stereo_compare::frame().is_none() && !crate::capture::on();
             let pq = PresentQueue::create(queue, &layer, threaded);
             if pq.is_none() {
                 eprintln!("m4dx: present queue unavailable, presenting on the app's queue");
@@ -451,10 +458,10 @@ impl Swapchain {
     /// The present thread's frame: the oldest waiting one, or for SyncInterval 0 the newest whose work has completed.
     fn present_job(&self, pq: &PresentQueue, mail: &Mailbox) {
         let Some(layer) = &self.layer else { return };
-        // The oldest waiting frame's work must complete first (frames complete in order).
+        // The oldest waiting frame's work must complete first (frames complete in order); `early` leaves that wait to the GPU.
         let Some((first, first_tl)) = mail.st.lock().unwrap().jobs.front().map(|j| (j.n, j.tl)) else { return };
         let mut waited_ms = 0u64;
-        while !pq.main_tl.wait(first_tl, 1000) {
+        while present_mode() != PresentMode::Early && !pq.main_tl.wait(first_tl, 1000) {
             waited_ms += 1000;
             if waited_ms == 3000 {
                 crate::faultlog::stall(Arc::as_ptr(&self.queue) as u64, pq.main_tl.value(), first_tl);
