@@ -835,7 +835,8 @@ struct m4dx_cmd_so_targets {
 };
 /* Temporal upscale (wire v34): DLSS Super Resolution calls from M4DX's nvngx.dll (src/nvngx), run with Metal's temporal
  * scaler. Texture handles (0 = none). Jitter in input pixels as the app passed it; motion vectors are scaled by
- * mv_scale into input pixels. in_w/in_h: the feature's largest input size, content_w/h: this frame's (0 = in_w/in_h). */
+ * mv_scale into input pixels. mask (wire v35): where the current picture counts more than the history (1 = only the
+ * current one), 0 = the app sends none. in_w/in_h: the feature's largest input size, content_w/h: this frame's (0 = in_w/in_h). */
 #define M4DX_UPSCALE_HDR           1u
 #define M4DX_UPSCALE_MV_LOW_RES    2u   /* motion vectors at input resolution (else output resolution) */
 #define M4DX_UPSCALE_MV_JITTERED   4u
@@ -849,6 +850,7 @@ struct m4dx_cmd_upscale {
     float jitter_x, jitter_y, mv_scale_x, mv_scale_y, pre_exposure, sharpness;
     uint32_t in_w, in_h, out_w, out_h, content_w, content_h;
     uint32_t flags, pad;
+    uint64_t mask;
 };
 struct m4dx_cmd_dispatch {
     struct m4dx_cmd_header h;

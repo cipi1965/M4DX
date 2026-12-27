@@ -513,6 +513,18 @@ NGX_EXPORT NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCommandList *list, cons
     c.motion = handle_of(mv);
     c.output = handle_of(output);
     c.exposure = handle_of(exposure);
+    /* The "bias current colour" mask: 1 where the game wants the current picture over the history. Only one that starts at the
+     * texture's corner, like the other inputs. */
+    void *mask = p->res("DLSS.Input.Bias.Current.Color.Mask");
+    if (p->numd("DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0) == 0 && p->numd("DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0) == 0)
+        c.mask = handle_of(mask);
+    static bool told;
+    if (mask && !told) {
+        told = true;
+        D3D12_RESOURCE_DESC d = static_cast<ID3D12Resource *>(mask)->GetDesc();
+        fprintf(stderr, "m4dx: ngx: the game sends a bias mask: %ux%u, dxgi format %d%s\n", (unsigned)d.Width, d.Height, (int)d.Format,
+                c.mask ? "" : " (not usable)");
+    }
     c.jitter_x = (float)p->numd("Jitter.Offset.X", 0);
     c.jitter_y = (float)p->numd("Jitter.Offset.Y", 0);
     c.mv_scale_x = (float)p->numd("MV.Scale.X", 1);
@@ -543,9 +555,9 @@ NGX_EXPORT NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCommandList *list, cons
     if (p->numd("Reset", 0) != 0)
         fl |= M4DX_UPSCALE_RESET;
     c.flags = fl;
-    NLOG("EvaluateFeature %u: color %llx depth %llx mv %llx out %llx exp %llx jitter %.3f,%.3f mvscale %.3f,%.3f content %ux%u flags 0x%x\n", f.id,
+    NLOG("EvaluateFeature %u: color %llx depth %llx mv %llx out %llx exp %llx mask %llx jitter %.3f,%.3f mvscale %.3f,%.3f content %ux%u flags 0x%x\n", f.id,
          (unsigned long long)c.color, (unsigned long long)c.depth, (unsigned long long)c.motion, (unsigned long long)c.output,
-         (unsigned long long)c.exposure, c.jitter_x, c.jitter_y, c.mv_scale_x, c.mv_scale_y, c.content_w, c.content_h, fl);
+         (unsigned long long)c.exposure, (unsigned long long)c.mask, c.jitter_x, c.jitter_y, c.mv_scale_x, c.mv_scale_y, c.content_w, c.content_h, fl);
     if (!c.color || !c.output || !c.depth || !c.motion) {
         static int warned;
         if (warned++ < 4)

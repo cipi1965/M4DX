@@ -137,7 +137,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 </details>
 
 <details>
-<summary><b>Upscaling and GPU identity</b> (7)</summary>
+<summary><b>Upscaling and GPU identity</b> (8)</summary>
 
 | Flag | Values | Default | What it does | When to use it, or the risk | Added |
 |---|---|---|---|---|---|
@@ -148,6 +148,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 | `M4DX_FX_DYNAMIC` | automatic, 0, 1 | automatic | Tells MetalFX that the render size can change | 0 is wrong for games with dynamic resolution | #331, 2026-12-23 |
 | `M4DX_FX_JITTER` | x,y | 1,1 | Factor on the camera jitter | To check the sign in a new game | #331, 2026-12-23 |
 | `M4DX_FX_MV` | x,y | 1,1 | Factor on the motion vectors | To check their scale in a new game | #331, 2026-12-23 |
+| `M4DX_FX_MASK` | 0, 1 | 0 | Passes on the game's DLSS mask of things the history can't follow (sparks, water, leaves) | Less trailing there, but rougher edges. Not measured in a game yet | 2026-12-28 |
 
 </details>
 
@@ -209,7 +210,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 </details>
 
 <details>
-<summary><b>Diagnosis and logs</b> (63)</summary>
+<summary><b>Diagnosis and logs</b> (64)</summary>
 
 | Flag | Values | Default | What it does | When to use it, or the risk | Added |
 |---|---|---|---|---|---|
@@ -230,6 +231,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 | `M4DX_PRESENT_VERIFY` | 0, 1 | 0 | Checks that frames are shown in order | Test programs only | #237, 2026-12-06 |
 | `M4DX_HDR_LOG` | 0, 1 | 0 | Logs HDR decisions |  | #312, 2026-12-13 |
 | `M4DX_NGX_LOG` | 0, 1 | 0 | Logs the DLSS bridge |  | #331, 2026-12-23 |
+| `M4DX_FX_DUMP` | folder | not set | Records the upscaler's inputs and output once the file `go` appears in the folder | Large files; contains the game's pictures, don't share them | 2026-12-28 |
 | `M4DX_RT_COMPRESS_LOG` | 0, 1 | 0 | Logs every decision of `M4DX_RT_COMPRESS` |  | #292, 2026-12-08 |
 | `M4DX_VERIFY_COPIES` | 0, 1 | 0 | Compares copies with their source | Very slow | #26, 2026-12-04 |
 | `M4DX_CAPTURE` | folder | not set | Records frames for `m4dx-replay` | Large files; contains the game's data, don't share it | #176, 2026-12-05 |

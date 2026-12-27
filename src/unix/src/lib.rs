@@ -23,6 +23,7 @@ pub mod dxil_scan;
 pub mod dxilconv;
 pub mod encode_pool;
 pub mod formats;
+pub mod fx_dump;
 pub mod gpufreq;
 mod evcount;
 mod gate;

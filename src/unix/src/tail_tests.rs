@@ -164,6 +164,54 @@ fn carried_pass_on_the_gpu() {
     on_the_gpu(Cases::Carried);
 }
 
+/// M4DX_FX_MASK=1: stripes that move without motion vectors. Without the game's mask the scaler mixes in their old places, with
+/// it (1 everywhere) it must stay much closer to the current picture.
+///   M4DX_FX_MASK=1 cargo test --release --lib scaler_mask_on_the_gpu -- --ignored --nocapture
+#[test]
+#[ignore = "commits GPU work, needs M4DX_FX_MASK=1"]
+fn scaler_mask_on_the_gpu() {
+    assert!(std::env::var("M4DX_FX_MASK").is_ok_and(|v| v == "1"), "set M4DX_FX_MASK=1");
+    const S: u32 = 256;
+    let Some(device) = Device::create().map(Arc::new) else { return eprintln!("no Metal device") };
+    let q = Queue::create(&device).expect("queue");
+    let tex = |size, format, flags| Arc::new(crate::device::Texture::create(&device, size, size, format, flags, 1, 1).expect("texture"));
+    let handle = |t: &Arc<crate::device::Texture>| into_handle(Object::Texture(t.clone()));
+    let upload = |t: u64, bpp: u32, px: &[u8]| {
+        let b = Arc::new(Buffer::create(&device, px.len() as u64, M4DX_HEAP_UPLOAD).expect("buffer"));
+        unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), b.mtl.contents().as_ptr() as *mut u8, px.len()) };
+        let mut c: m4dx_cmd_copy_buffer_to_texture = zero();
+        (c.src, c.dst, c.row_pitch, c.rows_per_image, c.w, c.hgt, c.d) = (into_handle(Object::Buffer(b)), t, S * bpp, S, S, S, 1);
+        cmd(M4DX_OP_COPY_BUFFER_TO_TEXTURE, c)
+    };
+    let submit = |l: Vec<u8>| {
+        let mut st = q.lock_now();
+        device.commit_residency();
+        let ecl = crate::discard::Ecl { scan: crate::discard::Scan::build(&[&l[..]]), ..Default::default() };
+        q.encode_chunk_here(&mut st, &[&l[..]], false, Some(SyncTail::default()), Some(ecl), true).expect("submit");
+        assert!(q.wait_idle(&st), "GPU timeout");
+    };
+    let stripes = |f: u32| -> Vec<u8> { (0..S * S).flat_map(|i| if (i % S + 5 * f) % 16 < 3 { [255; 4] } else { [0, 0, 0, 255] }).collect() };
+    let error = |feature: u64, masked: bool| {
+        let (colour, depth, motion, mask, out) =
+            (tex(S, 28, M4DX_TEXTURE_RENDER_TARGET), tex(S, 40, M4DX_TEXTURE_DEPTH_STENCIL), tex(S, 34, M4DX_TEXTURE_RENDER_TARGET), tex(S, 61, M4DX_TEXTURE_RENDER_TARGET), tex(2 * S, 28, M4DX_TEXTURE_UNORDERED));
+        let (ch, mh, kh) = (handle(&colour), handle(&motion), handle(&mask));
+        submit([upload(mh, 4, &vec![0; (S * S * 4) as usize]), upload(kh, 1, &vec![255; (S * S) as usize])].concat());
+        let mut c: m4dx_cmd_upscale = zero();
+        (c.feature, c.color, c.depth, c.motion, c.output) = (feature, ch, handle(&depth), mh, handle(&out));
+        (c.mv_scale_x, c.mv_scale_y, c.pre_exposure) = (1.0, 1.0, 1.0);
+        c.mask = if masked { kh } else { 0 };
+        for f in 0..12 {
+            submit([upload(ch, 4, &stripes(f)), cmd(M4DX_OP_UPSCALE, c)].concat());
+        }
+        let (w, now) = (2 * S as usize, stripes(11));
+        let got = device.debug_read_region(&out, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 }, MTLSize { width: w, height: w, depth: 1 }, w * 4, w).expect("read back");
+        (0..w * w).map(|i| (got[i * 4] as f64 - now[(i / w / 2 * S as usize + i % w / 2) * 4] as f64).abs()).sum::<f64>() / (w * w) as f64
+    };
+    let (without, with) = (error(900, false), error(901, true));
+    println!("mean error against the current picture: without the mask {without:.1}, with it {with:.1}");
+    assert!(with < 0.7 * without, "the mask changes too little");
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Cases {
     JoinRule,

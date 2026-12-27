@@ -8,6 +8,8 @@
 //!
 //! Conventions that differ between DLSS and MetalFX are knobs until settled on real frames:
 //! `M4DX_FX_JITTER=<sx>,<sy>` and `M4DX_FX_MV=<sx>,<sy>` multiply the jitter and the motion-vector scale (default 1,1).
+//! `M4DX_FX_MASK=1` passes the game's "bias current colour" mask on as MetalFX's reactive mask: both mean 1 = the current picture
+//! instead of the history. Off until measured in games. `M4DX_FX_DUMP=<folder>`: fx_dump.rs.
 //! `M4DX_FX=0` skips the upscale (the output keeps what it had: a diagnostic).
 
 use std::collections::HashMap;
@@ -36,13 +38,15 @@ struct Key {
     /// The game renders into a subrect smaller than in_w x in_h (DLSS Render.Subrect / dynamic resolution): MetalFX's
     /// input-content mode, which costs more, only then (`M4DX_FX_DYNAMIC=1` forces it on, `=0` off).
     dynamic: bool,
+    /// The reactive mask's format, `Invalid` without one.
+    mask: MTLPixelFormat,
 }
 
 struct Scaler {
     key: Key,
     obj: Retained<AnyObject>,
-    usage: [MTLTextureUsage; 4], // color, depth, motion, output
-    scratch: [Option<Retained<ProtocolObject<dyn MTLTexture>>>; 4],
+    usage: [MTLTextureUsage; 5], // color, depth, motion, output, mask
+    scratch: [Option<Retained<ProtocolObject<dyn MTLTexture>>>; 5],
 }
 unsafe impl Send for Scaler {}
 
@@ -77,6 +81,21 @@ fn auto_exposure(flags: u32) -> u32 {
     } else {
         flags & !wire::M4DX_UPSCALE_AUTO_EXPOSURE
     }
+}
+
+/// M4DX_FX_MASK=1. Read once.
+fn mask_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("M4DX_FX_MASK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// A mask the scaler can take: one value per input pixel.
+fn mask_fits(mask: (u32, u32), input: (u32, u32), format: MTLPixelFormat) -> bool {
+    mask == input
+        && matches!(
+            format,
+            MTLPixelFormat::R8Unorm | MTLPixelFormat::R16Unorm | MTLPixelFormat::R16Float | MTLPixelFormat::R32Float | MTLPixelFormat::RGBA8Unorm | MTLPixelFormat::RG8Unorm
+        )
 }
 
 pub fn warn(e: &str) {
@@ -137,6 +156,13 @@ fn make_scaler(device: &Device, k: &Key) -> Result<Scaler, &'static str> {
         let _: () = msg_send![&*d, setOutputResolutionMotionVectorsEnabled: Bool::new(k.flags & wire::M4DX_UPSCALE_MV_LOW_RES == 0)];
         let _: () = msg_send![&*d, setJitteredMotionVectorsEnabled: flag(wire::M4DX_UPSCALE_MV_JITTERED)];
     }
+    let masked = k.mask != MTLPixelFormat::Invalid;
+    if masked {
+        unsafe {
+            let _: () = msg_send![&*d, setReactiveMaskTextureEnabled: Bool::YES];
+            let _: () = msg_send![&*d, setReactiveMaskTextureFormat: k.mask];
+        }
+    }
     let comp = compiler(device).ok_or("no MTL4Compiler")?;
     let obj: Option<Retained<AnyObject>> = unsafe { msg_send![&*d, newTemporalScalerWithDevice: &*device.mtl, compiler: &**comp] };
     let obj = obj.ok_or("MetalFX refused the scaler (formats or sizes)")?;
@@ -146,14 +172,16 @@ fn make_scaler(device: &Device, k: &Key) -> Result<Scaler, &'static str> {
             msg_send![&*obj, depthTextureUsage],
             msg_send![&*obj, motionTextureUsage],
             msg_send![&*obj, outputTextureUsage],
+            if masked { msg_send![&*obj, reactiveMaskTextureUsage] } else { MTLTextureUsage::ShaderRead },
         ]
     };
     eprintln!(
-        "m4dx: upscale: MetalFX temporal scaler {}x{} -> {}x{} (color {:?}, depth {:?}, motion {:?}, output {:?}, flags 0x{:x}{})",
+        "m4dx: upscale: MetalFX temporal scaler {}x{} -> {}x{} (color {:?}, depth {:?}, motion {:?}, output {:?}, flags 0x{:x}{}{})",
         k.in_w, k.in_h, k.out_w, k.out_h, k.color, k.depth, k.motion, k.output, k.flags,
-        if k.dynamic { ", dynamic input" } else { "" }
+        if k.dynamic { ", dynamic input" } else { "" },
+        if masked { ", mask" } else { "" }
     );
-    Ok(Scaler { key: *k, obj, usage, scratch: [None, None, None, None] })
+    Ok(Scaler { key: *k, obj, usage, scratch: [const { None }; 5] })
 }
 
 fn scratch_like(device: &Device, t: &ProtocolObject<dyn MTLTexture>, usage: MTLTextureUsage) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
@@ -230,6 +258,7 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
     let motion = tex(c.motion).ok_or("no motion texture")?;
     let output = tex(c.output).ok_or("no output texture")?;
     let exposure = tex(c.exposure);
+    let given_mask = tex(c.mask);
     let (in_w, in_h) = if c.in_w != 0 && c.in_h != 0 { (c.in_w, c.in_h) } else { (color.width, color.height) };
     let (out_w, out_h) = if c.out_w != 0 && c.out_h != 0 { (c.out_w, c.out_h) } else { (output.width, output.height) };
     let content_w = if c.content_w != 0 { c.content_w.min(in_w) } else { in_w };
@@ -261,7 +290,13 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
         out_h,
         flags: auto_exposure(c.flags & !wire::M4DX_UPSCALE_RESET),
         dynamic,
+        mask: MTLPixelFormat::Invalid,
     };
+    static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let mut mask = given_mask.as_ref().filter(|m| mask_on() && !REFUSED.load(std::sync::atomic::Ordering::Relaxed) && mask_fits((m.width, m.height), (in_w, in_h), m.mtl.pixelFormat()));
+    if let Some(m) = mask {
+        key.mask = m.mtl.pixelFormat();
+    }
     let mut g = SCALERS.lock().unwrap();
     let map = g.get_or_insert_with(HashMap::new);
     if !forced {
@@ -270,14 +305,25 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
     let dynamic = key.dynamic;
     let fresh = !map.get(&c.feature).is_some_and(|s| s.key == key);
     if fresh {
-        map.insert(c.feature, make_scaler(device, &key)?);
+        let s = match make_scaler(device, &key) {
+            Err(_) if mask.is_some() => {
+                eprintln!("m4dx: upscale: MetalFX refused the mask (format {:?}): without it", key.mask);
+                REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                (mask, key.mask) = (None, MTLPixelFormat::Invalid);
+                make_scaler(device, &key)
+            }
+            r => r,
+        };
+        map.insert(c.feature, s?);
     }
     let s = map.get_mut(&c.feature).unwrap();
     // Each texture as the scaler can take it: the game's own, or a scratch copy with the usage it needs.
-    let games: [&ProtocolObject<dyn MTLTexture>; 4] = [&color.mtl, &depth.mtl, &motion.mtl, out_tex];
-    let owners: [&Arc<Texture>; 4] = [&color, &depth, &motion, &output];
-    let mut used: [Option<Retained<ProtocolObject<dyn MTLTexture>>>; 4] = [None, None, None, None];
-    for i in 0..4 {
+    // Without a mask its place holds the colour texture and is never looked at (`n`).
+    let n = 4 + mask.is_some() as usize;
+    let games: [&ProtocolObject<dyn MTLTexture>; 5] = [&color.mtl, &depth.mtl, &motion.mtl, out_tex, mask.map_or(&*color.mtl, |m| &*m.mtl)];
+    let owners: [&Arc<Texture>; 5] = [&color, &depth, &motion, &output, mask.unwrap_or(&color)];
+    let mut used: [Option<Retained<ProtocolObject<dyn MTLTexture>>>; 5] = [const { None }; 5];
+    for i in 0..n {
         let need = s.usage[i];
         if games[i].usage().contains(need) {
             continue;
@@ -297,7 +343,7 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
         }
         used[i] = s.scratch[i].clone();
     }
-    for i in 0..3 {
+    for i in [0, 1, 2, 4] {
         if let Some(t) = &used[i] {
             unsafe { pre.copyFromTexture_toTexture(games[i], t) };
         }
@@ -313,6 +359,9 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
         let _: () = msg_send![o, setOutputTexture: pick(3)];
         let ex: Option<&ProtocolObject<dyn MTLTexture>> = exposure.as_deref().map(|t| &*t.mtl);
         let _: () = msg_send![o, setExposureTexture: ex];
+        if mask.is_some() {
+            let _: () = msg_send![o, setReactiveMaskTexture: pick(4)];
+        }
         let _: () = msg_send![o, setPreExposure: c.pre_exposure];
         let _: () = msg_send![o, setJitterOffsetX: c.jitter_x * jx];
         let _: () = msg_send![o, setJitterOffsetY: c.jitter_y * jy];
@@ -330,6 +379,11 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
     crate::stats::enc_open(cb as *const _ as *const u8 as usize, "fx_post");
     let post = cb.computeCommandEncoder().ok_or("no encoder after the scaler")?;
     open_sync(&post);
+    let mut seen: Vec<(&str, &ProtocolObject<dyn MTLTexture>)> = vec![("color", games[0]), ("depth", games[1]), ("motion", games[2]), ("output", pick(3))];
+    if let Some(m) = &given_mask {
+        seen.push(("mask", &m.mtl));
+    }
+    crate::fx_dump::frame(device, &post, c, fresh || c.flags & wire::M4DX_UPSCALE_RESET != 0, &seen);
     if let Some(t) = &used[3] {
         unsafe { post.copyFromTexture_toTexture(t, games[3]) };
     }
@@ -352,12 +406,20 @@ mod dynamic_tests {
     #[test]
     fn full_size_keeps_a_dynamic_scaler() {
         let f = MTLPixelFormat::RGBA16Float;
-        let k = |in_w, dynamic| Key { color: f, depth: f, motion: f, output: f, in_w, in_h: 720, out_w: 2560, out_h: 1440, flags: 0, dynamic };
+        let k = |in_w, dynamic| Key { color: f, depth: f, motion: f, output: f, in_w, in_h: 720, out_w: 2560, out_h: 1440, flags: 0, dynamic, mask: MTLPixelFormat::Invalid };
         // Never smaller than full size: the cheaper kind. From the first smaller frame on: the one that takes both.
         assert!(!stays_dynamic(None, &k(1280, false)) && !stays_dynamic(Some(&k(1280, false)), &k(1280, false)));
         assert!(stays_dynamic(Some(&k(1280, false)), &k(1280, true)));
         assert!(stays_dynamic(Some(&k(1280, true)), &k(1280, false)));
         // Another quality mode is another scaler anyway: it starts with the cheaper kind.
         assert!(!stays_dynamic(Some(&k(1280, true)), &k(1706, false)));
+    }
+
+    #[test]
+    fn only_a_mask_of_the_input_size_is_used() {
+        let ok = |m, f| mask_fits(m, (1280, 800), f);
+        assert!(ok((1280, 800), MTLPixelFormat::R8Unorm) && ok((1280, 800), MTLPixelFormat::R16Float));
+        assert!(!ok((640, 400), MTLPixelFormat::R8Unorm) && !ok((1920, 1200), MTLPixelFormat::R8Unorm));
+        assert!(!ok((1280, 800), MTLPixelFormat::R8Uint) && !ok((1280, 800), MTLPixelFormat::Depth32Float));
     }
 }
