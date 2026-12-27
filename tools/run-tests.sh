@@ -193,7 +193,7 @@ if [ -f "$DXILCONV_LIB" ]; then
   for db in 0 1 2; do
     [ $db = 0 ] && want=any || want=decl
     rm -f "$RTCFB"
-    check "rtcfeedbacktest-db$db" env M4DX_RT_COMPRESS=2 M4DX_RT_COMPRESS_PROFILE="$RTCFB" M4DX_DXBC_BINDINGS=$db "$RUN" "$T/rtcfeedbacktest.exe" "Z:$RTCFB" $want
+    check "rtcfeedbacktest-db$db" env M4DX_RT_COMPRESS=2 M4DX_RT_COMPRESS_SELF=0 M4DX_RT_COMPRESS_PROFILE="$RTCFB" M4DX_DXBC_BINDINGS=$db "$RUN" "$T/rtcfeedbacktest.exe" "Z:$RTCFB" $want
   done
   rm -f "$RTCFB"
 fi

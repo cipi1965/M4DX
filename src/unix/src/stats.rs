@@ -198,7 +198,9 @@ pub const TUNE_KEPT_RIGHT: usize = 101;
 pub const TUNE_KEPT_WRONG: usize = 102;
 /// Pipeline creations that ran at a raised thread priority (`M4DX_PSO_PRIO`).
 pub const PSO_PRIO: usize = 103;
-const N_SLOTS: usize = 104;
+/// M4DX_RT_COMPRESS_SELF (count only): render passes whose draws may read a compressed target of the pass, and so drew into its second texture.
+pub const RTC_SELF_PASSES: usize = 104;
+const N_SLOTS: usize = 105;
 const NAMES: [&str; N_SLOTS] = [
     "submit", "present", "pso_graphics", "pso_compute", "msc", "fence_wait", "queue_signal", "residency_commit", "encoders", "commits", "barriers",
     "msc_cache_hit", "lists", "parallel", "encoded_at_close", "clears_folded", "shader_rewrite", "msc_cache_load", "mtl_library", "mtl_pipeline",
@@ -216,7 +218,7 @@ const NAMES: [&str; N_SLOTS] = [
     "own_waits", "waits_reached",
     "pso_archive_open", "pso_dedupe_wait", "msc_cache_linked",
     "ts_reused", "ts_held",
-    "tune_kept_right", "tune_kept_wrong", "pso_prio",
+    "tune_kept_right", "tune_kept_wrong", "pso_prio", "rtc_self_passes",
 ];
 
 struct Slot {
