@@ -61,6 +61,28 @@ pub fn uav_use(container: &[u8]) -> Option<(bool, bool)> {
     Some((declares, declares && writes))
 }
 
+/// div, resinfo, rsq, sample_info, rcp: dxilconv makes a division or a reciprocal square root of them.
+const DIVIDES: [u32; 5] = [14, 61, 68, 111, 129];
+
+/// Whether SM 4/5 bytecode has an instruction that rw::FAST_DIV shortens; also yes when the token stream can't be walked.
+pub fn divides(container: &[u8]) -> bool {
+    use crate::dxilconv::find_part;
+    let Some(code) = find_part(container, b"SHEX").or_else(|| find_part(container, b"SHDR")) else { return true };
+    let rd = |i: usize| -> Option<u32> { code.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())) };
+    let total = rd(1).map_or(0, |n| (n as usize).min(code.len() / 4));
+    let mut i = 2;
+    while i < total {
+        let Some(tok) = rd(i) else { return true };
+        let op = tok & 0x7ff;
+        let len = if op == CUSTOMDATA { rd(i + 1).unwrap_or(0) as usize } else { ((tok >> 24) & 0x7f) as usize };
+        if len == 0 || DIVIDES.contains(&op) {
+            return true;
+        }
+        i += len;
+    }
+    i != total
+}
+
 /// dcl_resource, dcl_constant_buffer, dcl_sampler; dcl_resource_raw and dcl_resource_structured.
 const DCL_SRV: [u32; 3] = [88, 161, 162];
 const DCL_CB: u32 = 89;
@@ -186,6 +208,17 @@ mod tests {
         let mut v = vec![0x0001_0050, (body.len() + 2) as u32];
         v.extend(body);
         v
+    }
+
+    #[test]
+    fn divisions() {
+        let has = |ops: &[Vec<u32>]| divides(&container(b"SHEX", &program(ops)));
+        assert!(!has(&[ins(95, 3), ins(54, 5), ins(62, 1)]));
+        assert!([14, 61, 68, 111, 129].iter().all(|op| has(&[ins(54, 5), ins(*op, 7), ins(62, 1)])));
+        // A constant table (customdata, its length in the second dword) that holds a div token isn't one.
+        assert!(!has(&[vec![53, 4, 14 | 7 << 24, 0], ins(62, 1)]));
+        // A stream that can't be walked counts as yes.
+        assert!(has(&[vec![54]]) && divides(b"DXBC"));
     }
 
     #[test]
