@@ -269,7 +269,7 @@ extern "C" fn attach_own(ctx: *mut c_void) {
             eprintln!("m4dx: AppKit hookup: window of HWND {:#x} has no content view", ctx.hwnd);
             return;
         }
-        if std::env::var_os("M4DX_TRACE_VIEW").is_some() {
+        if crate::env_on("M4DX_TRACE_VIEW") {
             let subs: *mut AnyObject = msg_send![content, subviews];
             let n: usize = if subs.is_null() { 0 } else { msg_send![subs, count] };
             let names: Vec<String> = (0..n)
@@ -391,7 +391,7 @@ extern "C" fn fill_superview(view: *mut c_void) {
             }
         }
         let old: CGRect = msg_send![view, frame];
-        if std::env::var_os("M4DX_TRACE_VIEW").is_some() {
+        if crate::env_on("M4DX_TRACE_VIEW") {
             eprintln!("m4dx: metal view {:?} -> {:?}", old, target);
         }
         if old != target {

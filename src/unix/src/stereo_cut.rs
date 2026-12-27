@@ -549,7 +549,7 @@ pub fn end_frame(back: &[Tex]) -> Option<FrameCut> {
         st.ok_at[1] = presents;
     }
     // M4DX_STEREO_LOG: per 600 presents, how the snapshots fared (frames with a rule: ok / not taken / taken elsewhere).
-    if std::env::var_os("M4DX_STEREO_LOG").is_some() {
+    if crate::env_on("M4DX_STEREO_LOG") {
         let c = &mut st.snap_stats;
         let tally = |c: &mut [u32; 3], has: bool, ok: bool, taken: bool| {
             if has {
