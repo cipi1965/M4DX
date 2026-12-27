@@ -270,6 +270,32 @@ fn scaler_above_its_first_size_on_the_gpu() {
     }
 }
 
+/// A released feature's scaler stays until the GPU is past its last use, then it goes; so does one that is replaced by another size.
+///   cargo test --release --lib released_scalers_on_the_gpu -- --ignored --nocapture
+#[test]
+#[ignore = "commits GPU work, counts all scalers of the process: run it alone"]
+fn released_scalers_on_the_gpu() {
+    let Some(fx) = Fx::new() else { return eprintln!("no Metal device") };
+    let live = crate::upscale::live;
+    let start = live();
+    for n in 0..4u64 {
+        let (mut c, _out) = fx.upscale(920 + n, 256);
+        fx.submit(&[cmd(M4DX_OP_UPSCALE, c)]);
+        // Another output size: a new scaler, the old one still held for the first submission.
+        (c.output, c.out_w, c.out_h) = (fx.tex(384, 28, M4DX_TEXTURE_UNORDERED).1, 384, 384);
+        fx.submit(&[cmd(M4DX_OP_UPSCALE, c)]);
+        crate::upscale::release(920 + n);
+        let held = live() - start;
+        fx.wait();
+        fx.submit(&[cmd(M4DX_OP_UPSCALE, c)]); // a late list: works, but leaves nothing behind
+        fx.wait();
+        fx.submit(&[fx.upload(c.motion, 256, &vec![0; 256 * 256 * 4])]); // the next submission lets go
+        fx.wait();
+        println!("feature {}: {held} held right after the release, {} left", 920 + n, live() - start);
+        assert!((1..=2).contains(&held) && live() == start);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Cases {
     JoinRule,

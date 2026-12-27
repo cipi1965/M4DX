@@ -44,11 +44,54 @@ struct Key {
 
 struct Scaler {
     key: Key,
-    obj: Retained<AnyObject>,
+    obj: Arc<Obj>,
     usage: [MTLTextureUsage; 5], // color, depth, motion, output, mask
-    scratch: [Option<Retained<ProtocolObject<dyn MTLTexture>>>; 5],
+    scratch: [Option<Arc<Scratch>>; 5],
 }
-unsafe impl Send for Scaler {}
+
+/// MetalFX's scaler with its history textures.
+struct Obj(Retained<AnyObject>);
+unsafe impl Send for Obj {}
+unsafe impl Sync for Obj {}
+
+/// How many scalers exist (tests).
+static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl Drop for Obj {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+struct Scratch(Arc<Device>, Retained<ProtocolObject<dyn MTLTexture>>);
+unsafe impl Send for Scratch {}
+unsafe impl Sync for Scratch {}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        self.0.remove_resident(ProtocolObject::from_ref(&*self.1));
+    }
+}
+
+/// What an encoded upscale uses. Metal 4 command buffers keep nothing alive: the caller holds this until the GPU is done, also when the
+/// feature is released or its scaler replaced meanwhile.
+#[allow(dead_code)] // only held
+pub struct InUse(Arc<Obj>, [Option<Arc<Scratch>>; 5]);
+
+/// Features the app has released. Their numbers don't come again (nvngx counts up).
+static RELEASED: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// M4DX_CALL_UPSCALE_RELEASE.
+pub fn release(feature: u64) {
+    RELEASED.lock().unwrap().insert(feature);
+    let old = SCALERS.lock().unwrap().as_mut().and_then(|m| m.remove(&feature));
+    drop(old); // outside the lock
+}
+
+#[cfg(test)]
+pub fn live() -> usize {
+    LIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 static SCALERS: Mutex<Option<HashMap<u64, Scaler>>> = Mutex::new(None);
 
@@ -166,13 +209,15 @@ fn make_scaler(device: &Device, k: &Key) -> Result<Scaler, &'static str> {
     let comp = compiler(device).ok_or("no MTL4Compiler")?;
     let obj: Option<Retained<AnyObject>> = unsafe { msg_send![&*d, newTemporalScalerWithDevice: &*device.mtl, compiler: &**comp] };
     let obj = obj.ok_or("MetalFX refused the scaler (formats or sizes)")?;
+    LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let obj = Arc::new(Obj(obj));
     let usage = unsafe {
         [
-            msg_send![&*obj, colorTextureUsage],
-            msg_send![&*obj, depthTextureUsage],
-            msg_send![&*obj, motionTextureUsage],
-            msg_send![&*obj, outputTextureUsage],
-            if masked { msg_send![&*obj, reactiveMaskTextureUsage] } else { MTLTextureUsage::ShaderRead },
+            msg_send![&*obj.0, colorTextureUsage],
+            msg_send![&*obj.0, depthTextureUsage],
+            msg_send![&*obj.0, motionTextureUsage],
+            msg_send![&*obj.0, outputTextureUsage],
+            if masked { msg_send![&*obj.0, reactiveMaskTextureUsage] } else { MTLTextureUsage::ShaderRead },
         ]
     };
     eprintln!(
@@ -184,7 +229,7 @@ fn make_scaler(device: &Device, k: &Key) -> Result<Scaler, &'static str> {
     Ok(Scaler { key: *k, obj, usage, scratch: [const { None }; 5] })
 }
 
-fn scratch_like(device: &Device, t: &ProtocolObject<dyn MTLTexture>, usage: MTLTextureUsage) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+fn scratch_like(device: &Arc<Device>, t: &ProtocolObject<dyn MTLTexture>, usage: MTLTextureUsage) -> Option<Arc<Scratch>> {
     let td = MTLTextureDescriptor::new();
     td.setPixelFormat(t.pixelFormat());
     unsafe {
@@ -195,7 +240,7 @@ fn scratch_like(device: &Device, t: &ProtocolObject<dyn MTLTexture>, usage: MTLT
     td.setUsage(usage | MTLTextureUsage::ShaderRead);
     let s = device.mtl.newTextureWithDescriptor(&td)?;
     device.add_resident(ProtocolObject::from_ref(&*s));
-    Some(s)
+    Some(Arc::new(Scratch(device.clone(), s)))
 }
 
 type Cenc = ProtocolObject<dyn MTL4ComputeCommandEncoder>;
@@ -232,7 +277,7 @@ fn tex(h: u64) -> Option<Arc<Texture>> {
 /// this records the input copies into it and closes it in every case, so the scaler's own encoders, which carry no
 /// barriers, run after all earlier work. After the scaler one more sync encoder (with the output copy, if any) orders
 /// it before all later work: one full barrier on each side, however many copies.
-pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, c: &wire::m4dx_cmd_upscale, pre: &Cenc) -> Result<(), &'static str> {
+pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, c: &wire::m4dx_cmd_upscale, pre: &Cenc) -> Result<Option<InUse>, &'static str> {
     let mut pre_open = true;
     let r = encode_inner(device, cb, c, pre, &mut pre_open);
     if pre_open {
@@ -260,10 +305,10 @@ fn input_size(old: Option<(u32, u32)>, created: (u32, u32), content: (u32, u32),
     (one(old.0, created.0, content.0, textures.0, output.0), one(old.1, created.1, content.1, textures.1, output.1))
 }
 
-fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, c: &wire::m4dx_cmd_upscale, pre: &Cenc, pre_open: &mut bool) -> Result<(), &'static str> {
+fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, c: &wire::m4dx_cmd_upscale, pre: &Cenc, pre_open: &mut bool) -> Result<Option<InUse>, &'static str> {
     let ((jx, jy), (mx, my), on) = *knobs();
     if !on {
-        return Ok(());
+        return Ok(None);
     }
     let color = tex(c.color).ok_or("no colour texture")?;
     let depth = tex(c.depth).ok_or("no depth texture")?;
@@ -339,7 +384,7 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
     let n = 4 + mask.is_some() as usize;
     let games: [&ProtocolObject<dyn MTLTexture>; 5] = [&color.mtl, &depth.mtl, &motion.mtl, out_tex, mask.map_or(&*color.mtl, |m| &*m.mtl)];
     let owners: [&Arc<Texture>; 5] = [&color, &depth, &motion, &output, mask.unwrap_or(&color)];
-    let mut used: [Option<Retained<ProtocolObject<dyn MTLTexture>>>; 5] = [const { None }; 5];
+    let mut used: [Option<Arc<Scratch>>; 5] = [const { None }; 5];
     for i in 0..n {
         let need = s.usage[i];
         if games[i].usage().contains(need) {
@@ -352,7 +397,7 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
                 r.note_uav();
             }
         }
-        if s.scratch[i].as_ref().is_none_or(|t| t.width() != games[i].width() || t.height() != games[i].height()) {
+        if s.scratch[i].as_ref().is_none_or(|t| t.1.width() != games[i].width() || t.1.height() != games[i].height()) {
             s.scratch[i] = scratch_like(device, games[i], need);
             if s.scratch[i].is_some() {
                 eprintln!("m4dx: upscale: texture {i} lacks usage {:?} (has {:?}): through a scratch copy", need, games[i].usage());
@@ -362,13 +407,13 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
     }
     for i in [0, 1, 2, 4] {
         if let Some(t) = &used[i] {
-            unsafe { pre.copyFromTexture_toTexture(games[i], t) };
+            unsafe { pre.copyFromTexture_toTexture(games[i], &t.1) };
         }
     }
     close_sync(pre);
     *pre_open = false;
-    let pick = |i: usize| -> &ProtocolObject<dyn MTLTexture> { used[i].as_deref().unwrap_or(games[i]) };
-    let o = &*s.obj;
+    let pick = |i: usize| -> &ProtocolObject<dyn MTLTexture> { used[i].as_ref().map_or(games[i], |t| &*t.1) };
+    let o = &*s.obj.0;
     unsafe {
         let _: () = msg_send![o, setColorTexture: pick(0)];
         let _: () = msg_send![o, setDepthTexture: pick(1)];
@@ -402,7 +447,7 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
     }
     crate::fx_dump::frame(device, &post, c, fresh || c.flags & wire::M4DX_UPSCALE_RESET != 0, &seen);
     if let Some(t) = &used[3] {
-        unsafe { post.copyFromTexture_toTexture(t, games[3]) };
+        unsafe { post.copyFromTexture_toTexture(&t.1, games[3]) };
     }
     if twin.is_some() {
         // games[3] is the twin here; a copy above wrote it first (copies in one encoder may overlap: a barrier).
@@ -413,7 +458,13 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
     }
     close_sync(&post);
     crate::stats::count(crate::stats::UPSCALES, 1);
-    Ok(())
+    drop(seen);
+    let used = InUse(s.obj.clone(), used);
+    // A list submitted before the release and encoded after it.
+    if RELEASED.lock().unwrap().contains(&c.feature) {
+        map.remove(&c.feature);
+    }
+    Ok(Some(used))
 }
 
 #[cfg(test)]

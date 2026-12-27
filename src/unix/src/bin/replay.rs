@@ -1263,7 +1263,7 @@ fn run(cap: &Path, out: &Path, images: bool, loops: u64) -> std::io::Result<()> 
     // same number as in the #193 test build that made v29 captures carrying it (hzd4); older captures
     // just have none. v31 added a stream header flag (M4DX_CMD_READBACK_DST), approximated for older
     // captures in patch_stream. v32 added only a unix call captures do not record (M4DX_CALL_STEREO_OUTPUT), v33 two more
-    // (M4DX_CALL_OUTPUT_HDR, M4DX_CALL_SWAPCHAIN_COLORSPACE). v35 made m4dx_cmd_upscale longer (a capture with DLSS from
+    // (M4DX_CALL_OUTPUT_HDR, M4DX_CALL_SWAPCHAIN_COLORSPACE). v36 made m4dx_cmd_upscale longer (a capture with DLSS from
     // before it stops there with "short command record").
     const SAME_CAPTURE_FORMAT_SINCE: u32 = 27;
     if !(SAME_CAPTURE_FORMAT_SINCE..=M4DX_WIRE_VERSION).contains(&wire) {

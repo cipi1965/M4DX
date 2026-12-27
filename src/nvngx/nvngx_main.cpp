@@ -327,6 +327,15 @@ struct Feature {
     unsigned in_w, in_h, out_w, out_h;
     int create_flags;
     NVSDK_NGX_Handle handle;
+    IM4DXUpscaleDevice *dev; /* frees the scaler at the end */
+
+    ~Feature()
+    {
+        if (dev) {
+            dev->ReleaseUpscale(id);
+            dev->Release();
+        }
+    }
 };
 static std::mutex g_lock;
 static std::map<unsigned, Feature *> g_features;
@@ -452,7 +461,7 @@ NGX_EXPORT NVSDK_NGX_D3D12_GetFeatureRequirements(IDXGIAdapter *, const FeatureD
     return NGX_SUCCESS;
 }
 
-NGX_EXPORT NVSDK_NGX_D3D12_CreateFeature(ID3D12GraphicsCommandList *, int feature, Params *p, NVSDK_NGX_Handle **out)
+NGX_EXPORT NVSDK_NGX_D3D12_CreateFeature(ID3D12GraphicsCommandList *list, int feature, Params *p, NVSDK_NGX_Handle **out)
 {
     if (!p || !out)
         return NGX_FAIL_INVALID_PARAMETER;
@@ -461,6 +470,11 @@ NGX_EXPORT NVSDK_NGX_D3D12_CreateFeature(ID3D12GraphicsCommandList *, int featur
         return NGX_FAIL_FEATURE_NOT_SUPPORTED;
     }
     auto *f = new Feature();
+    ID3D12Device *dev = nullptr;
+    if (list && SUCCEEDED(list->GetDevice(__uuidof(ID3D12Device), (void **)&dev)) && dev) {
+        dev->QueryInterface(__uuidof(IM4DXUpscaleDevice), (void **)&f->dev);
+        dev->Release();
+    }
     f->in_w = (unsigned)p->numd("Width", 0);
     f->in_h = (unsigned)p->numd("Height", 0);
     f->out_w = (unsigned)p->numd("OutWidth", 0);
@@ -496,13 +510,14 @@ NGX_EXPORT NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCommandList *list, cons
 {
     if (!list || !h || !p)
         return NGX_FAIL_INVALID_PARAMETER;
-    Feature f;
+    struct { unsigned id, in_w, in_h, out_w, out_h; int create_flags; } f;
     {
         std::lock_guard<std::mutex> g(g_lock);
         auto it = g_features.find(h->Id);
         if (it == g_features.end())
             return NGX_FAIL_FEATURE_NOT_FOUND;
-        f = *it->second;
+        const Feature &o = *it->second;
+        f = { o.id, o.in_w, o.in_h, o.out_w, o.out_h, o.create_flags };
     }
     void *color = p->res("Color"), *output = p->res("Output"), *depth = p->res("Depth"), *mv = p->res("MotionVectors");
     void *exposure = p->res("ExposureTexture");
