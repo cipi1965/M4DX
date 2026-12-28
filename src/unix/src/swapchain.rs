@@ -39,10 +39,11 @@
 //! is held while the frame renders. Metal 4 drops a GPU wait that lasts ~4 s, and would then show an unfinished picture, so
 //! the thread commits early only once the frame before is done and the CPU has seen every Wait reached that this frame is behind
 //! and that no GPU work is known to end (`may_commit`, `QueueState::frame_waits`): only the app's own signal ends such a Wait. A
-//! Wait for another queue's Signal needs no look: that Signal comes with that queue's work. Exception, not covered: that queue is
-//! itself stuck in a Wait only the CPU ends. With M4DX_WAIT_GATE (`auto`, the default) such a Wait is held on the queue's thread and
-//! nothing behind it reaches the GPU, unless an app thread waits for that queue's thread (`Go::Ungated`) while the CPU's signal
-//! takes seconds; with `0` or `owner` it can happen at any time. The app queue's own Wait then runs into the same limit.
+//! Wait for another queue's Signal needs no look: that Signal comes with that queue's work, unless that queue is itself stuck in a
+//! Wait only the CPU ends. With M4DX_WAIT_GATE (`auto`, the default) such a Wait is held on the queue's thread and nothing behind
+//! it reaches the GPU. If the gate has to let one go (`Go::Ungated`: an app thread waits for that queue's thread), every present
+//! goes the default way until that Wait is over (`gate::ungated_open`). With the gate on `0` or `owner`, `auto` is the default
+//! way; `early` then has that hole.
 //! The first present of a swapchain, and all while its queue has several, go the default way: their Waits aren't known.
 //! `M4DX_PRESENT_QUEUE=auto`: `early`, and the thread goes back to the default way per swapchain while the display is behind
 //! (`Auto`): nothing to win there, and the drawable isn't held. And
@@ -273,7 +274,8 @@ pub fn present_mode() -> PresentMode {
         Ok("0") => PresentMode::Old,
         Ok("inline") => PresentMode::Inline,
         Ok("early") => PresentMode::Early,
-        Ok("auto") => PresentMode::Auto,
+        // Without the gate a Wait for another queue's Signal proves nothing (module comment).
+        Ok("auto") if crate::gate::proves() => PresentMode::Auto,
         _ => PresentMode::Thread,
     })
 }
@@ -537,7 +539,7 @@ impl Swapchain {
         let tl = main.timeline_values(&st).1;
         let prev_tl = pq.last_tl.swap(tl, Relaxed);
         let auto = present_mode() == PresentMode::Auto;
-        let waits = if auto || present_mode() == PresentMode::Early { Queue::take_frame_waits(&mut st) } else { None };
+        let waits = if auto || present_mode() == PresentMode::Early { Queue::take_frame_waits(&mut st).filter(|_| !crate::gate::ungated_open()) } else { None };
         main.mtl.signalEvent_value(&pq.ready, n);
         let lag = (self.back_buffers.lock().unwrap().len() as u64).saturating_sub(1);
         let mut behind = false;
