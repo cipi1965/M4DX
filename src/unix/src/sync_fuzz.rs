@@ -243,8 +243,7 @@ impl World {
     fn new() -> Option<World> {
         // Which render targets are compressed depends on the profile earlier runs of a program of this name left behind;
         // the copies that go with it aren't modelled (and Metal's whole-texture copy is recorded twice).
-        // SAFETY: tests; M4DX reads its settings when the device is made.
-        unsafe { std::env::set_var("M4DX_RT_COMPRESS", "0") };
+        crate::rtc::OFF.set(true);
         let device = Arc::new(Device::create()?);
         let q = Arc::new(Queue::create(&device)?);
         let side = Arc::new(Queue::create(&device)?);
