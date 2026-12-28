@@ -37,12 +37,15 @@
 //! the present pass at once, and the present queue's wait for `ready` holds it back on the GPU, as in `inline`. A frame that
 //! ends just before a vblank then doesn't depend on a thread waking up, taking a drawable and encoding in time. The drawable
 //! is held while the frame renders. Metal 4 drops a GPU wait that lasts ~4 s, and would then show an unfinished picture, so
-//! the thread commits early only once the frame before is done and the CPU has seen every Wait of the app's reached that this
-//! frame is behind (`may_commit`): what is left is the frame's own GPU work. Not covered: a Wait on another queue's GPU
-//! signal, when that queue itself is stuck. The app queue's own Wait then runs into the same limit first.
-//! `M4DX_PRESENT_QUEUE=auto`: `early`, and the thread decides per swapchain from what it sees (`Auto`): the default way while the
-//! display is behind (nothing to win there, and the drawable isn't held); the app's Waits are no longer checked one by one once
-//! a run of frames has finished quickly (their news can reach the CPU only near the frame's end, which would undo `early`). And
+//! the thread commits early only once the frame before is done and the CPU has seen every Wait reached that this frame is behind
+//! and that no GPU work is known to end (`may_commit`, `QueueState::frame_waits`): only the app's own signal ends such a Wait. A
+//! Wait for another queue's Signal needs no look: that Signal comes with that queue's work. Exception, not covered: that queue is
+//! itself stuck in a Wait only the CPU ends. With M4DX_WAIT_GATE (`auto`, the default) such a Wait is held on the queue's thread and
+//! nothing behind it reaches the GPU, unless an app thread waits for that queue's thread (`Go::Ungated`) while the CPU's signal
+//! takes seconds; with `0` or `owner` it can happen at any time. The app queue's own Wait then runs into the same limit.
+//! The first present of a swapchain, and all while its queue has several, go the default way: their Waits aren't known.
+//! `M4DX_PRESENT_QUEUE=auto`: `early`, and the thread goes back to the default way per swapchain while the display is behind
+//! (`Auto`): nothing to win there, and the drawable isn't held. And
 //! the app's queue no longer waits for `shown` when the CPU already knows that present done (`PresentQueue::known_shown`):
 //! that wait costs a shared-event signal and holds the next frame's first commit behind this frame's last one.
 use std::ffi::c_void;
@@ -116,13 +119,11 @@ struct PresentQueue {
 enum Take {
     /// Once its work is done (the default path).
     Done,
-    /// Once the frame before is done and the app's Waits in this one are reached (`early`).
-    Checked,
-    /// Once the frame before is done.
-    Trusted,
+    /// Once the frame before is done and the Waits only the app can end are reached.
+    Early,
 }
 
-/// `M4DX_PRESENT_QUEUE=auto`: a swapchain's choice, made anew for every frame. Counts of presents, not times, except QUICK.
+/// `M4DX_PRESENT_QUEUE=auto`: a swapchain's choice, made anew for every frame. Counts of presents, not times.
 #[derive(Default)]
 struct Auto {
     /// The last 64 presents taken early: 1 = at the hand-over the display was behind (`PRESENT_BACKPRESSURE`).
@@ -132,20 +133,12 @@ struct Auto {
     again: u32,
     /// Presents taken early since then.
     early: u32,
-    /// Frames in a row that finished quickly.
-    quick: u32,
-    /// When the frame taken last was handed over.
-    last: Option<std::time::Instant>,
 }
 
 impl Auto {
     /// More than this many of 64 behind: the default way for LATE presents, twice as many each time up to 8 x, then a new try.
     const BEHIND: u32 = 8;
     const LATE: u32 = 600;
-    /// Frames that must have finished within QUICK of their Present, in a row, before the app's Waits aren't checked any more.
-    /// Metal gives up a GPU wait after ~4 s: far from QUICK, and a frame stuck behind a Wait makes the count start again.
-    const TRUST: u32 = 120;
-    const QUICK: std::time::Duration = std::time::Duration::from_millis(250);
 
     fn next(&mut self, behind: bool) -> Take {
         if self.late > 0 {
@@ -163,12 +156,7 @@ impl Auto {
         if self.early == Self::LATE {
             self.again = 0;
         }
-        if self.quick >= Self::TRUST { Take::Trusted } else { Take::Checked }
-    }
-
-    /// A frame was seen done `after` its hand-over (at the latest).
-    fn finished(&mut self, after: std::time::Duration) {
-        self.quick = if after <= Self::QUICK { self.quick.saturating_add(1) } else { 0 };
+        Take::Early
     }
 }
 
@@ -194,11 +182,10 @@ struct Job {
     n: u64,
     /// The app queue's timeline value of the frame's last commit.
     tl: u64,
-    /// `early`: `tl` of the present before, and the app's Waits this frame is behind.
+    /// `early`: `tl` of the present before, and the Waits this frame is behind that only the app can end (None: not known).
     prev_tl: u64,
-    waits: Vec<crate::queue::SharedWait>,
-    /// `auto`: when it was handed over, and whether the display was behind then.
-    at: std::time::Instant,
+    waits: Option<Vec<crate::queue::SharedWait>>,
+    /// `auto`: whether the display was behind at the hand-over.
     behind: bool,
     back: Arc<Texture>,
     sync_interval: u32,
@@ -412,6 +399,7 @@ impl Swapchain {
             crate::stereo_cut::set_queue(Arc::as_ptr(queue) as usize);
         }
 
+        queue.count_swapchain(true);
         Ok(Swapchain {
             queue: queue.clone(),
             back_buffers: Mutex::new(back_buffers),
@@ -549,7 +537,7 @@ impl Swapchain {
         let tl = main.timeline_values(&st).1;
         let prev_tl = pq.last_tl.swap(tl, Relaxed);
         let auto = present_mode() == PresentMode::Auto;
-        let waits = if auto || present_mode() == PresentMode::Early { Queue::take_frame_waits(&mut st) } else { Vec::new() };
+        let waits = if auto || present_mode() == PresentMode::Early { Queue::take_frame_waits(&mut st) } else { None };
         main.mtl.signalEvent_value(&pq.ready, n);
         let lag = (self.back_buffers.lock().unwrap().len() as u64).saturating_sub(1);
         let mut behind = false;
@@ -565,7 +553,7 @@ impl Swapchain {
         }
         drop(st);
         let mut m = mail.st.lock().unwrap();
-        m.jobs.push_back(Job { n, tl, prev_tl, waits, at: std::time::Instant::now(), behind, back: back.clone(), sync_interval });
+        m.jobs.push_back(Job { n, tl, prev_tl, waits, behind, back: back.clone(), sync_interval });
         if !m.started {
             m.started = true;
             // SAFETY: a Swapchain is already used from any app thread and the queue's thread (its state is behind
@@ -597,36 +585,24 @@ impl Swapchain {
         let Some(layer) = &self.layer else { return };
         // The oldest waiting frame's work must complete first (frames complete in order); `early` leaves that wait to the GPU when it
         // can't last (`may_commit`).
-        let Some((first, first_tl, prev_tl, mut waits, at, behind)) = mail.st.lock().unwrap().jobs.front_mut().map(|j| (j.n, j.tl, j.prev_tl, std::mem::take(&mut j.waits), j.at, j.behind)) else { return };
+        let Some((first, first_tl, prev_tl, waits, behind)) = mail.st.lock().unwrap().jobs.front_mut().map(|j| (j.n, j.tl, j.prev_tl, j.waits.take(), j.behind)) else { return };
         let take = match present_mode() {
-            PresentMode::Early => Take::Checked,
+            PresentMode::Early => Take::Early,
             PresentMode::Auto => pq.auto.lock().unwrap().next(behind),
             _ => Take::Done,
         };
-        if take == Take::Trusted {
-            waits.clear();
+        if take == Take::Done && present_mode() == PresentMode::Auto {
+            crate::stats::count(crate::stats::PRESENT_AUTO_LATE, 1);
         }
+        let waits = waits.filter(|_| take == Take::Early);
         let mut waited_ms = 0u64;
-        while !if take == Take::Done { pq.main_tl.wait(first_tl, 1000) } else { may_commit(&pq.main_tl, first_tl, prev_tl, &waits, 1000) } {
+        while !match &waits { Some(w) => may_commit(&pq.main_tl, first_tl, prev_tl, w, 1000), None => pq.main_tl.wait(first_tl, 1000) } {
             waited_ms += 1000;
             if waited_ms == 3000 {
                 crate::faultlog::stall(Arc::as_ptr(&self.queue) as u64, pq.main_tl.value(), first_tl);
             }
             if waited_ms % 10_000 == 0 {
                 eprintln!("m4dx: present thread: frame {first} not rendered after {} s", waited_ms / 1000);
-            }
-        }
-        if present_mode() == PresentMode::Auto {
-            let mut a = pq.auto.lock().unwrap();
-            // Taken early, only the frame before is known to be done.
-            let seen = if take == Take::Done { Some(at) } else { a.last };
-            if let Some(t) = seen {
-                a.finished(t.elapsed());
-            }
-            a.last = Some(at);
-            drop(a);
-            if take == Take::Done {
-                crate::stats::count(crate::stats::PRESENT_AUTO_LATE, 1);
             }
         }
         let mut job = take_newest(pq, mail, None);
@@ -1141,6 +1117,7 @@ impl Drop for Swapchain {
         if self.layer.is_none() {
             return;
         }
+        self.queue.count_swapchain(false);
         // The present queue may still read back buffers and drawables.
         self.wait_present_idle();
         crate::stereo_compare::flush();
@@ -1199,22 +1176,63 @@ mod tests {
     #[test]
     fn auto_stays_early_while_the_display_keeps_up() {
         let mut a = Auto::default();
-        for i in 0..Auto::TRUST {
-            assert_eq!(a.next(false), Take::Checked, "{i}");
-            a.finished(Auto::QUICK / 10);
+        // Behind now and then: 1 in 8.
+        assert!((0..5000).all(|i| a.next(i % 8 == 0) == Take::Early));
+    }
+
+    /// Recorded for the early present: only Waits that no GPU work is known to end.
+    #[test]
+    fn frame_waits_are_the_ones_only_the_app_can_end() {
+        let Some(dev) = crate::device::Device::create().map(Arc::new) else { return eprintln!("no Metal device") };
+        let (q, other) = (Queue::create(&dev).unwrap(), Queue::create(&dev).unwrap());
+        let id = |q: &Queue| q as *const Queue as usize;
+        q.count_swapchain(true);
+        let f: Vec<_> = (0..6).map(|_| crate::device::Fence::create(&dev, 0).unwrap()).collect();
+        // 0: nothing signals it. 1: the other queue was asked for this value. 2: for a higher one (its Signal may stand behind
+        // this Wait). 3: this queue itself was. 4: as 1, but the gate let it go without knowing. 5: reached.
+        let _p = (f[1].gpu_promise(1, id(&other)), f[2].gpu_promise(2, id(&other)), f[3].gpu_promise(1, id(&q)), f[4].gpu_promise(1, id(&other)));
+        f[5].cpu_signal(1);
+        let mut st = q.lock_now();
+        assert!(Queue::take_frame_waits(&mut st).is_none(), "the first present: Waits before it weren't recorded");
+        let ev: Vec<_> = f.iter().map(|f| f.event()).collect();
+        for i in 0..6 {
+            q.wait_gpu_how(&mut st, &f[i], &ev[i], 1, i == 4);
         }
-        for i in 0..5000 {
-            // Behind now and then: 1 in 8.
-            assert_eq!(a.next(i % 8 == 0), Take::Trusted, "{i}");
-            a.finished(Auto::QUICK / 10);
-        }
-        // One stuck frame (a load, a Wait nobody ends): the Waits are checked again until TRUST quick ones.
-        a.finished(Auto::QUICK * 2);
-        for _ in 0..Auto::TRUST {
-            assert_eq!(a.next(false), Take::Checked);
-            a.finished(Auto::QUICK);
-        }
-        assert_eq!(a.next(false), Take::Trusted);
+        let w = Queue::take_frame_waits(&mut st).unwrap();
+        let got: Vec<bool> = ev.iter().map(|e| w.iter().any(|(g, _)| std::ptr::eq(&**g, &**e))).collect();
+        assert_eq!(got, [true, false, true, true, true, false]);
+        assert!(Queue::take_frame_waits(&mut st).unwrap().is_empty(), "each Wait belongs to one frame");
+        drop(st);
+        f.iter().for_each(|f| f.cpu_signal(1));
+    }
+
+    #[test]
+    fn frame_waits_need_one_swapchain_and_end_with_it() {
+        let Some(dev) = crate::device::Device::create().map(Arc::new) else { return eprintln!("no Metal device") };
+        let q = Queue::create(&dev).unwrap();
+        let f = crate::device::Fence::create(&dev, 0).unwrap();
+        let take = || Queue::take_frame_waits(&mut q.lock_now()).map(|w| w.len());
+        let wait = |v| q.wait_gpu(&mut q.lock_now(), &f, &f.event(), v);
+        assert_eq!(take(), None, "no swapchain");
+        q.count_swapchain(true);
+        assert_eq!((take(), take()), (None, Some(0)));
+        // A second swapchain: neither one's present knows the frame's Waits.
+        q.count_swapchain(true);
+        wait(1);
+        assert_eq!((take(), take(), take()), (None, None, None));
+        // One left: known from its next present on.
+        q.count_swapchain(false);
+        wait(2);
+        assert_eq!(take(), None);
+        wait(3);
+        assert_eq!(take(), Some(1));
+        // None left: nothing is recorded, or kept.
+        q.count_swapchain(false);
+        wait(4);
+        assert_eq!(take(), None);
+        q.count_swapchain(true);
+        assert_eq!((take(), take()), (None, Some(0)));
+        f.cpu_signal(4);
     }
 
     #[test]
@@ -1233,7 +1251,7 @@ mod tests {
         // The display catches up: early for good after the rest of that run, and the next setback is a short one again.
         let rest = (0..5000).take_while(|_| a.next(false) == Take::Done).count();
         assert!(rest <= 4800, "{rest}");
-        (0..Auto::LATE).for_each(|_| assert_ne!(a.next(false), Take::Done));
+        (0..Auto::LATE).for_each(|_| assert_eq!(a.next(false), Take::Early));
         let late = (0..2000).filter(|&i| a.next(i < 9) == Take::Done).count();
         assert_eq!(late, 600);
     }
