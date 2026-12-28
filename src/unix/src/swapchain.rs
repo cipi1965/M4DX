@@ -535,11 +535,12 @@ impl Swapchain {
     }
 
     /// The present thread's frame: the oldest waiting one, or for SyncInterval 0 the newest whose work has completed.
-    fn present_job(&self, pq: &PresentQueue, mail: &Mailbox) {
-        let Some(layer) = &self.layer else { return };
+    /// Returns the frame it presented (or skipped for want of a drawable).
+    fn present_job(&self, pq: &PresentQueue, mail: &Mailbox) -> Option<InFlight> {
+        let Some(layer) = &self.layer else { return None };
         // The oldest waiting frame's work must complete first (frames complete in order); `early` leaves that wait to the GPU when it
         // can't last (`may_commit`).
-        let Some((first, first_tl, prev_tl, waits)) = mail.st.lock().unwrap().jobs.front_mut().map(|j| (j.n, j.tl, j.prev_tl, j.waits.take())) else { return };
+        let Some((first, first_tl, prev_tl, waits)) = mail.st.lock().unwrap().jobs.front_mut().map(|j| (j.n, j.tl, j.prev_tl, j.waits.take())) else { return None };
         if waits.is_none() && present_mode() == PresentMode::Auto {
             crate::stats::count(crate::stats::PRESENT_AUTO_LATE, 1);
         }
@@ -579,7 +580,8 @@ impl Swapchain {
         let wait_ms = t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         // Frames that completed while the thread waited for the drawable replace a SyncInterval-0 frame.
         job = take_newest(pq, mail, job);
-        let Some(job) = job else { return };
+        let Some(job) = job else { return None };
+        let flight = Some(InFlight { n: job.n, tl: job.tl, main_tl: pq.main_tl.clone(), queue: Arc::as_ptr(&self.queue) as u64 });
         let q = &pq.queue;
         let mut ps = self.present.lock().unwrap();
         let mut st = q.lock_now();
@@ -597,19 +599,19 @@ impl Swapchain {
                 eprintln!("m4dx: present thread: no drawable");
             }
             release(&mut st);
-            return;
+            return flight;
         };
         let as_drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
         q.wait_event_locked(&mut st, &pq.ready, job.n);
         q.mtl.waitForDrawable(as_drawable);
         let Some(cb) = q.begin(&mut st) else {
             release(&mut st);
-            return;
+            return flight;
         };
         if let Err(e) = self.present_pass(&ps, &cb, &drawable.texture(), &job.back, 1) {
             eprintln!("m4dx: present thread: {e}");
             release(&mut st);
-            return;
+            return flight;
         }
         let slot = verify_encode(&mut ps, &cb, &job.back);
         if pq.main_tl.value() < job.tl {
@@ -628,6 +630,7 @@ impl Swapchain {
         let (done, last) = q.timeline_values(&st);
         drop(st);
         verify_after(&mut ps, slot, done, last, q);
+        flight
     }
 
     /// Draws `back` into the layer's next drawable and presents it, from the calling thread: on the app's queue
@@ -816,11 +819,12 @@ pub fn present_async() -> bool {
 /// presents a frame, so the swapchain's last reference may go away here (then `Drop` runs on this thread).
 fn present_thread(weak: std::sync::Weak<Swapchain>, mail: Arc<Mailbox>) {
     mail.st.lock().unwrap().thread = Some(std::thread::current().id());
+    let mut in_flight = None;
     loop {
-        let mut m = mail.st.lock().unwrap();
-        while m.jobs.is_empty() && !m.stop {
-            m = mail.cv.wait(m).unwrap();
-        }
+        let mut m = next_job(&mail, STALL, in_flight.take(), |f| {
+            crate::faultlog::stall(f.queue, f.main_tl.value(), f.tl);
+            eprintln!("m4dx: present thread: frame {} not rendered after {} s, and no Present since", f.n, STALL.as_secs());
+        });
         if m.jobs.is_empty() {
             return;
         }
@@ -829,7 +833,7 @@ fn present_thread(weak: std::sync::Weak<Swapchain>, mail: Arc<Mailbox>) {
         let sc = weak.upgrade();
         if let Some(sc) = &sc {
             if let Some(pq) = &sc.pq {
-                objc2::rc::autoreleasepool(|_| crate::stats::timed(crate::stats::PRESENT_THREAD, || sc.present_job(pq, &mail)));
+                in_flight = objc2::rc::autoreleasepool(|_| crate::stats::timed(crate::stats::PRESENT_THREAD, || sc.present_job(pq, &mail)));
             }
         } else {
             mail.st.lock().unwrap().jobs.clear();
@@ -839,6 +843,39 @@ fn present_thread(weak: std::sync::Weak<Swapchain>, mail: Arc<Mailbox>) {
         mail.st.lock().unwrap().busy = false;
         mail.cv.notify_all();
     }
+}
+
+/// The frame of the present committed last. It may still be on the GPU: `early` and `auto` commit before it is done.
+struct InFlight {
+    n: u64,
+    tl: u64,
+    main_tl: Arc<crate::gpuevent::Timeline>,
+    /// The app's queue, for the fault log.
+    queue: u64,
+}
+
+/// A frame not done after this long is reported (`faultlog::stall`), as in `present_job`.
+const STALL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Waits for the present thread's next frame, or for `stop`. If neither comes within `limit`, looks once whether the frame in flight is
+/// done, and reports it if not: with no further Present nothing else would. One extra wake-up per pause of the app, none in play.
+fn next_job(mail: &Mailbox, limit: std::time::Duration, mut in_flight: Option<InFlight>, hung: impl Fn(&InFlight)) -> std::sync::MutexGuard<'_, MailState> {
+    let t = std::time::Instant::now();
+    let mut m = mail.st.lock().unwrap();
+    while m.jobs.is_empty() && !m.stop {
+        let left = limit.saturating_sub(t.elapsed());
+        if in_flight.is_none() {
+            m = mail.cv.wait(m).unwrap();
+        } else if !left.is_zero() {
+            m = mail.cv.wait_timeout(m, left).unwrap().0;
+        } else if let Some(f) = in_flight.take().filter(|f| f.main_tl.value() < f.tl) {
+            // Without the lock: this writes a file, and the app hands frames over.
+            drop(m);
+            hung(&f);
+            m = mail.st.lock().unwrap();
+        }
+    }
+    m
 }
 
 /// The present thread's next frame: `cur` if it is set and not a SyncInterval-0 frame, else the newest frame from the
@@ -1119,6 +1156,34 @@ mod tests {
         assert!(!may_commit(&tl, 3, 1, &waits, 10), "one Wait is still stuck");
         b.setSignaledValue(1);
         assert!(may_commit(&tl, 3, 1, &waits, 10));
+    }
+
+    /// The app stops presenting with a frame still on the GPU: reported once if it hangs, not if it is done by then, and not before
+    /// the limit; the next frame is taken at once either way.
+    #[test]
+    fn a_hung_last_frame_is_reported_without_another_present() {
+        let ms = std::time::Duration::from_millis;
+        let run = |done: bool, limit| {
+            let tl = Timeline::new(&event().0);
+            if done {
+                tl.complete(1);
+            }
+            let mail = Arc::new(Mailbox::default());
+            let (m, t) = (mail.clone(), tl.clone());
+            let th = std::thread::spawn(move || {
+                let said = std::cell::Cell::new(0);
+                let g = next_job(&m, limit, Some(InFlight { n: 1, tl: 1, main_tl: t, queue: 0 }), |_| said.set(said.get() + 1));
+                assert!(g.stop);
+                said.get()
+            });
+            std::thread::sleep(ms(300));
+            mail.st.lock().unwrap().stop = true;
+            mail.cv.notify_all();
+            th.join().unwrap()
+        };
+        assert_eq!(run(false, ms(20)), 1, "hung: once, not once per limit");
+        assert_eq!(run(true, ms(20)), 0, "done");
+        assert_eq!(run(false, ms(60_000)), 0, "not yet due");
     }
 
     /// The present thread got its drawable late (the display is behind): a frame taken early makes way for the newest one that is done
