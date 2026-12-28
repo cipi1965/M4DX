@@ -171,7 +171,7 @@ The last live row used Apple/AMD ids. With NVIDIA ids a short check (2 runs per 
 2. **Chains of small passes as dispatches** (see the bench above). Risks: interpolated coordinates, implicit mip level and rounding to 16-bit float in the real shaders; blended passes must stay passes.
 3. **The G-buffer's 2.8 ms of fragment time** is spread over 99 shader pairs and has no per-material numbers.
 4. **The compute before the first pass** (0.72 ms) and the 22-dispatch encoder (0.73 ms) have not been broken down.
-5. **Vertex time of the prepass and G-buffer** (1.9 ms) follows the number of different shader pairs (about 7 us each, R² 0.94 over 9 passes [M]), while a pipeline change costs 0.1-0.2 us in a bench. The cause is open.
+5. ~~Vertex time of the prepass and G-buffer (1.9 ms) follows the number of different shader pairs.~~ Closed on 28 Dec: a correlation, not the first use of a program ([hzd_limits.md](hzd_limits.md), with the full stops between calls and the limits of the big shaders).
 
 With everything above that works, 18.8-19.2 ms are expected [G]: **about 2.1-2.5 ms stay missing.**
 
