@@ -294,7 +294,7 @@ impl Device {
         self.add_resident(ProtocolObject::from_ref(&*buf));
         self.commit_residency();
         let alloc = self.mtl.newCommandAllocator()?;
-        let event = self.mtl.newSharedEvent()?;
+        let event = crate::evcount::shared_event(&self.mtl)?;
         let cb = self.mtl.newCommandBuffer()?;
         cb.beginCommandBufferWithAllocator(&alloc);
         let enc = cb.computeCommandEncoder()?;
@@ -328,7 +328,7 @@ impl Device {
             *guard = Some(DebugQueue {
                 queue: Mtl(queue),
                 alloc: Mtl(self.mtl.newCommandAllocator()?),
-                event: Mtl(self.mtl.newSharedEvent()?),
+                event: Mtl(crate::evcount::shared_event(&self.mtl)?),
                 value: 0,
                 readback: Mtl(readback),
             });
@@ -941,7 +941,7 @@ impl Fence {
     }
 
     pub(crate) fn with_mtl(device: &Retained<ProtocolObject<dyn MTLDevice>>, initial: u64) -> Option<Fence> {
-        let event = device.newSharedEvent()?;
+        let event = crate::evcount::shared_event(device)?;
         FENCES_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         event.setSignaledValue(initial);
         let st = FenceState { event: Mtl(event), handed: false, epoch: 0, pending: Vec::new(), watches: Vec::new(), gpu: None, queue_waited: false, fwd: Vec::new(), gpu_waits: Vec::new(), retired: Vec::new(), queued: Vec::new(), cpu_waits: Vec::new() };
@@ -1296,7 +1296,7 @@ impl Fence {
             st.event.setSignaledValue(value);
             return;
         }
-        let Some(fresh) = self.device.newSharedEvent() else { return };
+        let Some(fresh) = crate::evcount::shared_event(&self.device) else { return };
         for w in st.cpu_waits.iter_mut().filter(|w| w.1 <= had) {
             w.2 = true;
         }

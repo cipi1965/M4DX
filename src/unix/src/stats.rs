@@ -609,6 +609,9 @@ fn write_report(now: u64, last: u64) {
         }
         line += &format!(" late_ms={:.1} no_start={no_start} no_start_ms={:.1}", late_ns as f64 / 1e6, no_start_ns as f64 / 1e6);
     }
+    // MTLSharedEvents alive now and at most so far (evcount.rs: Metal's limit), and the app's fences among them.
+    let (live, peak) = crate::evcount::EVENTS.get();
+    line += &format!(" | shared_events live={live} peak={peak} fences={}", crate::device::FENCES_LIVE.load(Relaxed));
     // M4DX_STATS_GPUFREQ: the GPU clock (DVFS state) over the window (gpufreq.rs).
     line += &crate::gpufreq::report();
     // M4DX_STATS_CALLS: Metal calls made while encoding, by kind (calls.rs).

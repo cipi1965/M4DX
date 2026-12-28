@@ -24,6 +24,7 @@ pub mod dxilconv;
 pub mod encode_pool;
 pub mod formats;
 pub mod gpufreq;
+mod evcount;
 mod gate;
 pub mod gpuevent;
 pub mod gs_passthru;
