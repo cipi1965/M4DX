@@ -72,6 +72,9 @@ static bool parse(const char *p, F *f)
         sscanf(l, "preexposure %f", &f->pre); sscanf(l, "flags %u reset %d", &f->flags, &f->reset);
         if (sscanf(l, "texture %15s format %d %d %d texel %d offset %zu", n, &t.fmt, &t.w, &t.h, &t.texel, &t.off) == 6) for (int k = 0; k < KINDS; k++) if (!strcmp(n, names[k])) f->t[k] = t;
     }
+    // As upscale.rs: 0 = the texture's size; a frame larger than the size at creation = the whole texture.
+    if (!f->iw || f->cw > f->iw || f->ch > f->ih) { f->iw = f->t[COLOR].w; f->ih = f->t[COLOR].h; }
+    if (!f->ow) { f->ow = f->t[OUTPUT].w; f->oh = f->t[OUTPUT].h; }
     if (!f->cw) { f->cw = f->iw; f->ch = f->ih; }
     return f->t[COLOR].fmt && f->t[DEPTH].fmt && f->t[MOTION].fmt && f->t[OUTPUT].fmt;
 }
