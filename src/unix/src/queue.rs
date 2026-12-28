@@ -358,7 +358,7 @@ impl Queue {
     pub fn create(device: &Arc<Device>) -> Option<Queue> {
         let mtl = device.mtl.newMTL4CommandQueue()?;
         mtl.addResidencySet(&device.residency);
-        let timeline = device.mtl.newSharedEvent()?;
+        let timeline = crate::evcount::shared_event(&device.mtl)?;
         let tl = crate::gpuevent::Timeline::new(&timeline);
         let submitted = device.register_timeline(&tl);
         Some(Queue {
@@ -570,7 +570,7 @@ impl Queue {
     /// with no error (research/gpu_wait_contention.md). Outstanding waits are tracked for `wait_watchdog`.
     fn wait_check(&self, st: &mut QueueState, f: &crate::device::Fence, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
         if st.wait_probe.is_none() {
-            let Some(e) = self.device.mtl.newSharedEvent() else { return };
+            let Some(e) = crate::evcount::shared_event(&self.device.mtl) else { return };
             st.wait_probe = Some((Mtl(e), 0));
         }
         let Some((probe, n)) = st.wait_probe.as_mut() else { return };
