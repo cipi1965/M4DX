@@ -205,7 +205,7 @@ pub const RTC_SELF_PASSES: usize = 104;
 pub const PRESENT_GAP: usize = 105;
 pub const PRESENT_GAP_LONG: usize = 106;
 /// Present thread (count only): presents committed before the frame's work was done; M4DX_PRESENT_QUEUE=auto: presents taken the
-/// default way because the display was behind.
+/// default way because the Waits they are behind weren't known (`take_frame_waits`, `gate::ungated_open`).
 pub const PRESENT_EARLY: usize = 107;
 pub const PRESENT_AUTO_LATE: usize = 108;
 const N_SLOTS: usize = 109;
