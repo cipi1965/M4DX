@@ -636,6 +636,7 @@ impl Heap {
         if ptr == 0 || ptr % HOST_PAGE != 0 || size == 0 {
             return None;
         }
+        *host_heaps().entry(ptr).or_default() += 1;
         Some(Heap { device: device.clone(), mtl: None, host: ptr, kind, pad: 0, size, va: 0, ranges: Default::default() })
     }
 
@@ -670,6 +671,24 @@ impl Heap {
     }
 }
 
+/// Heaps over application memory that exist (released ones waiting for the GPU too), by address.
+fn host_heaps() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u64, usize>> {
+    static H: Mutex<std::collections::BTreeMap<u64, usize>> = Mutex::new(std::collections::BTreeMap::new());
+    H.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// M4DX_CALL_HOST_MEMORY_IN_USE: a heap over the memory at `ptr` still exists. No: `dev`'s residency set doesn't hold its buffers either.
+pub fn host_memory_in_use(dev: Option<&Device>, ptr: u64) -> bool {
+    if let Some(d) = dev {
+        d.reap_released();
+    }
+    let used = host_heaps().contains_key(&ptr);
+    if let (false, Some(d)) = (used, dev) {
+        d.commit_residency(); // the set keeps what was taken out of it until then
+    }
+    used
+}
+
 /// Apple Silicon page size: no-copy buffers must start on one.
 const HOST_PAGE: u64 = 16384;
 
@@ -678,6 +697,15 @@ impl Drop for Heap {
         if let Some(m) = &self.mtl {
             self.device.remove_resident(ProtocolObject::from_ref(&*m.0));
             crate::faultlog::rec(Ev::HeapFree, self.va - self.pad, m.size() as u64, 0);
+        }
+        if self.host != 0 {
+            let mut h = host_heaps();
+            if let Some(n) = h.get_mut(&self.host) {
+                *n -= 1;
+                if *n == 0 {
+                    h.remove(&self.host);
+                }
+            }
         }
     }
 }

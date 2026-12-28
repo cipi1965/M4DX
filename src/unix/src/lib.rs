@@ -556,6 +556,14 @@ unsafe extern "C" fn debug_read_pixel(args: *mut c_void) -> NTSTATUS {
     })
 }
 
+unsafe extern "C" fn host_memory_in_use(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_host_memory_params| {
+        let dev = if p.device != 0 { unsafe { handles::device(p.device) } } else { None };
+        p.in_use = device::host_memory_in_use(dev.as_deref(), p.ptr) as u64;
+        STATUS_SUCCESS
+    })
+}
+
 unsafe extern "C" fn buffer_create(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_buffer_create_params| {
         let Some(dev) = (unsafe { handles::device(p.device) }) else { return STATUS_INVALID_HANDLE };
@@ -781,7 +789,7 @@ pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] =
     entry::<0>, entry::<1>, entry::<2>, entry::<3>, entry::<4>, entry::<5>, entry::<6>, entry::<7>, entry::<8>, entry::<9>,
     entry::<10>, entry::<11>, entry::<12>, entry::<13>, entry::<14>, entry::<15>, entry::<16>, entry::<17>, entry::<18>,
     entry::<19>, entry::<20>, entry::<21>, entry::<22>, entry::<23>, entry::<24>, entry::<25>, entry::<26>, entry::<27>,
-    entry::<28>, entry::<29>, entry::<30>, entry::<31>, entry::<32>, entry::<33>, entry::<34>,
+    entry::<28>, entry::<29>, entry::<30>, entry::<31>, entry::<32>, entry::<33>, entry::<34>, entry::<35>,
 ];
 
 unsafe extern "C" fn entry<const ID: usize>(args: *mut c_void) -> NTSTATUS {
@@ -790,7 +798,7 @@ unsafe extern "C" fn entry<const ID: usize>(args: *mut c_void) -> NTSTATUS {
     }
     // M4DX_IDLE_PROBE: what each app thread is doing, for the GPU-idle attribution. Its states name calls
     // 0..32 only; later calls (STEREO_OUTPUT, once per process; OUTPUT_HDR and SWAPCHAIN_COLORSPACE, M4DX_HDR=1
-    // only) are not probed (ID is a constant here).
+    // only; HOST_MEMORY_IN_USE, write-watch buffers) are not probed (ID is a constant here).
     let _probe = (ID < 32 && idle::on()).then(|| idle::call(ID as u32));
     unsafe { REAL[ID](args) }
 }
@@ -833,6 +841,7 @@ pub static REAL: [UnixEntry; wire::M4DX_CALL_COUNT as usize] = [
     stereo_output,
     output_hdr,
     swapchain_colorspace,
+    host_memory_in_use,
 ];
 
 // Wire v20, encode at Close (perf plan item A).

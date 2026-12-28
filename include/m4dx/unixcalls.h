@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 34u
+#define M4DX_WIRE_VERSION 35u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -54,6 +54,7 @@ enum m4dx_unix_call {
     M4DX_CALL_STEREO_OUTPUT,        /* wire v32 */
     M4DX_CALL_OUTPUT_HDR,           /* wire v33 */
     M4DX_CALL_SWAPCHAIN_COLORSPACE, /* wire v33 */
+    M4DX_CALL_HOST_MEMORY_IN_USE,   /* wire v35 */
     M4DX_CALL_COUNT
 };
 
@@ -298,6 +299,15 @@ struct m4dx_queue_fence_params {
     uint64_t queue;             /* in */
     uint64_t fence;             /* in */
     uint64_t value;             /* in */
+};
+
+/* M4DX_CALL_HOST_MEMORY_IN_USE (wire v35): whether a heap over the memory at `ptr` (heap_create_params.host_ptr) still exists
+ * on the unix side. A released heap and its buffers live on until the GPU is done with everything submitted before;
+ * Metal needs the pages mapped as long as its no-copy buffers exist. */
+struct m4dx_host_memory_params {
+    uint64_t device;            /* in: device handle (what the GPU is done with goes first), or 0 */
+    uint64_t ptr;               /* in */
+    uint64_t in_use;            /* out: 0 = the memory can be freed */
 };
 
 /* M4DX_CALL_FENCE_GET */
