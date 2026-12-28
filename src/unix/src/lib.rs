@@ -24,6 +24,7 @@ pub mod dxilconv;
 pub mod encode_pool;
 pub mod formats;
 pub mod gpufreq;
+mod evcount;
 mod gate;
 pub mod gpuevent;
 pub mod gs_passthru;
@@ -502,17 +503,18 @@ fn wait_skip_reached() -> bool {
 unsafe extern "C" fn fence_get(args: *mut c_void) -> NTSTATUS {
     with(args, |p: &mut wire::m4dx_fence_get_params| {
         let Some(f) = (unsafe { handles::fence(p.fence) }) else { return STATUS_INVALID_HANDLE };
-        let ev = f.peek();
-        p.value = ev.signaledValue();
+        let (value, epoch, passed) = f.look(p.value == wire::M4DX_FENCE_GET_REACHED as u64);
+        p.value = value;
         // M4DX_TS_MODE=cpu: READBACK values of command buffers done before this value, written first; once
-        // per (event, value) seen: a later read of the same pair finds those jobs already run.
-        let k = &*ev as *const _ as *const u8 as usize;
+        // per (epoch, value) seen: a later read of the same pair finds those jobs already run.
+        let k = epoch + 1;
         use std::sync::atomic::Ordering::{Acquire, Release};
-        if f.drained.0.load(Acquire) != k || f.drained.1.load(Acquire) != p.value {
+        if f.drained.0.load(Acquire) != k || f.drained.1.load(Acquire) != p.value || passed != 0 {
             timestamps::drain();
             f.drained.1.store(p.value, Release);
             f.drained.0.store(k, Release);
         }
+        p.value = value.max(passed);
         STATUS_SUCCESS
     })
 }
@@ -554,6 +556,14 @@ unsafe extern "C" fn debug_read_pixel(args: *mut c_void) -> NTSTATUS {
             }
             None => STATUS_UNSUCCESSFUL,
         }
+    })
+}
+
+unsafe extern "C" fn host_memory_in_use(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_host_memory_params| {
+        let dev = if p.device != 0 { unsafe { handles::device(p.device) } } else { None };
+        p.in_use = device::host_memory_in_use(dev.as_deref(), p.ptr) as u64;
+        STATUS_SUCCESS
     })
 }
 
@@ -782,7 +792,7 @@ pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] =
     entry::<0>, entry::<1>, entry::<2>, entry::<3>, entry::<4>, entry::<5>, entry::<6>, entry::<7>, entry::<8>, entry::<9>,
     entry::<10>, entry::<11>, entry::<12>, entry::<13>, entry::<14>, entry::<15>, entry::<16>, entry::<17>, entry::<18>,
     entry::<19>, entry::<20>, entry::<21>, entry::<22>, entry::<23>, entry::<24>, entry::<25>, entry::<26>, entry::<27>,
-    entry::<28>, entry::<29>, entry::<30>, entry::<31>, entry::<32>, entry::<33>, entry::<34>,
+    entry::<28>, entry::<29>, entry::<30>, entry::<31>, entry::<32>, entry::<33>, entry::<34>, entry::<35>,
 ];
 
 unsafe extern "C" fn entry<const ID: usize>(args: *mut c_void) -> NTSTATUS {
@@ -791,7 +801,7 @@ unsafe extern "C" fn entry<const ID: usize>(args: *mut c_void) -> NTSTATUS {
     }
     // M4DX_IDLE_PROBE: what each app thread is doing, for the GPU-idle attribution. Its states name calls
     // 0..32 only; later calls (STEREO_OUTPUT, once per process; OUTPUT_HDR and SWAPCHAIN_COLORSPACE, M4DX_HDR=1
-    // only) are not probed (ID is a constant here).
+    // only; HOST_MEMORY_IN_USE, write-watch buffers) are not probed (ID is a constant here).
     let _probe = (ID < 32 && idle::on()).then(|| idle::call(ID as u32));
     unsafe { REAL[ID](args) }
 }
@@ -834,6 +844,7 @@ pub static REAL: [UnixEntry; wire::M4DX_CALL_COUNT as usize] = [
     stereo_output,
     output_hdr,
     swapchain_colorspace,
+    host_memory_in_use,
 ];
 
 // Wire v20, encode at Close (perf plan item A).

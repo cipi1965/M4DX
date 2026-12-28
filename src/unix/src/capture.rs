@@ -795,7 +795,7 @@ impl Stager {
         queue.addResidencySet(&device.residency);
         let staging = device.mtl.newBufferWithLength_options(STAGING, MTLResourceOptions::StorageModeShared)?;
         device.add_resident(ProtocolObject::from_ref(&*staging));
-        Some(Stager { device: device.clone(), queue, alloc: device.mtl.newCommandAllocator()?, event: device.mtl.newSharedEvent()?, value: 0, staging, used: 0, cb: None, enc: None })
+        Some(Stager { device: device.clone(), queue, alloc: device.mtl.newCommandAllocator()?, event: crate::evcount::shared_event(&device.mtl)?, value: 0, staging, used: 0, cb: None, enc: None })
     }
 
     pub fn encoder(&mut self) -> &ProtocolObject<dyn MTL4ComputeCommandEncoder> {

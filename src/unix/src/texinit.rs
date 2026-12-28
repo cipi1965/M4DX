@@ -130,7 +130,7 @@ fn run(dev: &Device, st: &mut State, value: u64, texs: Vec<Arc<Texture>>) -> Opt
     if st.gpu.is_none() {
         let queue = dev.mtl.newMTL4CommandQueue()?;
         queue.addResidencySet(&dev.residency);
-        st.gpu = Some(Gpu { queue: Mtl(queue), event: Mtl(dev.mtl.newSharedEvent()?) });
+        st.gpu = Some(Gpu { queue: Mtl(queue), event: Mtl(crate::evcount::shared_event(&dev.mtl)?) });
     }
     let g = st.gpu.as_ref()?;
     let alloc = dev.mtl.newCommandAllocator()?;
