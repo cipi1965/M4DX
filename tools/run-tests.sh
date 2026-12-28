@@ -188,6 +188,11 @@ check rtctest-forced env M4DX_RT_COMPRESS=3 M4DX_RT_COMPRESS_PROFILE="${TMPDIR:-
 # New targets read as zero (src/unix/src/texinit.rs); forced: RT+UAV ones created compressed.
 check zeroinittest  "$RUN" "$T/zeroinittest.exe"
 check zeroinittest-forced env M4DX_RT_COMPRESS=3 M4DX_RT_COMPRESS_PROFILE="${TMPDIR:-/tmp}/m4dx-zeroinittest.profile" "$RUN" "$T/zeroinittest.exe"
+# Every size-dependent resource released and recreated at another size in a running GPU-driven scene: same pictures as a fresh start.
+for m in committed placed; do
+  check "resizetest-$m" "$RUN" "$T/resizetest.exe" "Z:$ROOT/tests/resize" $m
+  check "resizetest-$m-forced" env M4DX_RT_COMPRESS=3 M4DX_RT_COMPRESS_PROFILE="${TMPDIR:-/tmp}/m4dx-resizetest.profile" "$RUN" "$T/resizetest.exe" "Z:$ROOT/tests/resize" $m
+done
 # RT_COMPRESS's feedback check with stripped SM 5.0 DXBC: a draw sampling its own render target is a feedback
 # target with M4DX_DXBC_BINDINGS (declarations) and without it (unresolved = any); with it, one sampling another
 # texture is not. A fresh profile per run.
