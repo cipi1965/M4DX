@@ -216,7 +216,8 @@ impl Fx {
     }
 }
 
-/// M4DX_FX_MASK=1: stripes that move without motion vectors. Without the game's mask the scaler mixes in their old places, with
+/// M4DX_FX_MASK=1: thin stripes that move without motion vectors (wide ones that jump the scaler drops by itself: no difference).
+/// Without the game's mask the scaler mixes in their old places, with
 /// it (1 everywhere) it must stay much closer to the current picture.
 ///   M4DX_FX_MASK=1 cargo test --release --lib scaler_mask_on_the_gpu -- --ignored --nocapture
 #[test]
@@ -225,7 +226,7 @@ fn scaler_mask_on_the_gpu() {
     assert!(std::env::var("M4DX_FX_MASK").is_ok_and(|v| v == "1"), "set M4DX_FX_MASK=1");
     const S: u32 = 256;
     let Some(fx) = Fx::new() else { return eprintln!("no Metal device") };
-    let stripes = |f: u32| -> Vec<u8> { (0..S * S).flat_map(|i| if (i % S + 5 * f) % 16 < 3 { [255; 4] } else { [0, 0, 0, 255] }).collect() };
+    let stripes = |f: u32| -> Vec<u8> { (0..S * S).flat_map(|i| if (i % S + f) % 4 == 0 { [255; 4] } else { [0, 0, 0, 255] }).collect() };
     let error = |feature: u64, masked: bool| {
         let (mut c, out) = fx.upscale(feature, S);
         if masked {
