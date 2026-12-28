@@ -1,0 +1,143 @@
+pass,kind,role,width,height,draws,shader_pairs,vertex_us,fragment_us,share_us,load_mb,store_mb,attachments,end,first_ps
+0,draw,environment cube face / small helper,256,256,1,1,7.6,11.9,14.8,0.0,0.5,c0:RGBA16F:CS,end_of_list,4c415f9a
+1,draw,depth prepass,1814,1178,3,1,12.8,154.2,167.1,0.0,27.8,c0:RGBA16F:CS d:D32FS8:CS s:S8:CS,end_of_list,57d85d50
+2,draw,depth prepass,1814,1178,75,12,154.3,142.3,299.3,10.7,10.7,d:D32FS8:LS s:S8:LS,end_of_list,357b94ac
+3,draw,depth prepass,1814,1178,100,18,390.1,203.9,593.8,10.7,10.7,d:D32FS8:LS s:S8:LS,barrier,42c66032
+4,draw,depth prepass,1814,1178,87,19,125.5,106.3,235.3,10.7,10.7,d:D32FS8:LS s:S8:LS,barrier,5d6f15c6
+5,draw,depth prepass,1814,1178,7,3,9.0,6.7,15.8,10.7,10.7,d:D32FS8:LS s:S8:LS,set_rts,2f529500
+6,draw,G-buffer,1814,1178,481,99,1119.0,2773.9,3896.2,62.0,70.5,c0:RGBA8s:LS c1:RGBA16F:LS c2:RG16Un:LS:W c3:RGBA16F:LS:W c4:RGBA8:DS:W d:D32FS8:LS s:S8:LS,barrier,b54d50a0
+7,draw,G-buffer,1814,1178,11,7,23.2,35.5,58.6,70.5,70.5,c0:RGBA8s:LS c1:RGBA16F:LS c2:RG16Un:LS:W c3:RGBA16F:LS:W c4:RGBA8:LS:W d:D32FS8:LS s:S8:LS,copy_texture,cfdcca74
+8,draw,half-resolution depth and ambient occlusion,907,589,1,1,6.5,35.7,25.6,4.3,4.3,c0:R16F:LS c1:R16F:LS d:D32F:LS,set_rts,e415c051
+9,draw,half-resolution depth and ambient occlusion,907,589,2,1,15.0,6.9,11.0,2.1,2.1,d:D32F:LS,set_rts,2b8d3f4c
+10,draw,half-resolution depth and ambient occlusion,453,294,1,1,6.5,12.7,9.7,1.6,1.6,c0:RGBA16F:LS d:D32F:LS,set_rts,baf0707a
+11,draw,half-resolution depth and ambient occlusion,453,294,1,1,5.8,7.9,7.0,0.5,0.5,c0:R16F:LS c1:R16F:LS,dispatch,e7841134
+12,draw,half-resolution depth and ambient occlusion,226,147,1,1,4.9,10.8,13.4,0.1,0.1,c0:R16F:LS,set_rts,057b4d44
+13,draw,half-resolution depth and ambient occlusion,226,147,1,1,4.8,10.2,12.7,0.1,0.1,c0:R16F:LS,set_rts,be248a92
+14,draw,half-resolution depth and ambient occlusion,113,73,1,1,4.8,6.2,8.5,0.0,0.0,c0:R16F:LS,set_rts,057b4d44
+15,draw,half-resolution depth and ambient occlusion,113,73,1,1,4.8,6.2,8.5,0.0,0.0,c0:R16F:LS,set_rts,be248a92
+16,draw,half-resolution depth and ambient occlusion,56,36,1,1,5.1,6.1,8.6,0.0,0.0,c0:R16F:LS,set_rts,057b4d44
+17,draw,half-resolution depth and ambient occlusion,56,36,1,1,4.9,6.2,8.7,0.0,0.0,c0:R16F:LS,set_rts,be248a92
+18,draw,half-resolution depth and ambient occlusion,28,18,1,1,4.8,4.7,7.2,0.0,0.0,c0:R16F:LS,set_rts,057b4d44
+19,draw,half-resolution depth and ambient occlusion,28,18,1,1,17.8,5.0,14.1,0.0,0.0,c0:R16F:LS,clear_rtv,be248a92
+20,clear,half-resolution depth and ambient occlusion,0,0,0,0,15.0,6.7,14.2,0,0,,clear,
+21,draw,half-resolution depth and ambient occlusion,226,147,1,1,39.7,33.3,53.2,0.3,0.3,c0:RGBA16F:LS,barrier,a2d35fb7
+22,draw,half-resolution depth and ambient occlusion,907,589,1,1,7.2,69.9,77.2,2.1,2.1,c0:RG16F:LS,barrier,515652e2
+23,draw,half-resolution depth and ambient occlusion,907,589,1,1,126.4,51.5,112.1,2.1,2.1,c0:RG16F:LS,set_rts,f12a2858
+24,draw,half-resolution depth and ambient occlusion,907,589,1,1,4.9,50.0,52.4,2.1,2.1,c0:RG16F:LS:W,set_rts,f12a2858
+25,draw,half-resolution depth and ambient occlusion,907,589,1,1,6.8,48.4,52.7,2.1,3.2,c0:RG16F:LS c1:R16F:CS,set_rts,8ea64790
+26,draw,half-resolution depth and ambient occlusion,907,589,1,1,6.5,10.0,16.5,2.1,2.1,c0:RG16F:LS,set_rts,e0fcd9a3
+27,draw,half-resolution depth and ambient occlusion,907,589,1,1,6.5,10.2,16.7,0.5,0.5,c0:R8:LS,barrier,e0fcd9a3
+28,clear,environment cube face / small helper,226,147,0,0,5.1,0.0,5.1,0.0,0.3,c0:RGBA16F:CS,clear,
+29,draw,environment cube face / small helper,256,256,7,2,21.1,106.0,127.0,0.0,1.6,c0:RGBA16F:CS c1:RG16F:CS c2:RGBA16F:CS d:D32F:CS,barrier,4ff9c67e
+30,draw,shadow maps,1024,1024,23,15,110.7,54.9,164.8,0.0,4.2,d:D32F:CS,dispatch,b0933a79
+31,draw,shadow maps,1024,1024,1,1,7.1,5.3,12.4,4.2,4.2,d:D32F:LS,dispatch,fbd277b4
+32,draw,shadow maps,1024,1024,4,4,11.9,7.7,19.8,4.2,4.2,d:D32F:LS,clear_dsv,b0933a79
+33,clear,shadow maps,2048,2048,0,0,10.8,0.0,10.8,0.0,16.8,d:D32F:CS,clear,
+34,draw,shadow maps,2048,2048,109,15,84.4,47.3,110.8,0.0,16.8,d:D32F:CS,end_of_list,b0933a79
+35,draw,shadow maps,2048,2048,35,7,42.3,198.9,140.2,16.8,16.8,d:D32F:LS,set_rts,b0933a79
+36,draw,shadow maps,2048,2048,45,7,43.8,51.6,48.6,16.8,16.8,d:D32F:LS,end_of_list,b0933a79
+37,draw,shadow maps,2048,2048,25,5,41.2,168.8,112.6,16.8,16.8,d:D32F:LS,set_rts,b0933a79
+38,draw,shadow maps,2048,2048,203,11,119.1,86.1,110.9,16.8,16.8,d:D32F:LS,end_of_list,b0933a79
+39,draw,shadow maps,2048,2048,3,3,21.6,10.4,18.8,16.8,16.8,d:D32F:LS,set_rts,b0933a79
+40,draw,shadow maps,2048,2048,113,10,93.6,93.2,115.4,16.8,16.8,d:D32F:LS,end_of_list,b0933a79
+41,draw,shadow maps,2048,2048,31,7,45.6,96.0,118.8,16.8,16.8,d:D32F:LS,set_rts,9fb90717
+42,draw,shadow maps,2048,2048,87,6,51.3,32.8,58.3,16.8,16.8,d:D32F:LS,end_of_list,b0933a79
+43,draw,shadow maps,2048,2048,10,5,17.8,19.5,28.8,16.8,16.8,d:D32F:LS,set_rts,5f4ccb09
+44,draw,shadow maps,2048,2048,77,10,39.7,21.5,41.4,16.8,16.8,d:D32F:LS,end_of_list,b0933a79
+45,draw,local lights,1814,1178,1,1,8.5,222.9,227.0,27.8,27.8,c0:RGBA16F:LS d:D32FS8:LS s:S8:LS,set_rts,79796c3e
+46,draw,environment cube face / small helper,256,256,1,1,4.9,10.0,12.4,0.8,0.8,c0:RGBA16F:LS d:D32F:LS,copy_texture,b4518246
+47,draw,fog/cloud helpers (role not verified),226,147,1,1,5.2,33.5,38.9,0.3,0.3,c0:RGBA16F:LS,end_of_list,428c97e4
+48,draw,sun and shadow lookup,1814,1178,1,1,15.6,1061.3,1069.4,29.9,29.9,c0:RGBA16F:LS c1:R8:LS d:D32FS8:LS s:S8:LS,set_rts,b5b3e24d
+49,draw,environment cube face / small helper,256,256,1,1,3.5,38.9,40.7,0.8,0.8,c0:RGBA16F:LS d:D32F:LS,copy_texture,441920f0
+50,draw,environment cube face / small helper,256,256,1,1,5.3,6.5,9.3,0.8,0.8,c0:RGBA16F:LS d:D32F:LS,end_of_list,e40136f0
+51,draw,fog/cloud helpers (role not verified),904,588,1,1,5.9,73.9,76.8,4.3,4.3,c0:RGBA16F:LS:W,set_rts,3a5ecd97
+52,draw,fog/cloud helpers (role not verified),904,588,1,1,6.0,21.1,24.0,4.3,4.3,c0:RGBA16F:LS:W,set_rts,081c18ec
+53,draw,fog/cloud helpers (role not verified),904,588,1,1,6.1,14.4,17.4,4.3,4.3,c0:RGBA16F:LS,dispatch,f7448fa7
+54,draw,small full-screen lighting steps,1814,1178,1,1,13.0,139.4,128.8,27.8,27.8,c0:RGBA16F:LS d:D32FS8:LS s:S8:LS,set_rts,6478f05e
+55,draw,G-buffer,1814,1178,2,1,45.4,42.6,66.6,70.5,70.5,c0:RGBA16F:LS c1:RG16F:LS c2:RG16Un:LS:W c3:RGBA16F:LS:W c4:RGBA8:LS:W d:D32FS8:LS s:S8:LS,copy_texture,c0167d4d
+56,draw,blur chain for reflections (role not verified),453,294,1,1,6.2,17.5,23.6,0.0,1.1,c0:RGBA16F:CS,set_rts,a9149e61
+57,draw,blur chain for reflections (role not verified),453,294,1,1,5.5,13.2,12.3,1.1,1.1,c0:RGBA16F:LS,set_rts,46438af9
+58,draw,blur chain for reflections (role not verified),453,294,1,1,6.5,12.6,9.7,1.1,1.1,c0:RGBA16F:LS,set_rts,46438af9
+59,draw,blur chain for reflections (role not verified),226,147,1,1,5.5,7.9,6.9,0.0,0.3,c0:RGBA16F:CS,set_rts,a9149e61
+60,draw,blur chain for reflections (role not verified),226,147,1,1,6.5,9.1,7.9,0.3,0.3,c0:RGBA16F:LS,set_rts,46438af9
+61,draw,blur chain for reflections (role not verified),226,147,1,1,5.1,8.6,6.9,0.3,0.3,c0:RGBA16F:LS,set_rts,46438af9
+62,draw,blur chain for reflections (role not verified),113,73,1,1,5.0,5.6,5.3,0.0,0.1,c0:RGBA16F:CS,set_rts,a9149e61
+63,draw,blur chain for reflections (role not verified),113,73,1,1,5.2,6.2,5.8,0.1,0.1,c0:RGBA16F:LS,set_rts,46438af9
+64,draw,blur chain for reflections (role not verified),113,73,1,1,4.8,6.0,5.4,0.1,0.1,c0:RGBA16F:LS,set_rts,46438af9
+65,draw,blur chain for reflections (role not verified),56,36,1,1,4.8,5.1,5.0,0.0,0.0,c0:RGBA16F:CS,set_rts,a9149e61
+66,draw,blur chain for reflections (role not verified),56,36,1,1,4.8,5.4,5.1,0.0,0.0,c0:RGBA16F:LS,set_rts,46438af9
+67,draw,blur chain for reflections (role not verified),56,36,1,1,4.9,5.5,7.3,0.0,0.0,c0:RGBA16F:LS,set_rts,46438af9
+68,draw,blur chain for reflections (role not verified),28,18,1,1,4.9,4.4,6.8,0.0,0.0,c0:RGBA16F:CS,set_rts,a9149e61
+69,draw,blur chain for reflections (role not verified),28,18,1,1,4.8,4.6,7.4,0.0,0.0,c0:RGBA16F:LS,set_rts,46438af9
+70,draw,blur chain for reflections (role not verified),28,18,1,1,4.8,4.6,7.2,0.0,0.0,c0:RGBA16F:LS,set_rts,46438af9
+71,draw,reflection resolve,907,589,1,1,5.8,34.0,37.1,4.3,4.3,c0:RGBA16F:LS,set_rts,75f8cdc0
+72,draw,reflection resolve,907,589,1,1,5.8,160.2,163.2,4.3,4.3,c0:RGBA16F:LS:W,set_rts,d81cb62a
+73,draw,reflection resolve,907,589,1,1,7.0,16.2,23.4,4.3,4.3,c0:RGBA16F:LS,clear_rtv,e0fcd9a3
+74,clear,clear,28,18,0,0,5.5,0.0,5.5,0.0,0.0,c0:R16I:CS,clear,
+75,draw,ambient light,907,907,1,1,7.0,575.4,542.3,6.6,6.6,c0:RGBA16F:LS:W,set_rts,30f42dfa
+76,draw,environment light,1814,1178,1,1,54.7,1252.0,1280.7,36.3,36.3,c0:RGBA16F:LS c1:RG16F:LS d:D32FS8:LS s:S8:LS,barrier,49ecf11b
+77,draw,small full-screen lighting steps,1814,1178,1,1,23.6,8.9,20.7,27.8,27.8,c0:RGBA16F:LS d:D32FS8:LS s:S8:LS,set_rts,6478f05e
+78,draw,small full-screen lighting steps,1814,1178,1,1,9.9,5.1,15.1,36.3,36.3,c0:RGBA16F:LS c1:RG16F:LS d:D32FS8:LS s:S8:LS,end_of_list,fa07fe05
+79,draw,sky helpers,453,294,1,1,6.4,4.6,11.0,1.1,1.1,c0:RGBA16F:LS,barrier,5f9248c6
+80,draw,sky helpers,226,147,1,1,5.7,11.0,16.9,0.3,0.5,c0:RGBA16F:CS c1:RGBA16F:LS,set_rts,f2e467e2
+81,draw,sky and fog composite,1814,1178,1,1,8.3,304.5,312.8,17.1,34.2,c0:RGBA16F:DS:W c1:RGBA16F:LS,clear_rtv,bbe87d1a
+82,clear,sky helpers,0,0,0,0,4.8,0.0,4.8,0,0,,clear,
+83,draw,sky helpers,16,16,1,1,5.9,13.5,19.5,0.0,0.0,c0:RGBA16F:LS,barrier,bbe87d1a
+84,draw,forward-lit materials,1814,1178,7,7,106.5,618.5,722.8,36.3,36.3,c0:RGBA16F:LS:W c1:RG16F:LS d:D32FS8:LS s:S8:LS,barrier,ec62fece
+85,draw,half-resolution effects,907,589,4,3,26.9,75.2,103.9,8.5,8.5,c0:RGBA16F:LS:W c1:RG16F:LS:W d:D32F:LS,set_rts,c36eff3f
+86,draw,half-resolution effects,907,589,5,4,37.8,30.4,69.3,4.3,4.3,c3:RG16F:LS:W d:D32F:LS,copy_texture,f9a89c34
+87,draw,effects upsample and transparent,1814,1178,17,9,42.4,452.7,493.4,36.3,36.3,c0:RGBA16F:LS:W c1:RG16F:LS d:D32FS8:LS s:S8:LS,barrier,64e4fdd4
+88,draw,half-resolution history (fa807d69),907,589,1,1,6.5,139.0,146.0,8.5,8.5,c0:RGBA16F:LS c1:RGBA16F:LS:W,set_rts,fa807d69
+89,draw,small chain before composite,453,294,1,1,5.7,20.0,15.8,0.5,0.5,c0:RGBA8:LS,set_rts,21032906
+90,draw,small chain before composite,453,294,1,1,17.2,9.3,13.3,0.0,0.5,c0:RGBA8:CS,set_rts,8ab38f62
+91,draw,small chain before composite,453,294,1,1,5.4,8.7,7.2,0.5,0.5,c0:RGBA8:LS,set_rts,8ab38f62
+92,draw,small chain before composite,453,294,1,1,5.9,8.4,7.3,0.5,0.5,c0:RGBA8:LS,set_rts,8ab38f62
+93,draw,small chain before composite,453,294,1,1,5.6,8.2,10.2,0.5,0.5,c0:RGBA8:LS,set_rts,8ab38f62
+94,draw,composite copy,907,589,1,1,5.5,36.5,39.4,0.0,4.3,c0:RGBA16F:CS,set_rts,78942a50
+95,draw,composite copy,1814,1178,1,1,8.2,161.9,166.5,17.1,21.4,c0:RGBA16F:LS:W c1:R16F:CS,clear_rtv,b8dc3a9c
+96,clear,composite copy,907,589,0,0,6.8,0.0,6.8,0.0,4.3,c0:RGBA16F:CS,clear,
+97,draw,bloom chain,64,64,1,1,4.7,1.4,5.4,0.1,0.1,c0:RGBA16F:LS c1:RGBA16F:LS c2:RGBA16F:LS,set_rts,b6d3036d
+98,draw,bloom chain,453,294,1,1,6.5,26.6,19.4,0.0,1.1,c0:RGBA16F:CS,set_rts,e0fcd9a3
+99,draw,bloom chain,453,294,1,1,7.7,12.2,10.2,1.1,1.1,c0:RGBA16F:LS,set_rts,e662637a
+100,draw,bloom chain,453,294,1,1,14.2,42.8,28.8,1.1,1.1,c0:RGBA16F:LS:W,set_rts,648d7a75
+101,draw,bloom chain,453,294,1,1,5.9,14.0,10.2,1.1,1.1,c0:RGBA16F:LS,set_rts,888bf834
+102,draw,bloom chain,453,294,1,1,7.1,13.4,10.3,1.1,1.1,c0:RGBA16F:LS,set_rts,888bf834
+103,draw,bloom chain,453,294,1,1,6.0,13.0,9.7,1.1,1.1,c0:RGBA16F:LS,set_rts,888bf834
+104,draw,bloom chain,453,294,1,1,16.9,13.2,15.4,1.1,1.1,c0:RGBA16F:LS,set_rts,888bf834
+105,draw,bloom chain,226,147,1,1,11.0,5.9,9.5,0.0,0.3,c0:RGBA16F:CS,set_rts,e0fcd9a3
+106,draw,bloom chain,226,147,1,1,7.5,8.7,8.9,0.0,0.3,c0:RGBA16F:CS,set_rts,888bf834
+107,draw,bloom chain,226,147,1,1,6.1,9.4,11.6,0.3,0.3,c0:RGBA16F:LS,set_rts,888bf834
+108,draw,bloom chain,113,73,1,1,6.2,4.2,7.4,0.0,0.1,c0:RGBA16F:CS,set_rts,e0fcd9a3
+109,draw,bloom chain,113,73,1,1,6.5,5.3,8.7,0.0,0.1,c0:RGBA16F:CS,set_rts,888bf834
+110,draw,bloom chain,113,73,1,1,5.6,5.4,8.2,0.1,0.1,c0:RGBA16F:LS,set_rts,888bf834
+111,draw,bloom chain,56,36,1,1,7.0,4.1,7.5,0.0,0.0,c0:RGBA16F:CS,set_rts,e0fcd9a3
+112,draw,bloom chain,56,36,1,1,4.8,5.4,7.8,0.0,0.0,c0:RGBA16F:CS,set_rts,888bf834
+113,draw,bloom chain,56,36,1,1,5.8,5.1,8.0,0.0,0.0,c0:RGBA16F:LS,set_rts,888bf834
+114,draw,bloom chain,28,18,1,1,6.2,3.7,6.6,0.0,0.0,c0:RGBA16F:CS,set_rts,e0fcd9a3
+115,draw,bloom chain,28,18,1,1,4.5,4.6,6.7,0.0,0.0,c0:RGBA16F:CS,set_rts,888bf834
+116,draw,bloom chain,28,18,1,1,4.5,5.0,7.3,0.0,0.0,c0:RGBA16F:LS,set_rts,888bf834
+117,draw,bloom chain,56,36,1,1,6.0,3.9,6.8,0.0,0.0,c0:RGBA16F:LS,set_rts,e0fcd9a3
+118,draw,bloom chain,56,36,1,1,4.8,5.2,10.0,0.0,0.0,c0:RGBA16F:LS,set_rts,888bf834
+119,draw,bloom chain,56,36,1,1,5.0,5.5,10.5,0.0,0.0,c0:RGBA16F:LS,set_rts,888bf834
+120,draw,bloom chain,113,73,1,1,5.2,4.0,9.1,0.1,0.1,c0:RGBA16F:LS,set_rts,e0fcd9a3
+121,draw,bloom chain,113,73,1,1,5.1,5.6,10.6,0.1,0.1,c0:RGBA16F:LS,set_rts,888bf834
+122,draw,bloom chain,113,73,1,1,5.0,5.5,10.6,0.1,0.1,c0:RGBA16F:LS,set_rts,888bf834
+123,draw,bloom chain,226,147,1,1,5.2,4.7,10.0,0.3,0.3,c0:RGBA16F:LS,set_rts,e0fcd9a3
+124,draw,bloom chain,226,147,1,1,4.9,8.6,12.5,0.3,0.3,c0:RGBA16F:LS,set_rts,888bf834
+125,draw,bloom chain,226,147,1,1,4.6,9.0,11.5,0.3,0.3,c0:RGBA16F:LS,set_rts,888bf834
+126,draw,small chain after bloom,453,294,1,1,5.0,6.4,10.3,0.0,1.1,c0:RGBA16F:CS,dispatch,f732ef07
+127,draw,small chain after bloom,453,294,1,1,5.1,7.8,12.8,1.1,1.1,c0:RGBA16F:LS,set_rts,74c97225
+128,draw,small chain after bloom,453,294,1,1,5.4,38.1,43.7,0.0,2.1,c0:RGBA16F:CS c1:RGBA16F:CS,set_rts,4df57371
+129,draw,small chain after bloom,226,147,1,1,5.4,7.1,12.8,0.0,0.1,c0:R16F:CS,set_rts,5912007e
+130,draw,small chain after bloom,113,73,1,1,5.5,5.0,10.5,0.0,0.0,c0:R16F:CS,set_rts,7ac196ff
+131,draw,small chain after bloom,56,36,1,1,5.0,4.8,9.8,0.0,0.0,c0:R16F:CS,set_rts,7ac196ff
+132,draw,small chain after bloom,453,294,1,1,5.5,10.2,15.6,1.1,1.1,c0:RGBA16F:LS,set_rts,dda79bfd
+133,draw,small chain after bloom,453,294,1,1,5.0,12.9,17.9,1.1,1.1,c0:RGBA16F:LS,set_rts,888bf834
+134,draw,small chain after bloom,453,294,1,1,4.8,12.7,17.6,1.1,1.1,c0:RGBA16F:LS,set_rts,888bf834
+135,draw,small chain after bloom,907,589,1,1,5.8,28.9,34.7,0.0,4.3,c0:RGBA16F:CS,set_rts,87b40e74
+136,draw,post composite,1814,1178,1,1,8.6,499.8,508.3,10.7,10.7,c0:RGB10A2:LS:W c1:R8:LS,barrier,92831b78
+137,draw,full-screen helper before the edge filter,1814,1178,2,1,6.9,56.7,65.0,0.0,17.1,c0:RGBA16F:CS:W,barrier,9dbcd9f8
+138,clear,full-screen helper before the edge filter,1814,1178,0,0,9.0,0.0,9.0,0.0,8.5,c0:RGB10A2:CS,clear,
+139,draw,edge filter,1814,1178,1,1,9.0,262.4,271.4,8.5,8.5,c0:RGB10A2:LS,set_rts,6f6959e7
+140,draw,temporal filter (by its place),1814,1178,1,1,8.4,434.4,442.8,17.1,17.1,c0:RGB10A2:LS:W c1:RGB10A2:LS:W,set_rts,e680778e
+141,draw,final copy,1814,1178,1,1,8.9,73.0,82.0,8.5,8.5,c0:RGB10A2:LS,end_of_list,e0fcd9a3
