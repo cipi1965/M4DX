@@ -111,6 +111,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 | `M4DX_WAIT_SKIP_REACHED` | 0, 1 | 0 | A wait for a value that is already reached returns at once | No gain shown yet | #230, 2026-12-06 |
 | `M4DX_QUEUE_THREADS` | 1 to 16 | 2 | Threads that encode one submission | More than 2 has shown no clear gain | #212, 2026-12-06 |
 | `M4DX_TUNE` | 0, 1 | 0 | The helper thread of `M4DX_QUEUE_THREADS` only gets work that is usually of use | Less processor time in the three games measured, same frame rate | #362, 2026-12-25 |
+| `M4DX_GUESS_UNUSED` | 0, 1, count | 0 | Uses more of the helper thread's work: a guess that is wrong only about resources nobody uses any more counts as right | Being tested. `count` only counts them | 2026-12-28 |
 | `M4DX_QUEUE_CHUNK` | number, 0 | 8 | Sends work to the GPU after this many encoders | 0 sends everything at once: slower in tests | #210, 2026-12-05 |
 | `M4DX_QUEUE_PAR_CHUNKS` | 1 to 64 | 2 | Pieces of work per encoding thread | Not compared yet | #212, 2026-12-06 |
 | `M4DX_ENCODE_ASYNC` | queue, 0, 1 to 32 | queue | Where command lists are translated: on a queue thread, when the list is closed (0), or in a pool of n threads | Others are slower, and change the defaults of `M4DX_UAV_TRACK` and `M4DX_TS_MODE` | #208, 2026-12-05 |

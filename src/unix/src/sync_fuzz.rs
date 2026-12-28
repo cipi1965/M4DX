@@ -1410,6 +1410,100 @@ fn joined(on: fn() -> Joined) {
     }
 }
 
+/// M4DX_GUESS_UNUSED: wherever `ChunkIn::differs_unused` takes a wrong start state for a right one, the rest of the call gets the same
+/// passes and barriers from both, and so do the chunks after it.
+#[test]
+fn guess_unused_encodes_the_same() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(w) = World::new() else { return eprintln!("no Metal device") };
+    let _on = Switches::on();
+    let mut ctx = EncodeContext::create(&w.device).unwrap();
+    trace::install(&w.device);
+    let mut encode = |lists: &[&[u8]], start: &ChunkIn, last: bool| {
+        let ecl = crate::discard::Ecl { undef: start.undef.clone(), scan: crate::discard::Scan::build(lists), ..Default::default() };
+        trace::start();
+        let r = objc2::rc::autoreleasepool(|_| ctx.encode_lists(lists, (1, 1), start.tail.clone(), Some(ecl), last).map(|r| r.2));
+        let d = trace::digest(&trace::stop(), 0);
+        (d, r.expect("encode"))
+    };
+    // Wrong guesses taken and refused, refused ones that do encode something else, chunks after a taken one.
+    let (mut taken, mut refused, mut other, mut chained) = (0, 0, 0, 0);
+    for seed in 1..=env("FUZZ_RUNS", 3000) {
+        let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut roll = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        let l = lower(&w, &random(seed, 24, 0, seed % 3));
+        for call in l.calls() {
+            let lists: Vec<Vec<u8>> = call.iter().map(|list| list.iter().flat_map(|&i| l.items[i].bytes.iter().copied()).collect()).collect();
+            let lists: Vec<&[u8]> = lists.iter().map(|l| &l[..]).collect();
+            if lists.len() < 2 {
+                continue;
+            }
+            let k = 1 + roll(lists.len() as u64 - 1) as usize;
+            let (_, out) = encode(&lists[..k], &ChunkIn { tail: Some(SyncTail::default()), undef: Default::default() }, false);
+            if out.carried {
+                continue;
+            }
+            let real = ChunkIn { tail: out.tail, undef: out.undef };
+            // The guess: entries of the real state lost, others added, for textures of the program or ones it never had.
+            let mut guess = real.clone();
+            let t = guess.tail.as_mut().unwrap();
+            t.attachments.retain(|_| roll(3) != 0);
+            t.unmet.retain(|_| roll(3) != 0);
+            for _ in 0..1 + roll(3) {
+                let h = if roll(2) == 0 { 0x7_0000_0000 + roll(1000) * 16 } else { NAMED.with_borrow(|n| if n.is_empty() { 1 } else { n[roll(n.len() as u64) as usize] }) };
+                let some = [MTLStages::Fragment, MTLStages::Dispatch, MTLStages::Blit, Sync::SHADERS];
+                if roll(2) == 0 {
+                    if !t.attachments.contains(&h) {
+                        t.attachments.push(h);
+                    }
+                } else if !t.unmet.iter().any(|u| u.resource == h) {
+                    t.unmet.push(Unmet { resource: h, after: some[roll(4) as usize], before: some[roll(4) as usize], taken: MTLStages::empty(), here: MTLStages::empty(), readers: MTLStages::empty() });
+                }
+            }
+            // Handles for later guesses: what this call's states held.
+            NAMED.with_borrow_mut(|n| {
+                let r = real.tail.as_ref().unwrap();
+                n.extend(r.attachments.iter().copied().chain(r.unmet.iter().map(|u| u.resource)).filter(|h| *h != 0));
+                let extra = n.len().saturating_sub(64);
+                n.drain(..extra);
+            });
+            if real == guess {
+                continue;
+            }
+            let rest = &lists[k..];
+            let ((a, _), (b, _)) = (encode(rest, &real, true), encode(rest, &guess, true));
+            if !real.differs_unused(&guess, rest) {
+                refused += 1;
+                other += (a != b) as u32;
+                continue;
+            }
+            taken += 1;
+            assert_eq!(a, b, "seed {seed}: cut {k}\n{}", l.text());
+            // The next cut of the same call: its start states differ in nothing used either.
+            if rest.len() > 1 {
+                let m = 1 + roll(rest.len() as u64 - 1) as usize;
+                let ((_, x), (_, y)) = (encode(&rest[..m], &real, false), encode(&rest[..m], &guess, false));
+                assert_eq!(x.carried, y.carried);
+                let (x, y) = (ChunkIn { tail: x.tail, undef: x.undef }, ChunkIn { tail: y.tail, undef: y.undef });
+                assert!(x == y || x.differs_unused(&y, &rest[m..]), "seed {seed}: cuts {k}, {}\n{}", k + m, l.text());
+                chained += 1;
+            }
+        }
+    }
+    println!("wrong guesses: {taken} taken, {refused} refused ({other} would have encoded something else), {chained} followed by another cut");
+    assert!(taken > 100 && other > 100 && chained > 20, "the test tests too little");
+}
+
+thread_local! {
+    /// `guess_unused_encodes_the_same`: resource handles seen lately.
+    static NAMED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Every switch in JOIN_NEEDS is needed: without it the guard says no, and joined passes lack orders. (M4DX_ECL_WIDE is about waits between
 /// calls, which this check doesn't see: only the guard is tested.)
 #[test]

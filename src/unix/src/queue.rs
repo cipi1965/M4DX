@@ -1136,7 +1136,15 @@ impl Queue {
             };
             // M4DX_TS_MODE=cpu: the chunk's timestamp work applied in queue order, if it still holds.
             let encoded = job.as_ref().filter(|_| matches!(res, Some(Ok(_))));
-            let spec_ok = encoded.is_some_and(|j| !prev.carried && input == j.input) && crate::timestamps::spec_apply(ts);
+            // M4DX_GUESS_UNUSED: a guess that differs only in what no list from here on can use is as good as a right one.
+            let unused = encoded.is_some_and(|j| {
+                guess_unused() != 0 && !prev.carried && input != j.input && input.differs_unused(&j.input, &streams[r.start..])
+            });
+            if unused {
+                crate::stats::barrier_kind("spec_unused", 0, 0);
+            }
+            let same = unused && guess_unused() == 1 || encoded.is_some_and(|j| input == j.input);
+            let spec_ok = !prev.carried && same && crate::timestamps::spec_apply(ts);
             if let Some(j) = encoded.filter(|_| !spec_ok) {
                 crate::stats::barrier_kind(Self::spec_miss_why(prev.carried, &input, &j.input), 0, 0);
             }
@@ -1205,8 +1213,10 @@ fn spec_miss_why(carried: bool, actual: &ChunkIn, guess: &ChunkIn) -> &'static s
                 "spec_miss_geo"
             } else if a.uav_access != g.uav_access || a.uav_geo_deferred != g.uav_geo_deferred {
                 "spec_miss_uav"
-            } else {
+            } else if a.states != g.states {
                 "spec_miss_states"
+            } else {
+                "spec_miss_unmet"
             }
         }
         (a, g) if a != g => "spec_miss_tail",
@@ -1597,6 +1607,106 @@ fn plan_chunks(streams: &[&[u8]]) -> Option<Vec<usize>> {
 struct ChunkIn {
     tail: Option<SyncTail>,
     undef: crate::discard::Undef,
+}
+
+impl ChunkIn {
+    /// Whether `self` and `guess` differ only in entries of `attachments` and `unmet` whose resource no list of `rest` (the lists
+    /// from this chunk to the call's end) names: encoding `rest` from either one gives the same barriers.
+    ///
+    /// Why. An entry is looked at only for its own resource: `attachments` by a render pass that has it attached (`Sync::pass`),
+    /// `unmet` by a barrier on it (`unmet_after`, `note_unmet`, `note_left_out`), and both get the resource from a record of
+    /// the list being encoded. Everything else changes entries one by one (`taken`, `unmet_pass_ended`, `unmet_prune`, `merge_held`)
+    /// or drops them all (`geo_clear`, `pending_all`). So an entry nobody names is carried along to the call's end, where all of it is
+    /// dropped: the next call begins with a barrier for everything. Resource 0 (the last UAV barrier) counts for all resources
+    /// and has to be equal. The order of the entries and their number matter in one place: past UNMET_MAX the oldest one is
+    /// given up for a wait for everything, so with either start state no wait is lost, but there may be one full wait more or less.
+    fn differs_unused(&self, guess: &ChunkIn, rest: &[&[u8]]) -> bool {
+        let (Some(a), Some(g)) = (&self.tail, &guess.tail) else { return false };
+        // By name, so that a new field has to be thought about here.
+        let SyncTail { pending, attachments, geo_wait, geo_res, uav_access, uav_geo_deferred, states, unmet, recent } = a;
+        if self.undef != guess.undef
+            || (pending, geo_wait, geo_res, uav_access, uav_geo_deferred, states, recent) != (&g.pending, &g.geo_wait, &g.geo_res, &g.uav_access, &g.uav_geo_deferred, &g.states, &g.recent)
+        {
+            return false;
+        }
+        let mut odd: Vec<u64> = Vec::new();
+        for (x, y) in [(attachments, &g.attachments), (&g.attachments, attachments)] {
+            odd.extend(x.iter().filter(|h| !y.contains(h)));
+        }
+        for (x, y) in [(unmet, &g.unmet), (&g.unmet, unmet)] {
+            odd.extend(x.iter().filter(|u| !y.contains(u)).map(|u| u.resource));
+        }
+        odd.sort_unstable();
+        odd.dedup();
+        odd.first() != Some(&0) && !names_any(rest, &odd)
+    }
+}
+
+/// Whether some record of `streams` may name one of `handles` (sorted) for a barrier or a render pass. Commands that can't
+/// are listed; in any other one, known or not, every place a handle could stand at is looked at. Damaged streams: yes.
+fn names_any(streams: &[&[u8]], handles: &[u64]) -> bool {
+    let (Some(&lo), Some(&hi)) = (handles.first(), handles.last()) else { return false };
+    let head = size_of::<wire::m4dx_cmd_header>();
+    for bytes in streams {
+        let mut b = *bytes;
+        while b.len() >= head {
+            let h: wire::m4dx_cmd_header = unsafe { std::ptr::read_unaligned(b.as_ptr() as *const _) };
+            let size = h.size as usize;
+            if size < head || size > b.len() {
+                return true;
+            }
+            if !names_no_target(h.op as u32) {
+                let hit = |w: &[u8]| {
+                    let v = u64::from_ne_bytes(w.try_into().unwrap());
+                    v >= lo && v <= hi && handles.binary_search(&v).is_ok()
+                };
+                if b[..size].windows(8).step_by(4).any(hit) {
+                    return true;
+                }
+            }
+            b = &b[size..];
+        }
+    }
+    false
+}
+
+/// Commands whose own record gives `Sync` no resource: state, and draws and dispatches (their pass attaches what
+/// SET_RENDER_TARGETS of the same list, or of the list before it in the chunk, names).
+fn names_no_target(op: u32) -> bool {
+    matches!(
+        op,
+        wire::M4DX_OP_NOP
+            | wire::M4DX_OP_SET_PIPELINE
+            | wire::M4DX_OP_SET_VIEWPORTS
+            | wire::M4DX_OP_SET_SCISSORS
+            | wire::M4DX_OP_SET_TOPOLOGY
+            | wire::M4DX_OP_SET_VERTEX_BUFFERS
+            | wire::M4DX_OP_SET_ROOT_SIGNATURE
+            | wire::M4DX_OP_SET_DESCRIPTOR_HEAPS
+            | wire::M4DX_OP_SET_ROOT_TABLE
+            | wire::M4DX_OP_SET_ROOT_DESCRIPTOR
+            | wire::M4DX_OP_SET_ROOT_CONSTANTS
+            | wire::M4DX_OP_SET_INDEX_BUFFER
+            | wire::M4DX_OP_SET_BLEND_FACTOR
+            | wire::M4DX_OP_SET_STENCIL_REF
+            | wire::M4DX_OP_SET_STENCIL_REFS
+            | wire::M4DX_OP_SET_DEPTH_BIAS
+            | wire::M4DX_OP_DRAW
+            | wire::M4DX_OP_DRAW_INDEXED
+            | wire::M4DX_OP_DISPATCH
+            | wire::M4DX_OP_WRITE_QUERY
+    )
+}
+
+/// `M4DX_GUESS_UNUSED`: 1 = a helper's chunk is used also if its guessed start state differs only in resources no later list of the
+/// call names (`ChunkIn::differs_unused`), `count` (2) = only count them (`spec_unused` in M4DX_STATS). 0, unset: off. Read once.
+fn guess_unused() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("M4DX_GUESS_UNUSED").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("count") => 2,
+        _ => 0,
+    })
 }
 
 /// What a chunk ends with: the next chunk's ChunkIn, and whether its last list left a render pass open
