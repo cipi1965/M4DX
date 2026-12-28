@@ -118,7 +118,28 @@ public:
         d->AdapterLuid = d2.AdapterLuid;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE CheckInterfaceSupport(REFGUID, LARGE_INTEGER *) override { return DXGI_ERROR_UNSUPPORTED; }
+    /* How games read the driver's version (they ask for IDXGIDevice). There is no Windows driver here: the highest
+     * version, so that no minimum-version check calls it too old. */
+    HRESULT STDMETHODCALLTYPE CheckInterfaceSupport(REFGUID guid, LARGE_INTEGER *version) override
+    {
+        if (guid != __uuidof(IDXGIDevice))
+            return DXGI_ERROR_UNSUPPORTED;
+        if (version)
+            version->QuadPart = -1;
+        return S_OK;
+    }
+    /* The budget (QueryVideoMemoryInfo) never changes, so the event is set once, at registration, for apps that read the
+     * first budget when it fires. */
+    HRESULT STDMETHODCALLTYPE RegisterVideoMemoryBudgetChangeNotificationEvent(HANDLE event, DWORD *cookie) override
+    {
+        static std::atomic<DWORD> next{ 1 };
+        if (!event || !cookie)
+            return E_INVALIDARG;
+        *cookie = next++;
+        SetEvent(event);
+        return S_OK;
+    }
+    void STDMETHODCALLTYPE UnregisterVideoMemoryBudgetChangeNotification(DWORD) override {}
     /* A hint to the OS video memory manager with no Metal equivalent: accept it. UE4 treats E_NOTIMPL here as fatal
      * (Returnal: WindowsD3D12Device.cpp, SetVideoMemoryReservation ... failed). */
     HRESULT STDMETHODCALLTYPE SetVideoMemoryReservation(UINT node, DXGI_MEMORY_SEGMENT_GROUP, UINT64) override
@@ -340,7 +361,7 @@ public:
         QueryPerformanceCounter(&now);
         QueryPerformanceFrequency(&freq);
         LONGLONG period = freq.QuadPart / hz, left = period - now.QuadPart % period;
-        Sleep((DWORD)(left * 1000 / freq.QuadPart));
+        Sleep((DWORD)((left * 1000 + freq.QuadPart - 1) / freq.QuadPart)); /* rounded up: not before the boundary */
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE TakeOwnership(IUnknown *device, WINBOOL) override { return device ? S_OK : DXGI_ERROR_INVALID_CALL; }
@@ -529,7 +550,13 @@ public:
     ~SwapChain() override;
 
     HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void **out) override;
-    HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override { return queue_->QueryInterface(riid, out); }
+    /* The D3D12 device, which overlays ask for here; the queue the swapchain was created with only for its own interfaces. */
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **out) override
+    {
+        HRESULT hr = queue_->GetDevice(riid, out);
+        return SUCCEEDED(hr) ? hr : queue_->QueryInterface(riid, out);
+    }
+    void set_fullscreen_desc(const DXGI_SWAP_CHAIN_FULLSCREEN_DESC &d) { fs_desc_ = d; }
     M4DX_HOOKABLE HRESULT STDMETHODCALLTYPE Present(UINT sync_interval, UINT flags) override
     {
         if (flags & DXGI_PRESENT_TEST)
@@ -660,6 +687,9 @@ public:
         d->BufferDesc.Width = desc_.Width;
         d->BufferDesc.Height = desc_.Height;
         d->BufferDesc.Format = desc_.Format;
+        d->BufferDesc.RefreshRate = fs_desc_.RefreshRate;
+        d->BufferDesc.ScanlineOrdering = fs_desc_.ScanlineOrdering;
+        d->BufferDesc.Scaling = fs_desc_.Scaling;
         d->SampleDesc = desc_.SampleDesc;
         d->BufferUsage = desc_.BufferUsage;
         d->BufferCount = desc_.BufferCount;
@@ -675,9 +705,7 @@ public:
     {
         if (!d)
             return E_INVALIDARG;
-        std::memset(d, 0, sizeof(*d));
-        d->ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
-        d->Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
+        *d = fs_desc_; /* as given at creation */
         d->Windowed = !fullscreen_;
         return S_OK;
     }
@@ -900,6 +928,7 @@ private:
 
     bool fullscreen_ = false;
     IDXGIOutput *fs_output_ = nullptr;
+    DXGI_SWAP_CHAIN_FULLSCREEN_DESC fs_desc_ = {}; /* refresh rate, scanline order and scaling from creation */
     LONG saved_style_ = 0, saved_exstyle_ = 0, fs_style_ = 0, fs_exstyle_ = 0;
     RECT saved_rect_ = {};
 
@@ -1068,6 +1097,8 @@ public:
         }
         HRESULT hr = create(queue, hwnd, d, out);
         queue->Release();
+        if (SUCCEEDED(hr) && fs)
+            static_cast<SwapChain *>(*out)->set_fullscreen_desc(*fs);
         if (SUCCEEDED(hr) && fs && !fs->Windowed)
             (*out)->SetFullscreenState(TRUE, restrict_output);
         return hr;

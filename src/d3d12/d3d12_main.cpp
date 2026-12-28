@@ -673,6 +673,7 @@ public:
     {
         heap_props_ = p;
         heap_flags_ = f;
+        committed_props_ = true;
     }
     /* In a D3D12 READBACK heap (committed or placed): only copies write it and only the CPU reads it.
      * Not CUSTOM write-back heaps, host heaps (OpenExistingHeap*, write-watch buffers) or upload heaps. */
@@ -681,8 +682,12 @@ public:
     {
         if (!p && !f)
             return E_INVALIDARG;
-        if (heap_) { /* placed resource: GetHeapProperties fails, as on Windows */
-            return E_INVALIDARG;
+        if (heap_ && !committed_props_) { /* placed: its heap's (only reserved resources have none) */
+            D3D12_HEAP_DESC d;
+            heap_->GetDesc(&d);
+            if (p) *p = d.Properties;
+            if (f) *f = d.Flags;
+            return S_OK;
         }
         if (p) *p = heap_props_;
         if (f) *f = heap_flags_;
@@ -912,6 +917,7 @@ private:
     Heap *heap_ = nullptr;
     D3D12_HEAP_PROPERTIES heap_props_ = { D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
     D3D12_HEAP_FLAGS heap_flags_ = D3D12_HEAP_FLAG_NONE;
+    bool committed_props_ = false; /* the two above come from CreateCommittedResource */
     struct View { uint32_t format, first_mip, mips, first_slice, slices, view_type, swizzle, plane, uav; uint64_t handle, id; };
     /* Typed buffer views by (offset, elements, format, writable): a hash map, as apps create up to
      * millions of views of one buffer (vkd3d-proton test_typed_buffers_many_objects). */
@@ -2903,28 +2909,32 @@ public:
                 SetEvent(event);
             return S_OK;
         }
-        /* Otherwise one Win32 event per fence, waited on together. */
-        std::vector<HANDLE> evs(count);
-        for (UINT i = 0; i < count; i++) {
-            evs[i] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            fences[i]->SetEventOnCompletion(values[i], evs[i]);
-        }
+        /* Otherwise Win32 events: one that every fence sets (any), or one per fence, waited on one after the other (all;
+         * they are manual-reset, so the order doesn't matter). Not WaitForMultipleObjects: it takes at most 64. The
+         * fences keep duplicates of the handles, so closing ours early is fine. */
+        std::vector<HANDLE> evs(any ? 1 : count);
+        for (HANDLE &h : evs)
+            h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        for (UINT i = 0; i < count; i++)
+            fences[i]->SetEventOnCompletion(values[i], evs[any ? 0 : i]);
         if (!event) {
-            WaitForMultipleObjects(count, evs.data(), !any, INFINITE);
-            for (HANDLE h : evs)
+            for (HANDLE h : evs) {
+                WaitForSingleObject(h, INFINITE);
                 CloseHandle(h);
+            }
             return S_OK;
         }
-        struct Ctx { std::vector<HANDLE> evs; HANDLE event; bool any; };
-        auto *ctx = new Ctx{ std::move(evs), nullptr, any };
+        struct Ctx { std::vector<HANDLE> evs; HANDLE event; };
+        auto *ctx = new Ctx{ std::move(evs), nullptr };
         DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &ctx->event, 0, FALSE, DUPLICATE_SAME_ACCESS);
         HANDLE t = CreateThread(nullptr, 0, [](LPVOID arg) -> DWORD {
             auto *c = static_cast<Ctx *>(arg);
-            WaitForMultipleObjects((DWORD)c->evs.size(), c->evs.data(), !c->any, INFINITE);
+            for (HANDLE h : c->evs) {
+                WaitForSingleObject(h, INFINITE);
+                CloseHandle(h);
+            }
             SetEvent(c->event);
             CloseHandle(c->event);
-            for (HANDLE h : c->evs)
-                CloseHandle(h);
             delete c;
             return 0;
         }, ctx, 0, nullptr);
@@ -3981,7 +3991,10 @@ public:
                 p.alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
             if (p.alignment > align)
                 align = p.alignment;
-            size = (size + p.alignment - 1) / p.alignment * p.alignment + p.size;
+            /* Each size rounded to its own alignment too, as GetResourceAllocationInfo1's offsets count it: a small
+             * MSAA texture (4 MiB alignment) before another resource made the total smaller than the last offset + size. */
+            auto up = [&](UINT64 v) { return (v + p.alignment - 1) / p.alignment * p.alignment; };
+            size = up(size) + up(p.size);
         }
         ret->SizeInBytes = (size + align - 1) / align * align;
         ret->Alignment = align;
