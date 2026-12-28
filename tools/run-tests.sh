@@ -134,12 +134,15 @@ check fenceevents-gate env M4DX_WAIT_GATE=1 M4DX_WAIT_CHECK=1 "$RUN" "$T/fenceev
 # A queue Wait unresolved for 6 s: Metal 4 drops queue waits after ~4 s, so it needs M4DX_WAIT_GATE
 # (research/gpu_wait_contention.md); without it the test fails.
 check longwait-gate env M4DX_WAIT_GATE=1 "$RUN" "$T/longwait.exe" 6
+check longwait      "$RUN" "$T/longwait.exe" 6
 # The Wait patterns of Hellblade (cpu) and Satisfactory (cross), and a Present that drains a queue holding a Wait the same
-# thread signals next, with the gate off and on.
+# thread signals next, with the gate off, on, and by itself: that starts for the CPU's Waits and not for Waits between queues.
 for m in cpu cross present; do
   n=200; [ $m = present ] && n=30
   check "gatepatterns-$m"      env M4DX_WAIT_GATE=0 "$RUN" "$T/gatepatterns.exe" $m $n
   check "gatepatterns-$m-gate" env M4DX_WAIT_GATE=1 "$RUN" "$T/gatepatterns.exe" $m $n
+  starts=1; [ $m = cross ] && starts=0
+  check "gatepatterns-$m-auto" bash -c 'o=$("${@:2}" 2>&1); r=$?; echo "$o"; n=$(grep -c "queues wait for the CPU" <<< "$o"); echo "started $n, expected $0"; [ $r = 0 ] && [ "$n" = "$0" ]' $starts - "$RUN" "$T/gatepatterns.exe" $m $n
 done
 check fencelat      "$RUN" "$T/fencelat.exe" 8 20
 check latencytest-presentasync env M4DX_PRESENT_ASYNC=1 "$RUN" "$T/latencytest.exe" "Z:$ROOT/tests/sync"

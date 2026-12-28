@@ -471,20 +471,22 @@ unsafe extern "C" fn queue_wait(args: *mut c_void) -> NTSTATUS {
             return STATUS_SUCCESS;
         }
         // M4DX_WAIT_GATE: queued like Signal; the queue's thread holds it until the GPU can get past it (gate.rs).
-        if gate::on() && encode_pool::deferred_submit() && !capture::on() {
-            let ev = device::Mtl(f.event());
-            let qa = Arc::as_ptr(&q) as usize;
-            stats::timed(stats::QUEUE_WAIT, || {
-                q.enqueue_with(|| {
-                    gate::queued(qa, &f, &ev, p.value);
-                    queue::DeferredOp::Wait(f, ev, p.value)
-                })
-            });
-            return STATUS_SUCCESS;
-        }
+        let can_gate = encode_pool::deferred_submit() && !capture::on();
         stats::timed(stats::QUEUE_WAIT, || {
-            let mut st = q.lock();
-            q.wait_gpu(&mut st, &f, &f.event(), p.value);
+            let mut ev = device::Mtl(f.event());
+            if !(can_gate && gate::active()) {
+                let mut st = q.lock(); // everything called before on this queue is encoded
+                ev = device::Mtl(f.event());
+                if !(can_gate && gate::arm(&f, &ev, p.value)) {
+                    q.wait_gpu(&mut st, &f, &ev, p.value);
+                    return;
+                }
+            }
+            let qa = Arc::as_ptr(&q) as usize;
+            q.enqueue_with(|| {
+                gate::queued(qa, &f, &ev, p.value);
+                queue::DeferredOp::Wait(f, ev, p.value)
+            })
         });
         STATUS_SUCCESS
     })
