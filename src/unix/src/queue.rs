@@ -163,6 +163,31 @@ mod release_tests {
         unsafe { release(into_handle(Object::Queue(q))) };
         assert!(alive.upgrade().is_none(), "an idle queue is kept");
     }
+
+    /// Memory of the app's under a heap whose buffer it released while a queue works: in use until that work is done.
+    #[test]
+    fn host_memory_is_in_use_until_the_gpu_is_done() {
+        let device = Arc::new(Device::create().expect("Metal device"));
+        const SIZE: usize = 1 << 16;
+        let layout = std::alloc::Layout::from_size_align(SIZE, 1 << 14).unwrap();
+        let mem = unsafe { std::alloc::alloc_zeroed(layout) };
+        let used = || crate::device::host_memory_in_use(Some(&device), mem as u64);
+        let q = Arc::new(Queue::create(&device).expect("queue"));
+        let tl = {
+            let st = q.lock();
+            st.submitted.store(1, std::sync::atomic::Ordering::Release); // one commit, not finished
+            q.timeline(&st)
+        };
+        assert!(!used());
+        let heap = Arc::new(crate::device::Heap::create_host(&device, mem as u64, SIZE as u64, wire::M4DX_HEAP_READBACK).expect("heap"));
+        let buffer = Arc::new(Buffer::create_placed(&heap, SIZE as u64, 0).expect("buffer"));
+        unsafe { release(into_handle(Object::Buffer(buffer))) };
+        unsafe { release(into_handle(Object::Heap(heap))) };
+        assert!(used(), "free with work still running");
+        tl.complete(1);
+        assert!(!used(), "in use after the work finished");
+        unsafe { std::alloc::dealloc(mem, layout) };
+    }
 }
 
 #[cfg(test)]
