@@ -14,6 +14,7 @@
  *      opens only after every worker has checked).
  * Each round also releases a fence with an event pending (the event fires: the fence goes to
  * UINT64_MAX when its last reference goes) and blocks once with a NULL event.
+ * Then rewinds: an event is set when its value is reached, also if the app takes the fence back at once.
  * Prints the mean cost of a pending SetEventOnCompletion call and the gate-to-event latency, to
  * compare M4DX_FENCE_THREAD_PER_WAIT=1 (a thread per wait) with the default (one event thread).
  * Usage: fenceevents.exe [rounds [threads]]   (defaults 200, 8; exit code 0 = pass)
@@ -147,6 +148,48 @@ static void worker(Shared *s, int id)
     s->calls += calls;
 }
 
+/* SetEventOnCompletion(10), a queue Signal of 10, and a Signal of 0 from the CPU or the queue some 0 to 300 us later. The
+ * fence reaches 10 before or after the 0: the event is due in both cases. */
+static void rewinds(ID3D12Device *dev, ID3D12CommandQueue *queue)
+{
+    ID3D12Fence *f = nullptr;
+    dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&f);
+    HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr), later = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    int lost = 0, n = 500; /* well below the ~1,990 live MTLSharedEvents at which Metal silently ignores queue waits */
+    for (int i = 0; i < n && lost < 5; i++) {
+        f->SetEventOnCompletion(10, e);
+        queue->Signal(f, 10);
+        for (double t = now_us() + (i * 7) % 300; now_us() < t;) {}
+        if (i & 1)
+            queue->Signal(f, 0);
+        else
+            f->Signal(0);
+        if (WaitForSingleObject(e, 1000) != WAIT_OBJECT_0)
+            lost++;
+        /* The queue's 10 may land after the 0. */
+        queue->Signal(f, 20);
+        f->SetEventOnCompletion(20, nullptr);
+        f->Signal(0);
+        ResetEvent(e);
+        /* What the fence had before isn't news for a new event. */
+        f->SetEventOnCompletion(5, later);
+        if (is_set(later)) {
+            FAILF("rewind %d: an event for 5 set at 0\n", i);
+            break;
+        }
+        f->Signal(5);
+        if (WaitForSingleObject(later, 1000) != WAIT_OBJECT_0)
+            FAILF("rewind %d: an event for 5 not set at 5\n", i);
+        ResetEvent(later);
+        f->Signal(0);
+    }
+    if (lost)
+        FAILF("rewinds: %d event(s) never set although the fence reached their value\n", lost);
+    f->Release();
+    CloseHandle(e);
+    CloseHandle(later);
+}
+
 int main(int argc, char **argv)
 {
     int rounds = argc > 1 ? std::atoi(argv[1]) : 200;
@@ -166,6 +209,7 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+    rewinds(dev, queues[0]);
     Shared s(THREADS);
     s.rounds = rounds;
     ID3D12Fence *gate = nullptr;

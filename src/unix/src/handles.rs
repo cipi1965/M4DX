@@ -130,6 +130,7 @@ pub(crate) unsafe fn release_now(h: u64) {
         // The app's device reference: free what it parked, which would otherwise keep it alive.
         Object::Device(d) => {
             d.drain_released();
+            d.commit_residency(); // lets go of what was taken out of the set
             None
         }
         _ => None,
