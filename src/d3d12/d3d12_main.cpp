@@ -600,7 +600,8 @@ public:
     /* Memory this heap wraps and frees (write-watch committed buffers). */
     void own_allocation(void *p) { owned_ = p; }
     /* Frees the memory of released heaps that the unix side no longer uses: its buffers over it wait there until the GPU
-     * is done. Called when such a heap comes or goes, and when a device has gone. */
+     * is done. Called when such a heap comes or goes, and when a device has gone, so the last one's memory usually stays
+     * until then. */
     static void free_owned()
     {
         AcquireSRWLockExclusive(&g_owned_lock);

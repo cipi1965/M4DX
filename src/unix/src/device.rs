@@ -1615,8 +1615,9 @@ pub fn write_bmp(path: &str, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()>
 
 /// A texture-buffer view of a buffer range (typed buffer views, UAV counters).
 pub struct BufferView {
-    pub buffer: std::sync::Arc<Buffer>,
     pub mtl: Mtl<ProtocolObject<dyn MTLTexture>>,
+    /// Dropped after `mtl`: the memory under the view counts as free once the last reference is gone.
+    pub buffer: std::sync::Arc<Buffer>,
 }
 
 impl BufferView {

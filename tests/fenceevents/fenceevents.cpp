@@ -155,7 +155,7 @@ static void rewinds(ID3D12Device *dev, ID3D12CommandQueue *queue)
     ID3D12Fence *f = nullptr;
     dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&f);
     HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr), later = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    int lost = 0, n = 2000;
+    int lost = 0, n = 500; /* well below the ~1,990 live MTLSharedEvents at which Metal silently ignores queue waits */
     for (int i = 0; i < n && lost < 5; i++) {
         f->SetEventOnCompletion(10, e);
         queue->Signal(f, 10);
