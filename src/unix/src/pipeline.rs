@@ -772,7 +772,7 @@ fn describe_bindings(b: &[crate::sig::Binding]) -> String {
         .join(";")
 }
 
-fn convert_rewritten(code: &[u8], rootsig: Option<&RootSig>, opts: &msc::Options, flags: u32, roots: &[[u32; 3]], hash: u64) -> Result<msc::Converted, String> {
+fn convert_rewritten(code: &[u8], rootsig: Option<&RootSig>, opts: &msc::Options, flags: u32, roots: &[[u32; 3]], hash: u64) -> Result<(msc::Converted, bool), String> {
     // SM 4/5 (FXC) bytecode goes through dxilconv first; MSC only takes DXIL.
     let converted;
     let code = if crate::dxilconv::is_dxbc_bytecode(code) {
@@ -785,6 +785,7 @@ fn convert_rewritten(code: &[u8], rootsig: Option<&RootSig>, opts: &msc::Options
     // pad, viewID, CalculateLOD in compute stages, raw-buffer per-component bounds. Raw bounds
     // need the root signature (root descriptors have no size to check against).
     let original = code;
+    let mut complete = true;
     let rewritten;
     if let Some(s) = opts.stereo {
         crate::dxilconv::set_stereo(s);
@@ -817,6 +818,7 @@ fn convert_rewritten(code: &[u8], rootsig: Option<&RootSig>, opts: &msc::Options
             }
             Err(e) => {
                 eprintln!("m4dx: shader {hash:016x}: {e}; using it as it is");
+                complete = false;
                 code
             }
         }
@@ -829,11 +831,12 @@ fn convert_rewritten(code: &[u8], rootsig: Option<&RootSig>, opts: &msc::Options
         // before the rewrites).
         Err(e) if !std::ptr::eq(code.as_ptr(), original.as_ptr()) => {
             eprintln!("m4dx: shader {hash:016x}: MSC rejected the DXIL rewrite ({e}); using the original");
+            complete = false;
             msc::get()?.convert_with(original, rootsig.map(|r| &r.ir), opts)?
         }
         Err(e) => return Err(e),
     };
-    Ok(c)
+    Ok((c, complete))
 }
 
 fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &msc::Options) -> Result<Arc<Stage>, String> {
@@ -900,12 +903,13 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
             c
         }
         None => {
-            let c = convert_rewritten(code, rootsig, &msc::Options { no_cache: pre_key.is_some(), ..*opts }, flags, &roots, hash).inspect_err(|e| {
+            let (c, complete) = convert_rewritten(code, rootsig, &msc::Options { no_cache: pre_key.is_some(), ..*opts }, flags, &roots, hash).inspect_err(|e| {
                 if crate::msc_dump::on() {
                     crate::msc_dump::failure(hash, e, &rootsig.map_or(String::new(), |r| r.src.describe()), &crate::sig::bindings(code).map_or(String::new(), |b| describe_bindings(&b)));
                 }
             })?;
-            if let Some(k) = &pre_key {
+            // Without its rewrites a shader can read wrong data (typed-buffer pads): not kept, so every start says so.
+            if let Some(k) = pre_key.as_ref().filter(|_| complete) {
                 crate::shader_cache::store(k, &c);
             }
             c

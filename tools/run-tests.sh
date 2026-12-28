@@ -169,6 +169,9 @@ check layertest-passthru env M4DX_GS_PASSTHRU=1 "$RUN" "$T/layertest.exe" "Z:$RO
 check nullviewtest  "$RUN" "$T/nullviewtest.exe"
 check typedtest     "$RUN" "$T/typedtest.exe" "Z:$ROOT/tests/typed"
 check typedtest-unaligned env TYPED_FIRST=7 "$RUN" "$T/typedtest.exe" "Z:$ROOT/tests/typed"
+# Indices -4..-1 (0xffffffff is a common "none"): out of bounds, on aligned and unaligned views.
+check typedtest-oob env TYPED_OOB=1 "$RUN" "$T/typedtest.exe" "Z:$ROOT/tests/typed"
+check typedtest-oob-unaligned env TYPED_OOB=1 TYPED_FIRST=7 "$RUN" "$T/typedtest.exe" "Z:$ROOT/tests/typed"
 check bctest        "$RUN" "$T/bctest.exe" "Z:$ROOT/tests/bc"
 check packtest      "$RUN" "$T/packtest.exe" "Z:$ROOT/tests/pack"
 check gathertest    "$RUN" "$T/gathertest.exe" "Z:$ROOT/tests/gather"
