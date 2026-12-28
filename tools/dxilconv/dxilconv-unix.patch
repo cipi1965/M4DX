@@ -431,7 +431,7 @@ new file mode 100644
 index 0000000..0a7c174
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
-@@ -0,0 +1,2142 @@
+@@ -0,0 +1,2191 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -2247,7 +2247,8 @@ index 0000000..0a7c174
 +  // ---- derivatives after an early return (PS) ------------------------------------------------
 +  // True when V can be computed in the entry block: constants, values already there, and pure
 +  // ops (math, bitcasts, input and cbuffer loads, handle creation) on such values.
-+  bool hoistable(Value *V, BasicBlock *entry, std::map<Value *, bool> &memo, unsigned depth) {
++  bool hoistable(Value *V, BasicBlock *entry, std::map<Value *, bool> &memo, unsigned depth,
++                 bool threadIds = false) {
 +    if (isa<Constant>(V) || isa<Argument>(V))
 +      return true;
 +    Instruction *I = dyn_cast<Instruction>(V);
@@ -2271,7 +2272,9 @@ index 0000000..0a7c174
 +             (o >= (unsigned)D::FAbs && o <= (unsigned)D::CBufferLoadLegacy) ||
 +             (o >= (unsigned)D::BitcastI16toF16 && o <= (unsigned)D::LegacyF16ToF32) ||
 +             o == (unsigned)D::AnnotateHandle || o == (unsigned)D::CreateHandleFromBinding ||
-+             o == (unsigned)D::CreateHandleFromHeap;
++             o == (unsigned)D::CreateHandleFromHeap ||
++             (threadIds && ((o >= (unsigned)D::ThreadId && o <= (unsigned)D::FlattenedThreadIdInGroup) ||
++                            o == (unsigned)D::WaveGetLaneIndex || o == (unsigned)D::WaveGetLaneCount));
 +      }
 +    } else {
 +      ok = isa<BinaryOperator>(I) || isa<CastInst>(I) || isa<CmpInst>(I) || isa<SelectInst>(I) ||
@@ -2282,7 +2285,7 @@ index 0000000..0a7c174
 +      for (Value *O : I->operands()) {
 +        if (isa<Function>(O))
 +          continue;
-+        if (!hoistable(O, entry, memo, depth + 1)) {
++        if (!hoistable(O, entry, memo, depth + 1, threadIds)) {
 +          ok = false;
 +          break;
 +        }
@@ -2345,6 +2348,50 @@ index 0000000..0a7c174
 +      changed = true;
 +    }
 +    // The originals of cloned chains are dead now when nothing else used them.
++    std::vector<WeakVH> orig;
++    for (auto &c : clones)
++      orig.push_back(c.first);
++    for (WeakVH &h : orig)
++      if (Instruction *I = dyn_cast_or_null<Instruction>((Value *)h))
++        if (I->use_empty())
++          RecursivelyDeleteTriviallyDeadInstructions(I);
++    return changed;
++  }
++
++  // ---- WaveReadLaneAt of an inactive lane (M4DX_REWRITE_WAVE_READ_HOIST) ----------------------
++  // D3D12 hardware returns the source lane's register even when that lane is inactive, and some
++  // shaders rely on it (HZD's culling kernels: WaveReadLaneAt(SV_GroupThreadID.x, lane - 1) in a
++  // branch, whose result goes into a flag bit of each visible-list entry). Metal leaves such reads
++  // undefined, and Apple8 returns other lanes' values there. When the value and the lane index
++  // can be computed in the entry block (where every lane of the wave is still active), the read
++  // moves there, so every lane reads what the source lane would have computed.
++  bool hoistWaveReads() {
++    Function *F = DM.GetEntryFunction();
++    if (!F || F->empty())
++      return false;
++    BasicBlock *entry = &F->getEntryBlock();
++    std::vector<CallInst *> cands;
++    for (CallInst *CI : callsOf(M, DXIL::OpCode::WaveReadLaneAt))
++      if (CI->getParent()->getParent() == F && CI->getParent() != entry)
++        cands.push_back(CI);
++    if (cands.empty())
++      return false;
++    std::map<Value *, bool> memo;
++    std::map<Value *, Value *> clones;
++    Instruction *at = entry->getTerminator();
++    bool changed = false;
++    for (CallInst *CI : cands) {
++      Value *v = CI->getArgOperand(DxilInst_WaveReadLaneAt::arg_value);
++      Value *l = CI->getArgOperand(DxilInst_WaveReadLaneAt::arg_lane);
++      if (!hoistable(v, entry, memo, 0, true) || !hoistable(l, entry, memo, 0, true))
++        continue;
++      Value *hv = hoisted(v, entry, at, clones);
++      Value *hl = hoisted(l, entry, at, clones);
++      CI->moveBefore(at);
++      CI->setArgOperand(DxilInst_WaveReadLaneAt::arg_value, hv);
++      CI->setArgOperand(DxilInst_WaveReadLaneAt::arg_lane, hl);
++      changed = true;
++    }
 +    std::vector<WeakVH> orig;
 +    for (auto &c : clones)
 +      orig.push_back(c.first);
@@ -2426,7 +2473,7 @@ index 0000000..0a7c174
 +         M4DX_REWRITE_CULL_TO_CLIP | M4DX_REWRITE_F16_RTZ | M4DX_REWRITE_MIN_LOD |
 +         M4DX_REWRITE_CUSTOM_BORDER | M4DX_REWRITE_TYPED_BOUNDS | M4DX_REWRITE_TYPED_UNTYPED |
 +         M4DX_REWRITE_HOIST_DERIVS | M4DX_REWRITE_STAGE_IO_SV | M4DX_REWRITE_STEREO_SHIFT |
-+         M4DX_REWRITE_STEREO_PREV | M4DX_REWRITE_RAW_LITE | M4DX_REWRITE_STEREO_REL |
++         M4DX_REWRITE_STEREO_PREV | M4DX_REWRITE_RAW_LITE | M4DX_REWRITE_STEREO_REL | M4DX_REWRITE_WAVE_READ_HOIST |
 +         M4DX_REWRITE_FAST_DIV;
 +}
 +
@@ -2510,6 +2557,8 @@ index 0000000..0a7c174
 +    done |= M4DX_REWRITE_RAW_BOUNDS;
 +  if ((flags & M4DX_REWRITE_HOIST_DERIVS) && X.hoistDerivs())
 +    done |= M4DX_REWRITE_HOIST_DERIVS;
++  if ((flags & M4DX_REWRITE_WAVE_READ_HOIST) && X.hoistWaveReads())
++    done |= M4DX_REWRITE_WAVE_READ_HOIST;
 +  unsup += X.unsupported;
 +  // TYPED_BOUNDS and TYPED_UNTYPED ride on the typed-pad pass (they need the same raw alias).
 +  if ((flags & M4DX_REWRITE_TYPED_PAD) &&
@@ -2579,7 +2628,7 @@ new file mode 100644
 index 0000000..6b52cf1
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,62 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3 (see m4dx_rewrite.cpp).
 +#pragma once
@@ -2616,6 +2665,7 @@ index 0000000..6b52cf1
 +  M4DX_REWRITE_RAW_LITE = 1u << 27,     // with RAW_BOUNDS: structured loads left to MSC, straddling structured
 +                                        // stores dropped whole (exact for matching strides)
 +  M4DX_REWRITE_FAST_DIV = 1u << 29,     // divisions as a * (1/b), rsqrt as the hardware instruction (D3D's precision)
++  M4DX_REWRITE_WAVE_READ_HOIST = 1u << 30, // WaveReadLaneAt of entry-computable values -> entry block (reads of inactive lanes)
 +  M4DX_REWRITE_STEREO_REL = 1u << 28,   // caps only: STEREO_SHIFT takes zpd < 0 as depth-relative (zpd times the
 +                                        // near plane, from the vertex's clip z; pop < 0 flags standard depth)
 +};

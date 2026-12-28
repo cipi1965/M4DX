@@ -302,6 +302,10 @@ pub mod rw {
     /// DXBC shaders only: divisions without fast-math flags (`precise` maths) as a * (1/b) instead of MSC's IEEE division,
     /// and `rsq` as the hardware instruction, as D3D allows for DXBC (D3D11.3 functional spec 3.1.3.2, 22.10.19).
     pub const FAST_DIV: u32 = 1 << 29;
+    /// WaveReadLaneAt whose value and lane index can be computed in the entry block moves there, where every lane is
+    /// active: D3D12 hardware returns an inactive source lane's register, Metal leaves that undefined and Apple8 returns
+    /// other values (HZD's culling kernels put such a read into a flag bit of their visible lists; research/apple8_culling.md).
+    pub const WAVE_READ_HOIST: u32 = 1 << 30;
     pub const ALL: u32 = TYPED_PAD
         | VIEW_ID
         | CALC_LOD
@@ -316,17 +320,19 @@ pub mod rw {
         | TYPED_UNTYPED
         | HOIST_DERIVS
         | STAGE_IO_SV
-        | FAST_DIV;
+        | FAST_DIV
+        | WAVE_READ_HOIST;
     /// Rewrites that cost GPU time in every shader using the feature they fix, for behaviour few
     /// games rely on: off unless their switch (`OPT_IN_ENV`) is `1`, or an explicit
     /// `M4DX_DXIL_REWRITE` mask names them.
-    pub const OPT_IN: u32 = MIN_LOD | CUSTOM_BORDER | TYPED_BOUNDS | TYPED_UNTYPED;
+    pub const OPT_IN: u32 = MIN_LOD | CUSTOM_BORDER | TYPED_BOUNDS | TYPED_UNTYPED | WAVE_READ_HOIST;
     /// The environment switch of each OPT_IN rewrite.
     pub const OPT_IN_ENV: &[(u32, &str)] = &[
         (MIN_LOD, "M4DX_MIN_LOD"),
         (CUSTOM_BORDER, "M4DX_CUSTOM_BORDER"),
         (TYPED_BOUNDS, "M4DX_TYPED_BOUNDS"),
         (TYPED_UNTYPED, "M4DX_TYPED_UNTYPED"),
+        (WAVE_READ_HOIST, "M4DX_WAVE_READ_HOIST"),
     ];
     /// Register-space offset of CUSTOM_BORDER's hidden resources (M4DX_BORDER_SPACE).
     pub const BORDER_SPACE: u32 = 0x2000_0000;

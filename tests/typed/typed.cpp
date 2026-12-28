@@ -8,6 +8,7 @@
  * Expect out[i] = in[4 + i] * 2, counter = 256, and every thread id present in the counted buffer.
  * TYPED_OOB=1 runs typed_oob_cs.dxil instead: indices -4..-1 read 0 and write nothing, with both typed views at
  * element TYPED_FIRST.
+ * TYPED_WAVE=1 runs wave_inactive_cs.dxil: WaveReadLaneAt of an inactive neighbour lane.
  * Usage: typedtest.exe <dir with typed_cs.dxil>
  */
 #include <windows.h>
@@ -46,7 +47,8 @@ int main(int argc, char **argv)
 {
     std::string dir = argc > 1 ? argv[1] : ".";
     const bool oob = std::getenv("TYPED_OOB") != nullptr;
-    auto cs = read_file(dir + (oob ? "/typed_oob_cs.dxil" : "/typed_cs.dxil"));
+    const bool wave = std::getenv("TYPED_WAVE") != nullptr;
+    auto cs = read_file(dir + (wave ? "/wave_inactive_cs.dxil" : oob ? "/typed_oob_cs.dxil" : "/typed_cs.dxil"));
     if (cs.empty()) { std::printf("FAIL: cannot read the shader\n"); return 1; }
     ID3D12Device *dev; CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void **)&dev));
     D3D12_COMMAND_QUEUE_DESC qd = {}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -120,6 +122,20 @@ int main(int argc, char **argv)
     if (WaitForSingleObject(ev, 5000) != WAIT_OBJECT_0) { std::printf("FAIL: timeout\n"); return 1; }
 
     CHECK(rb->Map(0, nullptr, (void **)&m));
+    if (wave) {
+        /* m[i]: thread i's lane; m[256 + i]: 1 + the group thread id it read from the lane before, on odd inputs. */
+        UINT reads = 0, own = 0, other = 0;
+        for (UINT i = 0; i < N; i++) {
+            if (!((1000 + first + i) & 1) || m[i] == 0) continue; /* no read, or no lane before it */
+            reads++;
+            if (m[256 + i] == 1 + i % 64) own++;
+            else if (m[256 + i] != i % 64) other++;
+        }
+        std::printf("inactive neighbour: %u reads, %u returned the reader's own id, %u another value\n", reads, own, other);
+        bool ok = reads && !own && !other;
+        std::printf("%s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
     if (oob) {
         /* m[i]: element i - 4 of the output view; m[256 + i]: what thread i read at i - 4. */
         UINT wrote = 0, read = 0, in_bounds = 0;
