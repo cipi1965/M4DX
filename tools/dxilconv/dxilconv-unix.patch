@@ -2646,7 +2646,7 @@ new file mode 100644
 index 0000000..fd15993
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp
-@@ -0,0 +1,375 @@
+@@ -0,0 +1,378 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrite applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -2892,6 +2892,9 @@ index 0000000..fd15993
 +    IRBuilder<> B(CI);
 +    Value *idx = CI->getArgOperand(idxArg);
 +    Value *ni = B.CreateAdd(idx, pad, "m4dx.idx");
++    // An index within `pad` of 2^32 (games use 0xffffffff for "none") wraps to the elements before
++    // the view; it has to stay out of bounds, where loads return 0 and writes are dropped.
++    ni = B.CreateSelect(B.CreateICmpULT(ni, pad), X.op->GetI32Const(-1), ni, "m4dx.idx");
 +    if (P.limit)
 +      ni = B.CreateSelect(B.CreateICmpULT(idx, P.limit), ni, X.op->GetI32Const(-1), "m4dx.idx");
 +    CI->setArgOperand(idxArg, ni);
