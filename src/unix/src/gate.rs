@@ -81,6 +81,16 @@ pub(crate) fn on() -> bool {
     setting().is_some()
 }
 
+/// Whether every Wait that reaches the GPU is ended by GPU work, save the ones in `UNGATED`: a Wait for another queue's Signal then
+/// ends too. Not with `owner` (it doesn't look at what is queued ahead of that Signal), nor without the queues' threads.
+pub(crate) fn proves() -> bool {
+    rests_on_proof(mode()) && crate::encode_pool::deferred_submit()
+}
+
+fn rests_on_proof(rel: Option<Release>) -> bool {
+    matches!(rel, Some(Release::Clear | Release::Never))
+}
+
 static ARMED: AtomicBool = AtomicBool::new(false);
 
 /// Whether a Wait called now is gated.
@@ -296,6 +306,28 @@ pub(crate) fn queued(queue: usize, f: &Arc<Fence>, ev: &Mtl<ProtocolObject<dyn M
     gate().add(queue, next_seq(), Target { f: f.clone(), ev: Mtl(ev.0.clone()), value });
 }
 
+/// Waits that went to the GPU as `Go::Ungated` and may not be over: nobody knows what ends them.
+struct Open(Vec<(Mtl<ProtocolObject<dyn MTLSharedEvent>>, u64)>);
+
+impl Open {
+    fn add(&mut self, ev: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+        self.any(); // drops the ones that are over
+        self.0.push((Mtl(objc2::Message::retain(ev)), value));
+    }
+
+    fn any(&mut self) -> bool {
+        self.0.retain(|(ev, v)| ev.signaledValue() < *v);
+        !self.0.is_empty()
+    }
+}
+
+static UNGATED: Mutex<Open> = Mutex::new(Open(Vec::new()));
+
+/// Whether a Wait that went out ungated, on any queue, isn't over: Signals behind it, and so Waits for them, may be stuck.
+pub(crate) fn ungated_open() -> bool {
+    UNGATED.lock().unwrap_or_else(|e| e.into_inner()).any()
+}
+
 /// M4DX_STATS: Waits that went to an owner's Signal it hadn't encoded yet, (owner, Signal number), the last few.
 static RELEASED: Mutex<VecDeque<(usize, u64)>> = Mutex::new(VecDeque::new());
 
@@ -353,6 +385,10 @@ fn wait_mode(rel: Release, queue: usize, ev: &ProtocolObject<dyn MTLSharedEvent>
         }
         crate::device::gate_wait_change(seq, slice);
     };
+    // Before `pass`, which lets other queues' Waits go to the Signals behind this one.
+    if matches!(go, Go::Ungated) {
+        UNGATED.lock().unwrap_or_else(|e| e.into_inner()).add(ev, value);
+    }
     let wake = gate().pass(queue);
     if wake {
         crate::device::gate_wake();
@@ -460,6 +496,13 @@ mod tests {
         assert_eq!(parse(Some(" 1 ")), Some((Release::Clear, true)));
         assert_eq!(parse(Some("owner")), Some((Release::Any, true)));
         assert_eq!(parse(Some("hold")), Some((Release::Never, true)));
+    }
+
+    /// Early presents (M4DX_PRESENT_QUEUE=auto) rely on what the gate knows, so not without it, and not on `owner`.
+    #[test]
+    fn what_proves() {
+        let p = |v| rests_on_proof(parse(Some(v)).map(|s| s.0));
+        assert_eq!(["auto", "1", "hold", "owner", "0"].map(p), [true, true, true, false, false]);
     }
 
     /// `auto` starts on a Wait nobody but the CPU can end, and on no other.
@@ -603,6 +646,11 @@ mod tests {
         let t = Instant::now();
         let go = wait_mode(Release::Clear, 101, &ev.0, 1, || Some(t.elapsed()));
         assert!(matches!(go, Go::Ungated) && t.elapsed() >= drain_grace());
+        let noted = || UNGATED.lock().unwrap().0.iter().any(|(e, v)| std::ptr::eq(&**e, &*ev.0) && *v == 1);
+        assert!(noted() && ungated_open());
+        ev.0.setSignaledValue(1);
+        ungated_open();
+        assert!(!noted(), "over");
         assert!(t.elapsed() < Duration::from_secs(2));
     }
 

@@ -33,6 +33,26 @@
 //! (`present_inline`), on the present queue: the app's queue waits for `shown` = n - (buffers - 1), or = n for
 //! reproject and compare, which read per-frame snapshot textures the next frame rewrites.
 //! `M4DX_PRESENT_QUEUE=inline` uses that path for every swapchain (A/B: present queue without the thread).
+//! `M4DX_PRESENT_QUEUE=early` keeps the thread, but it doesn't wait for the frame's work: it takes the drawable and commits
+//! the present pass at once, and the present queue's wait for `ready` holds it back on the GPU, as in `inline`. A frame that
+//! ends just before a vblank then doesn't depend on a thread waking up, taking a drawable and encoding in time. The drawable
+//! is held while the frame renders. Metal 4 drops a GPU wait that lasts ~4 s, and would then show an unfinished picture, so
+//! the thread commits early only once the frame before is done and the CPU has seen every Wait reached that this frame is behind
+//! and that no GPU work is known to end (`may_commit`, `QueueState::frame_waits`): only the app's own signal ends such a Wait. A
+//! Wait for another queue's Signal needs no look: that Signal comes with that queue's work, unless that queue is itself stuck in a
+//! Wait only the CPU ends. With M4DX_WAIT_GATE (`auto`, the default) such a Wait is held on the queue's thread and nothing behind
+//! it reaches the GPU. If the gate has to let one go (`Go::Ungated`: an app thread waits for that queue's thread), every present
+//! goes the default way until that Wait is over (`gate::ungated_open`). With the gate on `0` or `owner`, `auto` is the default
+//! way; `early` then has that hole.
+//! The first present of a swapchain, and all while its queue has several, go the default way: their Waits aren't known.
+//! `M4DX_PRESENT_QUEUE=auto`: `early` with the gate's proof. There is no way back while the display is behind (there was one until
+//! 2026-12-28): it had nothing to protect. The present thread asks for its drawable once the frame before is done, so never later
+//! than the default way does, and gets it no later. If none is free, it waits there until one is, and then takes the newest
+//! frame that is done, as the default way does; only this thread waits, not the app. (`inline` is the path that makes the app wait.)
+//! The old rule went by presents not committed yet: normal in a menu at 150-360 fps on 120 Hz, never seen in play at 50 fps, but what
+//! the menu had set off lasted up to 4800 presents, 96 s of play (HZD, M2 Pro). And
+//! the app's queue no longer waits for `shown` when the CPU already knows that present done (`PresentQueue::known_shown`):
+//! that wait costs a shared-event signal and holds the next frame's first commit behind this frame's last one.
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
@@ -81,12 +101,19 @@ struct PresentQueue {
     /// Signalled by the present queue with the present number once the back buffer has been drawn (or skipped):
     /// every back buffer of that present and earlier is free.
     shown: Mtl<ProtocolObject<dyn MTLEvent>>,
+    /// `queue`'s timeline as the CPU sees it.
+    tl: Arc<crate::gpuevent::Timeline>,
     /// The app queue's timeline as the CPU sees it (the present thread waits for a frame's commits on it).
     main_tl: Arc<crate::gpuevent::Timeline>,
     /// Presents handed over so far (the `ready`/`shown` values); counted with the app queue's state locked.
     frames: std::sync::atomic::AtomicU64,
     /// The newest present the present thread has committed (or skipped): `PRESENT_BACKPRESSURE`.
     drawn: std::sync::atomic::AtomicU64,
+    /// `Job::tl` of the newest present handed over; as `frames`.
+    last_tl: std::sync::atomic::AtomicU64,
+    /// `auto`: presents committed (or skipped) that the CPU hasn't seen done yet, with the present queue's timeline value that ends
+    /// them, and the newest one it has.
+    shown_at: Mutex<(std::collections::VecDeque<(u64, u64)>, u64)>,
     /// Present thread (None: `present_inline` from the caller's thread).
     mail: Option<Arc<Mailbox>>,
 }
@@ -113,8 +140,36 @@ struct Job {
     n: u64,
     /// The app queue's timeline value of the frame's last commit.
     tl: u64,
+    /// `early`: `tl` of the present before, and the Waits this frame is behind that only the app can end (None: not known).
+    prev_tl: u64,
+    waits: Option<Vec<crate::queue::SharedWait>>,
     back: Arc<Texture>,
     sync_interval: u32,
+}
+
+/// `early`: whether the present of a frame (its last commit: `tl`) can go to the GPU now: the frame is done, or the one before
+/// it is (`prev_tl`) and every Wait in it is reached. Blocks up to `timeout_ms`. Looks again every few ms: commit feedback may be held back, and a
+/// fence that was rewound after the GPU passed the Wait never shows the value again (then the frame's end counts).
+fn may_commit(main: &crate::gpuevent::Timeline, tl: u64, prev_tl: u64, waits: &[crate::queue::SharedWait], timeout_ms: u64) -> bool {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut reached = 0;
+    loop {
+        if main.value() >= tl {
+            return true;
+        }
+        let slept = if main.value() < prev_tl {
+            main.wait(prev_tl, 2)
+        } else if let Some((ev, v)) = waits.get(reached) {
+            let r = ev.waitUntilSignaledValue_timeoutMS(*v, 2);
+            reached += r as usize;
+            r
+        } else {
+            return true;
+        };
+        if !slept && std::time::Instant::now() >= end {
+            return false;
+        }
+    }
 }
 
 impl PresentQueue {
@@ -122,15 +177,33 @@ impl PresentQueue {
         let device = &main.device;
         let queue = Queue::create(device)?;
         queue.mtl.addResidencySet(&layer.residencySet());
+        let tl = queue.timeline(&queue.lock_now());
         Some(PresentQueue {
             queue: Arc::new(queue),
+            tl,
             ready: Mtl(device.mtl.newEvent()?),
             shown: Mtl(device.mtl.newEvent()?),
             main_tl: main.timeline(&main.lock_now()),
             frames: Default::default(),
             drawn: Default::default(),
+            last_tl: Default::default(),
+            shown_at: Default::default(),
             mail: threaded.then(Default::default),
         })
+    }
+
+    /// Present `n` ends with commit `tl` of the present queue (`auto`).
+    fn note_shown(&self, n: u64, tl: u64) {
+        self.shown_at.lock().unwrap().0.push_back((n, tl));
+    }
+
+    /// Whether the CPU knows that the present queue is done with present `n` and every one before it, so with their back buffers.
+    fn known_shown(&self, n: u64, done: u64) -> bool {
+        let mut g = self.shown_at.lock().unwrap();
+        while g.0.front().is_some_and(|&(_, tl)| tl <= done) {
+            g.1 = g.0.pop_front().map_or(g.1, |(k, _)| k);
+        }
+        g.1 >= n
     }
 }
 
@@ -142,14 +215,21 @@ pub enum PresentMode {
     Inline,
     /// Default: the present queue and thread.
     Thread,
+    /// `early`: as `Thread`, but the present is committed before the frame's work has completed.
+    Early,
+    /// `auto`: `Early` resting on the wait gate's proof, else `Thread`, frame by frame (module comment).
+    Auto,
 }
 
-/// `M4DX_PRESENT_QUEUE`: `0`, `inline`, or anything else / unset = the present thread. Read once.
+/// `M4DX_PRESENT_QUEUE`: `0`, `inline`, `early`, `auto`, or anything else / unset = the present thread. Read once.
 pub fn present_mode() -> PresentMode {
     static M: std::sync::OnceLock<PresentMode> = std::sync::OnceLock::new();
     *M.get_or_init(|| match std::env::var("M4DX_PRESENT_QUEUE").as_deref().map(str::trim) {
         Ok("0") => PresentMode::Old,
         Ok("inline") => PresentMode::Inline,
+        Ok("early") => PresentMode::Early,
+        // Without the gate a Wait for another queue's Signal proves nothing (module comment).
+        Ok("auto") if crate::gate::proves() => PresentMode::Auto,
         _ => PresentMode::Thread,
     })
 }
@@ -255,7 +335,7 @@ impl Swapchain {
 
         let pq = if present_mode() != PresentMode::Old {
             // The thread presents mono frames only (module comment).
-            let threaded = present_mode() == PresentMode::Thread && crate::stereo::eyes() == 1 && crate::stereo_compare::frame().is_none() && !crate::capture::on();
+            let threaded = matches!(present_mode(), PresentMode::Thread | PresentMode::Early | PresentMode::Auto) && crate::stereo::eyes() == 1 && crate::stereo_compare::frame().is_none() && !crate::capture::on();
             let pq = PresentQueue::create(queue, &layer, threaded);
             if pq.is_none() {
                 eprintln!("m4dx: present queue unavailable, presenting on the app's queue");
@@ -275,6 +355,7 @@ impl Swapchain {
             crate::stereo_cut::set_queue(Arc::as_ptr(queue) as usize);
         }
 
+        queue.count_swapchain(true);
         Ok(Swapchain {
             queue: queue.clone(),
             back_buffers: Mutex::new(back_buffers),
@@ -410,10 +491,15 @@ impl Swapchain {
         };
         let n = pq.frames.fetch_add(1, Relaxed) + 1;
         let tl = main.timeline_values(&st).1;
+        let prev_tl = pq.last_tl.swap(tl, Relaxed);
+        let auto = present_mode() == PresentMode::Auto;
+        let waits = if auto || present_mode() == PresentMode::Early { Queue::take_frame_waits(&mut st).filter(|_| !crate::gate::ungated_open()) } else { None };
         main.mtl.signalEvent_value(&pq.ready, n);
         let lag = (self.back_buffers.lock().unwrap().len() as u64).saturating_sub(1);
         if n > lag {
-            main.wait_event_locked(&mut st, &pq.shown, n - lag);
+            if !(auto && pq.known_shown(n - lag, pq.tl.value())) {
+                main.wait_event_locked(&mut st, &pq.shown, n - lag);
+            }
             // The present it waits for isn't even committed: the display is behind.
             if pq.drawn.load(Relaxed) < n - lag {
                 crate::stats::count(crate::stats::PRESENT_BACKPRESSURE, 1);
@@ -421,7 +507,7 @@ impl Swapchain {
         }
         drop(st);
         let mut m = mail.st.lock().unwrap();
-        m.jobs.push_back(Job { n, tl, back: back.clone(), sync_interval });
+        m.jobs.push_back(Job { n, tl, prev_tl, waits, back: back.clone(), sync_interval });
         if !m.started {
             m.started = true;
             // SAFETY: a Swapchain is already used from any app thread and the queue's thread (its state is behind
@@ -449,12 +535,17 @@ impl Swapchain {
     }
 
     /// The present thread's frame: the oldest waiting one, or for SyncInterval 0 the newest whose work has completed.
-    fn present_job(&self, pq: &PresentQueue, mail: &Mailbox) {
-        let Some(layer) = &self.layer else { return };
-        // The oldest waiting frame's work must complete first (frames complete in order).
-        let Some((first, first_tl)) = mail.st.lock().unwrap().jobs.front().map(|j| (j.n, j.tl)) else { return };
+    /// Returns the frame it presented (or skipped for want of a drawable).
+    fn present_job(&self, pq: &PresentQueue, mail: &Mailbox) -> Option<InFlight> {
+        let Some(layer) = &self.layer else { return None };
+        // The oldest waiting frame's work must complete first (frames complete in order); `early` leaves that wait to the GPU when it
+        // can't last (`may_commit`).
+        let Some((first, first_tl, prev_tl, waits)) = mail.st.lock().unwrap().jobs.front_mut().map(|j| (j.n, j.tl, j.prev_tl, j.waits.take())) else { return None };
+        if waits.is_none() && present_mode() == PresentMode::Auto {
+            crate::stats::count(crate::stats::PRESENT_AUTO_LATE, 1);
+        }
         let mut waited_ms = 0u64;
-        while !pq.main_tl.wait(first_tl, 1000) {
+        while !match &waits { Some(w) => may_commit(&pq.main_tl, first_tl, prev_tl, w, 1000), None => pq.main_tl.wait(first_tl, 1000) } {
             waited_ms += 1000;
             if waited_ms == 3000 {
                 crate::faultlog::stall(Arc::as_ptr(&self.queue) as u64, pq.main_tl.value(), first_tl);
@@ -489,13 +580,16 @@ impl Swapchain {
         let wait_ms = t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         // Frames that completed while the thread waited for the drawable replace a SyncInterval-0 frame.
         job = take_newest(pq, mail, job);
-        let Some(job) = job else { return };
+        let Some(job) = job else { return None };
+        let flight = Some(InFlight { n: job.n, tl: job.tl, main_tl: pq.main_tl.clone(), queue: Arc::as_ptr(&self.queue) as u64 });
         let q = &pq.queue;
         let mut ps = self.present.lock().unwrap();
         let mut st = q.lock_now();
         let release = |st: &mut std::sync::MutexGuard<'_, crate::queue::QueueState>| {
-            let _ = st;
             q.mtl.signalEvent_value(&pq.shown, job.n);
+            if present_mode() == PresentMode::Auto {
+                pq.note_shown(job.n, q.timeline_values(st).1);
+            }
             pq.drawn.store(job.n, std::sync::atomic::Ordering::Relaxed);
         };
         let Some(drawable) = drawable else {
@@ -505,22 +599,25 @@ impl Swapchain {
                 eprintln!("m4dx: present thread: no drawable");
             }
             release(&mut st);
-            return;
+            return flight;
         };
         let as_drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
         q.wait_event_locked(&mut st, &pq.ready, job.n);
         q.mtl.waitForDrawable(as_drawable);
         let Some(cb) = q.begin(&mut st) else {
             release(&mut st);
-            return;
+            return flight;
         };
         if let Err(e) = self.present_pass(&ps, &cb, &drawable.texture(), &job.back, 1) {
             eprintln!("m4dx: present thread: {e}");
             release(&mut st);
-            return;
+            return flight;
         }
         let slot = verify_encode(&mut ps, &cb, &job.back);
-        q.end_and_commit(&mut st, &cb);
+        if pq.main_tl.value() < job.tl {
+            crate::stats::count(crate::stats::PRESENT_EARLY, 1);
+        }
+        q.end_and_commit_present(&mut st, &cb, None, Some((Arc::as_ptr(&self.queue) as usize, job.tl)));
         q.mtl.signalDrawable(as_drawable);
         if present_log() {
             log_presented(as_drawable);
@@ -533,6 +630,7 @@ impl Swapchain {
         let (done, last) = q.timeline_values(&st);
         drop(st);
         verify_after(&mut ps, slot, done, last, q);
+        flight
     }
 
     /// Draws `back` into the layer's next drawable and presents it, from the calling thread: on the app's queue
@@ -569,9 +667,11 @@ impl Swapchain {
         // M4DX_PRESENT_QUEUE: hand the frame to the present queue (module comment); `q` is the queue the present
         // pass is committed on from here.
         let mut shown = None;
+        let mut frame_end = None;
         let q = if let Some(pq) = &self.pq {
             let n = pq.frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             let main = &self.queue;
+            frame_end = Some((Arc::as_ptr(main) as usize, main.timeline_values(&st).1));
             main.mtl.signalEvent_value(&pq.ready, n);
             let strict = eyes == 2 && (crate::stereo::mode() == crate::stereo::Mode::Reproject || crate::stereo_compare::frame().is_some());
             let lag = if strict { 0 } else { (self.back_buffers.lock().unwrap().len() as u64).saturating_sub(1) };
@@ -612,11 +712,7 @@ impl Swapchain {
             None
         };
         let slot = verify_encode(&mut ps, &cb, back);
-        if eyes == 2 {
-            q.end_and_commit_span(&mut st, &cb, crate::stats::STEREO_PRESENT_GPU);
-        } else {
-            q.end_and_commit(&mut st, &cb);
-        }
+        q.end_and_commit_present(&mut st, &cb, (eyes == 2).then_some(crate::stats::STEREO_PRESENT_GPU), frame_end);
         q.mtl.signalDrawable(as_drawable);
         if present_log() {
             log_presented(as_drawable);
@@ -723,11 +819,12 @@ pub fn present_async() -> bool {
 /// presents a frame, so the swapchain's last reference may go away here (then `Drop` runs on this thread).
 fn present_thread(weak: std::sync::Weak<Swapchain>, mail: Arc<Mailbox>) {
     mail.st.lock().unwrap().thread = Some(std::thread::current().id());
+    let mut in_flight = None;
     loop {
-        let mut m = mail.st.lock().unwrap();
-        while m.jobs.is_empty() && !m.stop {
-            m = mail.cv.wait(m).unwrap();
-        }
+        let mut m = next_job(&mail, STALL, in_flight.take(), |f| {
+            crate::faultlog::stall(f.queue, f.main_tl.value(), f.tl);
+            eprintln!("m4dx: present thread: frame {} not rendered after {} s, and no Present since", f.n, STALL.as_secs());
+        });
         if m.jobs.is_empty() {
             return;
         }
@@ -736,7 +833,7 @@ fn present_thread(weak: std::sync::Weak<Swapchain>, mail: Arc<Mailbox>) {
         let sc = weak.upgrade();
         if let Some(sc) = &sc {
             if let Some(pq) = &sc.pq {
-                objc2::rc::autoreleasepool(|_| crate::stats::timed(crate::stats::PRESENT_THREAD, || sc.present_job(pq, &mail)));
+                in_flight = objc2::rc::autoreleasepool(|_| crate::stats::timed(crate::stats::PRESENT_THREAD, || sc.present_job(pq, &mail)));
             }
         } else {
             mail.st.lock().unwrap().jobs.clear();
@@ -746,6 +843,39 @@ fn present_thread(weak: std::sync::Weak<Swapchain>, mail: Arc<Mailbox>) {
         mail.st.lock().unwrap().busy = false;
         mail.cv.notify_all();
     }
+}
+
+/// The frame of the present committed last. It may still be on the GPU: `early` and `auto` commit before it is done.
+struct InFlight {
+    n: u64,
+    tl: u64,
+    main_tl: Arc<crate::gpuevent::Timeline>,
+    /// The app's queue, for the fault log.
+    queue: u64,
+}
+
+/// A frame not done after this long is reported (`faultlog::stall`), as in `present_job`.
+const STALL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Waits for the present thread's next frame, or for `stop`. If neither comes within `limit`, looks once whether the frame in flight is
+/// done, and reports it if not: with no further Present nothing else would. One extra wake-up per pause of the app, none in play.
+fn next_job(mail: &Mailbox, limit: std::time::Duration, mut in_flight: Option<InFlight>, hung: impl Fn(&InFlight)) -> std::sync::MutexGuard<'_, MailState> {
+    let t = std::time::Instant::now();
+    let mut m = mail.st.lock().unwrap();
+    while m.jobs.is_empty() && !m.stop {
+        let left = limit.saturating_sub(t.elapsed());
+        if in_flight.is_none() {
+            m = mail.cv.wait(m).unwrap();
+        } else if !left.is_zero() {
+            m = mail.cv.wait_timeout(m, left).unwrap().0;
+        } else if let Some(f) = in_flight.take().filter(|f| f.main_tl.value() < f.tl) {
+            // Without the lock: this writes a file, and the app hands frames over.
+            drop(m);
+            hung(&f);
+            m = mail.st.lock().unwrap();
+        }
+    }
+    m
 }
 
 /// The present thread's next frame: `cur` if it is set and not a SyncInterval-0 frame, else the newest frame from the
@@ -972,6 +1102,7 @@ impl Drop for Swapchain {
         if self.layer.is_none() {
             return;
         }
+        self.queue.count_swapchain(false);
         // The present queue may still read back buffers and drawables.
         self.wait_present_idle();
         crate::stereo_compare::flush();
@@ -1000,4 +1131,169 @@ impl Drop for Swapchain {
 fn capture_frame() -> Option<u64> {
     static F: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *F.get_or_init(|| std::env::var("M4DX_CAPTURE_FRAME").ok().and_then(|v| v.parse().ok()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpuevent::Timeline;
+
+    fn event() -> Mtl<ProtocolObject<dyn MTLSharedEvent>> {
+        Mtl(MTLCreateSystemDefaultDevice().unwrap().newSharedEvent().unwrap())
+    }
+
+    #[test]
+    fn early_waits_for_the_frame_before_and_the_apps_waits() {
+        let tl = Timeline::new(&event().0);
+        let (a, b) = (event(), event());
+        let waits = [(a.clone(), 5), (b.clone(), 1)];
+        // Frame 2 (commits 2 and 3) after frame 1 (commit 1).
+        assert!(!may_commit(&tl, 3, 1, &[], 10), "frame 1 isn't done");
+        tl.complete(1);
+        assert!(may_commit(&tl, 3, 1, &[], 10));
+        assert!(!may_commit(&tl, 3, 1, &waits, 10));
+        a.setSignaledValue(5);
+        assert!(!may_commit(&tl, 3, 1, &waits, 10), "one Wait is still stuck");
+        b.setSignaledValue(1);
+        assert!(may_commit(&tl, 3, 1, &waits, 10));
+    }
+
+    /// The app stops presenting with a frame still on the GPU: reported once if it hangs, not if it is done by then, and not before
+    /// the limit; the next frame is taken at once either way.
+    #[test]
+    fn a_hung_last_frame_is_reported_without_another_present() {
+        let ms = std::time::Duration::from_millis;
+        let run = |done: bool, limit| {
+            let tl = Timeline::new(&event().0);
+            if done {
+                tl.complete(1);
+            }
+            let mail = Arc::new(Mailbox::default());
+            let (m, t) = (mail.clone(), tl.clone());
+            let th = std::thread::spawn(move || {
+                let said = std::cell::Cell::new(0);
+                let g = next_job(&m, limit, Some(InFlight { n: 1, tl: 1, main_tl: t, queue: 0 }), |_| said.set(said.get() + 1));
+                assert!(g.stop);
+                said.get()
+            });
+            std::thread::sleep(ms(300));
+            mail.st.lock().unwrap().stop = true;
+            mail.cv.notify_all();
+            th.join().unwrap()
+        };
+        assert_eq!(run(false, ms(20)), 1, "hung: once, not once per limit");
+        assert_eq!(run(true, ms(20)), 0, "done");
+        assert_eq!(run(false, ms(60_000)), 0, "not yet due");
+    }
+
+    /// The present thread got its drawable late (the display is behind): a frame taken early makes way for the newest one that is done
+    /// by then, as on the default way, never for one that isn't, and never if the app asked for every frame to be shown.
+    #[test]
+    fn a_frame_taken_early_makes_way_for_newer_done_ones() {
+        let Some(dev) = crate::device::Device::create().map(Arc::new) else { return eprintln!("no Metal device") };
+        let main = Queue::create(&dev).unwrap();
+        let layer = CAMetalLayer::new();
+        layer.setDevice(Some(&dev.mtl));
+        let pq = PresentQueue::create(&main, &layer, true).unwrap();
+        let back = Arc::new(Texture::create(&dev, 4, 4, 28, crate::wire::M4DX_TEXTURE_RENDER_TARGET, 1, 1).unwrap());
+        let job = |n, sync_interval| Job { n, tl: n, prev_tl: n - 1, waits: Some(Vec::new()), back: back.clone(), sync_interval };
+        let mail = Mailbox::default();
+        let n = |j: &Option<Job>| j.as_ref().map(|j| j.n);
+        mail.st.lock().unwrap().jobs.extend([job(1, 0), job(2, 0), job(3, 0), job(4, 0)]);
+        let cur = take_newest(&pq, &mail, None);
+        assert_eq!(n(&cur), Some(1), "not done yet: taken early");
+        (1..=3).for_each(|v| pq.main_tl.complete(v));
+        assert_eq!(n(&take_newest(&pq, &mail, cur)), Some(3));
+        assert_eq!(mail.st.lock().unwrap().jobs.len(), 1, "4 isn't done");
+        pq.main_tl.complete(4);
+        assert_eq!(n(&take_newest(&pq, &mail, Some(job(3, 1)))), Some(3), "SyncInterval 1: shown");
+    }
+
+    /// Recorded for the early present: only Waits that no GPU work is known to end.
+    #[test]
+    fn frame_waits_are_the_ones_only_the_app_can_end() {
+        let Some(dev) = crate::device::Device::create().map(Arc::new) else { return eprintln!("no Metal device") };
+        let (q, other) = (Queue::create(&dev).unwrap(), Queue::create(&dev).unwrap());
+        let id = |q: &Queue| q as *const Queue as usize;
+        q.count_swapchain(true);
+        let f: Vec<_> = (0..6).map(|_| crate::device::Fence::create(&dev, 0).unwrap()).collect();
+        // 0: nothing signals it. 1: the other queue was asked for this value. 2: for a higher one (its Signal may stand behind
+        // this Wait). 3: this queue itself was. 4: as 1, but the gate let it go without knowing. 5: reached.
+        let _p = (f[1].gpu_promise(1, id(&other)), f[2].gpu_promise(2, id(&other)), f[3].gpu_promise(1, id(&q)), f[4].gpu_promise(1, id(&other)));
+        f[5].cpu_signal(1);
+        let mut st = q.lock_now();
+        assert!(Queue::take_frame_waits(&mut st).is_none(), "the first present: Waits before it weren't recorded");
+        let ev: Vec<_> = f.iter().map(|f| f.event()).collect();
+        for i in 0..6 {
+            q.wait_gpu_how(&mut st, &f[i], &ev[i], 1, i == 4);
+        }
+        let w = Queue::take_frame_waits(&mut st).unwrap();
+        let got: Vec<bool> = ev.iter().map(|e| w.iter().any(|(g, _)| std::ptr::eq(&**g, &**e))).collect();
+        assert_eq!(got, [true, false, true, true, true, false]);
+        assert!(Queue::take_frame_waits(&mut st).unwrap().is_empty(), "each Wait belongs to one frame");
+        drop(st);
+        f.iter().for_each(|f| f.cpu_signal(1));
+    }
+
+    #[test]
+    fn frame_waits_need_one_swapchain_and_end_with_it() {
+        let Some(dev) = crate::device::Device::create().map(Arc::new) else { return eprintln!("no Metal device") };
+        let q = Queue::create(&dev).unwrap();
+        let f = crate::device::Fence::create(&dev, 0).unwrap();
+        let take = || Queue::take_frame_waits(&mut q.lock_now()).map(|w| w.len());
+        let wait = |v| q.wait_gpu(&mut q.lock_now(), &f, &f.event(), v);
+        assert_eq!(take(), None, "no swapchain");
+        q.count_swapchain(true);
+        assert_eq!((take(), take()), (None, Some(0)));
+        // A second swapchain: neither one's present knows the frame's Waits.
+        q.count_swapchain(true);
+        wait(1);
+        assert_eq!((take(), take(), take()), (None, None, None));
+        // One left: known from its next present on.
+        q.count_swapchain(false);
+        wait(2);
+        assert_eq!(take(), None);
+        wait(3);
+        assert_eq!(take(), Some(1));
+        // None left: nothing is recorded, or kept.
+        q.count_swapchain(false);
+        wait(4);
+        assert_eq!(take(), None);
+        q.count_swapchain(true);
+        assert_eq!((take(), take()), (None, Some(0)));
+        f.cpu_signal(4);
+    }
+
+    #[test]
+    fn known_shown_needs_the_presents_own_commit_done() {
+        let Some(dev) = crate::device::Device::create() else { return };
+        let dev = Arc::new(dev);
+        let main = Queue::create(&dev).unwrap();
+        let layer = CAMetalLayer::new();
+        layer.setDevice(Some(&dev.mtl));
+        let pq = PresentQueue::create(&main, &layer, true).unwrap();
+        assert!(!pq.known_shown(1, 0));
+        pq.note_shown(1, 1);
+        pq.note_shown(2, 1); // skipped: no commit of its own
+        pq.note_shown(3, 2);
+        assert!(!pq.known_shown(1, 0));
+        assert!(pq.known_shown(1, 1) && pq.known_shown(2, 1));
+        assert!(!pq.known_shown(3, 1));
+        assert!(pq.known_shown(3, 5) && pq.known_shown(2, 0));
+    }
+
+    /// The app rewound the fence after the GPU had passed the Wait: the frame's end ends the wait.
+    #[test]
+    fn early_doesnt_hang_on_a_rewound_fence() {
+        let tl = Timeline::new(&event().0);
+        let waits = [(event(), 5)];
+        let t = tl.clone();
+        let th = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            t.complete(1);
+            t.complete(2);
+        });
+        assert!(may_commit(&tl, 2, 1, &waits, 3000));
+        th.join().unwrap();
+    }
 }

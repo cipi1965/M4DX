@@ -1068,6 +1068,13 @@ impl Fence {
         crate::gate::Look { reached, replaced, encoded, promise }
     }
 
+    /// Whether GPU work ends a Wait of `queue` for `value` on `event`: a signal that reaches it is encoded, or another queue was
+    /// asked for exactly this value. Not a promise of a higher one, nor `queue`'s own: that Signal may stand behind this very Wait.
+    pub(crate) fn wait_ends_on_gpu(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64, queue: usize) -> bool {
+        let l = self.gate_look(event, value);
+        !l.replaced && (l.encoded || l.promise.is_some_and(|p| p.owner != queue))
+    }
+
     /// M4DX_WAIT_GATE: whether `event` is still the fence's event and a queue has already encoded a GPU signal
     /// of at least `value` against it: a GPU wait for `value` then ends when that queue's earlier work does.
     pub fn gpu_promised(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) -> bool {

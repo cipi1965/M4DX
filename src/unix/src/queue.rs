@@ -64,6 +64,9 @@ pub enum DeferredOp {
 // SAFETY: fences and streams are only used by the queue's thread once queued.
 unsafe impl Send for DeferredOp {}
 
+/// A Wait for a shared event to reach a value.
+pub(crate) type SharedWait = (Mtl<ProtocolObject<dyn MTLSharedEvent>>, u64);
+
 pub struct QueueState {
     /// GPU timeline of this queue: value N is signalled after the Nth commit completes.
     timeline: Mtl<ProtocolObject<dyn MTLSharedEvent>>,
@@ -71,6 +74,11 @@ pub struct QueueState {
     tl: Arc<crate::gpuevent::Timeline>,
     /// A queue Wait was encoded after the last commit.
     waited: bool,
+    /// `M4DX_PRESENT_QUEUE=early`, `auto`: the app's Waits since the last Present that no GPU work was known to end when they were
+    /// encoded (`Fence::wait_ends_on_gpu`): only those can be stuck until the app signals. None: not recorded.
+    frame_waits: Option<Vec<SharedWait>>,
+    /// Swapchains with a window that present on this queue.
+    swapchains: u32,
     /// The next commit waits for `timeline` to reach this too (`Queue::order_across_wait`); 0: nothing to wait for.
     own_wait: u64,
     /// M4DX_GPU_EVENT: the last value `timeline` was signalled with (only for Signals that signal a fence's shared event).
@@ -392,7 +400,7 @@ impl Queue {
             enc: Encoder::create(device)?,
             deferred: Arc::new(Deferred::default()),
             idle: Default::default(),
-            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, own_wait: 0, tl_signalled: 0, next_value: 0, texinit: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: crate::tune::Cuts::new(crate::tune::on()), wait_probe: None, held: Vec::new() }),
+            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, frame_waits: None, swapchains: 0, own_wait: 0, tl_signalled: 0, next_value: 0, texinit: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: crate::tune::Cuts::new(crate::tune::on()), wait_probe: None, held: Vec::new() }),
         })
     }
 
@@ -521,8 +529,9 @@ impl Queue {
                 let mut st = self.lock_now();
                 match go {
                     crate::gate::Go::Gpu { ev, .. } if crate::gpuevent::waits() => self.wait_gpu_event(&mut st, &ev, v),
-                    crate::gate::Go::Gpu { .. } | crate::gate::Go::Encoded => self.wait_shared_event(&mut st, &f, &ev, v),
-                    crate::gate::Go::Reached | crate::gate::Go::Ungated => self.wait_gpu(&mut st, &f, &ev, v),
+                    crate::gate::Go::Gpu { .. } | crate::gate::Go::Encoded => self.wait_shared_event(&mut st, &f, &ev, v, false),
+                    crate::gate::Go::Reached => self.wait_gpu(&mut st, &f, &ev, v),
+                    crate::gate::Go::Ungated => self.wait_gpu_how(&mut st, &f, &ev, v, true),
                 }
             }
             DeferredOp::Present(sc, back, sync_interval) => {
@@ -541,16 +550,21 @@ impl Queue {
     /// The GPU side of ID3D12CommandQueue::Wait: later commits on this queue start after `event` (`f`'s current
     /// event) reaches `value`. Call with the queue state locked.
     pub fn wait_gpu(&self, st: &mut QueueState, f: &crate::device::Fence, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+        self.wait_gpu_how(st, f, event, value, false);
+    }
+
+    /// `ungated`: the gate let the Wait go without knowing what ends it (`frame_waits`).
+    pub(crate) fn wait_gpu_how(&self, st: &mut QueueState, f: &crate::device::Fence, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64, ungated: bool) {
         // A GPU signal of the value was issued on the fence's GPU event: wait there (free on Apple8).
         if let Some(ev) = crate::gpuevent::on().then(|| f.gpu_wait_event(event, value, self as *const Self as usize)).flatten() {
             self.wait_gpu_event(st, &ev, value);
             return;
         }
-        self.wait_shared_event(st, f, event, value);
+        self.wait_shared_event(st, f, event, value, ungated);
     }
 
     /// `wait_gpu` on the fence's shared event.
-    fn wait_shared_event(&self, st: &mut QueueState, f: &crate::device::Fence, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+    fn wait_shared_event(&self, st: &mut QueueState, f: &crate::device::Fence, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64, ungated: bool) {
         if crate::gpuevent::on() {
             crate::passlog::line(|| format!("Ws {value} {}", event.signaledValue()));
             f.note_shared_wait(event, value);
@@ -571,6 +585,9 @@ impl Queue {
         crate::queue_fuzz::trace::add(self as *const Self as usize, || format!("wait shared {:x} {value} (at {})", event as *const _ as *const u8 as usize & 0xffffff, event.signaledValue()));
         self.mtl.waitForEvent_value(ProtocolObject::from_ref(event), value);
         Self::hold(st, event, None);
+        if let Some(w) = st.frame_waits.as_mut().filter(|_| ungated || !f.wait_ends_on_gpu(event, value, self as *const Self as usize)) {
+            w.push((Mtl(event.retain()), value));
+        }
         if wait_check() {
             self.wait_check(st, f, event, value);
         }
@@ -670,6 +687,22 @@ impl Queue {
             }
             st.own_wait = st.next_value;
         }
+    }
+
+    /// The Waits (`frame_waits`) since the last Present that the CPU can't see reached yet. None: they aren't all known. That is
+    /// so at a swapchain's first Present and while the queue has several, whose frames share its Waits.
+    pub(crate) fn take_frame_waits(st: &mut QueueState) -> Option<Vec<SharedWait>> {
+        let one = st.swapchains == 1;
+        let mut w = std::mem::replace(&mut st.frame_waits, one.then(Vec::new)).filter(|_| one)?;
+        w.retain(|(ev, v)| ev.signaledValue() < *v);
+        Some(w)
+    }
+
+    /// A swapchain with a window was made on this queue, or is gone. The record starts again at the next Present.
+    pub(crate) fn count_swapchain(&self, made: bool) {
+        let mut st = self.lock_now();
+        st.swapchains = if made { st.swapchains + 1 } else { st.swapchains.saturating_sub(1) };
+        st.frame_waits = None;
     }
 
     /// The CPU's view of this queue's timeline (value N: the Nth commit has completed).
@@ -883,12 +916,19 @@ impl Queue {
     /// snapshot cost).
     pub fn end_and_commit_span(&self, st: &mut QueueState, cb: &ProtocolObject<dyn MTL4CommandBuffer>, slot: usize) {
         crate::timestamps::end(&cb);
-        self.commit_ended_span(st, &[cb], Some(slot));
+        self.commit_ended_span(st, &[cb], Some(slot), None);
+    }
+
+    /// `end_and_commit` of the present pass of the frame whose last commit is `after` (the app's queue, its timeline value):
+    /// M4DX_STATS measures how long after it the pass ran (`present_gap`). `slot`: as `end_and_commit_span`.
+    pub fn end_and_commit_present(&self, st: &mut QueueState, cb: &ProtocolObject<dyn MTL4CommandBuffer>, slot: Option<usize>, after: Option<(usize, u64)>) {
+        crate::timestamps::end(&cb);
+        self.commit_ended_span(st, &[cb], slot, after);
     }
 
     /// Commits ended command buffers, in order, with one commit call; then advances the timeline.
     fn commit_ended(&self, st: &mut QueueState, cbs: &[&ProtocolObject<dyn MTL4CommandBuffer>]) {
-        self.commit_ended_span(st, cbs, None)
+        self.commit_ended_span(st, cbs, None, None)
     }
 
     /// NULL_GPU: a command buffer with nothing in it. The last 256 stay alive, longer than any is in flight.
@@ -906,7 +946,7 @@ impl Queue {
         Some(cb)
     }
 
-    fn commit_ended_span(&self, st: &mut QueueState, cbs: &[&ProtocolObject<dyn MTL4CommandBuffer>], span: Option<usize>) {
+    fn commit_ended_span(&self, st: &mut QueueState, cbs: &[&ProtocolObject<dyn MTL4CommandBuffer>], span: Option<usize>, after: Option<(usize, u64)>) {
         if cbs.is_empty() {
             return;
         }
@@ -957,6 +997,7 @@ impl Queue {
             }
             let fb = unsafe { fb.as_ref() };
             crate::stats::gpu_span(fb.GPUStartTime(), fb.GPUEndTime());
+            crate::stats::gpu_end(who.0, who.1, fb.GPUEndTime(), after);
             if let Some(slot) = span {
                 crate::stats::add_time(slot, ((fb.GPUEndTime() - fb.GPUStartTime()).max(0.0) * 1e9) as u64);
             }
