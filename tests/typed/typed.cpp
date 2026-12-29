@@ -6,6 +6,8 @@
  *  - UAV RWBuffer<uint> (R32_UINT);
  *  - UAV RWStructuredBuffer<uint> with a counter resource (IncrementCounter).
  * Expect out[i] = in[4 + i] * 2, counter = 256, and every thread id present in the counted buffer.
+ * TYPED_OOB=1 runs typed_oob_cs.dxil instead: indices -4..-1 read 0 and write nothing, with both typed views at
+ * element TYPED_FIRST.
  * Usage: typedtest.exe <dir with typed_cs.dxil>
  */
 #include <windows.h>
@@ -43,8 +45,9 @@ static ID3D12Resource *buffer(ID3D12Device *dev, D3D12_HEAP_TYPE t, UINT64 size,
 int main(int argc, char **argv)
 {
     std::string dir = argc > 1 ? argv[1] : ".";
-    auto cs = read_file(dir + "/typed_cs.dxil");
-    if (cs.empty()) { std::printf("FAIL: cannot read typed_cs.dxil\n"); return 1; }
+    const bool oob = std::getenv("TYPED_OOB") != nullptr;
+    auto cs = read_file(dir + (oob ? "/typed_oob_cs.dxil" : "/typed_cs.dxil"));
+    if (cs.empty()) { std::printf("FAIL: cannot read the shader\n"); return 1; }
     ID3D12Device *dev; CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void **)&dev));
     D3D12_COMMAND_QUEUE_DESC qd = {}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     ID3D12CommandQueue *queue; CHECK(dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void **)&queue));
@@ -73,7 +76,7 @@ int main(int argc, char **argv)
     std::memset(m + 512, 0, 16); /* counter initial value */
     up->Unmap(0, nullptr);
     ID3D12Resource *in = buffer(dev, D3D12_HEAP_TYPE_DEFAULT, (N + 16) * 4);
-    ID3D12Resource *out = buffer(dev, D3D12_HEAP_TYPE_DEFAULT, N * 4, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ID3D12Resource *out = buffer(dev, D3D12_HEAP_TYPE_DEFAULT, (N + 16) * 4, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     ID3D12Resource *counted = buffer(dev, D3D12_HEAP_TYPE_DEFAULT, N * 4, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     ID3D12Resource *counter = buffer(dev, D3D12_HEAP_TYPE_DEFAULT, 4096, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     ID3D12Resource *rb = buffer(dev, D3D12_HEAP_TYPE_READBACK, 4096);
@@ -89,7 +92,7 @@ int main(int argc, char **argv)
     sv.Buffer.FirstElement = first; sv.Buffer.NumElements = N;
     dev->CreateShaderResourceView(in, &sv, h);
     D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {};
-    uv.Format = DXGI_FORMAT_R32_UINT; uv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER; uv.Buffer.NumElements = N;
+    uv.Format = DXGI_FORMAT_R32_UINT; uv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER; uv.Buffer.NumElements = N; uv.Buffer.FirstElement = oob ? first : 0;
     dev->CreateUnorderedAccessView(out, nullptr, &uv, { h.ptr + inc });
     D3D12_UNORDERED_ACCESS_VIEW_DESC cv = {};
     cv.Format = DXGI_FORMAT_UNKNOWN; cv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER; cv.Buffer.NumElements = N;
@@ -104,7 +107,7 @@ int main(int argc, char **argv)
     list->SetDescriptorHeaps(1, &heap);
     list->SetComputeRootDescriptorTable(0, heap->GetGPUDescriptorHandleForHeapStart());
     list->Dispatch(N / 64, 1, 1);
-    list->CopyBufferRegion(rb, 0, out, 0, N * 4);
+    list->CopyBufferRegion(rb, 0, out, oob ? (first - 4) * 4 : 0, N * 4);
     list->CopyBufferRegion(rb, 1024, counted, 0, N * 4);
     list->CopyBufferRegion(rb, 2048, counter, 0, 4);
     CHECK(list->Close());
@@ -117,6 +120,16 @@ int main(int argc, char **argv)
     if (WaitForSingleObject(ev, 5000) != WAIT_OBJECT_0) { std::printf("FAIL: timeout\n"); return 1; }
 
     CHECK(rb->Map(0, nullptr, (void **)&m));
+    if (oob) {
+        /* m[i]: element i - 4 of the output view; m[256 + i]: what thread i read at i - 4. */
+        UINT wrote = 0, read = 0, in_bounds = 0;
+        for (UINT i = 0; i < 4; i++) { wrote += m[i] != 0; read += m[256 + i] != 0; }
+        for (UINT i = 4; i < N; i++) in_bounds += m[i] != 7000 + i || m[256 + i] != 1000 + first + i - 4;
+        std::printf("below 0: %u of 4 reads not 0, %u of 4 writes landed; in bounds: %u wrong\n", read, wrote, in_bounds);
+        bool ok = !wrote && !read && !in_bounds;
+        std::printf("%s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
     UINT bad = 0;
     for (UINT i = 0; i < N; i++) bad += m[i] != (1000 + first + i) * 2;
     std::printf("typed: out[0] = %u (expect %u), %u of %u wrong\n", m[0], (1000 + first) * 2, bad, N);

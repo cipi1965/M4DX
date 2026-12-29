@@ -127,6 +127,10 @@ for m in reuse auto; do
   check tsordertest-merge-$m env $JOIN_NEEDS M4DX_TS_MERGE=$m "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
   check tsordertest-merge-$m-cb env $JOIN_NEEDS M4DX_TS_MERGE=$m M4DX_TS_MODE=cb "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
 done
+# Timestamps between the draws of one pass: no part of it that draws may read 0.
+check tspasstest "$RUN" "$T/tspasstest.exe" "Z:$ROOT/tests/triangle"
+check tspasstest-merge-auto env $JOIN_NEEDS M4DX_TS_MERGE=auto "$RUN" "$T/tspasstest.exe" "Z:$ROOT/tests/triangle"
+check tspasstest-merge-auto-cb env $JOIN_NEEDS M4DX_TS_MERGE=auto M4DX_TS_MODE=cb "$RUN" "$T/tspasstest.exe" "Z:$ROOT/tests/triangle"
 check readbacktest-noinline env M4DX_TS_INLINE=0 "$RUN" "$T/readbacktest.exe" "Z:$ROOT/tests/sync"
 check latencytest   "$RUN" "$T/latencytest.exe" "Z:$ROOT/tests/sync"
 check fenceevents   "$RUN" "$T/fenceevents.exe" 50
@@ -176,6 +180,9 @@ check layertest-passthru env M4DX_GS_PASSTHRU=1 "$RUN" "$T/layertest.exe" "Z:$RO
 check nullviewtest  "$RUN" "$T/nullviewtest.exe"
 check typedtest     "$RUN" "$T/typedtest.exe" "Z:$ROOT/tests/typed"
 check typedtest-unaligned env TYPED_FIRST=7 "$RUN" "$T/typedtest.exe" "Z:$ROOT/tests/typed"
+# Indices -4..-1 (0xffffffff is a common "none"): out of bounds, on aligned and unaligned views.
+check typedtest-oob env TYPED_OOB=1 "$RUN" "$T/typedtest.exe" "Z:$ROOT/tests/typed"
+check typedtest-oob-unaligned env TYPED_OOB=1 TYPED_FIRST=7 "$RUN" "$T/typedtest.exe" "Z:$ROOT/tests/typed"
 check bctest        "$RUN" "$T/bctest.exe" "Z:$ROOT/tests/bc"
 check packtest      "$RUN" "$T/packtest.exe" "Z:$ROOT/tests/pack"
 check gathertest    "$RUN" "$T/gathertest.exe" "Z:$ROOT/tests/gather"
@@ -192,6 +199,11 @@ check rtctest-forced env M4DX_RT_COMPRESS=3 M4DX_RT_COMPRESS_PROFILE="${TMPDIR:-
 # New targets read as zero (src/unix/src/texinit.rs); forced: RT+UAV ones created compressed.
 check zeroinittest  "$RUN" "$T/zeroinittest.exe"
 check zeroinittest-forced env M4DX_RT_COMPRESS=3 M4DX_RT_COMPRESS_PROFILE="${TMPDIR:-/tmp}/m4dx-zeroinittest.profile" "$RUN" "$T/zeroinittest.exe"
+# Every size-dependent resource released and recreated at another size in a running GPU-driven scene: same pictures as a fresh start.
+for m in committed placed; do
+  check "resizetest-$m" "$RUN" "$T/resizetest.exe" "Z:$ROOT/tests/resize" $m
+  check "resizetest-$m-forced" env M4DX_RT_COMPRESS=3 M4DX_RT_COMPRESS_PROFILE="${TMPDIR:-/tmp}/m4dx-resizetest.profile" "$RUN" "$T/resizetest.exe" "Z:$ROOT/tests/resize" $m
+done
 # RT_COMPRESS's feedback check with stripped SM 5.0 DXBC: a draw sampling its own render target is a feedback
 # target with M4DX_DXBC_BINDINGS (declarations) and without it (unresolved = any); with it, one sampling another
 # texture is not. A fresh profile per run.
