@@ -1259,6 +1259,11 @@ impl Fence {
         st.queued.push((value, epoch));
     }
 
+    /// Whether a queue was asked to signal at least `value` and its thread hasn't encoded that yet.
+    pub(crate) fn signal_called(&self, value: u64) -> bool {
+        self.lock().queued.iter().any(|&(v, _)| v >= value)
+    }
+
     pub fn dequeued(&self, value: u64) {
         let mut st = self.lock();
         // The newest of that value: the one of `asked`, the oldest, stays until the last of them is encoded.

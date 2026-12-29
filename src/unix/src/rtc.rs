@@ -441,6 +441,8 @@ pub fn flush(force: bool) {
 thread_local! {
     /// Twins can't be allocated on this thread.
     pub static NO_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Textures made on this thread are never candidates. Not by the environment: another test may have read it already.
+    pub static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A candidate texture's state (device::Texture::rtc).
@@ -481,6 +483,10 @@ fn compress(bits: u8, self_on: bool) -> bool {
 
 /// The decision for a texture about to be created with shape `s` (None: not a candidate or flag off).
 pub fn decide(dev: &ProtocolObject<dyn MTLDevice>, s: &TexShape) -> Option<Rtc> {
+    #[cfg(test)]
+    if OFF.get() {
+        return None;
+    }
     if !active(dev) || !candidate(s) {
         return None;
     }
