@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-//! `M4DX_WAIT_GATE` (default off; needs M4DX_ENCODE_ASYNC=queue, the default): ID3D12CommandQueue::Wait goes to the
+//! `M4DX_WAIT_GATE` (needs M4DX_ENCODE_ASYNC=queue, the default). `auto`, the default: off until the game calls a Wait that only
+//! the CPU can end (`arm`: with everything called before it on that queue encoded, its value is neither reached nor signalled
+//! by GPU work); that Wait and all later ones are gated. `1`: gated from the start, `0`: never.
+//!
+//! Why not from the start: HZD and Satisfactory never call such a Wait, so the gate has nothing to hold there (0 held in 24
+//! runs, 27-28 Dec 2026, M2 Pro) and only moves every Wait to the queue's thread. Hellblade calls about 90 a second.
+//!
+//! Gated: ID3D12CommandQueue::Wait goes to the
 //! queue's thread like Signal and ExecuteCommandLists, which holds it (and everything queued after it) on the CPU until
 //! the GPU can get past it without the CPU's help, and only then encodes the GPU wait.
 //!
@@ -17,7 +24,7 @@
 //! - an app thread has been blocked on the hold for `drain_grace`, waiting for this queue's thread (a synchronous
 //!   Present, a queue release, a Signal with a lower value): that thread may be the one that signals the value next.
 //!
-//! `M4DX_WAIT_GATE=1` is the above. For A/B runs, `=owner` lets a Wait go on any promise of the owner's, whatever is queued
+//! `auto` and `1` do the above: it holds a Wait only the CPU can end, and lets one on another queue's work go. For A/B runs, `=owner` lets a Wait go on any promise of the owner's, whatever is queued
 //! ahead of it, and `=hold` on none (every Wait whose value isn't reached or encoded is held).
 //!
 //! Measured before the second rule asked for more than the owner's thread not holding a Wait at that moment (M2 Pro, macOS
@@ -28,6 +35,7 @@
 //!
 //! Lock order: a queue's op queue, then `GATE`, then a fence.
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -47,23 +55,55 @@ enum Release {
     Never,
 }
 
-fn parse(v: Option<&str>) -> Option<Release> {
-    match v?.trim() {
-        "1" => Some(Release::Clear),
-        "owner" => Some(Release::Any),
-        "hold" => Some(Release::Never),
-        _ => None,
+/// The rule, and whether it holds from the start (else from the first Wait only the CPU can end).
+fn parse(v: Option<&str>) -> Option<(Release, bool)> {
+    match v.map(str::trim) {
+        Some("0") => None,
+        Some("owner") => Some((Release::Any, true)),
+        Some("hold") => Some((Release::Never, true)),
+        Some("1") => Some((Release::Clear, true)),
+        _ => Some((Release::Clear, false)),
     }
 }
 
 /// `M4DX_WAIT_GATE`. Read once.
-fn mode() -> Option<Release> {
-    static V: OnceLock<Option<Release>> = OnceLock::new();
+fn setting() -> Option<(Release, bool)> {
+    static V: OnceLock<Option<(Release, bool)>> = OnceLock::new();
     *V.get_or_init(|| parse(std::env::var("M4DX_WAIT_GATE").ok().as_deref()))
 }
 
+fn mode() -> Option<Release> {
+    setting().map(|s| s.0)
+}
+
+/// Whether Waits are or may become gated: Signals are numbered and wake held Waits.
 pub(crate) fn on() -> bool {
-    mode().is_some()
+    setting().is_some()
+}
+
+static ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a Wait called now is gated.
+pub(crate) fn active() -> bool {
+    setting().is_some_and(|s| s.1) || ARMED.load(Ordering::Acquire)
+}
+
+/// A Wait that no Signal called on a queue so far ends (`called`: one of at least its value isn't encoded yet).
+fn only_cpu<E>(l: &Look<E>, called: bool) -> bool {
+    !l.reached && !l.replaced && !l.encoded && l.promise.is_none() && !called
+}
+
+/// `auto`, not active yet: whether this Wait, with everything called before it on its queue encoded, starts the gate. It never
+/// stops again: a game that does this does it all the time, and a Wait on the caller's thread would have to get past the held ones.
+/// Waits before it need no entry in `GATE`: each was reached or had its Signal called.
+pub(crate) fn arm(f: &Fence, ev: &ProtocolObject<dyn MTLSharedEvent>, value: u64) -> bool {
+    if !on() || !only_cpu(&f.gate_look(ev, value), f.signal_called(value)) {
+        return false;
+    }
+    if !ARMED.swap(true, Ordering::AcqRel) {
+        eprintln!("m4dx: this game's queues wait for the CPU: such Waits are held on the queue's thread from now on (M4DX_WAIT_GATE)");
+    }
+    true
 }
 
 /// How long an app thread waits for a queue's thread to finish before that thread stops holding Waits. Holds that end by
@@ -413,12 +453,24 @@ mod tests {
 
     #[test]
     fn modes() {
-        assert_eq!(parse(None), None);
+        assert_eq!(parse(None), Some((Release::Clear, false)));
         assert_eq!(parse(Some("0")), None);
-        assert_eq!(parse(Some("")), None);
-        assert_eq!(parse(Some(" 1 ")), Some(Release::Clear));
-        assert_eq!(parse(Some("owner")), Some(Release::Any));
-        assert_eq!(parse(Some("hold")), Some(Release::Never));
+        assert_eq!(parse(Some("")), Some((Release::Clear, false)));
+        assert_eq!(parse(Some("auto")), Some((Release::Clear, false)));
+        assert_eq!(parse(Some(" 1 ")), Some((Release::Clear, true)));
+        assert_eq!(parse(Some("owner")), Some((Release::Any, true)));
+        assert_eq!(parse(Some("hold")), Some((Release::Never, true)));
+    }
+
+    /// `auto` starts on a Wait nobody but the CPU can end, and on no other.
+    #[test]
+    fn what_starts_auto() {
+        let l = |reached, replaced, encoded, promised: bool| Look { reached, replaced, encoded, promise: promised.then_some(Promise { owner: 1, seq: 1, ev: 0usize }) };
+        assert!(only_cpu(&l(false, false, false, false), false));
+        assert!(!only_cpu(&l(false, false, false, false), true), "a Signal called, not encoded, on a fence without a GPU event");
+        for i in 0..4 {
+            assert!(!only_cpu(&l(i == 0, i == 1, i == 2, i == 3), false), "{i}");
+        }
     }
 
     /// Hellblade's shape. The direct queue's thread is still encoding and holds nothing yet.

@@ -127,6 +127,10 @@ for m in reuse auto; do
   check tsordertest-merge-$m env $JOIN_NEEDS M4DX_TS_MERGE=$m "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
   check tsordertest-merge-$m-cb env $JOIN_NEEDS M4DX_TS_MERGE=$m M4DX_TS_MODE=cb "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
 done
+# Timestamps between the draws of one pass: no part of it that draws may read 0.
+check tspasstest "$RUN" "$T/tspasstest.exe" "Z:$ROOT/tests/triangle"
+check tspasstest-merge-auto env $JOIN_NEEDS M4DX_TS_MERGE=auto "$RUN" "$T/tspasstest.exe" "Z:$ROOT/tests/triangle"
+check tspasstest-merge-auto-cb env $JOIN_NEEDS M4DX_TS_MERGE=auto M4DX_TS_MODE=cb "$RUN" "$T/tspasstest.exe" "Z:$ROOT/tests/triangle"
 check readbacktest-noinline env M4DX_TS_INLINE=0 "$RUN" "$T/readbacktest.exe" "Z:$ROOT/tests/sync"
 check latencytest   "$RUN" "$T/latencytest.exe" "Z:$ROOT/tests/sync"
 check fenceevents   "$RUN" "$T/fenceevents.exe" 50
@@ -134,12 +138,15 @@ check fenceevents-gate env M4DX_WAIT_GATE=1 M4DX_WAIT_CHECK=1 "$RUN" "$T/fenceev
 # A queue Wait unresolved for 6 s: Metal 4 drops queue waits after ~4 s, so it needs M4DX_WAIT_GATE
 # (research/gpu_wait_contention.md); without it the test fails.
 check longwait-gate env M4DX_WAIT_GATE=1 "$RUN" "$T/longwait.exe" 6
+check longwait      env -u M4DX_WAIT_GATE "$RUN" "$T/longwait.exe" 6
 # The Wait patterns of Hellblade (cpu) and Satisfactory (cross), and a Present that drains a queue holding a Wait the same
-# thread signals next, with the gate off and on.
+# thread signals next, with the gate off, on, and by itself: that starts for the CPU's Waits and not for Waits between queues.
 for m in cpu cross present; do
   n=200; [ $m = present ] && n=30
-  check "gatepatterns-$m"      "$RUN" "$T/gatepatterns.exe" $m $n
+  check "gatepatterns-$m"      env M4DX_WAIT_GATE=0 "$RUN" "$T/gatepatterns.exe" $m $n
   check "gatepatterns-$m-gate" env M4DX_WAIT_GATE=1 "$RUN" "$T/gatepatterns.exe" $m $n
+  starts=1; [ $m = cross ] && starts=0
+  check "gatepatterns-$m-auto" bash -c 'o=$("${@:2}" 2>&1); r=$?; echo "$o"; n=$(grep -c "queues wait for the CPU" <<< "$o"); echo "started $n, expected $0"; [ $r = 0 ] && [ "$n" = "$0" ]' $starts - env -u M4DX_WAIT_GATE "$RUN" "$T/gatepatterns.exe" $m $n
 done
 check fencelat      "$RUN" "$T/fencelat.exe" 8 20
 check latencytest-presentasync env M4DX_PRESENT_ASYNC=1 "$RUN" "$T/latencytest.exe" "Z:$ROOT/tests/sync"
@@ -188,6 +195,11 @@ check rtctest-forced env M4DX_RT_COMPRESS=3 M4DX_RT_COMPRESS_PROFILE="${TMPDIR:-
 # New targets read as zero (src/unix/src/texinit.rs); forced: RT+UAV ones created compressed.
 check zeroinittest  "$RUN" "$T/zeroinittest.exe"
 check zeroinittest-forced env M4DX_RT_COMPRESS=3 M4DX_RT_COMPRESS_PROFILE="${TMPDIR:-/tmp}/m4dx-zeroinittest.profile" "$RUN" "$T/zeroinittest.exe"
+# Every size-dependent resource released and recreated at another size in a running GPU-driven scene: same pictures as a fresh start.
+for m in committed placed; do
+  check "resizetest-$m" "$RUN" "$T/resizetest.exe" "Z:$ROOT/tests/resize" $m
+  check "resizetest-$m-forced" env M4DX_RT_COMPRESS=3 M4DX_RT_COMPRESS_PROFILE="${TMPDIR:-/tmp}/m4dx-resizetest.profile" "$RUN" "$T/resizetest.exe" "Z:$ROOT/tests/resize" $m
+done
 # RT_COMPRESS's feedback check with stripped SM 5.0 DXBC: a draw sampling its own render target is a feedback
 # target with M4DX_DXBC_BINDINGS (declarations) and without it (unresolved = any); with it, one sampling another
 # texture is not. A fresh profile per run.

@@ -49,7 +49,7 @@
 //! (DEFERRED). So the jobs, batches and supersedes come out as with one encode thread.
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use objc2::runtime::ProtocolObject;
@@ -183,6 +183,8 @@ pub fn inline() -> bool {
 ///   stood between the two lists' draws. A timestamp makes everything after it wait, so a pass cut there costs the store, the
 ///   load and the overlap of the next pass's vertex work with this one's pixels; one cut at a bare list end keeps the overlap,
 ///   and joining it can cost more than the store and load (Artisan). M4DX_EI_CARRY is ignored.
+///   A held timestamp gets its share of the time from the stamp before the pass to the pass's end, by the draws recorded before it (`Part`), so
+///   a pair around some draws of a pass doesn't read 0. Where that isn't possible the timestamp ends the pass (`may_hold`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Merge {
     Off,
@@ -213,6 +215,45 @@ pub fn merge() -> Merge {
 thread_local! {
     /// M4DX_TS_MERGE: (command buffer, slot) of the last stamp on this thread, while no GPU work was encoded after it.
     static LAST: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    /// The same, whatever was encoded after it.
+    static PREV: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// A stamp's own write was encoded: `LAST` and `PREV`.
+fn stamped(cb: usize, slot: usize) {
+    LAST.with(|l| l.set(Some((cb, slot))));
+    PREV.with(|l| l.set(Some((cb, slot))));
+}
+
+/// The GPU read a held timestamp's entry before the CPU had its value: such a reader gets the pass's end for all of them.
+static GPU_READER: AtomicBool = AtomicBool::new(false);
+
+/// Whether a timestamp may leave the open render pass of `cb` going. `Auto`: only if it can get a value of its own, which takes an earlier stamp in the
+/// command buffer and a CPU that works the value out (`Part`).
+pub fn may_hold(m: Merge, cb: &ProtocolObject<dyn MTL4CommandBuffer>) -> bool {
+    match m {
+        Merge::Pass => true,
+        Merge::Auto => cpu_mode() && !GPU_READER.load(Ordering::Relaxed) && PREV.with(|l| l.get()).is_some_and(|l| l.0 == key(cb)),
+        _ => false,
+    }
+}
+
+/// Where in a render pass a timestamp was held: after `at` of its draws. `from`: the slot of the last stamp before the pass.
+#[derive(Clone)]
+struct Part {
+    from: usize,
+    at: u32,
+    /// The pass's draws, set when it ends.
+    total: Arc<AtomicU32>,
+}
+
+/// The value after `at` of `total` draws of a pass that ended at `end`, the stamp before it being `from`: every draw counts the same. Never before
+/// `from` nor after `end`, and later for more draws, so timestamps stay in order.
+fn split(from: u64, end: u64, at: u32, total: u32) -> u64 {
+    if from == 0 || from >= end || at >= total {
+        return end;
+    }
+    from + ((end - from) as u128 * at as u128 / total as u128) as u64
 }
 
 #[cfg(test)]
@@ -236,11 +277,15 @@ pub struct Held {
     cb: usize,
     slot: usize,
     ts: *const Timestamps,
+    /// `Part::from` and `Part::total`.
+    from: Option<usize>,
+    total: Arc<AtomicU32>,
 }
 
 impl Held {
-    /// Writes the stamp at the end of the pass (the caller ends `enc` right after).
-    pub fn write(self, enc: &ProtocolObject<dyn MTL4RenderCommandEncoder>) {
+    /// Writes the stamp at the end of the pass, which has `draws` draws (the caller ends `enc` right after).
+    pub fn write(self, enc: &ProtocolObject<dyn MTL4RenderCommandEncoder>, draws: u32) {
+        self.total.store(draws, Ordering::Relaxed);
         unsafe { &*self.ts }.stamp_in(self.cb, InlineEnc::Render(enc), self.slot);
     }
 }
@@ -370,6 +415,7 @@ pub fn begin(cb: &ProtocolObject<dyn MTL4CommandBuffer>) {
         // Left by a command buffer dropped before its end on this thread.
         DEFER.with(|d| d.borrow_mut().clear());
         work();
+        PREV.with(|l| l.set(None));
     }
     if cpu_mode() && OPEN.load(Ordering::Relaxed) != 0 {
         cpu_forget(k);
@@ -512,7 +558,7 @@ impl Timestamps {
             InlineEnc::Render(e) => unsafe { e.writeTimestampWithGranularity_afterStage_intoHeap_atIndex(MTL4TimestampGranularity::Precise, MTLRenderStages::Fragment, &self.heap, slot) },
         }
         crate::stats::count(crate::stats::TS_INLINE, 1);
-        LAST.with(|l| l.set(Some((cb, slot))));
+        stamped(cb, slot);
     }
 
     /// M4DX_TS_MERGE: no GPU work was encoded in `cb` since the last stamp: the entry gets that stamp's value. False: there
@@ -525,11 +571,20 @@ impl Timestamps {
         self.wrote(cb, slot, dst, offset).map(|_| true)
     }
 
-    /// M4DX_TS_MERGE=pass: a timestamp while a render pass is open, which goes on. `held`: the pass's, if it has one already.
-    pub fn hold(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, held: &mut Option<Held>, dst: &Arc<Buffer>, offset: u64) -> Result<(), &'static str> {
-        let h = held.get_or_insert_with(|| Held { cb: key(cb), slot: self.next.fetch_add(1, Ordering::Relaxed) % SLOTS, ts: self });
+    /// M4DX_TS_MERGE=pass or auto: a timestamp while a render pass is open, after `at` of its draws; the pass goes on. `held`: the pass's, if it has one
+    /// already.
+    pub fn hold(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, held: &mut Option<Held>, at: u32, dst: &Arc<Buffer>, offset: u64) -> Result<(), &'static str> {
+        let h = held.get_or_insert_with(|| Held {
+            cb: key(cb),
+            slot: self.next.fetch_add(1, Ordering::Relaxed) % SLOTS,
+            ts: self,
+            // Nothing is stamped while a pass is open: this is the last one before it.
+            from: if merge() == Merge::Auto { PREV.with(|l| l.get()).filter(|l| l.0 == key(cb)).map(|l| l.1) } else { None },
+            total: Arc::new(AtomicU32::new(0)),
+        });
         crate::stats::count(crate::stats::TS_HELD, 1);
-        self.wrote(cb, h.slot, dst, offset).map(|_| ())
+        let part = h.from.map(|from| Part { from, at, total: h.total.clone() });
+        self.wrote_part(cb, h.slot, part, dst, offset).map(|_| ())
     }
 
     /// `write_in` into an encoder that stays open with no work in it yet (M4DX_ENC_FOLD's ExecuteCommandLists
@@ -551,18 +606,22 @@ impl Timestamps {
         }
         let slot = self.next.fetch_add(1, Ordering::Relaxed) % SLOTS;
         DEFER.with(|d| d.borrow_mut().push(Deferred { cb: key(cb), slot, ts: self }));
-        LAST.with(|l| l.set(Some((key(cb), slot))));
+        stamped(key(cb), slot);
         self.wrote(cb, slot, dst, offset).map(|_| ())
     }
 
     /// The bookkeeping of a timestamp just written into `slot` in `cb` for the entry at `dst` + `offset`.
     fn wrote(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, slot: usize, dst: &Arc<Buffer>, offset: u64) -> Result<bool, &'static str> {
+        self.wrote_part(cb, slot, None, dst, offset)
+    }
+
+    fn wrote_part(&self, cb: &ProtocolObject<dyn MTL4CommandBuffer>, slot: usize, part: Option<Part>, dst: &Arc<Buffer>, offset: u64) -> Result<bool, &'static str> {
         crate::calls::n(crate::calls::K::TimestampWrite, 1);
         if cpu_mode() {
-            let op = Op::Stamp { cb: key(cb), dst: dst.clone(), offset, slot, ts: self };
-            if let Some(Op::Stamp { cb, dst, offset, slot, ts }) = spec_push(op) {
+            let op = Op::Stamp { cb: key(cb), dst: dst.clone(), offset, at: Slot { slot, ts: self, part } };
+            if let Some(Op::Stamp { cb, dst, offset, at }) = spec_push(op) {
                 let mut c = cpu_lock();
-                c.stamp(cb, &dst, offset, slot, ts);
+                c.stamp(cb, &dst, offset, at);
                 c.update_live();
             }
             return Ok(false);
@@ -668,17 +727,34 @@ impl Batch {
     }
 }
 
-/// A query heap entry whose latest timestamp is only in the counter heap (cpu mode).
-struct Owed {
+/// Where a timestamp's value is found once its command buffer completed.
+#[derive(Clone)]
+struct Slot {
     slot: usize,
     ts: *const Timestamps,
+    part: Option<Part>,
+}
+
+impl Slot {
+    fn read(&self) -> u64 {
+        let v = resolve_slot(self.ts, self.slot);
+        match &self.part {
+            Some(p) => split(resolve_slot(self.ts, p.from), v, p.at, p.total.load(Ordering::Relaxed)),
+            None => v,
+        }
+    }
+}
+
+/// A query heap entry whose latest timestamp is only in the counter heap (cpu mode).
+struct Owed {
+    at: Slot,
     batch: Arc<Batch>,
     /// Read on the CPU once `batch` completed (the slot may be reused after that).
     value: Option<u64>,
 }
 
 enum Src {
-    Slot(usize, *const Timestamps),
+    Slot(Slot),
     Value(u64),
 }
 
@@ -752,13 +828,13 @@ impl CpuState {
     }
 
     /// A timestamp written into `slot` in command buffer `cb` for the query heap entry at `dst` + `offset`.
-    fn stamp(&mut self, cb: usize, dst: &Arc<Buffer>, offset: u64, slot: usize, ts: *const Timestamps) {
+    fn stamp(&mut self, cb: usize, dst: &Arc<Buffer>, offset: u64, at: Slot) {
         let batch = self.batch_of(cb);
         let e = self.owed.entry(Arc::as_ptr(dst) as usize).or_insert_with(|| (Arc::downgrade(dst), BTreeMap::new()));
         if !e.0.ptr_eq(&Arc::downgrade(dst)) {
             *e = (Arc::downgrade(dst), BTreeMap::new());
         }
-        let prev = e.1.insert(offset, Owed { slot, ts, batch: batch.clone(), value: None });
+        let prev = e.1.insert(offset, Owed { at, batch: batch.clone(), value: None });
         if prev.is_none_or(|p| p.value.is_some()) {
             self.unresolved += 1;
         }
@@ -795,7 +871,7 @@ impl CpuState {
                 let e = &m[o];
                 let src = match e.value {
                     Some(v) => Src::Value(v),
-                    None => Src::Slot(e.slot, e.ts),
+                    None => Src::Slot(e.at.clone()),
                 };
                 JobWrite { dst: dst.clone(), off: dst_offset + (o - src_offset), src, mask: 0xff }
             })
@@ -909,7 +985,7 @@ pub fn drain() {
                 if !b.reached() {
                     return true;
                 }
-                o.value = Some(resolve_slot(o.ts, o.slot));
+                o.value = Some(o.at.read());
                 n += 1;
                 false
             });
@@ -936,9 +1012,9 @@ pub fn drain() {
                     if w.mask == 0 || w.dst.cpu_ptr == 0 {
                         continue;
                     }
-                    let v = match w.src {
-                        Src::Value(v) => v,
-                        Src::Slot(s, ts) => resolve_slot(ts, s),
+                    let v = match &w.src {
+                        Src::Value(v) => *v,
+                        Src::Slot(s) => s.read(),
                     }
                     .to_le_bytes();
                     let p = (w.dst.cpu_ptr + w.off) as *mut u8;
@@ -1049,8 +1125,8 @@ pub fn cpu_copy(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &Arc<Buffer>, s
     let mut cleared = 0;
     for o in &hits {
         let e = map.remove(o).unwrap();
-        ts_ptr = e.ts;
-        let ts = unsafe { &*e.ts };
+        ts_ptr = e.at.ts;
+        let ts = unsafe { &*e.at.ts };
         items.push(match e.value {
             Some(v) => {
                 let slot = ts.next.fetch_add(1, Ordering::Relaxed) % SLOTS;
@@ -1059,7 +1135,10 @@ pub fn cpu_copy(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &Arc<Buffer>, s
             }
             None => {
                 cleared += 1;
-                Item::Stamp { slot: e.slot, dst: src.clone(), offset: *o }
+                if e.at.part.is_some() && !GPU_READER.swap(true, Ordering::Relaxed) {
+                    eprintln!("m4dx: this game's GPU reads its timestamps: they end render passes again (M4DX_TS_MERGE=auto)");
+                }
+                Item::Stamp { slot: e.at.slot, dst: src.clone(), offset: *o }
             }
         });
     }
@@ -1072,7 +1151,7 @@ pub fn cpu_copy(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &Arc<Buffer>, s
 
 /// What a helper thread's chunk does to the cpu-mode state, in recording order (module comment).
 enum Op {
-    Stamp { cb: usize, dst: Arc<Buffer>, offset: u64, slot: usize, ts: *const Timestamps },
+    Stamp { cb: usize, dst: Arc<Buffer>, offset: u64, at: Slot },
     /// A ResolveQueryData that saw the owed entries `hits` in its source range: a CPU job if there are
     /// any (only READBACK copies with aligned entries get here: others give the chunk back).
     Read { cb: usize, src: Arc<Buffer>, src_offset: u64, dst: Arc<Buffer>, dst_offset: u64, size: u64, hits: Vec<u64> },
@@ -1163,7 +1242,7 @@ pub fn spec_apply(log: Option<SpecLog>) -> bool {
     }
     for op in ops {
         match op {
-            Op::Stamp { cb, dst, offset, slot, ts } => c.stamp(cb, &dst, offset, slot, ts),
+            Op::Stamp { cb, dst, offset, at } => c.stamp(cb, &dst, offset, at),
             Op::Read { cb, src, src_offset, dst, dst_offset, size, hits } => {
                 if !hits.is_empty() {
                     c.job(cb, &src, src_offset, &dst, dst_offset, size, &hits);
@@ -1192,6 +1271,21 @@ mod tests {
         for v in ["", "0", "1", "on"] {
             assert_eq!(parse_merge(v), Merge::Off);
         }
+    }
+
+    #[test]
+    fn a_pass_is_split_by_its_draws() {
+        assert_eq!(split(1000, 2000, 1, 4), 1250);
+        assert_eq!(split(1000, 2000, 3, 4), 1750);
+        // Before the first draw, after the last one, and what can't be split.
+        assert_eq!(split(1000, 2000, 0, 4), 1000);
+        assert_eq!(split(1000, 2000, 4, 4), 2000);
+        for (from, end, at, total) in [(0, 2000, 1, 4), (2000, 2000, 1, 4), (3000, 2000, 1, 4), (1000, 2000, 0, 0)] {
+            assert_eq!(split(from, end, at, total), end);
+        }
+        // Real tick counts don't overflow, and the order holds.
+        let t = |at| split(u64::MAX - 40_000_000, u64::MAX, at, 3000);
+        assert!((0..3000).all(|n| t(n) < t(n + 1)));
     }
 
     #[test]
