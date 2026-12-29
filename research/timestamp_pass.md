@@ -68,6 +68,16 @@ In both saves: every one written, none 0, none out of order (megabase 1718, firs
 a list inside a merged pass reads 0 time, the whole-frame order stays. **A game that measures one part of a pass with a pair of timestamps reads exactly 0 for it**, and the
 first pair gets the whole time. One that divides by it or steers quality by it gets a wrong number. That alone makes it opt-in.
 
+**`auto` gives them values of their own since 2026-12-28.** A timestamp held in a pass gets its share of the time from the last stamp before the pass to the pass's end,
+by the draws recorded before it, each counted the same (`timestamps.rs` `Part`). That is an estimate, not a measurement: the order is right, a part that draws never reads 0, and
+the parts add up to the real time from the stamp before the pass to its end. Where no estimate is possible the timestamp ends the pass as without the switch: no earlier stamp in
+the command buffer, `M4DX_TS_MODE=cb`, and in a game whose GPU reads the entries (from the first such read on; one line in the log). `tspasstest` checks all three; with the older `pass`
+it fails in 29 of 30 runs (M5 Max, macOS 27.2.1).
+
+Megabase again with these commits' predecessor, 6 starts of 45 s per arm, `auto` against off (M2 Pro, macOS 27.2.1, build 42a9a51, run-satisfactory-20261228-051751): fps 49.6 -> 52.2
+(+5.2 % +- 1.2), GPU cycles per frame -9.9 % +- 3.2; frames never shown per minute 2.7 -> 2.0, frames over 33.4 ms 0.16 % -> 0.15 %. The late pictures of the live table above are gone, also
+without `M4DX_PRESENT_WAKE=event`.
+
 The sections below are in the order of the work; numbers there without a note were taken without #360's switches.
 
 ## Why passes still ended with `M4DX_TS_INLINE`

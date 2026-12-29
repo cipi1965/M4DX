@@ -474,8 +474,11 @@ fn on_the_gpu(which: Cases) {
         }
         for (name, lists, want) in [
             ("EI | EI", [ei.clone(), ei.clone()], 0),
-            ("EI, timestamp | EI", [[ei.clone(), stamp.clone()].concat(), ei.clone()], 1),
-            ("EI | timestamp, EI", [ei.clone(), [stamp.clone(), ei.clone()].concat()], 1),
+            // No stamp before the pass, so the one in it couldn't get a value of its own: it ends the pass.
+            ("EI, timestamp | EI", [[ei.clone(), stamp.clone()].concat(), ei.clone()], 0),
+            ("EI | timestamp, EI", [ei.clone(), [stamp.clone(), ei.clone()].concat()], 0),
+            ("timestamp, EI, timestamp | EI", [[stamp.clone(), ei.clone(), stamp.clone()].concat(), ei.clone()], 1),
+            ("timestamp, EI | timestamp, EI", [[stamp.clone(), ei.clone()].concat(), [stamp.clone(), ei.clone()].concat()], 1),
             ("timestamp, EI | EI, timestamp", [[stamp.clone(), ei.clone()].concat(), [ei.clone(), stamp.clone()].concat()], 0),
             ("EI, timestamp, EI | EI", [[ei.clone(), stamp.clone(), ei.clone()].concat(), ei.clone()], 0),
         ] {

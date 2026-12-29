@@ -5692,11 +5692,11 @@ impl Encoder {
                 crate::passlog::ev(|| "J r".to_string());
                 return Ok(true);
             }
-            let held = if it.enc.is_some() { Some((&mut it.held, &mut it.stamped)) } else { it.carry.as_mut().map(|k| (&mut k.held, &mut k.stamped)) };
-            if let (crate::timestamps::Merge::Pass | crate::timestamps::Merge::Auto, None, Some((held, stamped))) = (merge, &it.cenc, held) {
+            let held = if it.enc.is_some() { Some((&mut it.held, &mut it.stamped, it.pl_draws)) } else { it.carry.as_mut().map(|k| (&mut k.held, &mut k.stamped, k.draws)) };
+            if let (true, None, Some((held, stamped, draws))) = (crate::timestamps::may_hold(merge, cb), &it.cenc, held) {
                 *stamped = true;
                 crate::passlog::ev(|| "J h".to_string());
-                ts.hold(cb, held, dst, offset)?;
+                ts.hold(cb, held, draws, dst, offset)?;
                 #[cfg(test)]
                 JOINS.set((JOINS.get().0, JOINS.get().1 + 1));
                 return Ok(true);
@@ -6709,7 +6709,7 @@ impl Carry {
         crate::stats::pass_end(crate::stats::PASS_END_LIST);
         crate::passlog::ev(|| format!("r {} {}", self.draws, crate::stats::pass_end_name(crate::stats::PASS_END_LIST)));
         if let Some(h) = self.held.take() {
-            h.write(&self.enc);
+            h.write(&self.enc, self.draws);
         }
         resolve_stores(&self.enc, std::mem::take(&mut self.dstore), scan, pos, undef);
         self.sync.end(ProtocolObject::from_ref(&*self.enc), Sync::RENDER);
@@ -6953,7 +6953,7 @@ impl Interp {
             crate::passlog::ev(|| format!("r {} {}", self.pl_draws, crate::stats::pass_end_name(self.op)));
             let t = crate::stats::ops_enabled().then(std::time::Instant::now);
             if let Some(h) = self.held.take() {
-                h.write(&e);
+                h.write(&e, self.pl_draws);
             }
             if !self.dstore.is_empty() {
                 resolve_stores(&e, std::mem::take(&mut self.dstore), &self.scan, self.pos, &mut self.undef);
