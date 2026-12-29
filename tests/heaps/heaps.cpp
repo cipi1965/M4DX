@@ -7,6 +7,7 @@
  *     CopyResource texture -> texture, texture -> buffer into a placed readback buffer;
  *     every texel checked on the CPU.
  *  4. 1D / 3D / cube / cube-array / 2D-array textures and their SRVs (non-null descriptors).
+ *  5. A write-watch buffer released while a queue still has work: its memory stays mapped until that work is done.
  */
 #include <windows.h>
 #include <d3d12.h>
@@ -208,6 +209,55 @@ int main()
         if (t) t->GetDesc(&got);
         std::printf("  %-20s create 0x%08lx, mips %u, view id %s\n", cases[i].name, (unsigned long)hr, got.MipLevels, view_id ? "set" : "NULL");
         EXPECT(SUCCEEDED(hr) && view_id != 0);
+    }
+
+    /* A released write-watch buffer: Metal's buffer over its pages waits for the queue, so the pages have to. */
+    {
+        auto watched = [&](void **mapped) {
+            D3D12_HEAP_PROPERTIES hp = {};
+            hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+            D3D12_RESOURCE_DESC d = buf_desc(65536);
+            ID3D12Resource *b = nullptr;
+            if (SUCCEEDED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource), (void **)&b)))
+                b->Map(0, nullptr, mapped);
+            return b;
+        };
+        auto state = [](void *p) {
+            MEMORY_BASIC_INFORMATION i = {};
+            VirtualQuery(p, &i, sizeof(i));
+            return i.State;
+        };
+        ID3D12CommandQueue *q; CHECK(dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void **)&q));
+        ID3D12Fence *gate; CHECK(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&gate));
+        ID3D12CommandAllocator *a; CHECK(dev->CreateCommandAllocator(qd.Type, __uuidof(ID3D12CommandAllocator), (void **)&a));
+        ID3D12GraphicsCommandList *l; CHECK(dev->CreateCommandList(0, qd.Type, a, nullptr, __uuidof(ID3D12GraphicsCommandList), (void **)&l));
+        CHECK(l->Close());
+        void *p = nullptr, *p2 = nullptr;
+        ID3D12Resource *b = watched(&p);
+        EXPECT(b && p);
+        /* The list behind the gate doesn't use the buffer, and nothing reads the memory on the GPU. */
+        q->Wait(gate, 1);
+        ID3D12CommandList *ls[] = { l };
+        q->ExecuteCommandLists(1, ls);
+        q->Signal(gate, 2);
+        b->Release();
+        if (state(p) != MEM_COMMIT) {
+            std::printf("FAIL: a write-watch buffer's memory went while the GPU had work left\n");
+            std::fflush(stdout);
+            ExitProcess(1); /* the gate stays shut: no GPU work runs with the memory gone */
+        }
+        gate->Signal(1);
+        CHECK(gate->SetEventOnCompletion(2, nullptr));
+        /* Freed when the next such buffer comes, once the GPU is done (its report may take a moment). */
+        bool freed = false;
+        for (int i = 0; i < 100 && !freed; i++) {
+            Sleep(10);
+            ID3D12Resource *b2 = watched(&p2);
+            freed = p2 == p || state(p) != MEM_COMMIT;
+            b2->Release();
+        }
+        EXPECT(freed);
+        l->Release(); a->Release(); gate->Release(); q->Release();
     }
 
     std::printf("%s (%d failures)\n", failures ? "FAIL" : "PASS", failures);

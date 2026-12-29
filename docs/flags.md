@@ -107,7 +107,7 @@ To go back to the default, remove the flag. Where the grid says "any value", eve
 | `M4DX_MACVIEW` | auto, macdrv, appkit | auto | How the picture gets into the Wine window | Only if the window stays black | #251, 2026-12-06 |
 | `M4DX_PRESENT_PACE` | 1, 0 | 1 | Holds a game with V-sync to the display's rate even when the window is hidden | 0 lets a hidden game run at full power | #260, 2026-12-18 |
 | `M4DX_PRESENT_QUEUE` | thread, inline, 0 | thread | Shows pictures from a thread of its own. `inline`: from the game's thread. 0: the old way | 0 can hold a game to a fraction of the display's rate | #314, 2026-12-13 |
-| `M4DX_WAIT_GATE` | 0, 1, owner, hold | 0 | Holds a queue's wait on the processor until the GPU can get past it | Mixed: about 4 % faster in one game, 15 % slower in another | #257, 2026-12-07 |
+| `M4DX_WAIT_GATE` | auto, 0, 1, owner, hold | auto | Holds a queue's wait on the processor if only the processor can end it; a wait for another queue's work goes to the GPU at once. `auto` starts this when a game makes the first such wait, and changes nothing in other games. `1`: from the start | 0 if a game stutters. `owner`, `hold`: for measuring; `hold` holds every wait, about 4 % faster in one game, 10 to 15 % slower in another | #257, 2026-12-07 |
 | `M4DX_WAIT_SKIP_REACHED` | 0, 1 | 0 | A wait for a value that is already reached returns at once | No gain shown yet | #230, 2026-12-06 |
 | `M4DX_QUEUE_THREADS` | 1 to 16 | 2 | Threads that encode one submission | More than 2 has shown no clear gain | #212, 2026-12-06 |
 | `M4DX_TUNE` | 0, 1 | 0 | The helper thread of `M4DX_QUEUE_THREADS` only gets work that is usually of use | Less processor time in the three games measured, same frame rate | #362, 2026-12-25 |

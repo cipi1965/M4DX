@@ -590,11 +590,42 @@ public:
     ~Heap() override
     {
         release_handle(handle_);
-        if (owned_)
-            VirtualFree(owned_, 0, MEM_RELEASE);
+        if (owned_) {
+            AcquireSRWLockExclusive(&g_owned_lock);
+            g_owned.push_back({ device_unix(device_), owned_ });
+            ReleaseSRWLockExclusive(&g_owned_lock);
+            free_owned();
+        }
     }
     /* Memory this heap wraps and frees (write-watch committed buffers). */
     void own_allocation(void *p) { owned_ = p; }
+    /* Frees the memory of released heaps that the unix side no longer uses: its buffers over it wait there until the GPU
+     * is done. Called when such a heap comes or goes, and when a device has gone, so the last one's memory usually stays
+     * until then. */
+    static void free_owned()
+    {
+        AcquireSRWLockExclusive(&g_owned_lock);
+        for (size_t i = 0; i < g_owned.size();) {
+            auto &o = g_owned[i];
+            m4dx_host_memory_params p = { o.device, (uint64_t)(uintptr_t)o.memory, 1 };
+            if (!call(M4DX_CALL_HOST_MEMORY_IN_USE, &p) && !p.in_use) {
+                VirtualFree(o.memory, 0, MEM_RELEASE);
+                g_owned.erase(g_owned.begin() + i);
+            } else {
+                i++;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_owned_lock);
+    }
+    /* The device handle is about to go. */
+    static void forget_device(uint64_t device)
+    {
+        AcquireSRWLockExclusive(&g_owned_lock);
+        for (auto &o : g_owned)
+            if (o.device == device)
+                o.device = 0;
+        ReleaseSRWLockExclusive(&g_owned_lock);
+    }
     /* Placed resources keep the heap alive with an internal reference that the app's refcount
      * doesn't show (as on Windows). total_ counts both kinds. */
     ULONG STDMETHODCALLTYPE AddRef() override
@@ -642,6 +673,9 @@ private:
     DeviceRef device_;
     uint64_t handle_;
     void *owned_ = nullptr;
+    struct Owned { uint64_t device; void *memory; };
+    static inline SRWLOCK g_owned_lock = SRWLOCK_INIT;
+    static inline std::vector<Owned> g_owned;
     D3D12_HEAP_DESC desc_;
     std::atomic<ULONG> public_{1}, total_{1};
 };
@@ -1369,6 +1403,14 @@ public:
         call(M4DX_CALL_FENCE_GET, &p);
         return p.value;
     }
+    /* The highest value since the last call, also one a rewind (a Signal of a lower value) took back since: it was
+     * reached, so its events are due. Told once, so only fire_all asks. */
+    UINT64 reached()
+    {
+        m4dx_fence_get_params p = { fence_, M4DX_FENCE_GET_REACHED };
+        call(M4DX_CALL_FENCE_GET, &p);
+        return p.value;
+    }
     HRESULT STDMETHODCALLTYPE Signal(UINT64 value) override
     {
         m4dx_queue_fence_params p = { 0, fence_, value };
@@ -1387,7 +1429,8 @@ public:
                 fire_all();
             return S_OK;
         }
-        if (GetCompletedValue() >= value) {
+        fire_all(this); /* what the fence reached before this call must not set the new event */
+        if (completed() >= value) {
             SetEvent(event);
             return S_OK;
         }
@@ -1548,14 +1591,28 @@ private:
         }
         ReleaseSRWLockExclusive(&g_wait_lock);
     }
-    static size_t fire_all()
+    /* `also`: a fence whose reached value is asked for (and so forgotten) even if nothing waits on it. */
+    static size_t fire_all(Fence *also = nullptr)
     {
         size_t n = 0;
         std::vector<Fence *> drop;
         AcquireSRWLockExclusive(&g_wait_lock);
+        /* Objects opened from one shared handle have one unix fence, which tells a value taken back only once. */
+        std::vector<std::pair<uint64_t, UINT64>> shared;
+        auto reached = [&](Fence *f) {
+            for (auto &s : shared)
+                if (s.first == f->fence_)
+                    return s.second;
+            UINT64 v = f->reached();
+            if (f->shared_ || f == also)
+                shared.push_back({ f->fence_, v });
+            return v;
+        };
+        if (also)
+            reached(also);
         for (size_t i = 0; i < g_waiting.size();) {
             Fence *f = g_waiting[i];
-            n += f->fire_waiters(f->completed());
+            n += f->fire_waiters(reached(f));
             AcquireSRWLockShared(&f->lock_);
             bool empty = f->waiters_.empty();
             ReleaseSRWLockShared(&f->lock_);
@@ -2774,7 +2831,9 @@ public:
         for (uint64_t b : border_buffers_)
             release_handle(b);
         release_handle(swizzle_buffer_);
+        Heap::forget_device(device_);
         release_handle(device_);
+        Heap::free_owned(); /* the release waited for the GPU */
     }
 
     ULONG STDMETHODCALLTYPE AddRef() override { return ComObject::AddRef(); }
@@ -3770,6 +3829,7 @@ public:
             if (heap_kind(heap) == M4DX_HEAP_DEFAULT || desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
                 return E_INVALIDARG;
             SIZE_T size = (SIZE_T)((desc->Width + 0xffff) & ~(UINT64)0xffff);
+            Heap::free_owned();
             void *mem = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
             if (!mem)
                 return E_OUTOFMEMORY;
