@@ -43,10 +43,27 @@ struct Scaler {
     obj: Retained<AnyObject>,
     usage: [MTLTextureUsage; 4], // color, depth, motion, output
     scratch: [Option<Retained<ProtocolObject<dyn MTLTexture>>>; 4],
+    /// Times it was encoded.
+    encodes: u64,
 }
 unsafe impl Send for Scaler {}
 
 static SCALERS: Mutex<Option<HashMap<u64, Scaler>>> = Mutex::new(None);
+
+thread_local! {
+    static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Upscales encoded by this thread so far (queue.rs `submit_chunks`: did the chunk just encoded have one?).
+pub fn encoded_here() -> u64 {
+    HERE.get()
+}
+
+/// Times the scaler of an NGX feature was encoded.
+#[cfg(test)]
+pub fn encodes(feature: u64) -> u64 {
+    SCALERS.lock().unwrap().as_ref().and_then(|m| m.get(&feature)).map_or(0, |s| s.encodes)
+}
 
 fn pair(var: &str) -> (f32, f32) {
     std::env::var(var)
@@ -153,7 +170,7 @@ fn make_scaler(device: &Device, k: &Key) -> Result<Scaler, &'static str> {
         k.in_w, k.in_h, k.out_w, k.out_h, k.color, k.depth, k.motion, k.output, k.flags,
         if k.dynamic { ", dynamic input" } else { "" }
     );
-    Ok(Scaler { key: *k, obj, usage, scratch: [None, None, None, None] })
+    Ok(Scaler { key: *k, obj, usage, scratch: [None, None, None, None], encodes: 0 })
 }
 
 fn scratch_like(device: &Device, t: &ProtocolObject<dyn MTLTexture>, usage: MTLTextureUsage) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
@@ -326,6 +343,8 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
         }
         let _: () = msg_send![o, encodeToCommandBuffer: cb];
     }
+    s.encodes += 1;
+    HERE.set(HERE.get() + 1);
     // After the scaler: its writes before all later work (and the output copy, if the output went through scratch).
     crate::stats::enc_open(cb as *const _ as *const u8 as usize, "fx_post");
     let post = cb.computeCommandEncoder().ok_or("no encoder after the scaler")?;

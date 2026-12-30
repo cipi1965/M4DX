@@ -405,6 +405,7 @@ fn on_the_gpu(which: Cases) {
         ("control 3", vec![dispatch(slow), [uav(), dispatch(quick)].concat()], See::Behind),
     ] };
     if which == Cases::ScalerOffline {
+        ENCODE_ONLY.set(true);
         use sync_fuzz::trace::{self, Ev};
         trace::install(&device);
         let mut ctx = EncodeContext::create(&device).expect("encode context");
@@ -536,4 +537,32 @@ fn on_the_gpu(which: Cases) {
         }
     }
     assert!(failed.is_empty(), "M4DX_COPY_TAIL {}, M4DX_ECL_WIDE {}, M4DX_PASS_WAR {}, M4DX_INPASS_SPLIT {}: {failed:?}", copy_tail() as u8, ecl_wide() as u8, pass_war() as u8, inpass_split() as u8);
+}
+
+/// A chunk whose guessed start state was wrong is encoded again (`submit_chunks`). The scaler has a history of its own, which moves on with
+/// every encode: it must be encoded once per call of the game, whatever happens to the chunk. Counted, not looked at.
+#[test]
+fn scaler_is_encoded_once_per_call() {
+    const FEATURE: u64 = 77;
+    let Some(device) = Device::create().map(Arc::new) else { return eprintln!("no Metal device") };
+    let q = Queue::create(&device).expect("queue");
+    let tex = |size, format, flags| into_handle(Object::Texture(Arc::new(crate::device::Texture::create(&device, size, size, format, flags, 1, 1).expect("texture"))));
+    let buf = |size| into_handle(Object::Buffer(Arc::new(Buffer::create(&device, size, M4DX_HEAP_DEFAULT).expect("buffer"))));
+    let (a, b) = (buf(4096), buf(4096));
+    let mut c: m4dx_cmd_upscale = zero();
+    c.feature = FEATURE as _;
+    c.color = tex(256, 28, M4DX_TEXTURE_RENDER_TARGET);
+    c.output = tex(512, 28, M4DX_TEXTURE_UNORDERED);
+    c.depth = tex(256, 40, M4DX_TEXTURE_DEPTH_STENCIL);
+    c.motion = tex(256, 34, M4DX_TEXTURE_RENDER_TARGET);
+    (c.mv_scale_x, c.mv_scale_y, c.pre_exposure) = (1.0, 1.0, 1.0);
+    let scale = [copy(b, 0, a, 256), cmd(M4DX_OP_UPSCALE, c)].concat();
+    // Two calls of the same shape whose first lists end in different states: each call finds the other's as its guess.
+    let ends = [copy(a, 0, b, 256), [copy(a, 0, b, 256), barrier(b, 0x400, 8), barrier(a, 0x400, 0x40)].concat()];
+    let before = crate::upscale::encodes(FEATURE);
+    for i in 0..8 {
+        q.submit_chunks(&[&ends[i % 2], &scale], &[0, 1]).expect("submit");
+    }
+    assert!(q.wait_idle(&q.lock_now()), "GPU timeout");
+    assert_eq!(crate::upscale::encodes(FEATURE) - before, 8);
 }
