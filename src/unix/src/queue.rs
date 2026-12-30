@@ -101,6 +101,8 @@ pub struct QueueState {
     /// chunk from it (`ChunkIn`), and the chunk is committed only if the actual state matches. With M4DX_TUNE=1
     /// only the cuts where it usually does go to a helper (tune.rs).
     chunk_hist: crate::tune::Cuts<ChunkIn>,
+    /// Cuts (as in `chunk_hist`) whose chunk had an upscale the last time: a helper would hand it back (`Sink::keeps`), so it gets none.
+    upscale_cuts: std::collections::HashSet<crate::tune::Cut>,
     /// M4DX_WAIT_CHECK=1: an event this queue signals right after each Wait, and its last value (`wait_check`).
     wait_probe: Option<(Mtl<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
     /// Fence events this queue encoded a Wait or Signal on, kept alive until the GPU is past the operation (`hold`).
@@ -400,7 +402,7 @@ impl Queue {
             enc: Encoder::create(device)?,
             deferred: Arc::new(Deferred::default()),
             idle: Default::default(),
-            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, frame_waits: None, swapchains: 0, own_wait: 0, tl_signalled: 0, next_value: 0, texinit: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), chunk_hist: crate::tune::Cuts::new(crate::tune::on()), wait_probe: None, held: Vec::new() }),
+            state: Mutex::new(QueueState { timeline: Mtl(timeline), tl, waited: false, frame_waits: None, swapchains: 0, own_wait: 0, tl_signalled: 0, next_value: 0, texinit: 0, submitted, allocators: Vec::new(), upload: UploadRing::default(), ctxs: Vec::new(), inflight: Vec::new(), upscale_cuts: Default::default(), chunk_hist: crate::tune::Cuts::new(crate::tune::on()), wait_probe: None, held: Vec::new() }),
         })
     }
 
@@ -1099,7 +1101,7 @@ impl Queue {
     /// M4DX_QUEUE_THREADS (queue mode): encodes the lists of one call in chunks (`plan_chunks`), the first
     /// on this thread, the others on the helper threads (each in its own encode context, as
     /// `submit_parallel`), and commits each chunk as soon as it and every chunk before it are encoded.
-    /// A chunk no helper has started yet, or one that has to wait for the GPU mid-stream (DEFERRED), is
+    /// A chunk no helper has started yet, or one that has to wait for the GPU mid-stream or upscales (DEFERRED), is
     /// encoded here at its place. Inside a chunk the lists share one command buffer and may carry a
     /// render pass across their boundary as in `submit_now`; the plan cuts only where no pass carries
     /// over, and the ECL barrier is the first encoder of the first chunk.
@@ -1110,7 +1112,7 @@ impl Queue {
     /// chunk began with the last time, `QueueState::chunk_hist`), and the chunk is committed only if the
     /// previous chunk actually ended in that state; otherwise it is encoded again here from the actual
     /// one. Either way the call is encoded as `submit_now` would encode it.
-    fn submit_chunks(&self, streams: &[&[u8]], starts: &[usize]) -> Result<(), &'static str> {
+    pub(crate) fn submit_chunks(&self, streams: &[&[u8]], starts: &[usize]) -> Result<(), &'static str> {
         let mut st = self.lock_now();
         let done = st.tl.value();
         st.inflight.retain(|(_, v)| *v > done);
@@ -1131,8 +1133,9 @@ impl Queue {
         let fresh = || ChunkIn { tail: tailed.then(SyncTail::default), undef: crate::discard::Undef::default() };
         let n = streams.len();
         let last = ranges.len() - 1;
-        // Per chunk after the first: the start state for a helper, None if this thread encodes it (M4DX_TUNE).
-        let guesses: Vec<Option<ChunkIn>> = ranges[1..].iter().map(|r| st.chunk_hist.guess((n, r.start), fresh)).collect();
+        // Per chunk after the first: the start state for a helper, None if this thread encodes it (M4DX_TUNE, an upscale).
+        let guesses: Vec<Option<ChunkIn>> =
+            ranges[1..].iter().map(|r| if st.upscale_cuts.contains(&(n, r.start)) { None } else { st.chunk_hist.guess((n, r.start), fresh) }).collect();
         // Every context first: once a job is queued this call must not return before taking it back.
         let sent = guesses.iter().flatten().count();
         let mut ctxs: Vec<EncodeContext> = Vec::with_capacity(sent);
@@ -1212,6 +1215,7 @@ impl Queue {
                 crate::stats::count(if right { crate::stats::TUNE_KEPT_RIGHT } else { crate::stats::TUNE_KEPT_WRONG }, 1);
             }
             st.chunk_hist.learn((n, r.start), input.clone(), right, right && res.is_some() && !spec_ok);
+            let upscales = crate::upscale::encoded_here();
             // M4DX_STATS: count the helper's encode only if it is committed.
             match held {
                 Some(h) if spec_ok => h.apply(),
@@ -1239,6 +1243,12 @@ impl Queue {
                 Some(Err(e)) if e != DEFERRED => Err(e),
                 _ => here(self, &mut st, input),
             };
+            // No upscale in what this thread encoded, or a helper's work was used: back to the rule above.
+            if crate::upscale::encoded_here() != upscales {
+                st.upscale_cuts.insert((n, r.start));
+            } else {
+                st.upscale_cuts.remove(&(n, r.start));
+            }
         }
         let retire = st.next_value;
         st.ctxs.extend(back.into_iter().map(|c| (c, retire)));
@@ -2008,6 +2018,9 @@ pub(crate) trait Sink {
     /// must have completed on the GPU first (SetPredication, emulated ExecuteIndirect); a sink that
     /// can't wait (encoding at Close) returns Err(DEFERRED).
     fn split(&mut self, cur: &ProtocolObject<dyn MTL4CommandBuffer>, wait: bool) -> Result<Retained<ProtocolObject<dyn MTL4CommandBuffer>>, &'static str>;
+    /// Whether what is encoded is committed in any case, and in this order. If not, work that changes more than its command buffer
+    /// (MetalFX's scaler moves its history on with every encode) must not be encoded: Err(DEFERRED).
+    fn keeps(&self) -> bool;
 }
 
 pub(crate) const DEFERRED: &str = "deferred: the list waits for the GPU mid-stream";
@@ -2344,6 +2357,12 @@ struct CollectSink<'a> {
     out: Vec<Mtl<ProtocolObject<dyn MTL4CommandBuffer>>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test on this thread that only looks at what is encoded: the scaler too.
+    static ENCODE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Sink for CollectSink<'_> {
     fn window(&self) -> (u64, u64) {
         self.window
@@ -2357,6 +2376,12 @@ impl Sink for CollectSink<'_> {
         self.out.push(Mtl(r));
         (self.begin)()
     }
+    fn keeps(&self) -> bool {
+        #[cfg(test)]
+        return ENCODE_ONLY.get();
+        #[cfg(not(test))]
+        false
+    }
 }
 
 /// Submit-time encoding: splits commit at once.
@@ -2366,6 +2391,9 @@ struct QueueSink<'a> {
 }
 
 impl Sink for QueueSink<'_> {
+    fn keeps(&self) -> bool {
+        true
+    }
     fn window(&self) -> (u64, u64) {
         (self.st.tl.value(), self.st.next_value + 1)
     }
@@ -3940,6 +3968,11 @@ impl Encoder {
                     let c = read::<wire::m4dx_cmd_upscale>(rec)?;
                     it.end_encoder();
                     if !it.predicate_skip {
+                        // Encoded once per call of the game: twice, or in a buffer that is never committed, and the scaler takes a
+                        // history nobody wrote.
+                        if !sink.keeps() {
+                            return Err(DEFERRED);
+                        }
                         let pre = new_cenc(cb, "fx_pre").ok_or("no compute encoder")?;
                         it.sync.transfer(ProtocolObject::from_ref(&*pre));
                         crate::upscale::open_sync(&pre);
