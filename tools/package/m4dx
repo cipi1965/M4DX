@@ -101,6 +101,16 @@ get_override() { # KEY DLL: the value, or nothing
   { wine_reg query "$1" /v "$2" || true; } | awk '$2 == "REG_SZ" { sub(/^.*REG_SZ[ \t]*/, ""); print; exit }'
 }
 
+key_exists() { wine_reg query "$1" > /dev/null; }
+
+remove_empty_keys() { # the registry keys `on` had to create for one game, unless something else is in them now
+  local k
+  [ -f "$STATE/new-keys" ] || return 0
+  while IFS= read -r k; do
+    wine_reg query "$k" /s | grep -q 'REG_' || wine_reg delete "$k" /f > /dev/null || true
+  done < "$STATE/new-keys"
+}
+
 # The [Wine] "DllPath" of cxbottle.conf. CrossOver uses it as it is, so it also names CrossOver's own folders.
 DLLPATH='${HOME}/Library/Application Support/M4DX/current:${HOME}/Library/Application Support/M4DX/current/x86_64-windows:${CX_ROOT}/lib/wine/x86_64-windows:${CX_ROOT}/lib/wine/i386-windows:${CX_ROOT}/lib/wine'
 
@@ -163,6 +173,9 @@ on() {
     if [ -f "$SYS/$d.dll" ]; then cp -p "$SYS/$d.dll" "$STATE/system32/"; else echo "$d" >> "$STATE/absent"; fi
   done
   k="$(override_key "$game")"
+  if [ -n "$game" ]; then
+    for old in "$k" "${k%\\*}"; do key_exists "$old" || printf '%s\n' "$old" >> "$STATE/new-keys"; done
+  fi
   for d in $OVERRIDES; do
     old="$(get_override "$k" "$d")"
     echo "$d=$old" >> "$STATE/overrides"
@@ -183,7 +196,8 @@ restore() { # undoes whatever part of `on` happened; the saved files go last, an
   local d k old failed=0
   [ -d "$STATE" ] || return 0
   for d in $DLLS; do
-    if [ -f "$STATE/system32/$d.dll" ]; then cp -p "$STATE/system32/$d.dll" "$SYS/$d.dll"
+    if [ -f "$STATE/system32/$d.dll" ]; then
+      cmp -s "$STATE/system32/$d.dll" "$SYS/$d.dll" || cp -p "$STATE/system32/$d.dll" "$SYS/$d.dll" || failed=1
     elif grep -qx "$d" "$STATE/absent" 2>/dev/null; then rm -f "${SYS:?}/${d:?}.dll"; fi
   done
   conf_remove
@@ -194,8 +208,9 @@ restore() { # undoes whatever part of `on` happened; the saved files go last, an
       else wine_reg delete "$k" /v "$d" /f > /dev/null || true; fi
       [ "$(get_override "$k" "$d")" = "$old" ] || failed=1
     done < "$STATE/overrides"
+    remove_empty_keys
   fi
-  [ "$failed" = 0 ] || { echo "m4dx: the registry of '$NAME' couldn't be put back; try again: m4dx off \"$NAME\"" >&2; return 1; }
+  [ "$failed" = 0 ] || { echo "m4dx: not everything in '$NAME' could be put back. The saved files are kept; try again: m4dx off \"$NAME\"" >&2; return 1; }
   rm -rf "${B:?}/.m4dx"
 }
 
@@ -225,7 +240,7 @@ update_all() { # the shared files, and the DLLs of the bottles that use M4DX: bo
   while IFS= read -r n; do
     bottle "$n"
     [ -f "$STATE/on" ] || continue
-    ! running || die "programs are running in '$n', which uses M4DX too. Close them first."
+    wait_stopped
     users+=("$n")
   done < <(each_bottle)
   copy_payload

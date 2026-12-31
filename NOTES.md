@@ -295,3 +295,10 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
 ## 2026-12-31: `M4DX_TS_MERGE=auto` is the default
 - `=0` turns it off. Live on the M2 Pro: Satisfactory +4.8 % fps, HZD, Hellblade and Artisan without a measurable change; late pictures not significantly more
   (research/timestamp_pass.md, "Live, for the default"). With one of its five sync switches at 0 it stays off, with one line in the log.
+
+## 2026-12-31: a package for users (`tools/package/`)
+- `package.sh` makes the zip from the current build; `m4dx on BOTTLE [--game X.exe]` / `off` switch a CrossOver bottle. It works without touching CrossOver.app: `[Wine] "DllPath"` in the
+  bottle's cxbottle.conf becomes WINEDLLPATH, the DLL overrides go into the registry (CrossOver's `bin/wine` deletes WINEDLLOVERRIDES), the DLLs into system32. `--game` uses `AppDefaults\X.exe`,
+  so the rest of the bottle keeps CrossOver's D3D11.
+- `test.sh PACKAGE BOTTLE`: 19 checks in a test bottle (M5 Max, macOS 27.2.1, CrossOver 26.3), all pass, among them that `off` restores files, settings and registry.
+- Open before a release: a real game started from CrossOver's window, Developer ID signature and notarization, whether to bundle Apple's converter (3 MB zip without it, 21 MB with it).
