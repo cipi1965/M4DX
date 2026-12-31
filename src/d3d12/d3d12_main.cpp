@@ -2812,7 +2812,7 @@ static bool create_unix_rootsig(uint64_t device, const RootSignatureData &rs, ui
 
 /* ---------------------------------------------------------------- device */
 
-class Device final : public ComObject<Stub_ID3D12Device10>, public IM4DXDevice, public IM4DXUnixObject {
+class Device final : public ComObject<Stub_ID3D12Device10>, public IM4DXDevice, public IM4DXUnixObject, public IM4DXUpscaleDevice {
 public:
     Device(const m4dx_device_create_params &p)
         : device_(p.device), timestamp_frequency_(p.timestamp_frequency ? p.timestamp_frequency : 1000000000ull),
@@ -4364,6 +4364,12 @@ public:
         return S_OK;
     }
 
+    HRESULT STDMETHODCALLTYPE ReleaseUpscale(uint64_t feature) override
+    {
+        m4dx_upscale_release_params p = { feature };
+        return call(M4DX_CALL_UPSCALE_RELEASE, &p) ? E_FAIL : S_OK;
+    }
+
     /* ---- ID3D12Device1..10 additions on top of #47 ---- */
 
     /* Residency is managed by the layer (one Metal residency set per device). */
@@ -4450,6 +4456,8 @@ protected:
             return static_cast<ID3D12Device10 *>(this);
         if (riid == __uuidof(IM4DXDevice))
             return static_cast<IM4DXDevice *>(this);
+        if (riid == __uuidof(IM4DXUpscaleDevice))
+            return static_cast<IM4DXUpscaleDevice *>(this);
         if (riid == __uuidof(IM4DXUnixObject))
             return static_cast<IM4DXUnixObject *>(this);
         return nullptr;

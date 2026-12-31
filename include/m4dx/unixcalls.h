@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define M4DX_WIRE_VERSION 35u
+#define M4DX_WIRE_VERSION 36u
 
 /* Unix call codes: index into __wine_unix_call_funcs. Append only. */
 enum m4dx_unix_call {
@@ -55,6 +55,7 @@ enum m4dx_unix_call {
     M4DX_CALL_OUTPUT_HDR,           /* wire v33 */
     M4DX_CALL_SWAPCHAIN_COLORSPACE, /* wire v33 */
     M4DX_CALL_HOST_MEMORY_IN_USE,   /* wire v35 */
+    M4DX_CALL_UPSCALE_RELEASE,      /* wire v36 */
     M4DX_CALL_COUNT
 };
 
@@ -283,6 +284,11 @@ struct m4dx_list_encode_params {
 /* M4DX_CALL_LIST_RELEASE: drops the PE list's reference to an enc (list Reset / Release). */
 struct m4dx_list_release_params {
     uint64_t enc;               /* in */
+};
+
+/* M4DX_CALL_UPSCALE_RELEASE: the app released a DLSS feature (m4dx_cmd_upscale.feature). Its scaler goes once the GPU is past the last use. */
+struct m4dx_upscale_release_params {
+    uint64_t feature;           /* in */
 };
 
 /* M4DX_CALL_FENCE_CREATE: an ID3D12Fence (MTLSharedEvent). */

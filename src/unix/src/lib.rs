@@ -792,7 +792,7 @@ pub static __wine_unix_call_funcs: [UnixEntry; wire::M4DX_CALL_COUNT as usize] =
     entry::<0>, entry::<1>, entry::<2>, entry::<3>, entry::<4>, entry::<5>, entry::<6>, entry::<7>, entry::<8>, entry::<9>,
     entry::<10>, entry::<11>, entry::<12>, entry::<13>, entry::<14>, entry::<15>, entry::<16>, entry::<17>, entry::<18>,
     entry::<19>, entry::<20>, entry::<21>, entry::<22>, entry::<23>, entry::<24>, entry::<25>, entry::<26>, entry::<27>,
-    entry::<28>, entry::<29>, entry::<30>, entry::<31>, entry::<32>, entry::<33>, entry::<34>, entry::<35>,
+    entry::<28>, entry::<29>, entry::<30>, entry::<31>, entry::<32>, entry::<33>, entry::<34>, entry::<35>, entry::<36>,
 ];
 
 unsafe extern "C" fn entry<const ID: usize>(args: *mut c_void) -> NTSTATUS {
@@ -845,6 +845,7 @@ pub static REAL: [UnixEntry; wire::M4DX_CALL_COUNT as usize] = [
     output_hdr,
     swapchain_colorspace,
     host_memory_in_use,
+    upscale_release,
 ];
 
 // Wire v20, encode at Close (perf plan item A).
@@ -889,6 +890,13 @@ unsafe extern "C" fn list_encode(args: *mut c_void) -> NTSTATUS {
             // Encode errors surface at submit through the stream path; Close still succeeds.
             Err(e) => log(&format!("list_encode: {e} (the list is encoded at submit)")),
         }
+        STATUS_SUCCESS
+    })
+}
+
+unsafe extern "C" fn upscale_release(args: *mut c_void) -> NTSTATUS {
+    with(args, |p: &mut wire::m4dx_upscale_release_params| {
+        upscale::release(p.feature);
         STATUS_SUCCESS
     })
 }

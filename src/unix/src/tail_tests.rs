@@ -164,6 +164,110 @@ fn carried_pass_on_the_gpu() {
     on_the_gpu(Cases::Carried);
 }
 
+/// A queue and textures for tests of the scaler's inputs.
+struct Fx {
+    device: Arc<Device>,
+    q: Queue,
+}
+
+impl Fx {
+    fn new() -> Option<Fx> {
+        let device = Device::create().map(Arc::new)?;
+        let q = Queue::create(&device).expect("queue");
+        Some(Fx { device, q })
+    }
+    fn tex(&self, size: u32, format: u32, flags: u32) -> (Arc<crate::device::Texture>, u64) {
+        let t = Arc::new(crate::device::Texture::create(&self.device, size, size, format, flags, 1, 1).expect("texture"));
+        (t.clone(), into_handle(Object::Texture(t)))
+    }
+    fn upload(&self, t: u64, size: u32, px: &[u8]) -> Vec<u8> {
+        let b = Arc::new(Buffer::create(&self.device, px.len() as u64, M4DX_HEAP_UPLOAD).expect("buffer"));
+        unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), b.mtl.contents().as_ptr() as *mut u8, px.len()) };
+        let mut c: m4dx_cmd_copy_buffer_to_texture = zero();
+        (c.src, c.dst, c.row_pitch, c.rows_per_image, c.w, c.hgt, c.d) = (into_handle(Object::Buffer(b)), t, px.len() as u32 / size, size, size, size, 1);
+        cmd(M4DX_OP_COPY_BUFFER_TO_TEXTURE, c)
+    }
+    fn submit(&self, l: &[Vec<u8>]) {
+        let l = l.concat();
+        let mut st = self.q.lock_now();
+        self.device.commit_residency();
+        let ecl = crate::discard::Ecl { scan: crate::discard::Scan::build(&[&l[..]]), ..Default::default() };
+        self.q.encode_chunk_here(&mut st, &[&l[..]], false, Some(SyncTail::default()), Some(ecl), true).expect("submit");
+    }
+    fn wait(&self) {
+        assert!(self.q.wait_idle(&self.q.lock_now()), "GPU timeout");
+    }
+    /// An upscale of `size` (still, no vectors) to twice that, with its output.
+    fn upscale(&self, feature: u64, size: u32) -> (m4dx_cmd_upscale, Arc<crate::device::Texture>) {
+        let mut c: m4dx_cmd_upscale = zero();
+        let out = self.tex(2 * size, 28, M4DX_TEXTURE_UNORDERED);
+        (c.feature, c.output) = (feature, out.1);
+        c.color = self.tex(size, 28, M4DX_TEXTURE_RENDER_TARGET).1;
+        c.depth = self.tex(size, 40, M4DX_TEXTURE_DEPTH_STENCIL).1;
+        c.motion = self.tex(size, 34, M4DX_TEXTURE_RENDER_TARGET).1;
+        (c.mv_scale_x, c.mv_scale_y, c.pre_exposure, c.flags) = (1.0, 1.0, 1.0, M4DX_UPSCALE_MV_LOW_RES);
+        self.submit(&[self.upload(c.motion, size, &vec![0; (size * size * 4) as usize])]);
+        self.wait();
+        (c, out.0)
+    }
+    fn read(&self, t: &crate::device::Texture) -> Vec<u8> {
+        let w = t.width as usize;
+        self.device.debug_read_region(t, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 }, MTLSize { width: w, height: w, depth: 1 }, w * 4, w).expect("read back")
+    }
+}
+
+/// Dynamic resolution above the size the DLSS feature was created with: the whole picture is upscaled, not a corner of it.
+///   cargo test --release --lib scaler_above_its_first_size_on_the_gpu -- --ignored --nocapture
+#[test]
+#[ignore = "commits GPU work"]
+fn scaler_above_its_first_size_on_the_gpu() {
+    const S: u32 = 256;
+    let Some(fx) = Fx::new() else { return eprintln!("no Metal device") };
+    let (mut c, out) = fx.upscale(910, S);
+    // Created at 128, output 256; the textures are 256. Left half red, right half green, at 128 and then at 192.
+    let small = fx.tex(S, 28, M4DX_TEXTURE_UNORDERED);
+    (c.output, c.in_w, c.in_h, c.out_w, c.out_h) = (small.1, 128, 128, S, S);
+    drop(out);
+    for (content, frames) in [(128, 3), (192, 6)] {
+        let px: Vec<u8> = (0..S * S).flat_map(|i| if i % S >= content || i / S >= content { [0, 0, 255, 255] } else if i % S < content / 2 { [255, 0, 0, 255] } else { [0, 255, 0, 255] }).collect();
+        (c.content_w, c.content_h) = (content, content);
+        for _ in 0..frames {
+            fx.submit(&[fx.upload(c.color, S, &px), cmd(M4DX_OP_UPSCALE, c)]);
+            fx.wait();
+        }
+        let got = fx.read(&small.0);
+        let at = |x: usize| { let i = (100 * S as usize + x) * 4; [got[i], got[i + 1], got[i + 2]] };
+        println!("{content} of 128: left {:?}, right of the middle {:?}, right {:?}", at(96), at(160), at(230));
+        assert!(at(96)[0] > 200 && at(160)[1] > 200 && at(160)[0] < 60 && at(230)[1] > 200, "only a part of the {content} x {content} picture");
+    }
+}
+
+/// A released feature's scaler stays until the GPU is past its last use, then it goes; so does one that is replaced by another size.
+///   cargo test --release --lib released_scalers_on_the_gpu -- --ignored --nocapture
+#[test]
+#[ignore = "commits GPU work, counts all scalers of the process: run it alone"]
+fn released_scalers_on_the_gpu() {
+    let Some(fx) = Fx::new() else { return eprintln!("no Metal device") };
+    let live = crate::upscale::live;
+    let start = live();
+    for n in 0..4u64 {
+        let (mut c, _out) = fx.upscale(920 + n, 256);
+        fx.submit(&[cmd(M4DX_OP_UPSCALE, c)]);
+        // Another output size: a new scaler, the old one still held for the first submission.
+        (c.output, c.out_w, c.out_h) = (fx.tex(384, 28, M4DX_TEXTURE_UNORDERED).1, 384, 384);
+        fx.submit(&[cmd(M4DX_OP_UPSCALE, c)]);
+        crate::upscale::release(920 + n);
+        let held = live() - start;
+        fx.wait();
+        fx.submit(&[cmd(M4DX_OP_UPSCALE, c)]); // a late list: works, but leaves nothing behind
+        fx.wait();
+        fx.submit(&[fx.upload(c.motion, 256, &vec![0; 256 * 256 * 4])]); // the next submission lets go
+        fx.wait();
+        println!("feature {}: {held} held right after the release, {} left", 920 + n, live() - start);
+        assert!((1..=2).contains(&held) && live() == start);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Cases {
     JoinRule,
