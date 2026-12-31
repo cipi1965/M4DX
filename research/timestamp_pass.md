@@ -9,7 +9,7 @@ Machine for everything below: M2 Pro 16-core GPU (Apple8), macOS 27.2.1, x86_64 
 
 ## Result
 
-**Use `M4DX_TS_MERGE=auto`** (opt-in; section "join only where a timestamp cut the pass"): Satisfactory's hub -8.0 % GPU time, first save -8.5 %, Artisan unchanged.
+**`M4DX_TS_MERGE=auto` is the default since 2026-12-31** (`=0` turns it off; live runs in "Live, for the default"; section "join only where a timestamp cut the pass"): Satisfactory's hub -8.0 % GPU time, first save -8.5 %, Artisan unchanged.
 It encodes the same passes in Satisfactory as the older pair `pass` + `M4DX_EI_CARRY=1`, which the rest of this page measured; those two are only for measurements now.
 
 **The pair: less GPU time, but only together, opt-in, not recommended as a default (a less even rhythm live, below):** `M4DX_TS_MERGE=pass` + `M4DX_EI_CARRY=1` with M4DX_COPY_TAIL, INPASS_SPLIT, PASS_WAR and ECL_WIDE on in both arms.
@@ -148,7 +148,7 @@ D3D12 takes a timestamp when all earlier work has finished at the bottom of the 
 
 ## The switch
 
-`M4DX_TS_MERGE=auto` (recommended), or `=reuse` / `=pass` (which includes reuse) for measurements; off by default; needs `M4DX_TS_INLINE` (default).
+`M4DX_TS_MERGE=auto` (the default), `=0` (off), or `=reuse` / `=pass` (which includes reuse) for measurements; needs `M4DX_TS_INLINE` (default).
 
 - `timestamps::work()` is called wherever queue.rs opens an encoder; a stamp may share the last slot only if that didn't happen since, in the same
   command buffer. No barrier of the app goes away: they stay with the encoder that takes them, as before.
@@ -229,6 +229,26 @@ the unjoined passes in Artisan and those of `pass` + `M4DX_EI_CARRY=1` in Satisf
 | Artisan | 14.14 | **+1.51 % +- 0.70** | +0.08 % +- 0.16 |
 
 `sync_fuzz_order_joined_auto`: 90,000 programs, 0 missing orders, 288 joins with an ExecuteIndirect. Not run: a live game, the Wine timestamp tests.
+
+## Live, for the default
+
+M2 Pro, macOS 27.2.1, native resolution, off -> `auto`, 2026-12-28 to 31. 95 % intervals. "Valid": runs without a network reconnect during or just before the measurement.
+
+| game | runs | fps |
+|---|---|---|
+| Satisfactory, megabase | 5+5 valid | 46.15 -> 48.37, +4.8 % [+4.0, +5.6] |
+| | all 8+8 | +5.7 % [+4.3, +7.1] |
+| Horizon Zero Dawn | 7+9 valid | 49.15 -> 49.08, -0.14 % [-0.93, +0.64] |
+| | all 10+10 | +0.13 % [-0.65, +0.90] |
+| Hellblade | 22+10 valid | -0.17 % [-0.98, +0.65] |
+| Artisan | 7+7 valid | +0.35 % [-0.32, +1.03] |
+| | all 12+12 | +0.10 % [-0.40, +0.61] |
+
+- No GPU error. Late pictures, the reason it wasn't a default at first: Satisfactory 4.0 -> 4.3 a minute (p 0.41), frames over 33 ms 34 -> 29 a minute; Artisan late pictures
+  1.1 -> 1.7 a minute, standing time 0.37 -> 0.50 (p 0.37); HZD frames over 25 ms 5.63 -> 4.98 %.
+- Hellblade's first series missed the limit of -1 % (-1.03 % [-1.87, -0.20], 17 of 24 runs disturbed); the control series passed.
+- Satisfactory clips, 3+3: no major pop, small ones 4, 10, 3 against 8, 5, 3.
+- Not measured live: other games, other GPUs.
 
 ## With the sync switches of PR #360
 
