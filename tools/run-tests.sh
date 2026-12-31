@@ -183,6 +183,7 @@ check typedtest-unaligned env TYPED_FIRST=7 "$RUN" "$T/typedtest.exe" "Z:$ROOT/t
 # Indices -4..-1 (0xffffffff is a common "none"): out of bounds, on aligned and unaligned views.
 check typedtest-oob env TYPED_OOB=1 "$RUN" "$T/typedtest.exe" "Z:$ROOT/tests/typed"
 check typedtest-oob-unaligned env TYPED_OOB=1 TYPED_FIRST=7 "$RUN" "$T/typedtest.exe" "Z:$ROOT/tests/typed"
+check wave-inactive env TYPED_WAVE=1 M4DX_WAVE_READ_HOIST=1 "$RUN" "$T/typedtest.exe" "Z:$ROOT/tests/typed"
 check bctest        "$RUN" "$T/bctest.exe" "Z:$ROOT/tests/bc"
 check packtest      "$RUN" "$T/packtest.exe" "Z:$ROOT/tests/pack"
 check gathertest    "$RUN" "$T/gathertest.exe" "Z:$ROOT/tests/gather"

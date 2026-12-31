@@ -291,3 +291,8 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
 - Live, both defaults with #381, #382 and #383 (04083c5) against main b1952fb, 2026-12-27, M2 Pro 16-core GPU, macOS 27.2.1, native, 6 runs per arm: Satisfactory megabase fps +4.0 +- 1.9 %
   (cache filled; the first try, with shader builds, failed on long frames), first save +1.6 +- 0.6 %, HZD -0.44 +- 0.48 %, Hellblade +0.1 +- 1.6 % (not decided). Submit CPU: Satisfactory megabase
   +4.6 +- 4.0 %, cause open, Hellblade -5.1 +- 0.9 %.
+
+## 2026-12-28: WaveReadLaneAt of an inactive lane (`M4DX_WAVE_READ_HOIST=1`, opt-in)
+- D3D12 hardware returns the inactive lane's register, Metal leaves the value undefined. The rewrite moves the read to the entry block, where every lane is active, if its value can be
+  computed there. M5 Max 40-core GPU, macOS 27.2.1, test `wave-inactive`: 124 of 128 reads wrong without it, 0 with it.
+- HZD's culling shader does this for a flag bit of its visible list; on Apple8 about 3 of 610 entries differ. Effect on the picture not known yet: research/apple8_culling.md.
