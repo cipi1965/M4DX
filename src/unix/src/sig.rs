@@ -78,6 +78,16 @@ pub fn exports_coverage(ps: &[u8]) -> bool {
     parse(ps, Kind::Output).is_some_and(|o| o.iter().any(|e| e.name.eq_ignore_ascii_case("SV_Coverage")))
 }
 
+/// The render targets (bit i) whose integer format (`kind`: 'u' or 'i', formats::component_kind) has the other
+/// signedness than the pixel shader's output.
+pub fn target_sign(ps: &[u8], kind: impl Fn(usize) -> Option<char>) -> u8 {
+    parse(ps, Kind::Output).unwrap_or_default().iter().filter(|e| e.index < 8 && e.name.eq_ignore_ascii_case("SV_Target")).fold(0, |m, e| {
+        // D3D_REGISTER_COMPONENT_UINT32, _SINT32, _UINT16, _SINT16.
+        let flip = matches!((e.component_type, kind(e.index as usize)), (1 | 4, Some('i')) | (2 | 5, Some('u')));
+        m | (flip as u8) << e.index
+    })
+}
+
 /// Whether a pixel shader's input signature has SV_CullDistance (D3D_NAME_CULL_DISTANCE = 3).
 pub fn reads_cull_distance(ps: &[u8]) -> bool {
     parse(ps, Kind::Input).is_some_and(|i| i.iter().any(|e| e.sysval == 3 || e.name.eq_ignore_ascii_case("SV_CullDistance")))

@@ -428,10 +428,10 @@ index 0000000..fd0f3f8
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
 new file mode 100644
-index 0000000..0a7c174
+index 0000000..e19a8ea
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
-@@ -0,0 +1,2142 @@
+@@ -0,0 +1,2344 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -572,6 +572,7 @@ index 0000000..0a7c174
 +#include "dxc/DxilContainer/DxilContainer.h"
 +#include "dxc/Support/Global.h"
 +
++#include "llvm/ADT/PostOrderIterator.h"
 +#include "llvm/Bitcode/ReaderWriter.h"
 +#include "llvm/IR/Constants.h"
 +#include "llvm/IR/Dominators.h"
@@ -579,6 +580,7 @@ index 0000000..0a7c174
 +#include "llvm/IR/Instructions.h"
 +#include "llvm/IR/LLVMContext.h"
 +#include "llvm/IR/Module.h"
++#include "llvm/IR/Operator.h"
 +#include "llvm/IR/ValueHandle.h"
 +#include "llvm/Support/MemoryBuffer.h"
 +#include "llvm/Support/raw_ostream.h"
@@ -806,6 +808,143 @@ index 0000000..0a7c174
 +        CI->setMetadata(DxilMDHelper::kDxilPreciseAttributeMDName, nullptr);
 +        changed = true;
 +      }
++    return changed;
++  }
++
++  // ---- double arithmetic ------------------------------------------------------------------------
++  // `v` (a double) as a float.
++  static Value *asFloat(Value *v, std::map<Value *, Value *> &to) {
++    if (Constant *c = dyn_cast<Constant>(v))
++      return ConstantExpr::getFPTrunc(c, Type::getFloatTy(v->getContext()));
++    return to.at(v);
++  }
++
++  // Double arithmetic in float precision. D3D12 devices without DoublePrecisionFloatShaderOps (M4DX, as the GPU
++  // has no doubles) needn't take such a shader, but games ship them by accident (Resident Evil 4: half -> double ->
++  // float), and Metal's compiler service crashes on them ("unable to legalize instruction"), taking the
++  // pipelines other threads compile with it. All or nothing: a shader that loads, stores or splits doubles
++  // stays as it is.
++  bool demoteDoubles() {
++    bool changed = false;
++    for (Function &F : M) {
++      if (F.isDeclaration())
++        continue;
++      std::vector<Instruction *> insts;
++      size_t total = 0;
++      auto touches = [](Instruction &I) {
++        if (I.getType()->isDoubleTy())
++          return true;
++        for (Value *o : I.operands())
++          if (o->getType()->isDoubleTy())
++            return true;
++        return false;
++      };
++      for (BasicBlock &BB : F)
++        for (Instruction &I : BB)
++          total += touches(I);
++      if (!total)
++        continue;
++      // Definitions before uses (phis aside).
++      ReversePostOrderTraversal<Function *> RPO(&F);
++      for (BasicBlock *BB : RPO)
++        for (Instruction &I : *BB)
++          if (touches(I))
++            insts.push_back(&I);
++      bool ok = insts.size() == total;
++      for (Instruction *I : insts) {
++        switch (I->getOpcode()) {
++        case Instruction::FPExt:
++        case Instruction::FPTrunc:
++        case Instruction::SIToFP:
++        case Instruction::UIToFP:
++        case Instruction::FPToSI:
++        case Instruction::FPToUI:
++        case Instruction::FAdd:
++        case Instruction::FSub:
++        case Instruction::FMul:
++        case Instruction::FDiv:
++        case Instruction::FCmp:
++        case Instruction::Select:
++        case Instruction::PHI:
++          break;
++        case Instruction::Call:
++          ok &= isOp(I, DXIL::OpCode::FMax) || isOp(I, DXIL::OpCode::FMin) || isOp(I, DXIL::OpCode::FAbs) ||
++                isOp(I, DXIL::OpCode::Saturate) || isOp(I, DXIL::OpCode::FMad) || isOp(I, DXIL::OpCode::Fma);
++          break;
++        default:
++          ok = false;
++        }
++      }
++      if (!ok) {
++        unsupported++;
++        continue;
++      }
++      std::map<Value *, Value *> to;
++      std::vector<PHINode *> phis;
++      for (Instruction *I : insts) {
++        IRBuilder<> B(I);
++        Value *r = nullptr;
++        auto in = [&](unsigned i) { return asFloat(I->getOperand(i), to); };
++        switch (I->getOpcode()) {
++        case Instruction::FPExt:
++          r = B.CreateFPExt(I->getOperand(0), f32()); // none from a float
++          break;
++        case Instruction::FPTrunc:
++          r = B.CreateFPTrunc(in(0), I->getType()); // none to a float
++          break;
++        case Instruction::SIToFP:
++          r = B.CreateSIToFP(I->getOperand(0), f32());
++          break;
++        case Instruction::UIToFP:
++          r = B.CreateUIToFP(I->getOperand(0), f32());
++          break;
++        case Instruction::FPToSI:
++          r = B.CreateFPToSI(in(0), I->getType());
++          break;
++        case Instruction::FPToUI:
++          r = B.CreateFPToUI(in(0), I->getType());
++          break;
++        case Instruction::FCmp:
++          r = B.CreateFCmp(cast<FCmpInst>(I)->getPredicate(), in(0), in(1));
++          break;
++        case Instruction::Select:
++          r = B.CreateSelect(I->getOperand(0), in(1), in(2));
++          break;
++        case Instruction::PHI:
++          r = B.CreatePHI(f32(), cast<PHINode>(I)->getNumIncomingValues());
++          phis.push_back(cast<PHINode>(I));
++          break;
++        case Instruction::Call: {
++          CallInst *CI = cast<CallInst>(I);
++          DXIL::OpCode oc = OP::GetDxilOpFuncCallInst(CI);
++          if (oc == DXIL::OpCode::Fma) // doubles only
++            oc = DXIL::OpCode::FMad;
++          std::vector<Value *> args = {op->GetI32Const((int)oc)};
++          for (unsigned i = 1; i < CI->getNumArgOperands(); i++)
++            args.push_back(asFloat(CI->getArgOperand(i), to));
++          r = B.CreateCall(op->GetOpFunc(oc, f32()), args);
++          break;
++        }
++        default:
++          r = B.CreateBinOp((Instruction::BinaryOps)I->getOpcode(), in(0), in(1));
++        }
++        if (Instruction *N = dyn_cast<Instruction>(r))
++          if (isa<FPMathOperator>(N) && isa<FPMathOperator>(I) && N->getOpcode() == I->getOpcode())
++            N->copyFastMathFlags(I);
++        to[I] = r;
++      }
++      for (PHINode *P : phis)
++        for (unsigned i = 0; i < P->getNumIncomingValues(); i++)
++          cast<PHINode>(to[P])->addIncoming(asFloat(P->getIncomingValue(i), to), P->getIncomingBlock(i));
++      for (Instruction *I : insts)
++        if (!I->getType()->isDoubleTy())
++          I->replaceAllUsesWith(to[I]);
++      for (Instruction *I : insts)
++        I->dropAllReferences();
++      for (Instruction *I : insts)
++        I->eraseFromParent();
++      changed = true;
++    }
 +    return changed;
 +  }
 +
@@ -2410,7 +2549,66 @@ index 0000000..0a7c174
 +  return true;
 +}
 +
++// Pixel shader outputs SV_Target<i> with bit i of `flip`: int as uint and the reverse, in the signature metadata (the
++// stores carry the same bits). D3D12 takes a uint output on a SINT render target; Metal refuses the pipeline.
++bool targetSign(Module &M, DxilModule &DM, uint32_t flip) {
++  if (!DM.GetShaderModel()->IsPS() || !flip)
++    return false;
++  NamedMDNode *EPs = M.getNamedMetadata(DxilMDHelper::kDxilEntryPointsMDName);
++  if (!EPs || EPs->getNumOperands() != 1)
++    return false;
++  MDTuple *EP = dyn_cast<MDTuple>(EPs->getOperand(0));
++  if (!EP || EP->getNumOperands() <= DxilMDHelper::kDxilEntryPointSignatures)
++    return false;
++  MDTuple *Sigs = dyn_cast_or_null<MDTuple>(EP->getOperand(DxilMDHelper::kDxilEntryPointSignatures).get());
++  if (!Sigs || Sigs->getNumOperands() < 2)
++    return false;
++  MDTuple *Out = dyn_cast_or_null<MDTuple>(Sigs->getOperand(1).get());
++  if (!Out)
++    return false;
++  LLVMContext &C = M.getContext();
++  std::vector<Metadata *> elems(Out->op_begin(), Out->op_end());
++  bool changed = false;
++  for (Metadata *&O : elems) {
++    MDTuple *E = dyn_cast_or_null<MDTuple>(O);
++    if (!E || E->getNumOperands() != DxilMDHelper::kDxilSignatureElementNumFields)
++      continue;
++    auto *SV = mdconst::dyn_extract<ConstantInt>(E->getOperand(DxilMDHelper::kDxilSignatureElementSystemValue));
++    auto *Ty = mdconst::dyn_extract<ConstantInt>(E->getOperand(DxilMDHelper::kDxilSignatureElementType));
++    MDTuple *Idx = dyn_cast_or_null<MDTuple>(E->getOperand(DxilMDHelper::kDxilSignatureElementIndexVector).get());
++    if (!SV || !Ty || SV->getZExtValue() != (uint64_t)DXIL::SemanticKind::Target || !Idx || Idx->getNumOperands() != 1)
++      continue;
++    auto *I = mdconst::dyn_extract<ConstantInt>(Idx->getOperand(0));
++    if (!I || I->getZExtValue() > 7 || !(flip >> I->getZExtValue() & 1))
++      continue;
++    DXIL::ComponentType t;
++    switch ((DXIL::ComponentType)Ty->getZExtValue()) {
++    case DXIL::ComponentType::I16: t = DXIL::ComponentType::U16; break;
++    case DXIL::ComponentType::U16: t = DXIL::ComponentType::I16; break;
++    case DXIL::ComponentType::I32: t = DXIL::ComponentType::U32; break;
++    case DXIL::ComponentType::U32: t = DXIL::ComponentType::I32; break;
++    default: continue;
++    }
++    std::vector<Metadata *> ops(E->op_begin(), E->op_end());
++    ops[DxilMDHelper::kDxilSignatureElementType] = ConstantAsMetadata::get(ConstantInt::get(Ty->getType(), (uint64_t)t));
++    O = MDTuple::get(C, ops);
++    changed = true;
++  }
++  if (!changed)
++    return false;
++  std::vector<Metadata *> sigs(Sigs->op_begin(), Sigs->op_end());
++  sigs[1] = MDTuple::get(C, elems);
++  std::vector<Metadata *> ep(EP->op_begin(), EP->op_end());
++  ep[DxilMDHelper::kDxilEntryPointSignatures] = MDTuple::get(C, sigs);
++  EPs->setOperand(0, MDTuple::get(C, ep));
++  return true;
++}
++
 +} // namespace
++
++// M4DX_REWRITE_TARGET_SIGN: the render targets (bit i: SV_Target<i>) for the next m4dx_dxil_rewrite on this thread.
++static thread_local uint32_t g_target_sign = 0;
++extern "C" __attribute__((visibility("default"))) void m4dx_dxil_set_target_sign(uint32_t flip) { g_target_sign = flip; }
 +
 +// M4DX_REWRITE_STEREO_SHIFT parameters for the next m4dx_dxil_rewrite on this thread: K (NDC
 +// disparity at infinity, signed by eye), zero-parallax distance, pop-out limit, knee.
@@ -2427,7 +2625,7 @@ index 0000000..0a7c174
 +         M4DX_REWRITE_CUSTOM_BORDER | M4DX_REWRITE_TYPED_BOUNDS | M4DX_REWRITE_TYPED_UNTYPED |
 +         M4DX_REWRITE_HOIST_DERIVS | M4DX_REWRITE_STAGE_IO_SV | M4DX_REWRITE_STEREO_SHIFT |
 +         M4DX_REWRITE_STEREO_PREV | M4DX_REWRITE_RAW_LITE | M4DX_REWRITE_STEREO_REL |
-+         M4DX_REWRITE_FAST_DIV;
++         M4DX_REWRITE_FAST_DIV | M4DX_REWRITE_NO_DOUBLE | M4DX_REWRITE_TARGET_SIGN;
 +}
 +
 +/// Runs the rewrites selected by `flags` (M4DX_REWRITE_*) on a DXIL container.
@@ -2504,6 +2702,8 @@ index 0000000..0a7c174
 +    done |= M4DX_REWRITE_CALC_LOD;
 +  if ((flags & M4DX_REWRITE_F16_RTZ) && X.f16RTZ())
 +    done |= M4DX_REWRITE_F16_RTZ;
++  if ((flags & M4DX_REWRITE_NO_DOUBLE) && X.demoteDoubles())
++    done |= M4DX_REWRITE_NO_DOUBLE;
 +  if ((flags & M4DX_REWRITE_FAST_DIV) && X.fastDiv())
 +    done |= M4DX_REWRITE_FAST_DIV;
 +  if ((flags & M4DX_REWRITE_RAW_BOUNDS) && X.rawBounds((flags & M4DX_REWRITE_RAW_LITE) != 0))
@@ -2517,6 +2717,8 @@ index 0000000..0a7c174
 +                            (flags & M4DX_REWRITE_TYPED_UNTYPED) != 0))
 +    done |= M4DX_REWRITE_TYPED_PAD | (flags & (M4DX_REWRITE_TYPED_BOUNDS | M4DX_REWRITE_TYPED_UNTYPED));
 +  // Last: edits the signature metadata (see the header comment).
++  if ((flags & M4DX_REWRITE_TARGET_SIGN) && targetSign(*M, DM, g_target_sign))
++    done |= M4DX_REWRITE_TARGET_SIGN;
 +  if ((flags & M4DX_REWRITE_STAGE_IO_SV) && stageIOSV(*M, DM))
 +    done |= M4DX_REWRITE_STAGE_IO_SV;
 +  if (unsupported)
@@ -2576,10 +2778,10 @@ index 0000000..0a7c174
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
 new file mode 100644
-index 0000000..6b52cf1
+index 0000000..2b4b571
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,66 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3 (see m4dx_rewrite.cpp).
 +#pragma once
@@ -2615,6 +2817,8 @@ index 0000000..6b52cf1
 +                                        // (previous frame's, for velocity); *diag names them on success
 +  M4DX_REWRITE_RAW_LITE = 1u << 27,     // with RAW_BOUNDS: structured loads left to MSC, straddling structured
 +                                        // stores dropped whole (exact for matching strides)
++  M4DX_REWRITE_TARGET_SIGN = 1u << 18,  // PS: int <-> uint SV_Target outputs (m4dx_dxil_set_target_sign)
++  M4DX_REWRITE_NO_DOUBLE = 1u << 23,    // double arithmetic in float precision (Apple GPUs have no doubles)
 +  M4DX_REWRITE_FAST_DIV = 1u << 29,     // divisions as a * (1/b), rsqrt as the hardware instruction (D3D's precision)
 +  M4DX_REWRITE_STEREO_REL = 1u << 28,   // caps only: STEREO_SHIFT takes zpd < 0 as depth-relative (zpd times the
 +                                        // near plane, from the vertex's clip z; pop < 0 flags standard depth)
@@ -2637,13 +2841,16 @@ index 0000000..6b52cf1
 +// {K, zpd, pop, knee} (m4dx_rewrite.cpp, stereoShift).
 +extern "C" __attribute__((visibility("default"))) void m4dx_dxil_set_stereo(const float *p);
 +
++// M4DX_REWRITE_TARGET_SIGN for the next rewrite on the calling thread: bit i flips SV_Target<i>.
++extern "C" __attribute__((visibility("default"))) void m4dx_dxil_set_target_sign(uint32_t flip);
++
 +extern "C" __attribute__((visibility("default"))) int32_t
 +m4dx_dxil_rewrite(const void *in, uint32_t size, uint32_t flags, const uint32_t *root_descs,
 +                  uint32_t n_root_descs, void **out, uint32_t *out_size, uint32_t *applied,
 +                  uint32_t *unsupported, char **diag);
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp
 new file mode 100644
-index 0000000..fd15993
+index 0000000..14a62ea
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_typed_pad.cpp
 @@ -0,0 +1,378 @@
