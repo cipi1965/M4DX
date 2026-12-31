@@ -736,6 +736,16 @@ fn shader_hash(code: &[u8]) -> u64 {
     code.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
 }
 
+/// The stages of a graphics pipeline by the names M4DX_SHADER_DUMP gives them, for its error line.
+pub fn stage_names(p: &wire::m4dx_pipeline_create_graphics_params) -> String {
+    [("vs", p.vs, p.vs_size as u32), ("hs", p.hs, p.hs_size as u32), ("ds", p.ds, p.ds_size as u32), ("gs", p.gs, p.gs_size as u32), ("ps", p.ps, p.ps_size as u32)]
+        .into_iter()
+        .filter(|s| s.1 != 0 && s.2 != 0)
+        .map(|(n, code, size)| format!("{n} {:016x}", shader_hash(slice(code, size))))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 thread_local! {
     /// M4DX_STEREO=sbs: `Pipeline::create` makes a right-eye variant (its vertex shader shifted).
     static STEREO_VS: std::cell::Cell<Option<[f32; 4]>> = const { std::cell::Cell::new(None) };
@@ -1799,7 +1809,7 @@ impl ComputePipeline {
         let make = move |dev: &ProtocolObject<dyn MTLDevice>, f: &ProtocolObject<dyn MTLFunction>| {
             let r = match key {
                 Some(key) => crate::pso_cache::compute(dev, f, key),
-                None => crate::stats::timed(crate::stats::MTL_PIPELINE, || dev.newComputePipelineStateWithFunction_error(f)),
+                None => crate::stats::timed(crate::stats::MTL_PIPELINE, || crate::pso_cache::compile(|| dev.newComputePipelineStateWithFunction_error(f))),
             }
             .map_err(|e| format!("compute pipeline: {e:?}"));
             if let (Some((ident, st)), Ok(p)) = (&dump, &r) {
