@@ -282,6 +282,8 @@ pub(crate) struct UploadRing {
     big: Vec<(Buffer, u64)>,
     /// Transient textures (region resolves), resident until the GPU passed their timeline value.
     temps: Vec<(Retained<ProtocolObject<dyn MTLTexture>>, u64)>,
+    /// MetalFX scalers in use, until the GPU passed their timeline value.
+    scalers: Vec<(crate::upscale::InUse, u64)>,
 }
 
 impl UploadRing {
@@ -2565,6 +2567,7 @@ impl Encoder {
         let mut index = 0u32;
         up.cur = None;
         let (mut done, mut retire) = sink.window();
+        up.scalers.retain(|(_, r)| *r > done);
         // Very long command lists (vkd3d's 65536-resolve torture test) can outlast the GPU
         // watchdog in one command buffer (MTL4CommandQueueError timeout): split them between encoders.
         const RECORDS_PER_CB: u32 = 8192;
@@ -3977,8 +3980,9 @@ impl Encoder {
                         it.sync.transfer(ProtocolObject::from_ref(&*pre));
                         crate::upscale::open_sync(&pre);
                         crate::passlog::ev(|| format!("FX {} {}x{} -> {}x{}", c.feature, c.in_w, c.in_h, c.out_w, c.out_h));
-                        if let Err(e) = crate::upscale::encode(&self.device, cb, &c, &pre) {
-                            crate::upscale::warn(e);
+                        match crate::upscale::encode(&self.device, cb, &c, &pre) {
+                            Ok(used) => up.scalers.extend(used.map(|u| (u, retire))),
+                            Err(e) => crate::upscale::warn(e),
                         }
                     }
                 }

@@ -40,13 +40,56 @@ struct Key {
 
 struct Scaler {
     key: Key,
-    obj: Retained<AnyObject>,
+    obj: Arc<Obj>,
     usage: [MTLTextureUsage; 4], // color, depth, motion, output
-    scratch: [Option<Retained<ProtocolObject<dyn MTLTexture>>>; 4],
+    scratch: [Option<Arc<Scratch>>; 4],
     /// Times it was encoded.
     encodes: u64,
 }
-unsafe impl Send for Scaler {}
+
+/// MetalFX's scaler with its history textures.
+struct Obj(Retained<AnyObject>);
+unsafe impl Send for Obj {}
+unsafe impl Sync for Obj {}
+
+/// How many scalers exist (tests).
+static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl Drop for Obj {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+struct Scratch(Arc<Device>, Retained<ProtocolObject<dyn MTLTexture>>);
+unsafe impl Send for Scratch {}
+unsafe impl Sync for Scratch {}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        self.0.remove_resident(ProtocolObject::from_ref(&*self.1));
+    }
+}
+
+/// What an encoded upscale uses. Metal 4 command buffers keep nothing alive: the caller holds this until the GPU is done, also when the
+/// feature is released or its scaler replaced meanwhile.
+#[allow(dead_code)] // only held
+pub struct InUse(Arc<Obj>, [Option<Arc<Scratch>>; 4]);
+
+/// Features the app has released. Their numbers don't come again (nvngx counts up).
+static RELEASED: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// M4DX_CALL_UPSCALE_RELEASE.
+pub fn release(feature: u64) {
+    RELEASED.lock().unwrap().insert(feature);
+    let old = SCALERS.lock().unwrap().as_mut().and_then(|m| m.remove(&feature));
+    drop(old); // outside the lock
+}
+
+#[cfg(test)]
+pub fn live() -> usize {
+    LIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 static SCALERS: Mutex<Option<HashMap<u64, Scaler>>> = Mutex::new(None);
 
@@ -157,12 +200,14 @@ fn make_scaler(device: &Device, k: &Key) -> Result<Scaler, &'static str> {
     let comp = compiler(device).ok_or("no MTL4Compiler")?;
     let obj: Option<Retained<AnyObject>> = unsafe { msg_send![&*d, newTemporalScalerWithDevice: &*device.mtl, compiler: &**comp] };
     let obj = obj.ok_or("MetalFX refused the scaler (formats or sizes)")?;
+    LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let obj = Arc::new(Obj(obj));
     let usage = unsafe {
         [
-            msg_send![&*obj, colorTextureUsage],
-            msg_send![&*obj, depthTextureUsage],
-            msg_send![&*obj, motionTextureUsage],
-            msg_send![&*obj, outputTextureUsage],
+            msg_send![&*obj.0, colorTextureUsage],
+            msg_send![&*obj.0, depthTextureUsage],
+            msg_send![&*obj.0, motionTextureUsage],
+            msg_send![&*obj.0, outputTextureUsage],
         ]
     };
     eprintln!(
@@ -170,10 +215,10 @@ fn make_scaler(device: &Device, k: &Key) -> Result<Scaler, &'static str> {
         k.in_w, k.in_h, k.out_w, k.out_h, k.color, k.depth, k.motion, k.output, k.flags,
         if k.dynamic { ", dynamic input" } else { "" }
     );
-    Ok(Scaler { key: *k, obj, usage, scratch: [None, None, None, None], encodes: 0 })
+    Ok(Scaler { key: *k, obj, usage, scratch: [const { None }; 4], encodes: 0 })
 }
 
-fn scratch_like(device: &Device, t: &ProtocolObject<dyn MTLTexture>, usage: MTLTextureUsage) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+fn scratch_like(device: &Arc<Device>, t: &ProtocolObject<dyn MTLTexture>, usage: MTLTextureUsage) -> Option<Arc<Scratch>> {
     let td = MTLTextureDescriptor::new();
     td.setPixelFormat(t.pixelFormat());
     unsafe {
@@ -184,7 +229,7 @@ fn scratch_like(device: &Device, t: &ProtocolObject<dyn MTLTexture>, usage: MTLT
     td.setUsage(usage | MTLTextureUsage::ShaderRead);
     let s = device.mtl.newTextureWithDescriptor(&td)?;
     device.add_resident(ProtocolObject::from_ref(&*s));
-    Some(s)
+    Some(Arc::new(Scratch(device.clone(), s)))
 }
 
 type Cenc = ProtocolObject<dyn MTL4ComputeCommandEncoder>;
@@ -221,7 +266,7 @@ fn tex(h: u64) -> Option<Arc<Texture>> {
 /// this records the input copies into it and closes it in every case, so the scaler's own encoders, which carry no
 /// barriers, run after all earlier work. After the scaler one more sync encoder (with the output copy, if any) orders
 /// it before all later work: one full barrier on each side, however many copies.
-pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, c: &wire::m4dx_cmd_upscale, pre: &Cenc) -> Result<(), &'static str> {
+pub fn encode(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, c: &wire::m4dx_cmd_upscale, pre: &Cenc) -> Result<Option<InUse>, &'static str> {
     let mut pre_open = true;
     let r = encode_inner(device, cb, c, pre, &mut pre_open);
     if pre_open {
@@ -237,10 +282,22 @@ fn stays_dynamic(old: Option<&Key>, new: &Key) -> bool {
     new.dynamic || old.is_some_and(|o| o.dynamic && *o == Key { dynamic: true, ..*new })
 }
 
-fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, c: &wire::m4dx_cmd_upscale, pre: &Cenc, pre_open: &mut bool) -> Result<(), &'static str> {
+/// The scaler's input size. DLSS lets a game render larger than the size the feature was created with, up to the output's (Dynamic.Max in
+/// nvngx's optimal settings; NVIDIA's DLSS guide, 3.2.2). The first such frame makes a scaler for the whole textures (at most the output's size),
+/// not just this frame's size, or every step of a growing size would start the history over; it stays that large.
+fn input_size(old: Option<(u32, u32)>, created: (u32, u32), content: (u32, u32), textures: (u32, u32), output: (u32, u32)) -> (u32, u32) {
+    let one = |old: u32, created: u32, content: u32, texture: u32, output: u32| {
+        let (content, old) = (content.min(texture), old.min(texture));
+        if content <= created.max(old) { created.max(old) } else { texture.min(output).max(content) }
+    };
+    let old = old.unwrap_or(created);
+    (one(old.0, created.0, content.0, textures.0, output.0), one(old.1, created.1, content.1, textures.1, output.1))
+}
+
+fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>, c: &wire::m4dx_cmd_upscale, pre: &Cenc, pre_open: &mut bool) -> Result<Option<InUse>, &'static str> {
     let ((jx, jy), (mx, my), on) = *knobs();
     if !on {
-        return Ok(());
+        return Ok(None);
     }
     let color = tex(c.color).ok_or("no colour texture")?;
     let depth = tex(c.depth).ok_or("no depth texture")?;
@@ -249,8 +306,13 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
     let exposure = tex(c.exposure);
     let (in_w, in_h) = if c.in_w != 0 && c.in_h != 0 { (c.in_w, c.in_h) } else { (color.width, color.height) };
     let (out_w, out_h) = if c.out_w != 0 && c.out_h != 0 { (c.out_w, c.out_h) } else { (output.width, output.height) };
-    let content_w = if c.content_w != 0 { c.content_w.min(in_w) } else { in_w };
-    let content_h = if c.content_h != 0 { c.content_h.min(in_h) } else { in_h };
+    let created = (in_w, in_h);
+    let smallest = (color.width.min(depth.width), color.height.min(depth.height));
+    // The last scaler's input size counts only while it is the same feature with the same output.
+    let old = SCALERS.lock().unwrap().as_ref().and_then(|m| m.get(&c.feature)).map(|s| s.key).filter(|k| (k.out_w, k.out_h) == (out_w, out_h));
+    let (in_w, in_h) = input_size(old.map(|k| (k.in_w, k.in_h)), created, (c.content_w, c.content_h), smallest, (out_w, out_h));
+    let content_w = if c.content_w != 0 { c.content_w.min(in_w) } else { created.0 };
+    let content_h = if c.content_h != 0 { c.content_h.min(in_h) } else { created.1 };
     let dynamic = match std::env::var("M4DX_FX_DYNAMIC").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
@@ -293,7 +355,7 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
     // Each texture as the scaler can take it: the game's own, or a scratch copy with the usage it needs.
     let games: [&ProtocolObject<dyn MTLTexture>; 4] = [&color.mtl, &depth.mtl, &motion.mtl, out_tex];
     let owners: [&Arc<Texture>; 4] = [&color, &depth, &motion, &output];
-    let mut used: [Option<Retained<ProtocolObject<dyn MTLTexture>>>; 4] = [None, None, None, None];
+    let mut used: [Option<Arc<Scratch>>; 4] = [const { None }; 4];
     for i in 0..4 {
         let need = s.usage[i];
         if games[i].usage().contains(need) {
@@ -306,7 +368,7 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
                 r.note_uav();
             }
         }
-        if s.scratch[i].as_ref().is_none_or(|t| t.width() != games[i].width() || t.height() != games[i].height()) {
+        if s.scratch[i].as_ref().is_none_or(|t| t.1.width() != games[i].width() || t.1.height() != games[i].height()) {
             s.scratch[i] = scratch_like(device, games[i], need);
             if s.scratch[i].is_some() {
                 eprintln!("m4dx: upscale: texture {i} lacks usage {:?} (has {:?}): through a scratch copy", need, games[i].usage());
@@ -316,13 +378,13 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
     }
     for i in 0..3 {
         if let Some(t) = &used[i] {
-            unsafe { pre.copyFromTexture_toTexture(games[i], t) };
+            unsafe { pre.copyFromTexture_toTexture(games[i], &t.1) };
         }
     }
     close_sync(pre);
     *pre_open = false;
-    let pick = |i: usize| -> &ProtocolObject<dyn MTLTexture> { used[i].as_deref().unwrap_or(games[i]) };
-    let o = &*s.obj;
+    let pick = |i: usize| -> &ProtocolObject<dyn MTLTexture> { used[i].as_ref().map_or(games[i], |t| &*t.1) };
+    let o = &*s.obj.0;
     unsafe {
         let _: () = msg_send![o, setColorTexture: pick(0)];
         let _: () = msg_send![o, setDepthTexture: pick(1)];
@@ -350,7 +412,7 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
     let post = cb.computeCommandEncoder().ok_or("no encoder after the scaler")?;
     open_sync(&post);
     if let Some(t) = &used[3] {
-        unsafe { post.copyFromTexture_toTexture(t, games[3]) };
+        unsafe { post.copyFromTexture_toTexture(&t.1, games[3]) };
     }
     if twin.is_some() {
         // games[3] is the twin here; a copy above wrote it first (copies in one encoder may overlap: a barrier).
@@ -361,7 +423,12 @@ fn encode_inner(device: &Arc<Device>, cb: &ProtocolObject<dyn MTL4CommandBuffer>
     }
     close_sync(&post);
     crate::stats::count(crate::stats::UPSCALES, 1);
-    Ok(())
+    let used = InUse(s.obj.clone(), used);
+    // A list submitted before the release and encoded after it.
+    if RELEASED.lock().unwrap().contains(&c.feature) {
+        map.remove(&c.feature);
+    }
+    Ok(Some(used))
 }
 
 #[cfg(test)]
@@ -378,5 +445,21 @@ mod dynamic_tests {
         assert!(stays_dynamic(Some(&k(1280, true)), &k(1280, false)));
         // Another quality mode is another scaler anyway: it starts with the cheaper kind.
         assert!(!stays_dynamic(Some(&k(1280, true)), &k(1706, false)));
+    }
+
+    #[test]
+    fn a_render_size_above_the_first_one() {
+        let (made, out) = ((1280, 720), (1920, 1080));
+        let size = |old, content, textures| input_size(old, made, content, textures, out);
+        // At or below the size at creation (or none given): that size, whatever the textures have to spare.
+        assert_eq!(size(None, (1280, 720), made), made);
+        assert_eq!(size(None, (0, 0), out), made);
+        assert_eq!(size(None, (1000, 600), out), made);
+        // Above it: at once the textures' size, and it stays; never less than the frame, never more than the textures.
+        assert_eq!(size(None, (1400, 788), out), out);
+        assert_eq!(size(Some(out), (1000, 600), out), out);
+        assert_eq!(size(None, (1400, 788), (1500, 800)), (1500, 800));
+        assert_eq!(size(None, (1400, 788), made), made);
+        assert_eq!(size(None, (1400, 788), (2560, 1440)), out);
     }
 }
