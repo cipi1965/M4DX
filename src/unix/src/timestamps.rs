@@ -169,7 +169,7 @@ pub fn inline() -> bool {
     *V.get_or_init(|| !std::env::var("M4DX_TS_INLINE").is_ok_and(|v| v.trim() == "0") && !resolve_now())
 }
 
-/// `M4DX_TS_MERGE` (opt-in, needs `M4DX_TS_INLINE`; research/timestamp_pass.md): fewer encoder ends and barriers
+/// `M4DX_TS_MERGE` (`auto` since 2026-12-31, `0` turns it off; needs `M4DX_TS_INLINE`; research/timestamp_pass.md): fewer encoder ends and barriers
 /// for games that take many timestamps (Satisfactory: two per command list).
 /// - `reuse`: a timestamp with no GPU work since the previous one in the same command buffer (one at a list's end, the
 ///   next at the following list's start) takes the previous one's slot. Both mean "all earlier work is done", and it is
@@ -179,7 +179,7 @@ pub fn inline() -> bool {
 ///   before. Where the pass now goes on, the value is later: the end of the merged pass. Order stays monotonic and all work
 ///   before the timestamp is done by then (on a tile-based GPU the draws of a pass finish tile by tile, together),
 ///   but the time between two timestamps in one pass reads 0 and the first interval gets the whole pass.
-/// - `auto` (the one to use; the others are for measurements): `pass`, and a list that starts with an ExecuteIndirect continues the pass (queue.rs `ei_carry`) only where a timestamp
+/// - `auto` (the default; the others are for measurements): `pass`, and a list that starts with an ExecuteIndirect continues the pass (queue.rs `ei_carry`) only where a timestamp
 ///   stood between the two lists' draws. A timestamp makes everything after it wait, so a pass cut there costs the store, the
 ///   load and the overlap of the next pass's vertex work with this one's pixels; one cut at a bare list end keeps the overlap,
 ///   and joining it can cost more than the store and load (Artisan). M4DX_EI_CARRY is ignored.
@@ -197,8 +197,8 @@ fn parse_merge(v: &str) -> Merge {
     match v.trim() {
         "reuse" => Merge::Reuse,
         "pass" => Merge::Pass,
-        "auto" => Merge::Auto,
-        _ => Merge::Off,
+        "0" => Merge::Off,
+        _ => Merge::Auto,
     }
 }
 
@@ -208,7 +208,7 @@ pub fn merge() -> Merge {
     if crate::queue::joined_test() {
         return if crate::queue::joined_auto() { Merge::Auto } else { Merge::Pass };
     }
-    let want = *V.get_or_init(|| if inline() { std::env::var("M4DX_TS_MERGE").map_or(Merge::Off, |v| parse_merge(&v)) } else { Merge::Off });
+    let want = *V.get_or_init(|| if inline() { std::env::var("M4DX_TS_MERGE").map_or(Merge::Auto, |v| parse_merge(&v)) } else { Merge::Off });
     if matches!(want, Merge::Pass | Merge::Auto) && !crate::queue::joining_is_safe() { Merge::Off } else { want }
 }
 
@@ -1267,9 +1267,9 @@ mod tests {
     fn merge_values() {
         assert_eq!(parse_merge(" reuse"), Merge::Reuse);
         assert_eq!(parse_merge("pass"), Merge::Pass);
-        assert_eq!(parse_merge("auto "), Merge::Auto);
-        for v in ["", "0", "1", "on"] {
-            assert_eq!(parse_merge(v), Merge::Off);
+        assert_eq!(parse_merge("0 "), Merge::Off);
+        for v in ["", "auto ", "1", "on"] {
+            assert_eq!(parse_merge(v), Merge::Auto);
         }
     }
 

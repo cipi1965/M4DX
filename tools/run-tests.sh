@@ -120,17 +120,16 @@ check readbacktest-cb env M4DX_TS_MODE=cb "$RUN" "$T/readbacktest.exe" "Z:$ROOT/
 check timestamptest-noinline env M4DX_TS_INLINE=0 "$RUN" "$T/timestamptest.exe" "Z:$ROOT/tests/sync"
 check tsordertest-noinline  env M4DX_TS_INLINE=0 "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
 check tsordertest-noinline-cb env M4DX_TS_INLINE=0 M4DX_TS_MODE=cb "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
-# Timestamps that share a stamp and don't end render passes (M4DX_TS_MERGE, opt-in; =auto needs these sync switches).
-JOIN_NEEDS="M4DX_SYNC_CHAIN=1 M4DX_ECL_WIDE=1 M4DX_COPY_TAIL=1 M4DX_INPASS_SPLIT=1 M4DX_PASS_WAR=1"
-for m in reuse auto; do
-  check timestamptest-merge-$m env $JOIN_NEEDS M4DX_TS_MERGE=$m "$RUN" "$T/timestamptest.exe" "Z:$ROOT/tests/sync"
-  check tsordertest-merge-$m env $JOIN_NEEDS M4DX_TS_MERGE=$m "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
-  check tsordertest-merge-$m-cb env $JOIN_NEEDS M4DX_TS_MERGE=$m M4DX_TS_MODE=cb "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
+# Timestamps share a stamp and don't end render passes by default (M4DX_TS_MERGE=auto; the checks above).
+for m in 0 reuse; do
+  check timestamptest-merge-$m env M4DX_TS_MERGE=$m "$RUN" "$T/timestamptest.exe" "Z:$ROOT/tests/sync"
+  check tsordertest-merge-$m env M4DX_TS_MERGE=$m "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
+  check tsordertest-merge-$m-cb env M4DX_TS_MERGE=$m M4DX_TS_MODE=cb "$RUN" "$T/tsordertest.exe" "Z:$ROOT/tests/sync"
 done
 # Timestamps between the draws of one pass: no part of it that draws may read 0.
 check tspasstest "$RUN" "$T/tspasstest.exe" "Z:$ROOT/tests/triangle"
-check tspasstest-merge-auto env $JOIN_NEEDS M4DX_TS_MERGE=auto "$RUN" "$T/tspasstest.exe" "Z:$ROOT/tests/triangle"
-check tspasstest-merge-auto-cb env $JOIN_NEEDS M4DX_TS_MERGE=auto M4DX_TS_MODE=cb "$RUN" "$T/tspasstest.exe" "Z:$ROOT/tests/triangle"
+check tspasstest-cb env M4DX_TS_MODE=cb "$RUN" "$T/tspasstest.exe" "Z:$ROOT/tests/triangle"
+check tspasstest-merge-0 env M4DX_TS_MERGE=0 "$RUN" "$T/tspasstest.exe" "Z:$ROOT/tests/triangle"
 check readbacktest-noinline env M4DX_TS_INLINE=0 "$RUN" "$T/readbacktest.exe" "Z:$ROOT/tests/sync"
 check latencytest   "$RUN" "$T/latencytest.exe" "Z:$ROOT/tests/sync"
 check fenceevents   "$RUN" "$T/fenceevents.exe" 50

@@ -271,14 +271,14 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
 - None of these orders is missing in six recorded captures or in part of a Returnal pass log. GPU cost none to 0.6 %. Suggested: all on by default but `SYNC_CHAIN`, after a run of each
   game. Verdict per kind, documentation, cost: research/lost_waits.md. `cargo test` runs with the shipped defaults.
 
-## 2026-12-25: render passes that go on over timestamps (`M4DX_TS_MERGE=auto`, opt-in)
+## 2026-12-25: render passes that go on over timestamps (`M4DX_TS_MERGE=auto`; the default since 2026-12-31, see the end)
 - Satisfactory writes two timestamps per command list, and M4DX ended the open render pass at each. With `auto` the timestamps wait for the end of the pass and share one
   value there, and the next list continues the pass, also when it starts with an ExecuteIndirect.
 - Rule: join only where a timestamp stood between the two lists' draws. It made the later work wait anyway, so no overlap is lost. At a bare list end the next part's vertex
   work can run during this part's pixel work; joining there made Artisan 1.5 % slower.
 - Recorded frames, M2 Pro 16-core GPU, macOS 27.2.1, GPU time: Satisfactory hub -8.0 % +- 0.5, first save -8.5 % +- 0.2, Artisan +0.1 % +- 0.2. HZD and Hellblade: nothing to join.
 - Needs the five sync switches of #360, otherwise it stays off with one line in the log. Two timestamps inside one joined pass read the same value (difference 0).
-- Not a default: live, more finished pictures were put up late. Details: research/timestamp_pass.md.
+- Not a default at first: live, more finished pictures were put up late (not in the later runs). Details: research/timestamp_pass.md.
 
 ## 2026-12-26: the wait fixes are the default
 - `M4DX_ECL_WIDE`, `COPY_TAIL`, `INPASS_SPLIT`, `PASS_WAR` and `SYNC_CHAIN` are on; `=0` is for comparison only. Four act only where the resource states or the draws of a pass show the
@@ -291,3 +291,7 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
 - Live, both defaults with #381, #382 and #383 (04083c5) against main b1952fb, 2026-12-27, M2 Pro 16-core GPU, macOS 27.2.1, native, 6 runs per arm: Satisfactory megabase fps +4.0 +- 1.9 %
   (cache filled; the first try, with shader builds, failed on long frames), first save +1.6 +- 0.6 %, HZD -0.44 +- 0.48 %, Hellblade +0.1 +- 1.6 % (not decided). Submit CPU: Satisfactory megabase
   +4.6 +- 4.0 %, cause open, Hellblade -5.1 +- 0.9 %.
+
+## 2026-12-31: `M4DX_TS_MERGE=auto` is the default
+- `=0` turns it off. Live on the M2 Pro: Satisfactory +4.8 % fps, HZD, Hellblade and Artisan without a measurable change; late pictures not significantly more
+  (research/timestamp_pass.md, "Live, for the default"). With one of its five sync switches at 0 it stays off, with one line in the log.
