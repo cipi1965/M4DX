@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jacek Caban <jacek@codeweavers.com>
+Date: Mon, 14 Dec 2026 22:01:02 +0100
+Subject: [PATCH] msvcrt: Stop at the target __except record when unwinding in
+ __C_specific_handler.
+
+---
+ dlls/msvcrt/except.c | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/msvcrt/except.c b/dlls/msvcrt/except.c
+index b70d74e..5f71fa3 100644
+--- a/dlls/msvcrt/except.c
++++ b/dlls/msvcrt/except.c
+@@ -1126,7 +1126,11 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
+         {
+             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
+             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
+-            if (table->ScopeRecord[i].JumpTarget) continue;
++            if (table->ScopeRecord[i].JumpTarget)
++            {
++                if (dispatch->TargetPc == base + table->ScopeRecord[i].JumpTarget) break;
++                continue;
++            }
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+                 dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
+@@ -1204,7 +1208,11 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
+         {
+             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
+             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
+-            if (table->ScopeRecord[i].JumpTarget) continue;
++            if (table->ScopeRecord[i].JumpTarget)
++            {
++                if (dispatch->TargetPc == base + table->ScopeRecord[i].JumpTarget) break;
++                continue;
++            }
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+                 dispatch->TargetPc >= base + table->ScopeRecord[i].BeginAddress &&
+@@ -1281,7 +1289,11 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
+         {
+             if (pc < base + table->ScopeRecord[i].BeginAddress) continue;
+             if (pc >= base + table->ScopeRecord[i].EndAddress) continue;
+-            if (table->ScopeRecord[i].JumpTarget) continue;
++            if (table->ScopeRecord[i].JumpTarget)
++            {
++                if (dispatch->TargetIp == base + table->ScopeRecord[i].JumpTarget) break;
++                continue;
++            }
+ 
+             if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND &&
+                 dispatch->TargetIp >= base + table->ScopeRecord[i].BeginAddress &&
+-- 
+2.54.0 (Apple Git-157)
+

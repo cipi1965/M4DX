@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ryan Houdek <Sonicadvance1@gmail.com>
+Date: Wed, 9 Dec 2026 21:12:56 -0800
+Subject: [PATCH] WINE: Fixes CPU count report
+
+cc:stable
+Fixes #6228
+---
+ Source/Windows/Common/CPUFeatures.cpp         |  2 +-
+ .../tests/cpu/processor_count.cpp             | 38 +++++++++++++++++++
+ 2 files changed, 39 insertions(+), 1 deletion(-)
+ create mode 100644 unittests/FEXMingwTests/tests/cpu/processor_count.cpp
+
+diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
+index 75a5237..679cc6f 100644
+--- a/Source/Windows/Common/CPUFeatures.cpp
++++ b/Source/Windows/Common/CPUFeatures.cpp
+@@ -148,7 +148,7 @@ CPUFeatures::CPUFeatures(FEXCore::Context::Context& CTX) {
+   CpuInfo.ProcessorRevision |= (FamilyIdentifier & 0xf0) << 4;                                  // Model
+   CpuInfo.ProcessorRevision |= FamilyIdentifier & 0xf;                                          // Stepping
+   // 8-bits in CPUID 01.ebx for up to 256 cores.
+-  CpuInfo.MaximumProcessors = ((CPUIDResult01.ebx >> 16) & 0xFF) + 1;
++  CpuInfo.MaximumProcessors = (CPUIDResult01.ebx >> 16) & 0xFF;
+ }
+ 
+ bool CPUFeatures::IsFeaturePresent(uint32_t Feature) {
+diff --git a/unittests/FEXMingwTests/tests/cpu/processor_count.cpp b/unittests/FEXMingwTests/tests/cpu/processor_count.cpp
+new file mode 100644
+index 0000000..d47a066
+--- /dev/null
++++ b/unittests/FEXMingwTests/tests/cpu/processor_count.cpp
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: MIT
++
++#include <catch2/catch_all.hpp>
++#include <catch2/catch_test_macros.hpp>
++
++#include <windows.h>
++
++struct cpuid_fn {
++  uint32_t eax, ebx, ecx, edx;
++};
++
++static cpuid_fn get_cpuid(uint32_t func, uint32_t leaf = 0) {
++  cpuid_fn fn {};
++  __asm volatile("cpuid" : "=a"(fn.eax), "=b"(fn.ebx), "=c"(fn.ecx), "=d"(fn.edx) : "a"(func), "c"(leaf));
++
++  return fn;
++}
++
++TEST_CASE("Check Count matches") {
++  const auto fn0 = get_cpuid(0, 0);
++  if (fn0.eax < 1) {
++    SKIP("Nope");
++  }
++
++  const auto fn1 = get_cpuid(1, 0);
++  if ((fn1.edx & (1U << 28)) == 0) {
++    SKIP("Nope");
++  }
++
++  const uint32_t cpuid_cpu_count = (fn1.ebx >> 16) & 0xFF;
++  SYSTEM_INFO system_info {};
++  GetSystemInfo(&system_info);
++
++  // Ensure these two numbers match.
++  // Dyson Sphere Program (1366540) will throw a stack overflow otherwise.
++  // https://github.com/FEX-Emu/FEX/issues/6228
++  REQUIRE(cpuid_cpu_count == system_info.dwNumberOfProcessors);
++}
+-- 
+2.54.0 (Apple Git-157)
+

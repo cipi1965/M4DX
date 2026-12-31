@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless422 <54172631+Shadowless422@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 20:00:44 +0100
+Subject: [PATCH] macOS UnixLib: optional hardware TSO log
+
+---
+ Source/Windows/UnixLib/FEXUnixLibMac.c | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/Source/Windows/UnixLib/FEXUnixLibMac.c b/Source/Windows/UnixLib/FEXUnixLibMac.c
+index 339e703..809587a 100644
+--- a/Source/Windows/UnixLib/FEXUnixLibMac.c
++++ b/Source/Windows/UnixLib/FEXUnixLibMac.c
+@@ -2,10 +2,13 @@
+ // macOS unix side of FEX's Windows build (libarm64ecfex.so), same table as Source/Windows/UnixLib/FEXUnixLib.h.
+ // Hardware TSO: thread_set_x86_64_compat, per thread and not inherited by new threads. It needs the
+ // com.apple.developer.cross-architecture-support entitlement on the main executable (Wine's wine.app).
++// FEX_MACOS_HWTSO_LOG=1: log to stderr how many calls turned it on (at 1, 2, 4, 8...). Failures are always logged.
+ // FEX_MACOS_HWTSO=0: report it as unsupported, so FEX emulates TSO with atomics as without this library.
+ #include <mach/mach.h>
+ #include <mach/mach_traps.h>
++#include <stdatomic.h>
+ #include <stdint.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/mman.h>
+@@ -17,8 +20,19 @@
+ 
+ static int32_t set_hardware_tso(void *args) {
+     const char *e = getenv("FEX_MACOS_HWTSO");
+-    if (e && !strcmp(e, "0")) return STATUS_NOT_SUPPORTED;
+-    return thread_set_x86_64_compat(*(const uint8_t *)args ? 1 : 0) == KERN_SUCCESS ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
++    const char *l = getenv("FEX_MACOS_HWTSO_LOG");
++    int log = l && !strcmp(l, "1");
++    if (e && !strcmp(e, "0")) {
++        if (log) fprintf(stderr, "FEX: hw-tso OFF (FEX_MACOS_HWTSO=0), pid %d %s\n", getpid(), getprogname());
++        return STATUS_NOT_SUPPORTED;
++    }
++    kern_return_t kr = thread_set_x86_64_compat(*(const uint8_t *)args ? 1 : 0);
++    // Calls, not threads: the first thread calls twice (process start, then its own thread start).
++    static atomic_uint ok, bad;
++    unsigned n = kr == KERN_SUCCESS ? atomic_fetch_add(&ok, 1) + 1 : atomic_fetch_add(&bad, 1) + 1;
++    if (kr != KERN_SUCCESS) fprintf(stderr, "FEX: hw-tso FAILED kr %d, pid %d %s\n", kr, getpid(), getprogname());
++    else if (log && !(n & (n - 1))) fprintf(stderr, "FEX: hw-tso ON, %u calls ok, %u failed, pid %d %s\n", n, atomic_load(&bad), getpid(), getprogname());
++    return kr == KERN_SUCCESS ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+ }
+ // Linux only: unaligned atomics control, madvise (Linux advice values), VMA names, shared-memory stats.
+ static int32_t unsupported(void *args) { return STATUS_NOT_SUPPORTED; }
+-- 
+2.54.0 (Apple Git-157)
+

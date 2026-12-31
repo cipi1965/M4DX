@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless422 <54172631+Shadowless422@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 01:54:00 +0100
+Subject: [PATCH] ntdll, server: pass on wake-ups and mutexes of a thread that
+ is killed
+
+Only with WINE_SHMSYNC=1. Two cases left other threads waiting for ever:
+- the kernel woke a thread for a signal and the thread was killed before it could take the object. The signaller had cleared
+  STATE_WAITERS, so nobody else was woken.
+- a thread took a mutex after the server had given up its mutexes and before the signal that kills it arrived.
+The thread now handles both as the last thing it does, in abort_thread. A process that is killed with SIGKILL is not covered for the
+first case (objects shared with other processes).
+---
+ dlls/ntdll/unix/sync.c         | 24 +++++++++++++++++++++++-
+ dlls/ntdll/unix/thread.c       |  3 +++
+ dlls/ntdll/unix/unix_private.h |  5 +++++
+ include/wine/shmsync.h         | 28 ++++++++++++++++++++++++++++
+ server/inproc_sync.c           |  1 +
+ 5 files changed, 60 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 002a485..4ba0d24 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -486,6 +486,12 @@ void init_shmsync(void)
+     exit(1);
+ }
+ 
++/* the thread has been killed: pass on what it can't use any more */
++void shmsync_abort_thread( struct thread_data *data )
++{
++    if (shmsync) shmsync_thread_killed( shmsync, data->shmsync_count, data->shmsync_ids, data->tid );
++}
++
+ static NTSTATUS shmsync_status( int err )
+ {
+     switch (err)
+@@ -571,7 +577,8 @@ static NTSTATUS linux_query_mutex_obj( int obj, MUTANT_BASIC_INFORMATION *info )
+ static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_TYPE type,
+                                  int alert_fd, const LARGE_INTEGER *timeout )
+ {
+-    uint32_t tid = GetCurrentThreadId();
++    struct thread_data *data = get_thread_data();
++    uint32_t tid = data->tid;
+     unsigned int index = 0;
+     uint64_t deadline = 0;
+     BOOL poll = FALSE;
+@@ -597,9 +604,24 @@ static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_
+         else poll = TRUE;
+     }
+ 
++    if (!poll)
++    {
++        /* for shmsync_abort_thread, which runs in a signal handler of this thread */
++        data->shmsync_ids = objs;
++        atomic_signal_fence( memory_order_seq_cst );
++        data->shmsync_count = count;
++        atomic_signal_fence( memory_order_seq_cst );
++    }
++
+     if (count == 1 && alert_fd <= 0) ret = shmsync_wait_one( shmsync, objs[0], tid, poll, deadline );
+     else ret = shmsync_wait_many( shmsync, count, objs, type == WaitAll && count > 1, max( alert_fd, 0 ), tid, poll, deadline, &index );
+ 
++    if (!poll)
++    {
++        atomic_signal_fence( memory_order_seq_cst );
++        data->shmsync_count = 0;
++    }
++
+     if (!ret && index == count)
+     {
+         static const LARGE_INTEGER zero;
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 52e5d78..4693502 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1542,6 +1542,9 @@ NTSTATUS WINAPI PsCreateSystemThread( HANDLE *handle, ACCESS_MASK access, OBJECT
+ void abort_thread( int status )
+ {
+     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
++#ifdef __APPLE__
++    shmsync_abort_thread( get_thread_data() );
++#endif
+     if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
+     pthread_exit_wrapper( status );
+ }
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 3cb26cb..17a6c19 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -120,6 +120,10 @@ struct thread_data
+     int          reply_fd;          /* fd for receiving server replies */
+     int          wait_fd[2];        /* fd for sleeping server requests */
+     int          alert_fd;          /* inproc sync fd for user apc alerts */
++#ifdef __APPLE__
++    const int   *shmsync_ids;       /* objects of the current wait, see wine/shmsync.h */
++    unsigned int shmsync_count;     /* number of these objects, 0 = not waiting */
++#endif
+     DWORD        tid;               /* thread id */
+     BOOL         allow_writes;      /* ThreadAllowWrites flags */
+     BOOL         suspend;           /* suspend on startup */
+@@ -234,6 +238,7 @@ extern HANDLE keyed_event;
+ extern int inproc_device_fd;
+ #ifdef __APPLE__
+ extern void init_shmsync(void);
++extern void shmsync_abort_thread( struct thread_data *data );
+ #endif
+ extern timeout_t server_start_time;
+ extern sigset_t server_block_set;
+diff --git a/include/wine/shmsync.h b/include/wine/shmsync.h
+index 789391a..3202e6a 100644
+--- a/include/wine/shmsync.h
++++ b/include/wine/shmsync.h
+@@ -92,6 +92,7 @@ struct shmsync_memory
+     struct shmsync_bucket buckets[SHMSYNC_BUCKETS];
+     struct shmsync_object objects[SHMSYNC_MAX_OBJECTS];
+     struct shmsync_spin_slot spinners[SHMSYNC_SPINNERS];
++    _Atomic(uint32_t)     used;   /* the objects from this index on have never been used */
+ };
+ 
+ /* state: bits 0-31 value (event: signaled, semaphore: count, mutex: thread id of the owner), 32-42 generation, then flags */
+@@ -582,4 +583,31 @@ static inline int shmsync_wait_many( struct shmsync_memory *mem, unsigned int co
+     }
+ }
+ 
++/* called by a thread that is killed, as the last thing it does; ids = objects of the wait that it was in, if any.
++ * - The server gives up the mutexes of a thread before it sends the signal that kills it. The thread may have taken another one
++ *   in between, which would stay owned for ever. (The server doesn't use a thread id again before 256 others.)
++ * - The kernel may have woken the thread for a signal that it can't take any more, and the signaller has cleared STATE_WAITERS,
++ *   so another thread has to look at the object. */
++static inline void shmsync_thread_killed( struct shmsync_memory *mem, unsigned int count, const int *ids, uint32_t tid )
++{
++    unsigned int i, used = atomic_load( &mem->used );
++    uint64_t gen, state;
++
++    for (i = 1; i < used; i++)
++    {
++        struct shmsync_object *obj = &mem->objects[i];
++
++        if (obj->kind != SHMSYNC_MUTEX) continue;
++        state = atomic_load( &obj->state );
++        if (STATE_VALUE( state ) == tid) shmsync_abandon_mutex( mem, shmsync_make_id( i, state ), tid );
++    }
++    for (i = 0; i < count; i++)
++    {
++        struct shmsync_object *obj = shmsync_get( mem, ids[i], &gen );
++
++        if ((atomic_load( &obj->state ) & STATE_GEN_MASK) != gen) continue;
++        os_sync_wake_by_address_any( &obj->state, 8, OS_SYNC_WAKE_BY_ADDRESS_SHARED );
++    }
++}
++
+ #endif  /* __WINE_WINE_SHMSYNC_H */
+diff --git a/server/inproc_sync.c b/server/inproc_sync.c
+index d04f31c..253422e 100644
+--- a/server/inproc_sync.c
++++ b/server/inproc_sync.c
+@@ -352,6 +352,7 @@ static struct inproc_sync *create_shmsync( enum inproc_sync_type type, enum shms
+     atomic_store( &slot->buckets, 0 );
+     atomic_store( &slot->state, state );
+     sync->id = shmsync_make_id( index, state );
++    atomic_store( &shmsync->used, next_unused );
+     if (kind == SHMSYNC_MUTEX) list_add_tail( &inproc_mutexes, &sync->entry );
+     return sync;
+ }
+-- 
+2.54.0 (Apple Git-157)
+
