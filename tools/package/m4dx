@@ -1,0 +1,257 @@
+#!/bin/bash
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# Turns M4DX on or off for a CrossOver bottle. Games then start from CrossOver as usual; CrossOver.app itself is
+# never changed. What it changes, all undone by `off`:
+#   - <bottle>/drive_c/windows/system32: M4DX's DLLs, the bottle's own ones are kept in <bottle>/.m4dx
+#   - <bottle>/cxbottle.conf: [Wine] "DllPath", so Wine finds the macOS side of M4DX
+#   - the bottle's registry: DLL overrides, for the whole bottle or for one game
+# The M4DX files themselves go to ~/Library/Application Support/M4DX/current, shared by all bottles.
+# Runs with the bash 3.2 and the tools every Mac has. CX_APP=<CrossOver.app> picks another CrossOver.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+HOME_DIR="${HOME:?}/Library/Application Support/M4DX"
+DEST="$HOME_DIR/current"
+CX_APP="${CX_APP:-}"
+if [ -z "$CX_APP" ]; then
+  for a in /Applications/CrossOver.app "$HOME/Applications/CrossOver.app"; do [ -d "$a" ] && { CX_APP="$a"; break; }; done
+fi
+CX="$CX_APP/Contents/SharedSupport/CrossOver"
+BOTTLES="${CX_BOTTLE_PATH:-$HOME/Library/Application Support/CrossOver/Bottles}"
+DLLS="d3d12 dxgi d3d11 nvngx m4dxbridge" # copied to system32
+OVERRIDES="d3d12 dxgi d3d11"             # selected with DLL overrides (nvngx and the bridge load by themselves)
+KEY='HKEY_CURRENT_USER\Software\Wine'
+
+die() { echo "m4dx: $*" >&2; exit 1; }
+say() { echo "$*"; }
+
+usage() {
+  cat <<'U'
+M4DX runs DirectX 12 games in CrossOver through Metal 4.
+
+  m4dx check                        is this Mac ready for M4DX?
+  m4dx list                         your CrossOver bottles, and where M4DX is on
+  m4dx on  BOTTLE                   turn M4DX on for a bottle
+  m4dx on  BOTTLE --game GAME.exe   only for this program; everything else in the bottle stays as it is
+  m4dx off BOTTLE                   turn it off and put everything back
+  m4dx update                       copy this version's files for all bottles that use M4DX
+
+Close the bottle's programs first (in CrossOver: Bottle > Quit All Applications).
+Without --game, DirectX 11 games in that bottle don't start while M4DX is on.
+U
+}
+
+# ---- checks ---------------------------------------------------------------------------------------------------
+msc_path() {
+  local p
+  for p in "$HERE/x86_64-unix" "$DEST/x86_64-unix" /usr/local/lib; do
+    [ -f "$p/libmetalirconverter.dylib" ] && { echo "$p/libmetalirconverter.dylib"; return 0; }
+  done
+  return 1
+}
+
+check() { # prints each line; fails if something is missing
+  local bad=0 v
+  if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ]; then say "ok       Apple silicon"
+  else say "missing  a Mac with Apple silicon"; bad=1; fi
+  v="$(sw_vers -productVersion)"
+  if [ "${v%%.*}" -ge 26 ]; then say "ok       macOS $v"; else say "missing  macOS 26 or later (this is $v)"; bad=1; fi
+  if [ -x "$CX/bin/wine" ]; then
+    v="$(sed -n 's/^"ProductVersion" = "\([0-9.]*\)".*/\1/p' "$CX/etc/CrossOver.conf" | head -1)"
+    if [ ! -d "$CX/lib/wine/x86_64-unix" ]; then say "missing  a CrossOver with Intel Wine (this one, $v, has another kind)"; bad=1
+    elif [ "${v%%.*}" = 26 ]; then say "ok       CrossOver $v"
+    else say "warning  CrossOver $v: M4DX is only tested with CrossOver 26"; fi
+  else say "missing  CrossOver (looked in Applications)"; bad=1; fi
+  if v="$(msc_path)"; then say "ok       Metal Shader Converter ($v)"
+  else say "missing  Apple's Metal Shader Converter: install it from https://developer.apple.com/metal/shader-converter/"; bad=1; fi
+  return $bad
+}
+
+# ---- one bottle -----------------------------------------------------------------------------------------------
+bottle() { # sets B (folder), NAME, STATE, SYS
+  NAME="${1:-}"
+  [ -n "$NAME" ] || die "which bottle? See: m4dx list"
+  case "$NAME" in */*|.*) die "'$NAME' is no bottle name" ;; esac
+  B="$BOTTLES/$NAME"; STATE="$B/.m4dx"; SYS="$B/drive_c/windows/system32"
+  [ -f "$B/cxbottle.conf" ] || die "there is no bottle '$NAME'. See: m4dx list"
+}
+
+running() { # is a Wine server of this bottle running?
+  local pids dir
+  pids="$(pgrep -x wineserver 2>/dev/null | paste -sd, - || true)"
+  [ -n "$pids" ] || return 1
+  dir="$(printf 'server-%x-%x' $(stat -f '%d %i' "$B"))"
+  lsof -a -d cwd -Fn -p "$pids" 2>/dev/null | grep -q "/$dir\$"
+}
+
+wait_stopped() { # Wine's server ends a few seconds after the last program
+  local i=0
+  while running; do
+    i=$((i + 1))
+    [ "$i" -le "${1:-20}" ] || die "programs are running in '$NAME'. Close them first (CrossOver: Bottle > Quit All Applications)."
+    sleep 0.5
+  done
+}
+
+wine_reg() { WINEDEBUG=-all "$CX/bin/wine" --bottle "$NAME" --no-gui --no-update --wait reg "$@" 2>/dev/null < /dev/null | tr -d '\r'; }
+
+override_key() { if [ -n "$1" ]; then echo "$KEY\\AppDefaults\\$1\\DllOverrides"; else echo "$KEY\\DllOverrides"; fi; }
+
+get_override() { # KEY DLL: the value, or nothing
+  { wine_reg query "$1" /v "$2" || true; } | awk '$2 == "REG_SZ" { sub(/^.*REG_SZ[ \t]*/, ""); print; exit }'
+}
+
+# The [Wine] "DllPath" of cxbottle.conf. CrossOver uses it as it is, so it also names CrossOver's own folders.
+DLLPATH='${HOME}/Library/Application Support/M4DX/current:${HOME}/Library/Application Support/M4DX/current/x86_64-windows:${CX_ROOT}/lib/wine/x86_64-windows:${CX_ROOT}/lib/wine/i386-windows:${CX_ROOT}/lib/wine'
+
+conf_dllpath() { awk 'tolower($0) ~ /^\[/ { w = tolower($0) ~ /^\[wine\]/ } w && tolower($0) ~ /^[ \t]*"?dllpath"?[ \t]*=/ { print; exit }' "$B/cxbottle.conf"; }
+
+conf_add() {
+  LINE="\"DllPath\" = \"$DLLPATH\"" awk '
+    { print }
+    !done && tolower($0) ~ /^\[wine\]/ { print ENVIRON["LINE"]; done = 1 }
+    END { if (!done) { print "[Wine]"; print ENVIRON["LINE"] } }' "$B/cxbottle.conf" > "$STATE/conf.new"
+  cat "$STATE/conf.new" > "$B/cxbottle.conf"
+}
+
+conf_remove() { # only M4DX's line, and the [Wine] section if `on` added it
+  ADDED="$(cat "$STATE/added-section" 2>/dev/null || echo 0)" awk '
+    tolower($0) ~ /^[ \t]*"?dllpath"?[ \t]*=.*application support\/m4dx\/current/ { next }
+    { l[++n] = $0 }
+    END { for (i = 1; i <= n; i++) {
+        if (ENVIRON["ADDED"] == 1 && tolower(l[i]) ~ /^\[wine\]/ && (i == n || l[i + 1] ~ /^\[/)) continue
+        print l[i] } }' "$B/cxbottle.conf" > "$STATE/conf.new"
+  cat "$STATE/conf.new" > "$B/cxbottle.conf"
+}
+
+copy_dlls() { # into system32
+  local d
+  for d in $DLLS; do cp "$DEST/x86_64-windows/$d.dll" "$SYS/$d.dll"; done
+}
+
+version() { cat "$1/VERSION" 2>/dev/null || echo unknown; }
+
+describe() { local g; g="$(cat "$STATE/game" 2>/dev/null || true)"; [ -z "$g" ] || printf ' (only %s)' "$g"; }
+
+on() {
+  local game="" d k old
+  bottle "${1:-}"; shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --game)
+        game="${2:-}"
+        case "$game" in */*|*\\*) die "--game takes only the file name, without folders" ;; esac
+        case "$game" in *.[eE][xX][eE]) ;; *) die "--game needs the program's file name, like Game.exe" ;; esac
+        shift 2 ;;
+      *) die "I don't know '$1'" ;;
+    esac
+  done
+  [ ! -e "$STATE/on" ] || die "M4DX is already on for '$NAME'$(describe). To change it, turn it off first."
+  [ ! -d "$STATE" ] || die "an earlier change of '$NAME' was interrupted. Run: m4dx off \"$NAME\""
+  check > /dev/null || { check || true; die "this Mac isn't ready yet, nothing was changed."; }
+  grep -qi '^"WineArch" = "win64"' "$B/cxbottle.conf" || die "'$NAME' is a 32-bit bottle; DirectX 12 games need a 64-bit one."
+  [ -z "$(conf_dllpath)" ] || die "'$NAME' already has its own DllPath setting in cxbottle.conf. I won't replace it."
+  wait_stopped
+  [ -f "$HERE/x86_64-unix/m4dxbridge.so" ] || die "this package is incomplete."
+  update_all
+
+  mkdir -p "$STATE/system32"
+  trap 'trap - EXIT; echo "m4dx: that didn'\''t work; putting '\''$NAME'\'' back" >&2; restore || true; exit 1' EXIT
+  if grep -qi '^\[wine\]' "$B/cxbottle.conf"; then echo 0; else echo 1; fi > "$STATE/added-section"
+  echo "$game" > "$STATE/game"
+  for d in $DLLS; do
+    if [ -f "$SYS/$d.dll" ]; then cp -p "$SYS/$d.dll" "$STATE/system32/"; else echo "$d" >> "$STATE/absent"; fi
+  done
+  k="$(override_key "$game")"
+  for d in $OVERRIDES; do
+    old="$(get_override "$k" "$d")"
+    echo "$d=$old" >> "$STATE/overrides"
+  done
+  for d in $OVERRIDES; do
+    wine_reg add "$k" /v "$d" /t REG_SZ /d native,builtin /f > /dev/null
+    [ "$(get_override "$k" "$d")" = native,builtin ] || die "the registry of '$NAME' couldn't be changed."
+  done
+  wait_stopped 60
+  copy_dlls
+  conf_add
+  touch "$STATE/on"
+  trap - EXIT
+  say "M4DX $(version "$DEST") is on for '$NAME'$(describe). Start your game from CrossOver as usual."
+}
+
+restore() { # undoes whatever part of `on` happened; the saved files go last, and only if everything is back
+  local d k old failed=0
+  [ -d "$STATE" ] || return 0
+  for d in $DLLS; do
+    if [ -f "$STATE/system32/$d.dll" ]; then cp -p "$STATE/system32/$d.dll" "$SYS/$d.dll"
+    elif grep -qx "$d" "$STATE/absent" 2>/dev/null; then rm -f "${SYS:?}/${d:?}.dll"; fi
+  done
+  conf_remove
+  if [ -f "$STATE/overrides" ]; then
+    k="$(override_key "$(cat "$STATE/game")")"
+    while IFS='=' read -r d old; do
+      if [ -n "$old" ]; then wine_reg add "$k" /v "$d" /t REG_SZ /d "$old" /f > /dev/null || true
+      else wine_reg delete "$k" /v "$d" /f > /dev/null || true; fi
+      [ "$(get_override "$k" "$d")" = "$old" ] || failed=1
+    done < "$STATE/overrides"
+  fi
+  [ "$failed" = 0 ] || { echo "m4dx: the registry of '$NAME' couldn't be put back; try again: m4dx off \"$NAME\"" >&2; return 1; }
+  rm -rf "${B:?}/.m4dx"
+}
+
+off() {
+  bottle "${1:-}"
+  [ -d "$STATE" ] || die "M4DX isn't on for '$NAME'."
+  wait_stopped
+  restore || exit 1
+  say "M4DX is off for '$NAME'. Its files and settings are as they were before."
+}
+
+# ---- all bottles ----------------------------------------------------------------------------------------------
+each_bottle() { local c; for c in "$BOTTLES"/*/cxbottle.conf; do [ ! -f "$c" ] || basename "$(dirname "$c")"; done; }
+
+copy_payload() {
+  local new="$HOME_DIR/new.$$"
+  mkdir -p "$new"
+  cp -R "$HERE/." "$new/"
+  rm -rf "${HOME_DIR:?}/previous"
+  [ ! -d "$DEST" ] || mv "$DEST" "$HOME_DIR/previous"
+  mv "$new" "$DEST"
+}
+
+update_all() { # the shared files, and the DLLs of the bottles that use M4DX: both halves must be of one version
+  local n keep="$NAME" users=()
+  if cmp -s "$HERE/VERSION" "$DEST/VERSION" 2>/dev/null; then return 0; fi
+  while IFS= read -r n; do
+    bottle "$n"
+    [ -f "$STATE/on" ] || continue
+    ! running || die "programs are running in '$n', which uses M4DX too. Close them first."
+    users+=("$n")
+  done < <(each_bottle)
+  copy_payload
+  for n in ${users[@]+"${users[@]}"}; do
+    bottle "$n"; copy_dlls; say "updated '$n' to $(version "$DEST")"
+  done
+  [ -z "$keep" ] || bottle "$keep"
+}
+
+list() {
+  local n
+  while IFS= read -r n; do
+    bottle "$n"
+    if [ -f "$STATE/on" ]; then say "on    $n$(describe)"
+    elif [ -d "$STATE" ]; then say "?     $n (interrupted; run: m4dx off \"$n\")"
+    else say "off   $n"; fi
+  done < <(each_bottle)
+}
+
+NAME=""
+case "${1:-}" in
+  check) check || exit 1; say "This Mac is ready for M4DX." ;;
+  list) list ;;
+  on) shift; [ $# -gt 0 ] || die "which bottle? See: m4dx list"; on "$@" ;;
+  off) shift; off "$@" ;;
+  update) update_all; say "M4DX $(version "$DEST") is installed." ;;
+  ""|help|-h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

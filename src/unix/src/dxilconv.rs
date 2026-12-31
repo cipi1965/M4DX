@@ -37,7 +37,7 @@ unsafe impl Sync for DxilConv {}
 static CONV: OnceLock<Result<DxilConv, String>> = OnceLock::new();
 
 /// The directory of the loaded m4dxbridge.so (or of the binary this module is linked into).
-fn own_dir() -> Option<PathBuf> {
+pub fn own_dir() -> Option<PathBuf> {
     #[repr(C)]
     struct DlInfo {
         fname: *const c_char,
