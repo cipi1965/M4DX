@@ -542,6 +542,31 @@ static TexelInfo texel_info(DXGI_FORMAT f)
     }
 }
 
+/* Standard 64 KiB tile shape in texels (D3D12 tiled resources; block formats count texels, not blocks). */
+static D3D12_TILE_SHAPE tile_shape(const D3D12_RESOURCE_DESC &d)
+{
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        return { D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES, 1, 1 };
+    TexelInfo ti = texel_info(d.Format);
+    UINT block = ti.block ? ti.block : 1, log2 = 0;
+    while ((1u << (log2 + 1)) <= (ti.bytes ? ti.bytes : 4u))
+        log2++; /* bytes per texel or block: 1..16 */
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+        static const D3D12_TILE_SHAPE t3[5] = { { 64, 32, 32 }, { 32, 32, 32 }, { 32, 32, 16 }, { 32, 16, 16 }, { 16, 16, 16 } };
+        return { t3[log2].WidthInTexels * block, t3[log2].HeightInTexels * block, t3[log2].DepthInTexels };
+    }
+    static const D3D12_TILE_SHAPE t2[5] = { { 256, 256, 1 }, { 256, 128, 1 }, { 128, 128, 1 }, { 128, 64, 1 }, { 64, 64, 1 } };
+    D3D12_TILE_SHAPE t = { t2[log2].WidthInTexels * block, t2[log2].HeightInTexels * block, 1 };
+    switch (d.SampleDesc.Count) { /* MSAA: the samples share the 64 KiB */
+    case 2: t.WidthInTexels /= 2; break;
+    case 4: t.WidthInTexels /= 2; t.HeightInTexels /= 2; break;
+    case 8: t.WidthInTexels /= 4; t.HeightInTexels /= 2; break;
+    case 16: t.WidthInTexels /= 4; t.HeightInTexels /= 4; break;
+    default: break;
+    }
+    return t;
+}
+
 /* Two-plane 4:2:0 video formats (NV12, P010, P016). Metal has no multi-planar textures for general
  * use (its biplanar formats can't be rendered to or written), so a resource is one Metal texture per
  * plane: plane 0 luma at full size (R8 / R16), plane 1 interleaved chroma at half width and height
@@ -712,8 +737,12 @@ public:
     /* In a D3D12 READBACK heap (committed or placed): only copies write it and only the CPU reads it.
      * Not CUSTOM write-back heaps, host heaps (OpenExistingHeap*, write-watch buffers) or upload heaps. */
     bool readback_heap() const { return heap_ ? heap_->type() == D3D12_HEAP_TYPE_READBACK : heap_props_.Type == D3D12_HEAP_TYPE_READBACK; }
+    void set_reserved() { reserved_ = true; }
+    bool reserved() const { return reserved_; }
     HRESULT STDMETHODCALLTYPE GetHeapProperties(D3D12_HEAP_PROPERTIES *p, D3D12_HEAP_FLAGS *f) override
     {
+        if (reserved_)
+            return E_INVALIDARG; /* a reserved resource has no heap */
         if (!p && !f)
             return E_INVALIDARG;
         if (heap_ && !committed_props_) { /* placed: its heap's (only reserved resources have none) */
@@ -952,6 +981,7 @@ private:
     D3D12_HEAP_PROPERTIES heap_props_ = { D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
     D3D12_HEAP_FLAGS heap_flags_ = D3D12_HEAP_FLAG_NONE;
     bool committed_props_ = false; /* the two above come from CreateCommittedResource */
+    bool reserved_ = false; /* CreateReservedResource */
     struct View { uint32_t format, first_mip, mips, first_slice, slices, view_type, swizzle, plane, uav; uint64_t handle, id; };
     /* Typed buffer views by (offset, elements, format, writable): a hash map, as apps create up to
      * millions of views of one buffer (vkd3d-proton test_typed_buffers_many_objects). */
@@ -2704,6 +2734,27 @@ public:
         if (call(M4DX_CALL_QUEUE_SUBMIT, &p))
             M4DX_LOG("ExecuteCommandLists failed");
     }
+    /* Reserved resources are fully backed (see CreateReservedResource): mappings change nothing. Logged at powers of two. */
+    void STDMETHODCALLTYPE UpdateTileMappings(ID3D12Resource *resource, UINT regions, const D3D12_TILED_RESOURCE_COORDINATE *, const D3D12_TILE_REGION_SIZE *,
+                                              ID3D12Heap *heap, UINT ranges, const D3D12_TILE_RANGE_FLAGS *range_flags, const UINT *heap_offsets,
+                                              const UINT *tile_counts, D3D12_TILE_MAPPING_FLAGS) override
+    {
+        static std::atomic<uint32_t> n{0};
+        uint32_t i = n.fetch_add(1) + 1;
+        if (i > 32 && (i & (i - 1)))
+            return;
+        D3D12_RESOURCE_DESC d = {};
+        if (resource)
+            resource->GetDesc(&d);
+        M4DX_LOG("UpdateTileMappings %u: resource %p (dim %d %llux%u) regions %u heap %p ranges %u, first: flags %u offset %u tiles %u", i, (void *)resource,
+                 (int)d.Dimension, (unsigned long long)d.Width, d.Height, regions, (void *)heap, ranges, range_flags && ranges ? (unsigned)range_flags[0] : 0u,
+                 heap_offsets && ranges ? heap_offsets[0] : 0u, tile_counts && ranges ? tile_counts[0] : 0u);
+    }
+    void STDMETHODCALLTYPE CopyTileMappings(ID3D12Resource *, const D3D12_TILED_RESOURCE_COORDINATE *, ID3D12Resource *, const D3D12_TILED_RESOURCE_COORDINATE *,
+                                            const D3D12_TILE_REGION_SIZE *, D3D12_TILE_MAPPING_FLAGS) override
+    {
+        M4DX_STUB("ID3D12CommandQueue::CopyTileMappings (reserved resources are fully backed)");
+    }
     HRESULT STDMETHODCALLTYPE Signal(ID3D12Fence *fence, UINT64 value) override
     {
         m4dx_queue_fence_params p = { queue_, unix_handle_of(fence), value };
@@ -3055,7 +3106,7 @@ public:
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS: M4DX_SUB(D3D12_SHADER_BYTECODE, 8, g.DS); break;
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS: M4DX_SUB(D3D12_SHADER_BYTECODE, 8, g.HS); break;
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS: M4DX_SUB(D3D12_SHADER_BYTECODE, 8, g.GS); break;
-            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS: M4DX_SUB(D3D12_SHADER_BYTECODE, 8, c.CS); compute = true; break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS: M4DX_SUB(D3D12_SHADER_BYTECODE, 8, c.CS); compute = c.CS.pShaderBytecode; break; /* CD3DX12 streams carry an empty CS */
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT: M4DX_SUB(D3D12_STREAM_OUTPUT_DESC, 8, g.StreamOutput); break;
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND: M4DX_SUB(D3D12_BLEND_DESC, 4, g.BlendState); break;
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK: M4DX_SUB(UINT, 4, g.SampleMask); break;
@@ -3104,6 +3155,18 @@ public:
                 M4DX_SUB(D3D12_VIEW_INSTANCING_DESC, 8, v);
                 if (v.ViewInstanceCount > 1)
                     return E_INVALIDARG; /* ViewInstancingTier is reported as not supported */
+                break;
+            }
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS:
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS: {
+                /* No mesh shaders (MeshShaderTier is NOT_SUPPORTED), but CD3DX12_PIPELINE_STATE_STREAM2 has both slots in every pipeline: empty ones are fine. */
+                D3D12_SHADER_BYTECODE m;
+                M4DX_SUB(D3D12_SHADER_BYTECODE, 8, m);
+                if (m.pShaderBytecode && m.BytecodeLength) {
+                    M4DX_LOG("CreatePipelineState: %s shader (%llu bytes): mesh pipelines are not supported",
+                             type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS ? "amplification" : "mesh", (unsigned long long)m.BytecodeLength);
+                    return E_INVALIDARG;
+                }
                 break;
             }
             default:
@@ -3855,6 +3918,108 @@ public:
             return S_FALSE;
         }
         return return_interface(r, riid, out);
+    }
+    /* Reserved (tiled) resources, first step: the resource owns memory for all of its tiles from the start and tile mappings
+     * change nothing. Right as long as every tile is mapped to memory of its own; two mappings of one heap tile (aliasing)
+     * and reads of unmapped tiles as zero are not covered. TiledResourcesTier stays NOT_SUPPORTED: this is for games that
+     * create such resources without asking (Resident Evil 4, 2023). */
+    HRESULT STDMETHODCALLTYPE CreateReservedResource(const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE *clear,
+                                                     REFIID riid, void **out) override
+    {
+        if (out)
+            *out = nullptr;
+        if (!desc)
+            return E_INVALIDARG;
+        bool buffer = desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+        if (desc->Layout != (buffer ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR : D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE) ||
+            desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+            return E_INVALIDARG;
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        HRESULT hr = validate_resource(hp, D3D12_HEAP_FLAG_NONE, *desc, state, clear);
+        if (FAILED(hr))
+            return hr;
+        Resource *r;
+        hr = create_resource(M4DX_HEAP_DEFAULT, nullptr, 0, *desc, &r);
+        static std::atomic<uint32_t> n{0};
+        if (uint32_t i = n.fetch_add(1) + 1; i <= 64 || !(i & (i - 1)) || FAILED(hr))
+            M4DX_LOG("reserved resource %u: dim %d %llux%ux%u fmt %d mips %u flags 0x%x: fully backed, hr 0x%08x", i, (int)desc->Dimension,
+                     (unsigned long long)desc->Width, desc->Height, desc->DepthOrArraySize, (int)desc->Format, desc->MipLevels, (unsigned)desc->Flags, (unsigned)hr);
+        if (FAILED(hr))
+            return hr;
+        r->set_reserved();
+        if (!out) {
+            r->Release();
+            return S_FALSE;
+        }
+        return return_interface(r, riid, out);
+    }
+    void STDMETHODCALLTYPE GetResourceTiling(ID3D12Resource *resource, UINT *total, D3D12_PACKED_MIP_INFO *packed, D3D12_TILE_SHAPE *shape, UINT *count,
+                                             UINT first, D3D12_SUBRESOURCE_TILING *tilings) override
+    {
+        D3D12_RESOURCE_DESC d;
+        resource->GetDesc(&d);
+        const D3D12_TILE_SHAPE t = tile_shape(d);
+        const bool tex3d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        const UINT mips = d.MipLevels ? d.MipLevels : 1, layers = tex3d || d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? 1 : d.DepthOrArraySize;
+        auto size = [&](UINT m) {
+            return D3D12_TILE_SHAPE{ (UINT)std::max<UINT64>(1, d.Width >> m), std::max<UINT>(1, d.Height >> m), tex3d ? std::max<UINT>(1, d.DepthOrArraySize >> m) : 1u };
+        };
+        auto tiles = [](UINT64 v, UINT n) { return (UINT)((v + n - 1) / n); };
+        /* Mips smaller than one tile in a direction are packed (the first mip never is, so that small resources have a tile). */
+        UINT standard = 0;
+        while (standard < mips) {
+            D3D12_TILE_SHAPE s = size(standard);
+            if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && (s.WidthInTexels < t.WidthInTexels || s.HeightInTexels < t.HeightInTexels || s.DepthInTexels < t.DepthInTexels))
+                break;
+            standard++;
+        }
+        UINT per_layer = 0, packed_tiles = 0;
+        for (UINT m = 0; m < standard; m++) {
+            D3D12_TILE_SHAPE s = size(m);
+            UINT w = d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? tiles(d.Width, t.WidthInTexels) : tiles(s.WidthInTexels, t.WidthInTexels);
+            per_layer += w * tiles(s.HeightInTexels, t.HeightInTexels) * tiles(s.DepthInTexels, t.DepthInTexels);
+        }
+        if (standard < mips) {
+            TexelInfo ti = texel_info(d.Format);
+            UINT b = ti.block ? ti.block : 1;
+            UINT64 bytes = 0;
+            for (UINT m = standard; m < mips; m++) {
+                D3D12_TILE_SHAPE s = size(m);
+                bytes += (UINT64)tiles(s.WidthInTexels, b) * tiles(s.HeightInTexels, b) * s.DepthInTexels * (ti.bytes ? ti.bytes : 4) * d.SampleDesc.Count;
+            }
+            packed_tiles = tiles(bytes, D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES);
+        }
+        const UINT layer_tiles = per_layer + packed_tiles;
+        if (total)
+            *total = layer_tiles * layers;
+        if (packed)
+            *packed = { (UINT8)standard, (UINT8)(mips - standard), packed_tiles, packed_tiles ? per_layer : 0 };
+        if (shape)
+            *shape = standard ? t : D3D12_TILE_SHAPE{};
+        if (count && tilings) {
+            const UINT subs = mips * layers;
+            *count = first < subs ? std::min(*count, subs - first) : 0;
+            for (UINT i = 0; i < *count; i++) {
+                const UINT sub = first + i, mip = sub % mips, layer = sub / mips;
+                if (mip >= standard) {
+                    tilings[i] = { 0, 0, 0, D3D12_PACKED_TILE };
+                    continue;
+                }
+                UINT start = layer * layer_tiles;
+                D3D12_SUBRESOURCE_TILING st = {};
+                for (UINT m = 0; m <= mip; m++) {
+                    D3D12_TILE_SHAPE s = size(m);
+                    st.WidthInTiles = d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? tiles(d.Width, t.WidthInTexels) : tiles(s.WidthInTexels, t.WidthInTexels);
+                    st.HeightInTiles = (UINT16)tiles(s.HeightInTexels, t.HeightInTexels);
+                    st.DepthInTiles = (UINT16)tiles(s.DepthInTexels, t.DepthInTexels);
+                    if (m < mip)
+                        start += st.WidthInTiles * st.HeightInTiles * st.DepthInTiles;
+                }
+                st.StartTileIndexInOverallResource = start;
+                tilings[i] = st;
+            }
+        }
     }
     D3D12_HEAP_PROPERTIES *STDMETHODCALLTYPE GetCustomHeapProperties(D3D12_HEAP_PROPERTIES *ret, UINT, D3D12_HEAP_TYPE type) override
     {
