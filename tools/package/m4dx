@@ -99,6 +99,15 @@ bottle() { # sets KIND, B (the Wine prefix), ID (what each_bottle prints), NAME 
   STATE="$B/.m4dx"; SYS="$B/drive_c/windows/system32"
 }
 
+usable() { # prints why M4DX can't be used there, and fails
+  local v
+  if [ "$KIND" = sikarugir ]; then
+    v="$(cat "$APP/Contents/SharedSupport/wine/version" 2>/dev/null || true)"
+    case "$v" in *" 11."*) ;; *) echo "its engine isn't Wine 11"; return 1 ;; esac
+    grep -q '^#arch=win64' "$B/user.reg" || { echo "a 32-bit app"; return 1; }
+  else grep -qi '^"WineArch" = "win64"' "$B/cxbottle.conf" || { echo "a 32-bit bottle"; return 1; }; fi
+}
+
 running() { # is a Wine server of this bottle running?
   local pids dir
   pids="$(pgrep -x wineserver 2>/dev/null | paste -sd, - || true)"
@@ -248,12 +257,8 @@ on() {
   done
   [ ! -e "$STATE/on" ] || die "M4DX is already on for '$NAME'$(describe). To change it, turn it off first."
   [ ! -d "$STATE" ] || die "an earlier change of '$NAME' was interrupted. Run: m4dx off \"$ID\""
-  if [ "$KIND" = sikarugir ]; then
-    old="$(cat "$APP/Contents/SharedSupport/wine/version" 2>/dev/null || true)"
-    case "$old" in *" 11."*) ;; *) die "'$NAME' uses the engine '${old:-unknown}'. M4DX needs one with Wine 11." ;; esac
-  fi
+  old="$(usable)" || die "'$NAME' can't be used: $old."
   check "$KIND" > /dev/null || { check "$KIND" || true; die "this Mac isn't ready yet, nothing was changed."; }
-  if [ "$KIND" = sikarugir ]; then grep -q '^#arch=win64' "$B/user.reg"; else grep -qi '^"WineArch" = "win64"' "$B/cxbottle.conf"; fi || die "'$NAME' is 32-bit; DirectX 12 games need a 64-bit Windows."
   [ -z "$(conf_dllpath)" ] || die "'$NAME' already has its own DLL path setting (CrossOver: DllPath in cxbottle.conf; Sikarugir: WINEDLLPATH). I won't replace it."
   [ "$KIND" = crossover ] || want='"native,builtin"'
   wait_stopped
@@ -372,10 +377,21 @@ list() {
   done < <(each_bottle)
 }
 
+# For the Mac app, one line each: state (on, off, broken, no), kind, name, game, ID, separated by tabs.
+plain_list() {
+  local n s
+  while IFS= read -r n; do
+    bottle "$n"
+    if [ -f "$STATE/on" ]; then s=on; elif [ -d "$STATE" ]; then s=broken; elif ! usable > /dev/null; then s=no; else s=off; fi
+    printf '%s\t%s\t%s\t%s\t%s\n' "$s" "$KIND" "$NAME" "$(if [ "$s" = no ]; then usable || true; else cat "$STATE/game" 2>/dev/null || true; fi)" "$ID"
+  done < <(each_bottle)
+}
+
 ID=""
 case "${1:-}" in
   check) check || exit 1; say "This Mac is ready for M4DX." ;;
-  list) list ;;
+  list) if [ "${2:-}" = --plain ]; then plain_list; else list; fi ;;
+  running) bottle "${2:-}"; running ;; # for the Mac app: succeeds while programs run there
   on) shift; [ $# -gt 0 ] || die "which bottle? See: m4dx list"; on "$@" ;;
   off) shift; off "$@" ;;
   update) update_all; say "M4DX $(version "$DEST") is installed." ;;

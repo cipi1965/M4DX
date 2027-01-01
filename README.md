@@ -23,6 +23,7 @@ D3DMetal, Apple's closed D3D12 layer, runs many games, but measurements show tha
 | `research/` | Phase 0 research: Metal 4 mapping, cost model, licenses, DXMT study, decisions |
 | `bench/` | Standalone Metal 4 microbenchmarks (`encbench.m`, `fvbarrier.m`) and their results |
 | `docs/flags.md` | All `M4DX_*` flags (environment variables) |
+| `tools/app/` | The Mac app around that package: turns M4DX on and off with a switch (`build.sh`; `build.sh --test` opens no window) |
 | `tools/package/` | The package for users, its `m4dx` command, and their test (`test.sh`) |
 | `tools/env.sh` | Puts the toolchains on PATH |
 

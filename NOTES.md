@@ -306,4 +306,6 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
   - Its winemac exports `macdrv_functions` and it has msync. M4DX's own tests inside the app: all 45 with default settings pass; of the 87 that set variables only 3 were really run (a variable set in
     a Windows batch file doesn't reach the unix side, it has to come from "CLI Custom Commands"). cpubench and fencelat are level with CrossOver (2 runs each). No game yet.
   - The engine alone doesn't start outside a Sikarugir app, by its maintainers' design (their issue 295); don't work around that. The launcher discards M4DX's log (stderr is /dev/null).
+- **Mac app** (`tools/app/`, SwiftUI, macOS 26): lists bottles and Sikarugir apps, asks "one game or all", waits until the bottle is free, and runs the package's `m4dx` for every change.
+  `build.sh --test` draws every screen into PNG files and turns M4DX on and off through the app's model: all pass with a CrossOver bottle and a Sikarugir app (M5 Max, macOS 27.2.1). Not tried by hand yet.
 - Open before a release: a real game started from CrossOver's window and from a Sikarugir app, Developer ID signature and notarization, whether to bundle Apple's converter (3 MB zip without it, 21 MB with it).
