@@ -1,9 +1,11 @@
 #!/bin/bash
 # SPDX-License-Identifier: LGPL-3.0-or-later
-# Turns M4DX on or off for a CrossOver bottle. Games then start from CrossOver as usual; CrossOver.app itself is
-# never changed. What it changes, all undone by `off`:
+# Turns M4DX on or off for a CrossOver bottle or a Sikarugir app. Games then start as usual; CrossOver.app and
+# Sikarugir's own programs are never changed. What it changes, all undone by `off` (<bottle> is the Wine prefix,
+# in a Sikarugir app Contents/SharedSupport/prefix):
 #   - <bottle>/drive_c/windows/system32: M4DX's DLLs, the bottle's own ones are kept in <bottle>/.m4dx
-#   - <bottle>/cxbottle.conf: [Wine] "DllPath", so Wine finds the macOS side of M4DX
+#   - <bottle>/cxbottle.conf: [Wine] "DllPath", so Wine finds the macOS side of M4DX;
+#     in a Sikarugir app WINEDLLPATH in the "CLI Custom Commands" of its Info.plist (Configure shows them too)
 #   - the bottle's registry: DLL overrides, for the whole bottle or for one game
 # The M4DX files themselves go to ~/Library/Application Support/M4DX/current, shared by all bottles.
 # Runs with the bash 3.2 and the tools every Mac has. CX_APP=<CrossOver.app> picks another CrossOver.
@@ -27,17 +29,18 @@ say() { echo "$*"; }
 
 usage() {
   cat <<'U'
-M4DX runs DirectX 12 games in CrossOver through Metal 4.
+M4DX runs DirectX 12 games in CrossOver and Sikarugir through Metal 4.
 
   m4dx check                        is this Mac ready for M4DX?
-  m4dx list                         your CrossOver bottles, and where M4DX is on
+  m4dx list                         your bottles and Sikarugir apps, and where M4DX is on
   m4dx on  BOTTLE                   turn M4DX on for a bottle
   m4dx on  BOTTLE --game GAME.exe   only for this program; everything else in the bottle stays as it is
   m4dx off BOTTLE                   turn it off and put everything back
-  m4dx update                       copy this version's files for all bottles that use M4DX
+  m4dx update                       copy this version's files for everything that uses M4DX
 
-Close the bottle's programs first (in CrossOver: Bottle > Quit All Applications).
-Without --game, DirectX 11 games in that bottle don't start while M4DX is on.
+BOTTLE is a CrossOver bottle's name, or a Sikarugir app's name or path.
+Close its programs first (in CrossOver: Bottle > Quit All Applications).
+Without --game, DirectX 11 games in it don't start while M4DX is on.
 U
 }
 
@@ -50,37 +53,57 @@ msc_path() {
   return 1
 }
 
-check() { # prints each line; fails if something is missing
+check() { # [crossover|sikarugir]: prints each line; fails if something is missing
   local bad=0 v
   if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ]; then say "ok       Apple silicon"
   else say "missing  a Mac with Apple silicon"; bad=1; fi
   v="$(sw_vers -productVersion)"
   if [ "${v%%.*}" -ge 26 ]; then say "ok       macOS $v"; else say "missing  macOS 26 or later (this is $v)"; bad=1; fi
-  if [ -x "$CX/bin/wine" ]; then
+  if [ "${1:-}" = sikarugir ]; then : # its own Wine was checked already
+  elif [ -x "$CX/bin/wine" ]; then
     v="$(sed -n 's/^"ProductVersion" = "\([0-9.]*\)".*/\1/p' "$CX/etc/CrossOver.conf" | head -1)"
     if [ ! -d "$CX/lib/wine/x86_64-unix" ]; then say "missing  a CrossOver with Intel Wine (this one, $v, has another kind)"; bad=1
     elif [ "${v%%.*}" = 26 ]; then say "ok       CrossOver $v"
     else say "warning  CrossOver $v: M4DX is only tested with CrossOver 26"; fi
-  else say "missing  CrossOver (looked in Applications)"; bad=1; fi
+  elif [ "${1:-}" != crossover ] && [ -n "$(each_app)" ]; then say "ok       Sikarugir"
+  else say "missing  CrossOver, or a Sikarugir app (looked in Applications)"; bad=1; fi
   if v="$(msc_path)"; then say "ok       Metal Shader Converter ($v)"
   else say "missing  Apple's Metal Shader Converter: install it from https://developer.apple.com/metal/shader-converter/"; bad=1; fi
   return $bad
 }
 
 # ---- one bottle -----------------------------------------------------------------------------------------------
-bottle() { # sets B (folder), NAME, STATE, SYS
-  NAME="${1:-}"
-  [ -n "$NAME" ] || die "which bottle? See: m4dx list"
-  case "$NAME" in */*|.*) die "'$NAME' is no bottle name" ;; esac
-  B="$BOTTLES/$NAME"; STATE="$B/.m4dx"; SYS="$B/drive_c/windows/system32"
-  [ -f "$B/cxbottle.conf" ] || die "there is no bottle '$NAME'. See: m4dx list"
+bottle() { # sets KIND, B (the Wine prefix), ID (what each_bottle prints), NAME (for people), STATE, SYS, CLOSE; APP
+  local a
+  ID="${1:-}"; APP=""
+  [ -n "$ID" ] || die "which bottle? See: m4dx list"
+  while [ "${ID%/}" != "$ID" ]; do ID="${ID%/}"; done
+  case "$ID" in
+    *.app) case "$ID" in */*) APP="$(cd "$ID" 2>/dev/null && pwd -P)" || die "there is no app '$ID'." ;; esac ;;
+    */*|.*) die "'$ID' is no bottle name" ;;
+  esac
+  if [ -z "$APP" ] && [ ! -f "$BOTTLES/$ID/cxbottle.conf" ]; then
+    while IFS= read -r a; do
+      [ "$(basename "$a" .app)" = "${ID%.app}" ] || continue
+      [ -z "$APP" ] || die "there are several Sikarugir apps named '$ID'. Use the path, as in: m4dx list"
+      APP="$a"
+    done < <(each_app)
+    [ -n "$APP" ] || die "there is no bottle or Sikarugir app '$ID'. See: m4dx list"
+  fi
+  if [ -n "$APP" ]; then
+    is_app "$APP" || die "'$APP' is no Sikarugir app, or it isn't set up yet (start it once)."
+    KIND=sikarugir; ID="$APP"; NAME="$(basename "$APP" .app)"; B="$APP/Contents/SharedSupport/prefix"; CLOSE="quit the app"
+  else
+    KIND=crossover; NAME="$ID"; B="$BOTTLES/$ID"; CLOSE="CrossOver: Bottle > Quit All Applications"
+  fi
+  STATE="$B/.m4dx"; SYS="$B/drive_c/windows/system32"
 }
 
 running() { # is a Wine server of this bottle running?
   local pids dir
   pids="$(pgrep -x wineserver 2>/dev/null | paste -sd, - || true)"
   [ -n "$pids" ] || return 1
-  dir="$(printf 'server-%x-%x' $(stat -f '%d %i' "$B"))"
+  dir="$(printf 'server-%x-%x' $(stat -L -f '%d %i' "$B"))"
   lsof -a -d cwd -Fn -p "$pids" 2>/dev/null | grep -q "/$dir\$"
 }
 
@@ -88,25 +111,65 @@ wait_stopped() { # Wine's server ends a few seconds after the last program
   local i=0
   while running; do
     i=$((i + 1))
-    [ "$i" -le "${1:-20}" ] || die "programs are running in '$NAME'. Close them first (CrossOver: Bottle > Quit All Applications)."
+    [ "$i" -le "${1:-20}" ] || die "programs are running in '$NAME'. Close them first ($CLOSE)."
     sleep 0.5
   done
 }
 
 wine_reg() { WINEDEBUG=-all "$CX/bin/wine" --bottle "$NAME" --no-gui --no-update --wait reg "$@" 2>/dev/null < /dev/null | tr -d '\r'; }
 
+# The registry. A CrossOver bottle's goes through its own `reg`; a Sikarugir app's launcher can't pass arguments to a
+# program, so there user.reg is edited, which is safe because no Wine server of that prefix is running (wait_stopped).
 override_key() { if [ -n "$1" ]; then echo "$KEY\\AppDefaults\\$1\\DllOverrides"; else echo "$KEY\\DllOverrides"; fi; }
 
-get_override() { # KEY DLL: the value, or nothing
+get_override() { # KEY DLL: the value, or nothing (Sikarugir: as written in user.reg, with its quotes)
+  if [ "$KIND" = sikarugir ]; then reg_file get "$1" "$2"; return; fi
   { wine_reg query "$1" /v "$2" || true; } | awk '$2 == "REG_SZ" { sub(/^.*REG_SZ[ \t]*/, ""); print; exit }'
 }
 
-key_exists() { wine_reg query "$1" > /dev/null; }
+set_override() { # KEY DLL VALUE; an empty value removes it
+  if [ "$KIND" = sikarugir ]; then reg_file set "$1" "$2" "$3" > "$STATE/reg.new" && cat "$STATE/reg.new" > "$B/user.reg"
+  elif [ -n "$3" ]; then wine_reg add "$1" /v "$2" /t REG_SZ /d "$3" /f > /dev/null
+  else wine_reg delete "$1" /v "$2" /f > /dev/null; fi
+}
+
+reg_file() { # get KEY DLL | set KEY DLL VALUE: reads user.reg, prints the value or the whole new file
+  local key="${2#HKEY_CURRENT_USER\\}"
+  OP="$1" K="[$(printf '%s' "$key" | sed 's/\\/\\\\/g')]" V="\"$3\"=" NEW="${4:-}" awk '
+    function out(s) { if (op == "set") print s }
+    function put() { if (new != "" && !done) out(ENVIRON["V"] new); done = 1 }
+    BEGIN { op = ENVIRON["OP"]; k = tolower(ENVIRON["K"]); v = tolower(ENVIRON["V"]); new = ENVIRON["NEW"] }
+    /^\[/ { if (here) put(); here = tolower(substr($0, 1, length(k))) == k; if (here) seen = 1; out($0); next }
+    here && tolower(substr($0, 1, length(v))) == v {
+      if (op == "get") { print substr($0, length(v) + 1); exit }
+      put(); next }
+    here && $0 == "" { put() }
+    { out($0) }
+    END { if (op == "set") { if (here) put(); if (!seen && new != "") { print ""; print ENVIRON["K"]; print ENVIRON["V"] new } } }' "$B/user.reg"
+}
+
+key_exists() {
+  if [ "$KIND" = sikarugir ]; then
+    K="[$(printf '%s' "${1#HKEY_CURRENT_USER\\}" | sed 's/\\/\\\\/g')]" awk '
+      BEGIN { k = tolower(ENVIRON["K"]) } tolower(substr($0, 1, length(k))) == k { f = 1; exit } END { exit !f }' "$B/user.reg"
+  else wine_reg query "$1" > /dev/null; fi
+}
+
+remove_empty_key() { # Sikarugir: a key of user.reg without values
+  K="[$(printf '%s' "${1#HKEY_CURRENT_USER\\}" | sed 's/\\/\\\\/g')]" awk '
+    function flush(  i) { if (!(hit && !vals)) for (i = 1; i <= n; i++) print l[i]; n = 0; vals = 0 }
+    BEGIN { k = tolower(ENVIRON["K"]) }
+    /^\[/ { flush(); hit = tolower(substr($0, 1, length(k))) == k }
+    /^["@]/ { vals = 1 }
+    { l[++n] = $0 }
+    END { flush() }' "$B/user.reg" > "$STATE/reg.new" && cat "$STATE/reg.new" > "$B/user.reg"
+}
 
 remove_empty_keys() { # the registry keys `on` had to create for one game, unless something else is in them now
   local k
   [ -f "$STATE/new-keys" ] || return 0
   while IFS= read -r k; do
+    if [ "$KIND" = sikarugir ]; then remove_empty_key "$k"; continue; fi
     wine_reg query "$k" /s | grep -q 'REG_' || wine_reg delete "$k" /f > /dev/null || true
   done < "$STATE/new-keys"
 }
@@ -114,9 +177,25 @@ remove_empty_keys() { # the registry keys `on` had to create for one game, unles
 # The [Wine] "DllPath" of cxbottle.conf. CrossOver uses it as it is, so it also names CrossOver's own folders.
 DLLPATH='${HOME}/Library/Application Support/M4DX/current:${HOME}/Library/Application Support/M4DX/current/x86_64-windows:${CX_ROOT}/lib/wine/x86_64-windows:${CX_ROOT}/lib/wine/i386-windows:${CX_ROOT}/lib/wine'
 
-conf_dllpath() { awk 'tolower($0) ~ /^\[/ { w = tolower($0) ~ /^\[wine\]/ } w && tolower($0) ~ /^[ \t]*"?dllpath"?[ \t]*=/ { print; exit }' "$B/cxbottle.conf"; }
+# Sikarugir runs the "CLI Custom Commands" of Info.plist before Wine, and puts its own folders first in the DLL path.
+SIKA_LINE='export WINEDLLPATH="$HOME/Library/Application Support/M4DX/current"'
+commands() { plutil -extract 'CLI Custom Commands' raw -o - "$APP/Contents/Info.plist" 2>/dev/null || true; }
+set_commands() { plutil -replace 'CLI Custom Commands' -string "$1" "$APP/Contents/Info.plist"; }
+
+conf_dllpath() {
+  if [ "$KIND" = sikarugir ]; then commands | grep WINEDLLPATH= || true; return; fi
+  awk 'tolower($0) ~ /^\[/ { w = tolower($0) ~ /^\[wine\]/ } w && tolower($0) ~ /^[ \t]*"?dllpath"?[ \t]*=/ { print; exit }' "$B/cxbottle.conf"
+}
 
 conf_add() {
+  local old
+  if [ "$KIND" = sikarugir ]; then
+    cp -p "$APP/Contents/Info.plist" "$STATE/Info.plist"
+    old="$(commands)"
+    set_commands "$SIKA_LINE${old:+; $old}"
+    cp -p "$APP/Contents/Info.plist" "$STATE/Info.plist.on"
+    return
+  fi
   LINE="\"DllPath\" = \"$DLLPATH\"" awk '
     { print }
     !done && tolower($0) ~ /^\[wine\]/ { print ENVIRON["LINE"]; done = 1 }
@@ -125,6 +204,17 @@ conf_add() {
 }
 
 conf_remove() { # only M4DX's line, and the [Wine] section if `on` added it
+  local now
+  if [ "$KIND" = sikarugir ]; then
+    [ -f "$STATE/Info.plist" ] || return 0
+    if cmp -s "$STATE/Info.plist.on" "$APP/Contents/Info.plist"; then cat "$STATE/Info.plist" > "$APP/Contents/Info.plist"
+    else # other settings were changed since
+      now="$(commands)"
+      case "$now" in "$SIKA_LINE"*) now="${now#"$SIKA_LINE"}"; set_commands "${now#; }" ;; esac
+    fi
+    case "$(commands)" in *"$SIKA_LINE"*) return 1 ;; esac
+    return 0
+  fi
   ADDED="$(cat "$STATE/added-section" 2>/dev/null || echo 0)" awk '
     tolower($0) ~ /^[ \t]*"?dllpath"?[ \t]*=.*application support\/m4dx\/current/ { next }
     { l[++n] = $0 }
@@ -144,7 +234,7 @@ version() { cat "$1/VERSION" 2>/dev/null || echo unknown; }
 describe() { local g; g="$(cat "$STATE/game" 2>/dev/null || true)"; [ -z "$g" ] || printf ' (only %s)' "$g"; }
 
 on() {
-  local game="" d k old
+  local game="" d k old want=native,builtin
   bottle "${1:-}"; shift
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -157,17 +247,22 @@ on() {
     esac
   done
   [ ! -e "$STATE/on" ] || die "M4DX is already on for '$NAME'$(describe). To change it, turn it off first."
-  [ ! -d "$STATE" ] || die "an earlier change of '$NAME' was interrupted. Run: m4dx off \"$NAME\""
-  check > /dev/null || { check || true; die "this Mac isn't ready yet, nothing was changed."; }
-  grep -qi '^"WineArch" = "win64"' "$B/cxbottle.conf" || die "'$NAME' is a 32-bit bottle; DirectX 12 games need a 64-bit one."
-  [ -z "$(conf_dllpath)" ] || die "'$NAME' already has its own DllPath setting in cxbottle.conf. I won't replace it."
+  [ ! -d "$STATE" ] || die "an earlier change of '$NAME' was interrupted. Run: m4dx off \"$ID\""
+  if [ "$KIND" = sikarugir ]; then
+    old="$(cat "$APP/Contents/SharedSupport/wine/version" 2>/dev/null || true)"
+    case "$old" in *" 11."*) ;; *) die "'$NAME' uses the engine '${old:-unknown}'. M4DX needs one with Wine 11." ;; esac
+  fi
+  check "$KIND" > /dev/null || { check "$KIND" || true; die "this Mac isn't ready yet, nothing was changed."; }
+  if [ "$KIND" = sikarugir ]; then grep -q '^#arch=win64' "$B/user.reg"; else grep -qi '^"WineArch" = "win64"' "$B/cxbottle.conf"; fi || die "'$NAME' is 32-bit; DirectX 12 games need a 64-bit Windows."
+  [ -z "$(conf_dllpath)" ] || die "'$NAME' already has its own DLL path setting (CrossOver: DllPath in cxbottle.conf; Sikarugir: WINEDLLPATH). I won't replace it."
+  [ "$KIND" = crossover ] || want='"native,builtin"'
   wait_stopped
   [ -f "$HERE/x86_64-unix/m4dxbridge.so" ] || die "this package is incomplete."
   update_all
 
   mkdir -p "$STATE/system32"
   trap 'trap - EXIT; echo "m4dx: that didn'\''t work; putting '\''$NAME'\'' back" >&2; restore || true; exit 1' EXIT
-  if grep -qi '^\[wine\]' "$B/cxbottle.conf"; then echo 0; else echo 1; fi > "$STATE/added-section"
+  if [ "$KIND" = sikarugir ] || grep -qi '^\[wine\]' "$B/cxbottle.conf"; then echo 0; else echo 1; fi > "$STATE/added-section"
   echo "$game" > "$STATE/game"
   for d in $DLLS; do
     if [ -f "$SYS/$d.dll" ]; then cp -p "$SYS/$d.dll" "$STATE/system32/"; else echo "$d" >> "$STATE/absent"; fi
@@ -181,15 +276,16 @@ on() {
     echo "$d=$old" >> "$STATE/overrides"
   done
   for d in $OVERRIDES; do
-    wine_reg add "$k" /v "$d" /t REG_SZ /d native,builtin /f > /dev/null
-    [ "$(get_override "$k" "$d")" = native,builtin ] || die "the registry of '$NAME' couldn't be changed."
+    set_override "$k" "$d" "$want"
+    [ "$(get_override "$k" "$d")" = "$want" ] || die "the registry of '$NAME' couldn't be changed."
   done
   wait_stopped 60
   copy_dlls
   conf_add
+  [ -z "$APP" ] || remember_app
   touch "$STATE/on"
   trap - EXIT
-  say "M4DX $(version "$DEST") is on for '$NAME'$(describe). Start your game from CrossOver as usual."
+  say "M4DX $(version "$DEST") is on for '$NAME'$(describe). Start your game as usual."
 }
 
 restore() { # undoes whatever part of `on` happened; the saved files go last, and only if everything is back
@@ -200,17 +296,16 @@ restore() { # undoes whatever part of `on` happened; the saved files go last, an
       cmp -s "$STATE/system32/$d.dll" "$SYS/$d.dll" || cp -p "$STATE/system32/$d.dll" "$SYS/$d.dll" || failed=1
     elif grep -qx "$d" "$STATE/absent" 2>/dev/null; then rm -f "${SYS:?}/${d:?}.dll"; fi
   done
-  conf_remove
+  conf_remove || failed=1
   if [ -f "$STATE/overrides" ]; then
     k="$(override_key "$(cat "$STATE/game")")"
     while IFS='=' read -r d old; do
-      if [ -n "$old" ]; then wine_reg add "$k" /v "$d" /t REG_SZ /d "$old" /f > /dev/null || true
-      else wine_reg delete "$k" /v "$d" /f > /dev/null || true; fi
+      set_override "$k" "$d" "$old" || true
       [ "$(get_override "$k" "$d")" = "$old" ] || failed=1
     done < "$STATE/overrides"
     remove_empty_keys
   fi
-  [ "$failed" = 0 ] || { echo "m4dx: not everything in '$NAME' could be put back. The saved files are kept; try again: m4dx off \"$NAME\"" >&2; return 1; }
+  [ "$failed" = 0 ] || { echo "m4dx: not everything in '$NAME' could be put back. The saved files are kept; try again: m4dx off \"$ID\"" >&2; return 1; }
   rm -rf "${B:?}/.m4dx"
 }
 
@@ -223,7 +318,24 @@ off() {
 }
 
 # ---- all bottles ----------------------------------------------------------------------------------------------
-each_bottle() { local c; for c in "$BOTTLES"/*/cxbottle.conf; do [ ! -f "$c" ] || basename "$(dirname "$c")"; done; }
+is_app() { [ -x "$1/Contents/MacOS/Sikarugir" ] && [ -f "$1/Contents/SharedSupport/prefix/user.reg" ]; }
+
+# Sikarugir apps: where Sikarugir puts them, and those M4DX was turned on for elsewhere ("apps", one path per line).
+remember_app() { grep -qxF "$APP" "$HOME_DIR/apps" 2>/dev/null || printf '%s\n' "$APP" >> "$HOME_DIR/apps"; }
+each_app() {
+  local a
+  { for a in /Applications/*.app /Applications/*/*.app "$HOME"/Applications/*.app "$HOME"/Applications/*/*.app; do
+      if is_app "$a"; then (cd "$a" && pwd -P); fi
+    done
+    while IFS= read -r a; do if is_app "$a"; then printf '%s\n' "$a"; fi; done 2>/dev/null < "$HOME_DIR/apps" || true
+  } | sort -u
+}
+
+each_bottle() { # every ID
+  local c
+  for c in "$BOTTLES"/*/cxbottle.conf; do [ ! -f "$c" ] || basename "$(dirname "$c")"; done
+  each_app
+}
 
 copy_payload() {
   local new="$HOME_DIR/new.$$"
@@ -235,7 +347,7 @@ copy_payload() {
 }
 
 update_all() { # the shared files, and the DLLs of the bottles that use M4DX: both halves must be of one version
-  local n keep="$NAME" users=()
+  local n keep="$ID" users=()
   if cmp -s "$HERE/VERSION" "$DEST/VERSION" 2>/dev/null; then return 0; fi
   while IFS= read -r n; do
     bottle "$n"
@@ -245,7 +357,7 @@ update_all() { # the shared files, and the DLLs of the bottles that use M4DX: bo
   done < <(each_bottle)
   copy_payload
   for n in ${users[@]+"${users[@]}"}; do
-    bottle "$n"; copy_dlls; say "updated '$n' to $(version "$DEST")"
+    bottle "$n"; copy_dlls; say "updated '$NAME' to $(version "$DEST")"
   done
   [ -z "$keep" ] || bottle "$keep"
 }
@@ -260,7 +372,7 @@ list() {
   done < <(each_bottle)
 }
 
-NAME=""
+ID=""
 case "${1:-}" in
   check) check || exit 1; say "This Mac is ready for M4DX." ;;
   list) list ;;

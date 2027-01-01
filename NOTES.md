@@ -301,4 +301,9 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
   bottle's cxbottle.conf becomes WINEDLLPATH, the DLL overrides go into the registry (CrossOver's `bin/wine` deletes WINEDLLOVERRIDES), the DLLs into system32. `--game` uses `AppDefaults\X.exe`,
   so the rest of the bottle keeps CrossOver's D3D11.
 - `test.sh PACKAGE BOTTLE`: 19 checks in a test bottle (M5 Max, macOS 27.2.1, CrossOver 26.3), all pass, among them that `off` restores files, settings and registry.
-- Open before a release: a real game started from CrossOver's window, Developer ID signature and notarization, whether to bundle Apple's converter (3 MB zip without it, 21 MB with it).
+- **Sikarugir** (2027-01-01, template 1.0.31, engine WS12WineSikarugir11.0_2, M5 Max, macOS 27.2.1): `m4dx on` also takes a Sikarugir app's name or path. Same system32 DLLs and overrides; the DLL
+  path is `export WINEDLLPATH=...` in "CLI Custom Commands" of Info.plist, and user.reg is edited directly (the launcher can't pass arguments to `reg`). `test.sh PACKAGE Test.app`: 20 checks, all pass.
+  - Its winemac exports `macdrv_functions` and it has msync. M4DX's own tests inside the app: all 45 with default settings pass; of the 87 that set variables only 3 were really run (a variable set in
+    a Windows batch file doesn't reach the unix side, it has to come from "CLI Custom Commands"). cpubench and fencelat are level with CrossOver (2 runs each). No game yet.
+  - The engine alone doesn't start outside a Sikarugir app, by its maintainers' design (their issue 295); don't work around that. The launcher discards M4DX's log (stderr is /dev/null).
+- Open before a release: a real game started from CrossOver's window and from a Sikarugir app, Developer ID signature and notarization, whether to bundle Apple's converter (3 MB zip without it, 21 MB with it).
