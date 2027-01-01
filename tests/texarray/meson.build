@@ -4,3 +4,8 @@ executable('texarraytest', 'texarray.cpp',
   install : true,
   install_dir : 'tests',
 )
+executable('texarraydrawtest', 'texarraydraw.cpp',
+  link_args : ['-ld3d12'],
+  install : true,
+  install_dir : 'tests',
+)

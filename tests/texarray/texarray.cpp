@@ -3,8 +3,8 @@
  * Views whose array-ness differs from what the shader declares (D3D12 allows both ways: a Texture2D reads the first slice of
  * a TEXTURE2DARRAY view, a Texture2DArray reads a TEXTURE2D view as its slice 0).
  *  same   Shader and view agree, and a cleared TEXTURE2D UAV: the control, right in every mode.
- *  mixed  They don't: in Metal undefined without M4DX_TEXTURE_ARRAYS=1. An M5 Max reads the right values all the same; on an M2
- *         Pro Resident Evil 4 reads 0.
+ *  mixed  They don't: in Metal undefined without M4DX_TEXTURE_ARRAYS=1. An M5 Max is right all the same; an M2
+ *         Pro loses the UAV writes.
  * Each case reads a colour texture and a depth texture (256x256, slices filled by clears: Resident Evil 4's shadow maps).
  * Shaders are compiled at run time (SM 5.0 DXBC). Usage: texarraytest.exe [same|mixed] (default both)
  */
