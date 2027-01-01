@@ -1563,7 +1563,12 @@ impl Sampler {
         d.setRAddressMode(addr(p.address_w));
         // Metal only has three border colours.
         let b = p.border_color;
-        d.setBorderColor(if b[3] == 0.0 { MTLSamplerBorderColor::TransparentBlack } else if b[0] >= 0.5 { MTLSamplerBorderColor::OpaqueWhite } else { MTLSamplerBorderColor::OpaqueBlack });
+        let border = border_color(reduction == 1, b);
+        d.setBorderColor(border);
+        if [p.address_u, p.address_v, p.address_w].contains(&4) && !border_is_exact(reduction == 1, b) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("m4dx: sampler border {b:?} (filter 0x{f:x}, comparison {}) becomes {border:?}", p.comparison_func));
+        }
         d.setLodMinClamp(p.min_lod.max(0.0));
         d.setLodMaxClamp(if p.max_lod.is_finite() { p.max_lod } else { f32::MAX });
         match reduction {
@@ -1581,6 +1586,22 @@ impl Sampler {
         let s = device.mtl.newSamplerStateWithDescriptor(&d)?;
         Some(Sampler { mtl: Mtl(s) })
     }
+}
+
+/// The nearest of Metal's three border colours. A comparison sampler compares with the border's red only, so its alpha
+/// must not choose: {1, 1, 1, 0} is 1 there.
+fn border_color(comparison: bool, b: [f32; 4]) -> MTLSamplerBorderColor {
+    if b[3] == 0.0 && !comparison {
+        MTLSamplerBorderColor::TransparentBlack
+    } else if b[0] >= 0.5 {
+        MTLSamplerBorderColor::OpaqueWhite
+    } else {
+        MTLSamplerBorderColor::OpaqueBlack
+    }
+}
+
+fn border_is_exact(comparison: bool, b: [f32; 4]) -> bool {
+    if comparison { b[0] == 0.0 || b[0] == 1.0 } else { [[0.0; 4], [0.0, 0.0, 0.0, 1.0], [1.0; 4]].contains(&b) }
 }
 
 fn reduction_enabled() -> bool {
@@ -2117,5 +2138,28 @@ mod fence_tests {
         old.setSignaledValue(5);
         until("the GPU signal lands", || f.event().signaledValue() == 5);
         until("the old event is let go", || old.signaledValue() == u64::MAX);
+    }
+}
+
+#[cfg(test)]
+mod border_tests {
+    use super::*;
+
+    #[test]
+    fn a_comparison_border_is_its_red() {
+        use MTLSamplerBorderColor as C;
+        for (comparison, b, want) in [
+            (true, [1.0, 1.0, 1.0, 0.0], C::OpaqueWhite),
+            (true, [1.0, 0.0, 0.0, 0.0], C::OpaqueWhite),
+            (true, [0.0, 0.0, 0.0, 0.0], C::OpaqueBlack),
+            (true, [0.0, 1.0, 1.0, 1.0], C::OpaqueBlack),
+            (false, [0.0; 4], C::TransparentBlack),
+            (false, [1.0; 4], C::OpaqueWhite),
+            (false, [0.0, 0.0, 0.0, 1.0], C::OpaqueBlack),
+        ] {
+            assert_eq!(border_color(comparison, b), want, "{comparison} {b:?}");
+            assert!(border_is_exact(comparison, b));
+        }
+        assert!(!border_is_exact(true, [0.5, 0.0, 0.0, 1.0]) && !border_is_exact(false, [1.0, 1.0, 1.0, 0.0]));
     }
 }
