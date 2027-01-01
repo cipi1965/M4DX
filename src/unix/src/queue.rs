@@ -1772,6 +1772,7 @@ fn ei_hoist() -> bool {
 
 /// Commands that write no buffer ExecuteIndirect could read: records after them may be prepared before them. A write by a
 /// draw needs a buffer or global barrier before its result is an indirect argument, and those end the look-ahead.
+/// Its own list, not clear_neutral: that one is about texture contents, a command that writes a buffer may join it.
 fn ei_hoist_past(bytes: &[u8]) -> bool {
     let op = read_partial::<wire::m4dx_cmd_header>(bytes).op as u32;
     match op {
@@ -1779,8 +1780,31 @@ fn ei_hoist_past(bytes: &[u8]) -> bool {
             let n = read_partial::<wire::m4dx_cmd_header>(bytes).size as usize;
             read_partial::<wire::m4dx_cmd_barrier>(&bytes[..n.min(bytes.len())]).texture != 0
         }
-        wire::M4DX_OP_CLEAR_RTV | wire::M4DX_OP_CLEAR_DSV => true,
-        _ => clear_neutral(op),
+        _ => matches!(
+            op,
+            wire::M4DX_OP_NOP
+                | wire::M4DX_OP_CLEAR_RTV
+                | wire::M4DX_OP_CLEAR_DSV
+                | wire::M4DX_OP_DISCARD
+                | wire::M4DX_OP_DRAW
+                | wire::M4DX_OP_DRAW_INDEXED
+                | wire::M4DX_OP_SET_BLEND_FACTOR
+                | wire::M4DX_OP_SET_DEPTH_BIAS
+                | wire::M4DX_OP_SET_DESCRIPTOR_HEAPS
+                | wire::M4DX_OP_SET_INDEX_BUFFER
+                | wire::M4DX_OP_SET_PIPELINE
+                | wire::M4DX_OP_SET_RENDER_TARGETS
+                | wire::M4DX_OP_SET_ROOT_CONSTANTS
+                | wire::M4DX_OP_SET_ROOT_DESCRIPTOR
+                | wire::M4DX_OP_SET_ROOT_SIGNATURE
+                | wire::M4DX_OP_SET_ROOT_TABLE
+                | wire::M4DX_OP_SET_SCISSORS
+                | wire::M4DX_OP_SET_STENCIL_REF
+                | wire::M4DX_OP_SET_STENCIL_REFS
+                | wire::M4DX_OP_SET_TOPOLOGY
+                | wire::M4DX_OP_SET_VERTEX_BUFFERS
+                | wire::M4DX_OP_SET_VIEWPORTS
+        ),
     }
 }
 

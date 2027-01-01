@@ -3966,7 +3966,7 @@ public:
             return D3D12_TILE_SHAPE{ (UINT)std::max<UINT64>(1, d.Width >> m), std::max<UINT>(1, d.Height >> m), tex3d ? std::max<UINT>(1, d.DepthOrArraySize >> m) : 1u };
         };
         auto tiles = [](UINT64 v, UINT n) { return (UINT)((v + n - 1) / n); };
-        /* Mips smaller than one tile in a direction are packed (the first mip never is, so that small resources have a tile). */
+        /* Mips smaller than one tile in a direction are packed, the first one too; the packed mips of a layer share whole tiles. */
         UINT standard = 0;
         while (standard < mips) {
             D3D12_TILE_SHAPE s = size(standard);
