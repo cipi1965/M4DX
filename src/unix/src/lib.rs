@@ -617,7 +617,7 @@ unsafe extern "C" fn pipeline_create_graphics(args: *mut c_void) -> NTSTATUS {
                 STATUS_SUCCESS
             }
             Err(e) => {
-                log(&format!("graphics pipeline: {e}"));
+                log(&format!("graphics pipeline: {e} [{}]", pipeline::stage_names(p)));
                 copy_name(&mut p.error, &e);
                 STATUS_INVALID_PARAMETER
             }

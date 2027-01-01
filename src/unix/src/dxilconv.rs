@@ -17,6 +17,7 @@ type FreeFn = unsafe extern "C" fn(*mut c_void);
 type TypedPadFn = unsafe extern "C" fn(*const c_void, u32, *mut *mut c_void, *mut u32, *mut u32, *mut *mut c_char) -> i32;
 type CapsFn = unsafe extern "C" fn() -> u32;
 type SetStereoFn = unsafe extern "C" fn(*const f32);
+type SetTargetSignFn = unsafe extern "C" fn(u32);
 type RewriteFn =
     unsafe extern "C" fn(*const c_void, u32, u32, *const u32, u32, *mut *mut c_void, *mut u32, *mut u32, *mut u32, *mut *mut c_char) -> i32;
 
@@ -27,6 +28,7 @@ struct DxilConv {
     typed_pad: Option<TypedPadFn>,
     rewrite: Option<RewriteFn>,
     set_stereo: Option<SetStereoFn>,
+    set_target_sign: Option<SetTargetSignFn>,
     /// The rewrites this build has (`m4dx_dxil_rewrite_caps`; older builds: the first four).
     caps: u32,
     path: PathBuf,
@@ -90,7 +92,8 @@ fn open(path: &std::path::Path) -> Result<DxilConv, String> {
             Err(_) if typed_pad.is_some() => rw::TYPED_PAD,
             Err(_) => 0,
         };
-        Ok(DxilConv { _lib: lib, convert, free, typed_pad, rewrite, set_stereo, caps, path: path.to_path_buf() })
+        let set_target_sign = lib.get::<SetTargetSignFn>(b"m4dx_dxil_set_target_sign\0").ok().map(|f| *f);
+        Ok(DxilConv { _lib: lib, convert, free, typed_pad, rewrite, set_stereo, set_target_sign, caps, path: path.to_path_buf() })
     }
 }
 
@@ -302,6 +305,14 @@ pub mod rw {
     /// DXBC shaders only: divisions without fast-math flags (`precise` maths) as a * (1/b) instead of MSC's IEEE division,
     /// and `rsq` as the hardware instruction, as D3D allows for DXBC (D3D11.3 functional spec 3.1.3.2, 22.10.19).
     pub const FAST_DIV: u32 = 1 << 29;
+    /// Pixel shaders: SV_Target outputs declared uint or float become int (the same bits), and int ones uint, for the targets
+    /// `Options::target_sign` names (Resident Evil 4 has a float one). D3D12 takes a uint output on a SINT render target; Metal refuses the pipeline ("output of type uint4 is not
+    /// compatible with a MTLPixelFormatRGBA8Sint color attachment").
+    pub const TARGET_SIGN: u32 = 1 << 18;
+    /// Double arithmetic in float precision. M4DX reports DoublePrecisionFloatShaderOps = FALSE (the GPU has no doubles), but
+    /// games ship such shaders by accident (Resident Evil 4: half -> double -> float), and one crashes Metal's compiler
+    /// service, which also fails the pipelines other threads compile at that moment.
+    pub const NO_DOUBLE: u32 = 1 << 23;
     pub const ALL: u32 = TYPED_PAD
         | VIEW_ID
         | CALC_LOD
@@ -316,6 +327,8 @@ pub mod rw {
         | TYPED_UNTYPED
         | HOIST_DERIVS
         | STAGE_IO_SV
+        | TARGET_SIGN
+        | NO_DOUBLE
         | FAST_DIV;
     /// Rewrites that cost GPU time in every shader using the feature they fix, for behaviour few
     /// games rely on: off unless their switch (`OPT_IN_ENV`) is `1`, or an explicit
@@ -341,6 +354,8 @@ pub mod rw {
 /// converted copies in the cache. `M4DX_FAST_DIV=0` turns it off, `=1` leaves only compute shaders. Counts and indices computed with a division
 /// can shift (41 * (1/41) < 1, so a floor may be one lower): D3D allows that.
 pub fn flags_for(flags: u32, code: &[u8]) -> u32 {
+    // Likewise only for the shaders that declare doubles.
+    let flags = if flags & rw::NO_DOUBLE != 0 && !uses_doubles(code) { flags & !rw::NO_DOUBLE } else { flags };
     static STAGES: OnceLock<DivStages> = OnceLock::new();
     flags_for_stages(flags, code, *STAGES.get_or_init(|| match std::env::var("M4DX_FAST_DIV").as_deref().map(str::trim) {
         Ok("0") => DivStages::None,
@@ -363,6 +378,11 @@ fn flags_for_stages(flags: u32, code: &[u8], stages: DivStages) -> u32 {
         DivStages::All => true,
     };
     if flags & rw::FAST_DIV != 0 && fits && is_dxbc_bytecode(code) && crate::dxbc_scan::divides(code) { flags } else { flags & !rw::FAST_DIV }
+}
+
+/// The shader feature flags declare double arithmetic (SFI0, D3D_SHADER_REQUIRES_DOUBLES).
+fn uses_doubles(code: &[u8]) -> bool {
+    find_part(code, b"SFI0").and_then(|p| p.first().copied()).is_some_and(|b| b & 1 != 0)
 }
 
 /// The program type of SM 4/5 bytecode is the upper half of its version token; 5 = compute.
@@ -443,6 +463,15 @@ pub fn stereo_prev() -> bool {
         }
         has && !off
     })
+}
+
+/// The render targets rw::TARGET_SIGN changes (bit i: SV_Target<i>) in this thread's next rewrite.
+pub fn set_target_sign(flip: u8) {
+    if let Ok(c) = get() {
+        if let Some(f) = c.set_target_sign {
+            unsafe { f(flip as u32) }
+        }
+    }
 }
 
 /// The {K, zpd, pop, knee} of rw::STEREO_SHIFT for the next `rewrite` on this thread.
@@ -646,6 +675,84 @@ O main(float3 p : POSITION, float2 uv : TEXCOORD0, float4 c : COLOR0) {
         let Some((note, applied)) = prev_note(src, rw::STEREO_SHIFT | rw::STEREO_PREV) else { return };
         assert!(shifted(&note).is_empty() && note.contains("no previous-position output"), "{note}");
         assert!(applied & rw::STEREO_PREV == 0);
+    }
+
+    /// A Metal pipeline of a full-screen triangle and `ps`, drawing to `format`.
+    fn metal_pipeline(ps: &[u8], format: objc2_metal::MTLPixelFormat) -> Result<(), String> {
+        use objc2_metal::*;
+        let device = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
+        let vs = crate::dxc::compile("float4 main(uint i : SV_VertexID) : SV_Position { return float4(i & 1, i >> 1, 0, 1); }", "vs_6_2")?;
+        let int_rt_mask = (crate::formats::component_kind(format) != 'f') as u8;
+        let d = MTLRenderPipelineDescriptor::new();
+        for (code, pixel) in [(&vs[..], false), (ps, true)] {
+            let c = crate::msc::get()?.convert_with(code, None, &crate::msc::Options { no_cache: true, int_rt_mask, ..Default::default() })?;
+            let lib = device.newLibraryWithData_error(&dispatch2::DispatchData::from_bytes(&c.metallib)).map_err(|e| format!("{e:?}"))?;
+            let f = lib.newFunctionWithName(&objc2_foundation::NSString::from_str(&c.entry_point)).ok_or("entry point")?;
+            if pixel { d.setFragmentFunction(Some(&f)) } else { d.setVertexFunction(Some(&f)) }
+        }
+        unsafe { d.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(format);
+        device.newRenderPipelineStateWithDescriptor_error(&d).map(|_| ()).map_err(|e| e.localizedDescription().to_string())
+    }
+
+    fn has(flag: u32) -> bool {
+        get().is_ok_and(|c| c.rewrite.is_some() && c.caps & flag != 0) && crate::msc::get().is_ok() && crate::dxc::compile("float4 main() : SV_Target { return 0; }", "ps_6_2").is_ok()
+    }
+
+    #[test]
+    fn doubles_become_floats() {
+        if !has(rw::NO_DOUBLE) {
+            eprintln!("skip: no NO_DOUBLE, dxcompiler or MSC");
+            return;
+        }
+        let ps = |body: &str| crate::dxc::compile(&format!("float4 main(float4 p : SV_Position) : SV_Target {{ min16float h = (min16float)p.x; int n = (int)p.y; {body} }}"), "ps_6_2").expect("dxc");
+        for body in [
+            // half -> double -> float, as in Resident Evil 4.
+            "return (float)((double)h * 0.1L + 0.25L);",
+            // Comparison, select, a loop's phi, conversions from and to int, fma, min.
+            "double a = h; double s = 0; for (int i = 0; i < n; i++) { s = s * 0.5L + (double)i; if (s > a) s = s - a; } return float4((float)s, (int)s, (float)fma(s, a, 1.0L), (float)min(a, s));",
+        ] {
+            let dxil = ps(body);
+            assert!(flags_for(rw::NO_DOUBLE, &dxil) & rw::NO_DOUBLE != 0, "{body}");
+            let (out, applied) = rewrite(&dxil, rw::NO_DOUBLE, &[]).expect("rewrite").expect("rewritten");
+            assert_eq!(applied, rw::NO_DOUBLE);
+            assert!(rewrite(&out, rw::NO_DOUBLE, &[]).expect("rewrite").is_none(), "none left: {body}");
+            metal_pipeline(&out, objc2_metal::MTLPixelFormat::RGBA8Unorm).expect(body);
+        }
+        // Shaders without doubles go without the flag (and keep their cache entries).
+        assert_eq!(flags_for(rw::NO_DOUBLE, &ps("return h;")), 0);
+        // Doubles as bits stay.
+        let bits = ps("return asfloat((uint)0) + (float)asdouble((uint)n, (uint)n);");
+        assert!(rewrite(&bits, rw::NO_DOUBLE, &[]).expect("rewrite").is_none());
+    }
+
+    #[test]
+    fn output_sign_follows_the_target() {
+        use objc2_metal::MTLPixelFormat as F;
+        if !has(rw::TARGET_SIGN) {
+            eprintln!("skip: no TARGET_SIGN, dxcompiler or MSC");
+            return;
+        }
+        let cases = [("uint4", F::RGBA8Sint, F::RGBA8Uint), ("int4", F::RGBA16Uint, F::RGBA16Sint), ("float4", F::RGBA8Sint, F::RGBA8Unorm),
+            ("min16float4", F::RGBA8Sint, F::RGBA8Unorm)];
+        for (ty, other, same) in cases {
+            let ps = crate::dxc::compile(&format!("{ty} main(float4 p : SV_Position) : SV_Target {{ return {ty}(p); }}"), "ps_6_2").expect("dxc");
+            let sign = |f: F| crate::sig::target_sign(&ps, |i| (i == 0).then(|| crate::formats::component_kind(f)));
+            assert_eq!((sign(same), sign(other)), (0, 1), "{ty}");
+            assert!(metal_pipeline(&ps, other).is_err_and(|e| e.contains("not compatible")), "{ty}: Metal still refuses it");
+            // Another target's bit changes nothing.
+            set_target_sign(2);
+            assert!(rewrite(&ps, rw::TARGET_SIGN, &[]).expect("rewrite").is_none());
+            set_target_sign(1);
+            let (out, applied) = rewrite(&ps, rw::TARGET_SIGN, &[]).expect("rewrite").expect("rewritten");
+            assert_eq!(applied, rw::TARGET_SIGN);
+            metal_pipeline(&out, other).expect(ty);
+        }
+        // Only the named target of several, also with stores in branches.
+        let two = "struct O { float4 a : SV_Target0; float4 b : SV_Target1; }; O main(float4 p : SV_Position) { O o; o.a = p; if (p.x > 9) o.b = p * 2; else o.b = 0; return o; }";
+        let two = crate::dxc::compile(two, "ps_6_0").expect("dxc");
+        set_target_sign(1);
+        let (out, _) = rewrite(&two, rw::TARGET_SIGN, &[]).expect("rewrite").expect("rewritten");
+        metal_pipeline(&out, F::RGBA8Sint).expect("two targets");
     }
 
     #[test]

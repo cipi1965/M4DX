@@ -253,6 +253,44 @@ fn write(device: &ProtocolObject<dyn MTLDevice>, key: u128, job: &Job) {
     });
 }
 
+/// Metal's compiler service went away during this compilation. It serves every thread: one shader that
+/// crashes it also fails the pipelines the other threads compile at that moment ("Compilation failed due
+/// to an interrupted connection: XPC_ERROR_CONNECTION_INTERRUPTED"), which are fine by themselves.
+fn interrupted(e: &str) -> bool {
+    e.contains("XPC_ERROR_CONNECTION_INTERRUPTED") || e.contains("XPC_ERROR_CONNECTION_INVALID")
+}
+
+/// Runs `create`, again if the compiler service was interrupted. The repeats run one at a time, so a shader
+/// that crashes the service can't fail another repeat; it gives up itself after the second.
+fn retry_interrupted<T, E>(
+    create: impl Fn() -> Result<T, E>,
+    text: impl Fn(&E) -> String,
+    waits: &[std::time::Duration],
+) -> Result<T, E> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let mut r = create();
+    for wait in waits {
+        match &r {
+            Err(e) if interrupted(&text(e)) => {}
+            _ => return r,
+        }
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        std::thread::sleep(*wait);
+        r = create();
+        eprintln!(
+            "m4dx: Metal's compiler service was interrupted; pipeline compiled again: {}",
+            if r.is_ok() { "ok" } else { "failed" }
+        );
+    }
+    r
+}
+
+/// A Metal pipeline creation, with `retry_interrupted`.
+pub fn compile<T>(create: impl Fn() -> Result<T, Retained<NSError>>) -> Result<T, Retained<NSError>> {
+    let ms = std::time::Duration::from_millis;
+    retry_interrupted(create, |e| e.localizedDescription().to_string(), &[ms(200), ms(1000)])
+}
+
 /// Which pipeline-creation call a descriptor goes to.
 pub enum RenderDesc<'a> {
     Render(&'a MTLRenderPipelineDescriptor),
@@ -301,7 +339,7 @@ pub fn render(
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, Retained<NSError>> {
     let plain = || {
         crate::stats::timed(crate::stats::MTL_PIPELINE, || {
-            desc.create(device, MTLPipelineOption::None)
+            compile(|| desc.create(device, MTLPipelineOption::None))
         })
     };
     let Some(key) = key.filter(|_| enabled()) else {
@@ -359,7 +397,7 @@ pub fn compute(
             Some(s) => s,
             None => {
                 let s = crate::stats::timed(crate::stats::MTL_PIPELINE, || {
-                    create(MTLPipelineOption::None)
+                    compile(|| create(MTLPipelineOption::None))
                 })?;
                 store(device, key, Job::Compute(d.copy()));
                 s
@@ -367,4 +405,39 @@ pub fn compute(
         };
         Ok(s)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    const XPC: &str = "Compilation failed due to an interrupted connection: XPC_ERROR_CONNECTION_INTERRUPTED. This error occurred after multiple retries.";
+
+    /// `fails` interrupted attempts, then `then`: the result and the number of attempts.
+    fn run(fails: u32, then: Result<u32, &'static str>) -> (Result<u32, &'static str>, u32) {
+        let n = Cell::new(0);
+        let r = retry_interrupted(
+            || {
+                n.set(n.get() + 1);
+                if n.get() <= fails { Err(XPC) } else { then }
+            },
+            |e| e.to_string(),
+            &[Duration::ZERO; 2],
+        );
+        (r, n.get())
+    }
+
+    #[test]
+    fn interrupted_compilations_run_again() {
+        assert_eq!(run(0, Ok(7)), (Ok(7), 1));
+        assert_eq!(run(1, Ok(7)), (Ok(7), 2));
+        assert_eq!(run(2, Ok(7)), (Ok(7), 3));
+        // The shader that crashes the service ends.
+        assert_eq!(run(9, Ok(7)), (Err(XPC), 3));
+        // Other errors are final, on the first attempt and on a repeat.
+        assert_eq!(run(0, Err("not compatible")), (Err("not compatible"), 1));
+        assert_eq!(run(1, Err("not compatible")), (Err("not compatible"), 2));
+    }
 }

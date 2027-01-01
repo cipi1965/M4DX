@@ -736,6 +736,16 @@ fn shader_hash(code: &[u8]) -> u64 {
     code.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
 }
 
+/// The stages of a graphics pipeline by the names M4DX_SHADER_DUMP gives them, for its error line.
+pub fn stage_names(p: &wire::m4dx_pipeline_create_graphics_params) -> String {
+    [("vs", p.vs, p.vs_size as u32), ("hs", p.hs, p.hs_size as u32), ("ds", p.ds, p.ds_size as u32), ("gs", p.gs, p.gs_size as u32), ("ps", p.ps, p.ps_size as u32)]
+        .into_iter()
+        .filter(|s| s.1 != 0 && s.2 != 0)
+        .map(|(n, code, size)| format!("{n} {:016x}", shader_hash(slice(code, size))))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 thread_local! {
     /// M4DX_STEREO=sbs: `Pipeline::create` makes a right-eye variant (its vertex shader shifted).
     static STEREO_VS: std::cell::Cell<Option<[f32; 4]>> = const { std::cell::Cell::new(None) };
@@ -789,6 +799,9 @@ fn convert_rewritten(code: &[u8], rootsig: Option<&RootSig>, opts: &msc::Options
     let rewritten;
     if let Some(s) = opts.stereo {
         crate::dxilconv::set_stereo(s);
+    }
+    if opts.target_sign != 0 {
+        crate::dxilconv::set_target_sign(opts.target_sign);
     }
     let code = if flags != 0 {
         let r = crate::stats::timed(crate::stats::SHADER_REWRITE, || crate::dxilconv::rewrite_noted(code, flags, roots)).map(|(r, note)| {
@@ -874,6 +887,9 @@ fn convert_with(device: &Device, code: &[u8], rootsig: Option<&RootSig>, opts: &
     match opts.rt_samples {
         Some(n) if flags & crate::dxilconv::rw::RT_SAMPLES != 0 => flags |= crate::dxilconv::rw::rt_samples(n),
         _ => flags &= !crate::dxilconv::rw::RT_SAMPLES,
+    }
+    if opts.target_sign == 0 {
+        flags &= !crate::dxilconv::rw::TARGET_SIGN;
     }
     if opts.stereo.is_some() {
         if !crate::dxilconv::has_stereo() {
@@ -1442,6 +1458,7 @@ impl Pipeline {
         let int_rt_mask = (0..(p.rt_count as usize).min(8))
             .filter(|&i| mtl_format(p.rt_formats[i]).is_some_and(|f| crate::formats::component_kind(f) != 'f'))
             .fold(0u8, |m, i| m | 1 << i);
+        let target_sign = if int_rt_mask == 0 { 0 } else { crate::sig::target_sign(ps_code, |i| (i < p.rt_count as usize).then(|| mtl_format(p.rt_formats[i]).map(crate::formats::component_kind)).flatten()) };
         let dual_source = p.blend[0].enable != 0 && [p.blend[0].src, p.blend[0].dst, p.blend[0].src_alpha, p.blend[0].dst_alpha].iter().any(|f| (16..=19).contains(f));
         let mut src1_undefined = false;
         let ps = if ps_code.is_empty() {
@@ -1450,7 +1467,7 @@ impl Pipeline {
             let samples = p.sample_count.clamp(1, 32);
             let all = if samples >= 32 { u32::MAX } else { (1u32 << samples) - 1 };
             let sample_mask = if p.sample_mask & all != all { Some(p.sample_mask) } else { None };
-            let o = msc::Options { int_rt_mask, dual_source, emulation, stage_in: None, sample_mask, rt_samples: Some(samples), cull_to_clip: false, no_cache: false, stereo: None };
+            let o = msc::Options { int_rt_mask, target_sign, dual_source, emulation, stage_in: None, sample_mask, rt_samples: Some(samples), cull_to_clip: false, no_cache: false, stereo: None };
             match convert_with(device, ps_code, rootsig.as_deref(), &o) {
                 // MSC only forces dual-source blending on shaders writing SV_Target0/1. D3D12 also
                 // accepts a PS writing more targets when only RT 0 is bound (vkd3d
@@ -1799,7 +1816,7 @@ impl ComputePipeline {
         let make = move |dev: &ProtocolObject<dyn MTLDevice>, f: &ProtocolObject<dyn MTLFunction>| {
             let r = match key {
                 Some(key) => crate::pso_cache::compute(dev, f, key),
-                None => crate::stats::timed(crate::stats::MTL_PIPELINE, || dev.newComputePipelineStateWithFunction_error(f)),
+                None => crate::stats::timed(crate::stats::MTL_PIPELINE, || crate::pso_cache::compile(|| dev.newComputePipelineStateWithFunction_error(f))),
             }
             .map_err(|e| format!("compute pipeline: {e:?}"));
             if let (Some((ident, st)), Ok(p)) = (&dump, &r) {
