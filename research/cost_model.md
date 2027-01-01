@@ -135,3 +135,23 @@ compute encoder  = 8 µs fixed (14 µs with a fence/queue barrier); in-encoder b
 suspend/resume   = 0
 VS→VS barrier    = 3.3 µs
 ```
+
+## Two queue barriers of one kind on an encoder act as one (2027-01-01, both machines)
+
+`bench/vfover.m`: pass A (fragment work) and pass B (vertex work) share a depth buffer. GPU ms per pair, median of 15, macOS 27.2.1.
+`p` = producer Vertex|Object|Mesh -> the same, `P` = producer render stages -> Fragment|Tile|Dispatch|Blit (both at A's end);
+`q` = consumer Vertex|Object|Mesh -> the same, `Q` = consumer Fragment -> Fragment (both at B's start).
+
+| Case | M2 Pro (`260 700 600000`) | M5 Max, 40 cores (`700 440 2400000`) |
+|---|---|---|
+| no barrier | 2.333 | 1.880 |
+| full barrier | 2.484 | 2.029 |
+| `p` alone / `P` alone | 2.334 / 2.334 | 1.864 / 1.848 |
+| **`p` + `P`** | **2.487** | **2.017** |
+| **`q` + `Q`** | **2.485** | **2.037** |
+| `p` at A + `Q` at B | 2.335 | 1.897 |
+| `p` at A, `P` in an empty render / compute encoder after A | 2.335 / 2.333 | 1.857 / 1.858 |
+
+Two producer barriers of one encoder, or two consumer barriers, cost as much as one barrier with the union of their stages: `p` + `P`
+behaves like geometry|Fragment -> geometry|Fragment, so B's vertex work waits for A's fragment work although neither barrier asks for it.
+One producer and one consumer stay separate. (Inferred from GPU times; Apple doesn't document it.)
