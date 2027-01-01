@@ -428,10 +428,10 @@ index 0000000..fd0f3f8
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
 new file mode 100644
-index 0000000..3dcddf7
+index 0000000..ac1bec2
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
-@@ -0,0 +1,2384 @@
+@@ -0,0 +1,2451 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -518,6 +518,8 @@ index 0000000..3dcddf7
 +//                            range: MSC's bounds check returns 0), as Mesa's Asahi driver does
 +//                            (src/asahi/vulkan/hk_shader.c lower_min_lod, MIT). One descriptor
 +//                            read per handle and a few ALU ops per op.
++//   M4DX_REWRITE_ARRAY_TWINS   Texture2DArray handles read the array half of the descriptor heap
++//                            (see arrayTwins).
 +//   M4DX_REWRITE_CUSTOM_BORDER Border colours Metal samplers don't have (see borderSample). For
 +//                            every float Sample/SampleBias/SampleLevel/SampleGrad/Gather through a
 +//                            descriptor-table sampler (not static, not comparison) the shader gets
@@ -2383,6 +2385,67 @@ index 0000000..3dcddf7
 +    return changed || !borderSampler.empty();
 +  }
 +
++  // ---- array twins -----------------------------------------------------------------------------
++  // D3D12 lets a Texture2D read a one-slice TEXTURE2DARRAY view; in Metal the shader's texture type
++  // and the view's must match. M4DX's descriptor heaps hold such a view as a 2D view, and as an
++  // array view in a second half M4DX_ARRAY_TWIN_OFFSET descriptors further on (d3d12_main.cpp,
++  // ViewHeaps). Resources declared as Texture2DArray move to space + M4DX_ARRAY_SPACE, whose
++  // root-signature ranges M4DX adds at that distance (pipeline.rs, array_ranges);
++  // ResourceDescriptorHeap[i] gets the distance added to i. Other handles stay as they are.
++  bool arrayTwins() {
++    bool resources = false, changed = false;
++    auto move = [&](DxilResource &R) {
++      if (R.GetKind() != DXIL::ResourceKind::Texture2DArray || R.GetSpaceID() >= M4DX_ARRAY_SPACE)
++        return;
++      R.SetSpaceID(R.GetSpaceID() + M4DX_ARRAY_SPACE);
++      resources = true;
++    };
++    for (auto &R : DM.GetSRVs())
++      move(*R);
++    for (auto &R : DM.GetUAVs())
++      move(*R);
++    const ShaderModel &SM = *DM.GetShaderModel();
++    for (CallInst *AH : callsOf(M, DXIL::OpCode::AnnotateHandle)) {
++      DxilInst_AnnotateHandle ah(AH);
++      Constant *pc = dyn_cast<Constant>(ah.get_props());
++      if (!pc || resource_helper::loadPropsFromConstant(*pc).getResourceKind() !=
++                     DXIL::ResourceKind::Texture2DArray)
++        continue;
++      Value *src = ah.get_res();
++      IRBuilder<> B(AH);
++      if (isOp(src, DXIL::OpCode::CreateHandleFromBinding)) {
++        CallInst *CB = cast<CallInst>(src);
++        DxilInst_CreateHandleFromBinding cb(CB);
++        Constant *bc = dyn_cast<Constant>(cb.get_bind());
++        DxilResourceBinding Bd = bc ? resource_helper::loadBindingFromConstant(*bc) : DxilResourceBinding{};
++        if (!bc || Bd.spaceID >= M4DX_ARRAY_SPACE) {
++          unsupported += !bc;
++          continue;
++        }
++        Bd.spaceID += M4DX_ARRAY_SPACE;
++        Value *args[] = {CB->getArgOperand(0),
++                         resource_helper::getAsConstant(Bd, op->GetResourceBindingType(), SM),
++                         CB->getArgOperand(2), CB->getArgOperand(3)};
++        AH->setArgOperand(DxilInst_AnnotateHandle::arg_res,
++                          B.CreateCall(CB->getCalledFunction(), args, "m4dx.array.b"));
++        changed = true;
++      } else if (isOp(src, DXIL::OpCode::CreateHandleFromHeap)) {
++        CallInst *CH = cast<CallInst>(src);
++        Value *args[] = {CH->getArgOperand(0),
++                         B.CreateAdd(CH->getArgOperand(1), k((int)M4DX_ARRAY_TWIN_OFFSET)),
++                         CH->getArgOperand(2), CH->getArgOperand(3)};
++        AH->setArgOperand(DxilInst_AnnotateHandle::arg_res,
++                          B.CreateCall(CH->getCalledFunction(), args, "m4dx.array.h"));
++        changed = true;
++      } else {
++        unsupported++;
++      }
++    }
++    if (resources)
++      DM.ReEmitDxilResources();
++    return changed || resources;
++  }
++
 +  // ---- derivatives after an early return (PS) ------------------------------------------------
 +  // True when V can be computed in the entry block: constants, values already there, and pure
 +  // ops (math, bitcasts, input and cbuffer loads, handle creation) on such values.
@@ -2665,7 +2728,8 @@ index 0000000..3dcddf7
 +         M4DX_REWRITE_CUSTOM_BORDER | M4DX_REWRITE_TYPED_BOUNDS | M4DX_REWRITE_TYPED_UNTYPED |
 +         M4DX_REWRITE_HOIST_DERIVS | M4DX_REWRITE_STAGE_IO_SV | M4DX_REWRITE_STEREO_SHIFT |
 +         M4DX_REWRITE_STEREO_PREV | M4DX_REWRITE_RAW_LITE | M4DX_REWRITE_STEREO_REL |
-+         M4DX_REWRITE_FAST_DIV | M4DX_REWRITE_NO_DOUBLE | M4DX_REWRITE_TARGET_SIGN;
++         M4DX_REWRITE_FAST_DIV | M4DX_REWRITE_NO_DOUBLE | M4DX_REWRITE_TARGET_SIGN |
++         M4DX_REWRITE_ARRAY_TWINS;
 +}
 +
 +/// Runs the rewrites selected by `flags` (M4DX_REWRITE_*) on a DXIL container.
@@ -2740,6 +2804,9 @@ index 0000000..3dcddf7
 +    done |= M4DX_REWRITE_CUSTOM_BORDER;
 +  if ((flags & M4DX_REWRITE_CALC_LOD) && X.calcLOD())
 +    done |= M4DX_REWRITE_CALC_LOD;
++  // After TEX1D_AS_2D (1D arrays are 2D arrays by then) and the passes that look resources up by space.
++  if ((flags & M4DX_REWRITE_ARRAY_TWINS) && X.arrayTwins())
++    done |= M4DX_REWRITE_ARRAY_TWINS;
 +  if ((flags & M4DX_REWRITE_F16_RTZ) && X.f16RTZ())
 +    done |= M4DX_REWRITE_F16_RTZ;
 +  if ((flags & M4DX_REWRITE_NO_DOUBLE) && X.demoteDoubles())
@@ -2818,10 +2885,10 @@ index 0000000..3dcddf7
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
 new file mode 100644
-index 0000000..e2fdd7c
+index 0000000..2cd02a2
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,70 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3 (see m4dx_rewrite.cpp).
 +#pragma once
@@ -2850,6 +2917,7 @@ index 0000000..e2fdd7c
 +  M4DX_REWRITE_CUSTOM_BORDER = 1u << 17, // sampler border colours Metal lacks (hidden resources)
 +  M4DX_REWRITE_TYPED_BOUNDS = 1u << 19, // with TYPED_PAD: shared typed views, offset + count in the descriptor
 +  M4DX_REWRITE_TYPED_UNTYPED = 1u << 21, // typed loads of raw/structured descriptors (m4dx_typed_pad.cpp)
++  M4DX_REWRITE_ARRAY_TWINS = 1u << 20,  // Texture2DArray handles read the descriptor heap's array half
 +  M4DX_REWRITE_HOIST_DERIVS = 1u << 22, // PS: ddx/ddy after an early return -> entry block
 +  M4DX_REWRITE_STAGE_IO_SV = 1u << 24, // HS/DS/GS SV_RenderTargetArrayIndex/SV_ViewportArrayIndex inputs -> arbitrary
 +  M4DX_REWRITE_STEREO_SHIFT = 1u << 25, // stereo: per-eye clip-space x shift of SV_Position (m4dx_dxil_set_stereo)
@@ -2863,6 +2931,9 @@ index 0000000..e2fdd7c
 +  M4DX_REWRITE_STEREO_REL = 1u << 28,   // caps only: STEREO_SHIFT takes zpd < 0 as depth-relative (zpd times the
 +                                        // near plane, from the vertex's clip z; pop < 0 flags standard depth)
 +};
++// Register-space offset and heap distance of M4DX_REWRITE_ARRAY_TWINS.
++#define M4DX_ARRAY_SPACE 0x10000000u
++#define M4DX_ARRAY_TWIN_OFFSET (1u << 20)
 +// Register-space offset of the hidden resources of M4DX_REWRITE_CUSTOM_BORDER.
 +#define M4DX_BORDER_SPACE 0x20000000u
 +// With M4DX_REWRITE_RT_SAMPLES: the pipeline's sample count in flag bits 8-15 (not an applied bit).
