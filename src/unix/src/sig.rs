@@ -79,11 +79,11 @@ pub fn exports_coverage(ps: &[u8]) -> bool {
 }
 
 /// The render targets (bit i) whose integer format (`kind`: 'u' or 'i', formats::component_kind) has the other
-/// signedness than the pixel shader's output.
+/// signedness than the pixel shader's output. A float output counts as uint, which is what MSC makes of it there.
 pub fn target_sign(ps: &[u8], kind: impl Fn(usize) -> Option<char>) -> u8 {
     parse(ps, Kind::Output).unwrap_or_default().iter().filter(|e| e.index < 8 && e.name.eq_ignore_ascii_case("SV_Target")).fold(0, |m, e| {
-        // D3D_REGISTER_COMPONENT_UINT32, _SINT32, _UINT16, _SINT16.
-        let flip = matches!((e.component_type, kind(e.index as usize)), (1 | 4, Some('i')) | (2 | 5, Some('u')));
+        // D3D_REGISTER_COMPONENT_UINT32, _SINT32, _FLOAT32, _UINT16, _SINT16, _FLOAT16.
+        let flip = matches!((e.component_type, kind(e.index as usize)), (1 | 3 | 4 | 6, Some('i')) | (2 | 5, Some('u')));
         m | (flip as u8) << e.index
     })
 }

@@ -428,10 +428,10 @@ index 0000000..fd0f3f8
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
 new file mode 100644
-index 0000000..e19a8ea
+index 0000000..3dcddf7
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.cpp
-@@ -0,0 +1,2344 @@
+@@ -0,0 +1,2384 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +// M4DX: DXIL rewrites applied before Metal Shader Converter (MSC) 4.0b3.
 +//
@@ -2549,8 +2549,39 @@ index 0000000..e19a8ea
 +  return true;
 +}
 +
++// The stores of float output element `id` as int stores of the same bits (half: of the value as a float).
++void storeOutputAsInt(Module &M, DxilModule &DM, uint64_t id) {
++  std::vector<CallInst *> stores;
++  for (Function &F : M) {
++    if (!F.isDeclaration() || !F.getName().startswith("dx.op.storeOutput."))
++      continue;
++    for (User *U : F.users()) {
++      CallInst *CI = dyn_cast<CallInst>(U);
++      if (!CI || CI->getNumArgOperands() != 5 || !CI->getArgOperand(4)->getType()->isFloatingPointTy())
++        continue;
++      auto *Id = dyn_cast<ConstantInt>(CI->getArgOperand(1));
++      if (Id && Id->getZExtValue() == id)
++        stores.push_back(CI);
++    }
++  }
++  if (stores.empty())
++    return;
++  Type *I32 = Type::getInt32Ty(M.getContext()), *F32 = Type::getFloatTy(M.getContext());
++  Function *Store = DM.GetOP()->GetOpFunc(DXIL::OpCode::StoreOutput, I32);
++  for (CallInst *CI : stores) {
++    IRBuilder<> B(CI);
++    Value *V = CI->getArgOperand(4);
++    if (V->getType()->isHalfTy())
++      V = B.CreateFPExt(V, F32);
++    V = B.CreateBitCast(V, I32);
++    B.CreateCall(Store, {CI->getArgOperand(0), CI->getArgOperand(1), CI->getArgOperand(2), CI->getArgOperand(3), V});
++    CI->eraseFromParent();
++  }
++}
++
 +// Pixel shader outputs SV_Target<i> with bit i of `flip`: int as uint and the reverse, in the signature metadata (the
-+// stores carry the same bits). D3D12 takes a uint output on a SINT render target; Metal refuses the pipeline.
++// stores carry the same bits). D3D12 takes a uint output on a SINT render target; Metal refuses the pipeline. Float
++// outputs become int with the same bits: MSC's IntRTMask does that too, but always as uint.
 +bool targetSign(Module &M, DxilModule &DM, uint32_t flip) {
 +  if (!DM.GetShaderModel()->IsPS() || !flip)
 +    return false;
@@ -2587,6 +2618,15 @@ index 0000000..e19a8ea
 +    case DXIL::ComponentType::U16: t = DXIL::ComponentType::I16; break;
 +    case DXIL::ComponentType::I32: t = DXIL::ComponentType::U32; break;
 +    case DXIL::ComponentType::U32: t = DXIL::ComponentType::I32; break;
++    case DXIL::ComponentType::F16:
++    case DXIL::ComponentType::F32: {
++      auto *Id = mdconst::dyn_extract<ConstantInt>(E->getOperand(DxilMDHelper::kDxilSignatureElementID));
++      if (!Id)
++        continue;
++      storeOutputAsInt(M, DM, Id->getZExtValue());
++      t = DXIL::ComponentType::I32;
++      break;
++    }
 +    default: continue;
 +    }
 +    std::vector<Metadata *> ops(E->op_begin(), E->op_end());
@@ -2778,7 +2818,7 @@ index 0000000..e19a8ea
 +}
 diff --git a/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
 new file mode 100644
-index 0000000..2b4b571
+index 0000000..e2fdd7c
 --- /dev/null
 +++ b/projects/dxilconv/tools/libdxilconv/m4dx_rewrite.h
 @@ -0,0 +1,66 @@
@@ -2817,7 +2857,7 @@ index 0000000..2b4b571
 +                                        // (previous frame's, for velocity); *diag names them on success
 +  M4DX_REWRITE_RAW_LITE = 1u << 27,     // with RAW_BOUNDS: structured loads left to MSC, straddling structured
 +                                        // stores dropped whole (exact for matching strides)
-+  M4DX_REWRITE_TARGET_SIGN = 1u << 18,  // PS: int <-> uint SV_Target outputs (m4dx_dxil_set_target_sign)
++  M4DX_REWRITE_TARGET_SIGN = 1u << 18,  // PS: int <-> uint, float -> int SV_Target outputs (m4dx_dxil_set_target_sign)
 +  M4DX_REWRITE_NO_DOUBLE = 1u << 23,    // double arithmetic in float precision (Apple GPUs have no doubles)
 +  M4DX_REWRITE_FAST_DIV = 1u << 29,     // divisions as a * (1/b), rsqrt as the hardware instruction (D3D's precision)
 +  M4DX_REWRITE_STEREO_REL = 1u << 28,   // caps only: STEREO_SHIFT takes zpd < 0 as depth-relative (zpd times the

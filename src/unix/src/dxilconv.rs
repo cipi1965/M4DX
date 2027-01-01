@@ -305,8 +305,8 @@ pub mod rw {
     /// DXBC shaders only: divisions without fast-math flags (`precise` maths) as a * (1/b) instead of MSC's IEEE division,
     /// and `rsq` as the hardware instruction, as D3D allows for DXBC (D3D11.3 functional spec 3.1.3.2, 22.10.19).
     pub const FAST_DIV: u32 = 1 << 29;
-    /// Pixel shaders: SV_Target outputs declared uint become int and the reverse, for the targets `Options::target_sign`
-    /// names. D3D12 takes a uint output on a SINT render target; Metal refuses the pipeline ("output of type uint4 is not
+    /// Pixel shaders: SV_Target outputs declared uint or float become int (the same bits), and int ones uint, for the targets
+    /// `Options::target_sign` names (Resident Evil 4 has a float one). D3D12 takes a uint output on a SINT render target; Metal refuses the pipeline ("output of type uint4 is not
     /// compatible with a MTLPixelFormatRGBA8Sint color attachment").
     pub const TARGET_SIGN: u32 = 1 << 18;
     /// Double arithmetic in float precision. M4DX reports DoublePrecisionFloatShaderOps = FALSE (the GPU has no doubles), but
@@ -732,7 +732,9 @@ O main(float3 p : POSITION, float2 uv : TEXCOORD0, float4 c : COLOR0) {
             eprintln!("skip: no TARGET_SIGN, dxcompiler or MSC");
             return;
         }
-        for (ty, other, same) in [("uint4", F::RGBA8Sint, F::RGBA8Uint), ("int4", F::RGBA16Uint, F::RGBA16Sint)] {
+        let cases = [("uint4", F::RGBA8Sint, F::RGBA8Uint), ("int4", F::RGBA16Uint, F::RGBA16Sint), ("float4", F::RGBA8Sint, F::RGBA8Unorm),
+            ("min16float4", F::RGBA8Sint, F::RGBA8Unorm)];
+        for (ty, other, same) in cases {
             let ps = crate::dxc::compile(&format!("{ty} main(float4 p : SV_Position) : SV_Target {{ return {ty}(p); }}"), "ps_6_2").expect("dxc");
             let sign = |f: F| crate::sig::target_sign(&ps, |i| (i == 0).then(|| crate::formats::component_kind(f)));
             assert_eq!((sign(same), sign(other)), (0, 1), "{ty}");
@@ -745,6 +747,12 @@ O main(float3 p : POSITION, float2 uv : TEXCOORD0, float4 c : COLOR0) {
             assert_eq!(applied, rw::TARGET_SIGN);
             metal_pipeline(&out, other).expect(ty);
         }
+        // Only the named target of several, also with stores in branches.
+        let two = "struct O { float4 a : SV_Target0; float4 b : SV_Target1; }; O main(float4 p : SV_Position) { O o; o.a = p; if (p.x > 9) o.b = p * 2; else o.b = 0; return o; }";
+        let two = crate::dxc::compile(two, "ps_6_0").expect("dxc");
+        set_target_sign(1);
+        let (out, _) = rewrite(&two, rw::TARGET_SIGN, &[]).expect("rewrite").expect("rewritten");
+        metal_pipeline(&out, F::RGBA8Sint).expect("two targets");
     }
 
     #[test]
