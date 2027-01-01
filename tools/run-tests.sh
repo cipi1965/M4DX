@@ -177,6 +177,11 @@ check layertest     env M4DX_GS_PASSTHRU=0 "$RUN" "$T/layertest.exe" "Z:$ROOT/te
 check layertest-passthru env M4DX_GS_PASSTHRU=1 "$RUN" "$T/layertest.exe" "Z:$ROOT/tests/layer"
 # Null and size-0 vertex/index buffer views, direct and through ExecuteIndirect, also with an emulated geometry shader.
 check nullviewtest  "$RUN" "$T/nullviewtest.exe"
+# A Texture2D shader and a one-slice array view: defined only with M4DX_TEXTURE_ARRAYS=1 (an M5 Max is right without it too, an M2 Pro isn't).
+check texarraytest  "$RUN" "$T/texarraytest.exe" same
+check texarraytest-arrays env M4DX_TEXTURE_ARRAYS=1 "$RUN" "$T/texarraytest.exe"
+check texarraydrawtest "$RUN" "$T/texarraydrawtest.exe" same
+check texarraydrawtest-arrays env M4DX_TEXTURE_ARRAYS=1 "$RUN" "$T/texarraydrawtest.exe"
 check typedtest     "$RUN" "$T/typedtest.exe" "Z:$ROOT/tests/typed"
 check typedtest-unaligned env TYPED_FIRST=7 "$RUN" "$T/typedtest.exe" "Z:$ROOT/tests/typed"
 # Indices -4..-1 (0xffffffff is a common "none"): out of bounds, on aligned and unaligned views.
