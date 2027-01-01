@@ -3465,7 +3465,7 @@ impl Encoder {
                         let layers = tm.arrayLength() as u32 * if matches!(t.ty, MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray) { 6 } else { 1 };
                         let first = c.first_slice.min(layers.max(1) - 1);
                         let n = if c.slices == 0 { layers.max(1) - first } else { c.slices.min(layers.max(1) - first) };
-                        let ty = crate::device::view_mtl_type(c.view_type).unwrap_or(t.ty);
+                        let ty = crate::device::view_mtl_type(c.view_type, t.ty);
                         let ty = if matches!(ty, MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray) { MTLTextureType::Type2DArray } else { ty };
                         let v = if !tm.usage().contains(MTLTextureUsage::PixelFormatView) {
                             // M4DX_TEX_USAGE_NARROW: no alias view without PixelFormatView; copy the

@@ -648,7 +648,7 @@ unsafe extern "C" fn view_create(args: *mut c_void) -> NTSTATUS {
             && p.first_slice == 0
             && (p.slice_count == 0 || p.slice_count == t.array)
             && (p.dxgi_format == 0 || formats::view_format(t.mtl.pixelFormat(), p.dxgi_format) == Some(t.mtl.pixelFormat()))
-            && (p.view_type == 0 || device::view_mtl_type(p.view_type) == Some(t.ty))
+            && device::view_mtl_type(p.view_type, t.ty) == t.ty
             && device::view_swizzle(p.dxgi_format, swizzle).is_none();
         let layers = t.mtl.arrayLength() as u32 * if matches!(t.ty, objc2_metal::MTLTextureType::TypeCube | objc2_metal::MTLTextureType::TypeCubeArray) { 6 } else { 1 };
         if whole {

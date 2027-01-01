@@ -1477,7 +1477,7 @@ impl View {
         }
         let mips = if mip_count == 0 { tex.mips - first_mip } else { mip_count.min(tex.mips - first_mip) };
         let slices = if slice_count == 0 { layers - first_slice } else { slice_count.min(layers - first_slice) };
-        let ty = view_mtl_type(view_type).unwrap_or(tex.ty);
+        let ty = view_mtl_type(view_type, tex.ty);
         reinterpret_check(src, fmt);
         let levels = objc2_foundation::NSRange::new(first_mip as usize, mips.max(1) as usize);
         let layers = objc2_foundation::NSRange::new(first_slice as usize, slices.max(1) as usize);
@@ -1588,7 +1588,23 @@ fn reduction_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("M4DX_SAMPLER_REDUCTION").map(|v| v != "0").unwrap_or(true))
 }
 
-pub fn view_mtl_type(view_type: u32) -> Option<MTLTextureType> {
+/// The Metal type of a shader-visible view of a texture of type `tex` (view_type 0: the texture's own type).
+pub fn view_mtl_type(view_type: u32, tex: MTLTextureType) -> MTLTextureType {
+    let ty = exact_mtl_type(view_type).unwrap_or(tex);
+    if crate::msc::texture_arrays() { array_type(ty) } else { ty }
+}
+
+/// The array type of a 2D, cube or multisampled texture type.
+fn array_type(ty: MTLTextureType) -> MTLTextureType {
+    match ty {
+        MTLTextureType::Type2D => MTLTextureType::Type2DArray,
+        MTLTextureType::TypeCube => MTLTextureType::TypeCubeArray,
+        MTLTextureType::Type2DMultisample => MTLTextureType::Type2DMultisampleArray,
+        _ => ty,
+    }
+}
+
+fn exact_mtl_type(view_type: u32) -> Option<MTLTextureType> {
     Some(match view_type {
         // D3D12 1D textures are height-1 2D textures (TexShape::descriptor).
         wire::M4DX_VIEW_1D if crate::dxilconv::tex1d_as_2d() => MTLTextureType::Type2D,
@@ -1603,6 +1619,20 @@ pub fn view_mtl_type(view_type: u32) -> Option<MTLTextureType> {
         wire::M4DX_VIEW_2D_MS => MTLTextureType::Type2DMultisample,
         _ => return None,
     })
+}
+
+#[test]
+fn array_types_of_views() {
+    use MTLTextureType as T;
+    for (ty, want) in [
+        (T::Type2D, T::Type2DArray),
+        (T::TypeCube, T::TypeCubeArray),
+        (T::Type2DMultisample, T::Type2DMultisampleArray),
+        (T::Type2DArray, T::Type2DArray),
+        (T::Type3D, T::Type3D),
+    ] {
+        assert_eq!(array_type(ty), want);
+    }
 }
 
 /// Writes RGBA rows as a 32-bit BMP (debug captures).

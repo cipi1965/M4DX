@@ -186,10 +186,19 @@ pub(crate) fn compat_flags() -> u32 {
             | IRCompatibilityFlagSamplerLODBias as u32
             | IRCompatibilityFlagDisableNanInfOptimization as u32,
     );
+    let flags = if std::env::var("M4DX_TEXTURE_ARRAYS").is_ok_and(|v| v == "1") { flags | IRCompatibilityFlagForceTextureArray as u32 } else { flags };
     match get() {
         Ok(m) if m.pre4 => pre4_flags(flags),
         _ => flags,
     }
+}
+
+/// Shaders take every 2D, cube and multisampled texture as an array (M4DX_TEXTURE_ARRAYS=1), so all views must be arrays
+/// (device::view_mtl_type). D3D12 lets a Texture2D read a TEXTURE2DARRAY view and the other way round; in Metal the
+/// shader's texture type and the view's must match, else reads return 0.
+pub(crate) fn texture_arrays() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| compat_flags() & IRCompatibilityFlagForceTextureArray as u32 != 0)
 }
 
 /// Flags 4.0 added, which a pre-4.0 MSC doesn't define: DisableNanInfOptimization (pre-4.0 never applies
