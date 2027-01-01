@@ -1943,6 +1943,12 @@ fn ecl_wide() -> bool {
     joined_with("M4DX_ECL_WIDE").unwrap_or_else(|| *V.get_or_init(|| std::env::var("M4DX_ECL_WIDE").map_or(true, |v| v.trim() != "0")))
 }
 
+/// `M4DX_ONE_PRODUCER=1` (default off): a render pass ends with one producer barrier at most (Sync::end_handing).
+fn one_producer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M4DX_ONE_PRODUCER").is_ok_and(|v| v == "1"))
+}
+
 pub(crate) fn ecl_stages() -> MTLStages {
     if ecl_wide() { MTLStages::All } else { MTLStages::Dispatch | MTLStages::Blit }
 }
@@ -7037,7 +7043,7 @@ impl Interp {
                 resolve_stores(&e, std::mem::take(&mut self.dstore), &self.scan, self.pos, &mut self.undef);
             }
             self.sync.rt_fence(self.pl_draws);
-            self.sync.end(ProtocolObject::from_ref(&*e), Sync::RENDER);
+            self.sync.end_handing(ProtocolObject::from_ref(&*e), Sync::RENDER);
             e.endEncoding();
             self.pass_vis = false;
             // Occlusion work recorded inside the pass: one kernel, right after it (nothing after a lone EndQuery).
@@ -7259,6 +7265,8 @@ struct Sync {
     /// M4DX_RR_NARROW: a draw was encoded in the open render encoder after its last queue barrier
     /// that made vertex-side stages wait (so those stages did wait: `end`).
     geo_drawn: bool,
+    /// M4DX_ONE_PRODUCER: the encoder that ends now may leave its second producer barrier to the next ones (`end_handing`).
+    hand_over: bool,
     /// Deferred geometry waits recorded since the open render pass began (in_pass folds them back).
     geo_recent: MTLStages,
     /// Some of geo_recent came from a barrier other than a UAV barrier.
@@ -7488,7 +7496,7 @@ impl Default for Sync {
         let geo_wait = if narrow_stages() { MTLStages::All } else { MTLStages::empty() };
         let uav_access = if uav_track() { Sync::SHADERS } else { MTLStages::empty() };
         let start = Sync::slots(start.0, start.1);
-        Sync { inpass_rr: false, inpass_last: (MTLStages::empty(), MTLStages::empty()), pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_res: Vec::new(), rr: false, geo_drawn: false, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, uav_geo_deferred: true, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None, held: None, unmet: Vec::new(), partial: false, dov: DispatchDeps::default(), rr_keys: Vec::new(), qcov: None, crun: None, rtf: None }
+        Sync { inpass_rr: false, hand_over: false, inpass_last: (MTLStages::empty(), MTLStages::empty()), pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_res: Vec::new(), rr: false, geo_drawn: false, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, uav_geo_deferred: true, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None, held: None, unmet: Vec::new(), partial: false, dov: DispatchDeps::default(), rr_keys: Vec::new(), qcov: None, crun: None, rtf: None }
     }
 }
 
@@ -8300,8 +8308,21 @@ impl Sync {
         crate::passlog::ev(|| format!("fa {}", n - self.attachments.len()));
     }
 
+    /// `end` for an encoder whose Sync goes on with the list. M4DX_ONE_PRODUCER: Metal 4 treats two producer barriers of
+    /// one encoder as a single one with the union of their stages (bench/vfover.m, M2 Pro and M5 Max, macOS 27.2.1). Vertex ->
+    /// Vertex and Fragment -> Fragment together also make the next pass's vertex work wait for this pass's fragment work.
+    /// So only the first is issued here; the rest goes back to the pending barrier, and the next encoder of each kind takes
+    /// it as a queue barrier at its start (a producer and a consumer barrier aren't merged) and passes it on, as with a
+    /// D3D12 barrier recorded after the pass. Only with a tail: what is still pending then reaches the next list.
+    fn end_handing(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, stages: MTLStages) {
+        self.hand_over = one_producer() && self.tailed && self.split() && barrier_mode() == 0 && !Sync::full();
+        self.end(enc, stages);
+        self.hand_over = false;
+    }
+
     /// The open app encoder (running `stages`) ends: the producer barrier, if it waited for one.
     fn end(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, stages: MTLStages) {
+        let mut geo_issued = false;
         self.qcov = None;
         self.crun = None;
         self.rtf = None;
@@ -8321,6 +8342,7 @@ impl Sync {
             crate::passlog::ev(|| format!("p {:x} r", geo.0));
             enc.barrierAfterStages_beforeQueueStages_visibilityOptions(geometry, geo, MTL4VisibilityOptions::Device);
             before &= !geometry;
+            geo_issued = true;
         }
         if std::mem::take(&mut self.geo_pass) && !before.contains(geometry) && !Sync::full() && barrier_mode() != 2 {
             // Narrow: this encoder's vertex-side stages took the deferred geometry wait (`draw`); later
@@ -8330,8 +8352,15 @@ impl Sync {
             crate::stats::barrier_kind("end_geo", geometry.bits() as u64, geometry.bits() as u64);
             crate::passlog::ev(|| format!("p {:x}", geometry.0));
             enc.barrierAfterStages_beforeQueueStages_visibilityOptions(geometry, geometry, vis);
+            geo_issued = true;
         }
         if before.is_empty() || Sync::full() || barrier_mode() == 2 {
+            return;
+        }
+        if geo_issued && self.hand_over && !before.intersects(geometry) {
+            crate::stats::barrier_kind("end_handed", stages.bits() as u64, before.bits() as u64);
+            crate::passlog::ev(|| format!("Ph {:x}", before.0));
+            self.need_recorded(stages, before);
             return;
         }
         let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };
