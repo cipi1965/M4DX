@@ -274,6 +274,8 @@ pub mod rw {
     /// With TYPED_PAD: typed loads of raw/structured descriptors (undefined in D3D12) read the
     /// view as R32 texels, as native drivers and vkd3d-proton do, instead of 0 (no texture view).
     pub const TYPED_UNTYPED: u32 = 1 << 21;
+    /// Texture2DArray handles read the array half of the descriptor heap (`pipeline::array_ranges`; d3d12_main.cpp, ViewHeaps).
+    pub const ARRAY_TWINS: u32 = 1 << 20;
     /// Pixel shaders: ddx/ddy that an early return can skip move to the entry block (lanes that
     /// return leave the quad on Metal; D3D keeps them as helpers).
     pub const HOIST_DERIVS: u32 = 1 << 22;
@@ -325,6 +327,7 @@ pub mod rw {
         | CUSTOM_BORDER
         | TYPED_BOUNDS
         | TYPED_UNTYPED
+        | ARRAY_TWINS
         | HOIST_DERIVS
         | STAGE_IO_SV
         | TARGET_SIGN
@@ -333,16 +336,21 @@ pub mod rw {
     /// Rewrites that cost GPU time in every shader using the feature they fix, for behaviour few
     /// games rely on: off unless their switch (`OPT_IN_ENV`) is `1`, or an explicit
     /// `M4DX_DXIL_REWRITE` mask names them.
-    pub const OPT_IN: u32 = MIN_LOD | CUSTOM_BORDER | TYPED_BOUNDS | TYPED_UNTYPED;
+    pub const OPT_IN: u32 = MIN_LOD | CUSTOM_BORDER | TYPED_BOUNDS | TYPED_UNTYPED | ARRAY_TWINS;
     /// The environment switch of each OPT_IN rewrite.
     pub const OPT_IN_ENV: &[(u32, &str)] = &[
         (MIN_LOD, "M4DX_MIN_LOD"),
         (CUSTOM_BORDER, "M4DX_CUSTOM_BORDER"),
         (TYPED_BOUNDS, "M4DX_TYPED_BOUNDS"),
         (TYPED_UNTYPED, "M4DX_TYPED_UNTYPED"),
+        (ARRAY_TWINS, "M4DX_TEXTURE_ARRAYS"),
     ];
     /// Register-space offset of CUSTOM_BORDER's hidden resources (M4DX_BORDER_SPACE).
     pub const BORDER_SPACE: u32 = 0x2000_0000;
+    /// Register-space offset of ARRAY_TWINS' ranges (M4DX_ARRAY_SPACE), and how many descriptors the heap's array half
+    /// comes after the main one (M4DX_ARRAY_TWIN_OFFSET; kArrayTwin in d3d12_main.cpp).
+    pub const ARRAY_SPACE: u32 = 0x1000_0000;
+    pub const ARRAY_TWIN_OFFSET: u32 = 1 << 20;
     /// The sample-count field of the flags for RT_SAMPLES.
     pub fn rt_samples(count: u32) -> u32 {
         (count.clamp(1, 255)) << 8
@@ -438,7 +446,13 @@ pub fn rewrite_flags() -> u32 {
         // Off, an opt-in rewrite leaves shaders as without it. CUSTOM_BORDER off also leaves root
         // signatures and descriptors alone (the device reports it to the PE side,
         // M4DX_DEVICE_CUSTOM_BORDER).
-        f & c.caps
+        f &= c.caps;
+        // CUSTOM_BORDER keeps its swizzle record in the descriptor field ARRAY_TWINS uses; the stereo twin of a descriptor
+        // heap only covers the heap itself.
+        if f & rw::CUSTOM_BORDER != 0 || crate::stereo_sbs::enabled() {
+            f &= !rw::ARRAY_TWINS;
+        }
+        f
     })
 }
 

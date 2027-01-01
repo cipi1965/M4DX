@@ -8309,7 +8309,7 @@ impl Sync {
     }
 
     /// `end` for an encoder whose Sync goes on with the list. M4DX_ONE_PRODUCER: Metal 4 treats two producer barriers of
-    /// one encoder as a single one with the union of their stages (bench/vfover.m: an M2 Pro, macOS 27.2.1). Vertex ->
+    /// one encoder as a single one with the union of their stages (bench/vfover.m, M2 Pro and M5 Max, macOS 27.2.1). Vertex ->
     /// Vertex and Fragment -> Fragment together also make the next pass's vertex work wait for this pass's fragment work.
     /// So only the first is issued here; the rest goes back to the pending barrier, and the next encoder of each kind takes
     /// it as a queue barrier at its start (a producer and a consumer barrier aren't merged) and passes it on, as with a
