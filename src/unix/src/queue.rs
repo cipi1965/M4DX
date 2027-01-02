@@ -1949,6 +1949,13 @@ fn one_producer() -> bool {
     *ON.get_or_init(|| std::env::var("M4DX_ONE_PRODUCER").is_ok_and(|v| v == "1"))
 }
 
+/// `M4DX_COMPUTE_PRODUCER=1` (default off): every compute encoder of a list ends with a producer barrier for later vertex-side
+/// work, and a draw takes no queue barrier for a deferred wait on dispatches only (Sync::draw, bench/vffence.m).
+fn compute_producer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M4DX_COMPUTE_PRODUCER").is_ok_and(|v| v == "1")) && barrier_mode() == 0 && !Sync::full()
+}
+
 pub(crate) fn ecl_stages() -> MTLStages {
     if ecl_wide() { MTLStages::All } else { MTLStages::Dispatch | MTLStages::Blit }
 }
@@ -8089,6 +8096,21 @@ impl Sync {
         if !geo_reads || (self.geo_wait.is_empty() && self.geo_res.is_empty()) {
             return;
         }
+        if compute_producer() {
+            // M4DX_COMPUTE_PRODUCER: the dispatches before this pass ended with a producer barrier for all later vertex-side
+            // work (`end`), so a wait for dispatches only is kept already. As a queue barrier of this encoder Metal 4 would
+            // merge it with the pass's fragment wait (`emit`): the vertex work would then wait for earlier fragment work too.
+            // M4DX's own dispatches (`internal`, `transfer`) are in waits of more stages, which stay.
+            let had = self.geo_res.len() + !self.geo_wait.is_empty() as usize;
+            if MTLStages::Dispatch.contains(self.geo_wait) {
+                self.geo_wait = MTLStages::empty();
+            }
+            self.geo_res.retain(|e| !MTLStages::Dispatch.contains(e.1));
+            crate::passlog::ev(|| format!("vp {}", had - self.geo_res.len() - !self.geo_wait.is_empty() as usize));
+            if !self.geo_pending() {
+                return;
+            }
+        }
         let mut after = std::mem::replace(&mut self.geo_wait, MTLStages::empty());
         if !self.geo_res.is_empty() {
             // The resources the draw's vertex-side stages may read, into a buffer kept across draws.
@@ -8331,6 +8353,14 @@ impl Sync {
         }
         let mut before = std::mem::replace(&mut self.producer, MTLStages::empty());
         let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
+        if stages == Sync::COMPUTE && compute_producer() {
+            before |= geometry;
+            // The order fuzz has to notice when this barrier is missing.
+            #[cfg(test)]
+            if std::env::var("M4DX_TEST_DROP_COMPUTE").is_ok() {
+                before &= !geometry;
+            }
+        }
         if self.rr && stages == Sync::RENDER && before.intersects(geometry) && std::mem::take(&mut self.geo_drawn) && !Sync::full() && barrier_mode() == 0 {
             // M4DX_RR_NARROW: this render encoder's vertex-side stages waited for the barrier it took
             // (its queue barrier was before them), so later vertex-side work waits for those stages only,
