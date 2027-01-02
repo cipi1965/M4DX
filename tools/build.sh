@@ -70,4 +70,5 @@ mkdir -p "$OUT/$UNIX_DIR"
 cp "$ROOT/src/unix/target/$RUST_TARGET/release/libm4dxbridge.dylib" "$OUT/$UNIX_DIR/m4dxbridge.so"
 # libdxilconv next to m4dxbridge.so: dxilconv.rs loads it from there unless M4DX_DXILCONV_PATH is set.
 "$ROOT/tools/dxilconv/stage.sh" "$ARCH" "$OUT/$UNIX_DIR"
+echo "$M4DX_BUILD_ID" > "$OUT/BUILD_ID" # tools/package/package.sh
 echo "staged in $OUT"

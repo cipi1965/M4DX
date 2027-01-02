@@ -69,6 +69,10 @@ fn candidates() -> Vec<PathBuf> {
         // An explicit choice: no fallback to another converter.
         return vec![p];
     }
+    // Next to m4dxbridge.so, where a package may put it.
+    if let Some(d) = crate::dxilconv::own_dir() {
+        v.push(d.join("libmetalirconverter.dylib"));
+    }
     if let Ok(home) = std::env::var("HOME") {
         v.push(PathBuf::from(home).join("Developer/toolchains/msc-4.0b3/lib/libmetalirconverter.dylib"));
     }

@@ -295,5 +295,19 @@ M2 Pro 16-core GPU, macOS 27.2.1, CrossOver 26.1, same session per comparison:
 ## 2026-12-31: `M4DX_TS_MERGE=auto` is the default
 - `=0` turns it off. Live on the M2 Pro: Satisfactory +4.8 % fps, HZD, Hellblade and Artisan without a measurable change; late pictures not significantly more
   (research/timestamp_pass.md, "Live, for the default"). With one of its five sync switches at 0 it stays off, with one line in the log.
+
+## 2026-12-31: a package for users (`tools/package/`)
+- `package.sh` makes the zip from the current build; `m4dx on BOTTLE [--game X.exe]` / `off` switch a CrossOver bottle. It works without touching CrossOver.app: `[Wine] "DllPath"` in the
+  bottle's cxbottle.conf becomes WINEDLLPATH, the DLL overrides go into the registry (CrossOver's `bin/wine` deletes WINEDLLOVERRIDES), the DLLs into system32. `--game` uses `AppDefaults\X.exe`,
+  so the rest of the bottle keeps CrossOver's D3D11.
+- `test.sh PACKAGE BOTTLE`: 19 checks in a test bottle (M5 Max, macOS 27.2.1, CrossOver 26.3), all pass, among them that `off` restores files, settings and registry.
+- **Sikarugir** (2027-01-01, template 1.0.31, engine WS12WineSikarugir11.0_2, M5 Max, macOS 27.2.1): `m4dx on` also takes a Sikarugir app's name or path. Same system32 DLLs and overrides; the DLL
+  path is `export WINEDLLPATH=...` in "CLI Custom Commands" of Info.plist, and user.reg is edited directly (the launcher can't pass arguments to `reg`). `test.sh PACKAGE Test.app`: 20 checks, all pass.
+  - Its winemac exports `macdrv_functions` and it has msync. M4DX's own tests inside the app: all 45 with default settings pass; of the 87 that set variables only 3 were really run (a variable set in
+    a Windows batch file doesn't reach the unix side, it has to come from "CLI Custom Commands"). cpubench and fencelat are level with CrossOver (2 runs each). No game yet.
+  - The engine alone doesn't start outside a Sikarugir app, by its maintainers' design (their issue 295); don't work around that. The launcher discards M4DX's log (stderr is /dev/null).
+- **Mac app** (`tools/app/`, SwiftUI, macOS 26): lists bottles and Sikarugir apps, asks "one game or all", waits until the bottle is free, and runs the package's `m4dx` for every change.
+  `build.sh --test` draws every screen into PNG files and turns M4DX on and off through the app's model: all pass with a CrossOver bottle and a Sikarugir app (M5 Max, macOS 27.2.1). Not tried by hand yet.
+- Open before a release: a real game started from CrossOver's window and from a Sikarugir app, Developer ID signature and notarization, whether to bundle Apple's converter (3 MB zip without it, 21 MB with it).
 - **Resident Evil 4's failing pipelines (2026-12-31, branch `compiler-retry`):** (1) One of its 6,232 shaders computes half -> double -> float. Metal's compiler service crashes on double arithmetic ("unable to legalize instruction", reproduced on the M5 Max with a two-line shader), and pipelines other threads compile at that moment fail with XPC_ERROR_CONNECTION_INTERRUPTED. `rw::NO_DOUBLE` does such arithmetic in float (the device reports no doubles; only shaders whose feature flags declare them); `pso_cache::compile` compiles interrupted pipelines again, one at a time, at most twice. (2) uint outputs on SINT targets and the reverse, which Metal refuses: `rw::TARGET_SIGN` changes the declared type. (3) "Pixel input INTERPOLATOR0 has no Vertex output" is D3D12's own linkage rule, left as it is. Needs a rebuilt libdxilconv (tools/dxilconv/build.sh). Not yet run in the game.
   Follow-up (2027-01-01): Resident Evil 4's shader for the RGBA8Sint target has a *float* output, not uint; MSC's IntRTMask turns that into uint, so the first version of TARGET_SIGN missed it. Now float (and half) outputs on a signed target are stored as int with the same bits. Unit-tested on the M5 Max, not yet with the game.
