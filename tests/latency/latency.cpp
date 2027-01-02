@@ -6,8 +6,8 @@
  *   waitable (FRAME_LATENCY_WAITABLE_OBJECT), latency 1 and 2: after waiting on the object at the
  *   start of frame f (1-based), frames up to f - latency must have completed on the GPU
  *   plain swapchain (default 3): after Present(f), frames up to f - 3 must have completed
- *   released while another thread holds the loader lock and waits for it (RE4 with REFramework hangs at its start,
- *   probably this way): the release must not wait for a thread to start or end, both need that lock
+ *   released while another thread holds the loader lock and waits for it: the release must not wait for a thread to
+ *   start or end, both need that lock
  * Usage: latencytest.exe <dir with sync_write_cs.dxil>
  */
 #include <windows.h>
