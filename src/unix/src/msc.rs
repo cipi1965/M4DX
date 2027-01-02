@@ -160,6 +160,8 @@ pub struct DsInfo {
 pub struct Options<'a> {
     /// Pixel shaders: render targets with integer formats.
     pub int_rt_mask: u8,
+    /// Pixel shaders: integer render targets of the other signedness than the output (dxilconv::rw::TARGET_SIGN).
+    pub target_sign: u8,
     pub dual_source: bool,
     /// Geometry/tessellation emulation: Some(IRInputTopology of the pipeline). Every stage of an
     /// emulated pipeline is compiled with it.

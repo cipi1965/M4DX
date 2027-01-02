@@ -146,6 +146,120 @@ static void sampler_shadows(uintptr_t dst, size_t n)
     }
 }
 
+/* D3D12 lets a shader's Texture2D read a one-slice TEXTURE2DARRAY view; in Metal the two types must match (an M2 Pro loses UAV
+ * writes and reads wrong texels otherwise). So such a view is made as a 2D view and as an array view: the descriptor holds the 2D one,
+ * and the array one's ID, marked with kTwinTag, in gpu_va (which MSC doesn't read for textures). Shader-visible heaps have a second half
+ * kArrayTwin descriptors further on, a copy of the first except that these views are the array ones there; the DXIL rewrite
+ * (dxilconv::rw::ARRAY_TWINS) makes Texture2DArrays read from it. Only with M4DX_DEVICE_ARRAY_TWINS. The heaps come out of shared
+ * buffers, so that the distance is the same for every size. */
+constexpr uint64_t kTwinTag = 1ull << 63;
+constexpr size_t kArrayTwin = 1 << 20; /* = dxilconv::rw::ARRAY_TWIN_OFFSET */
+class ViewHeaps {
+public:
+    struct Place { uint64_t cpu = 0, gpu = 0; };
+    bool alloc(uint64_t device, size_t n, Place *out)
+    {
+        if (n > kArrayTwin)
+            return false;
+        AcquireSRWLockExclusive(&lock_);
+        bool ok = take(n, out);
+        uint32_t c = count_.load(std::memory_order_relaxed);
+        if (!ok && c < kMax) {
+            m4dx_buffer_create_params b = {};
+            b.device = device;
+            b.size = 2 * kArrayTwin * kDescriptorSize;
+            b.heap = M4DX_HEAP_READBACK;
+            if (!call(M4DX_CALL_BUFFER_CREATE, &b)) {
+                chunks_[c].buffer = b.buffer;
+                chunks_[c].cpu = b.cpu_ptr;
+                chunks_[c].gpu = b.gpu_va;
+                chunks_[c].free.assign(1, { 0, kArrayTwin });
+                count_.store(c + 1, std::memory_order_release);
+                ok = take(n, out);
+            }
+        }
+        ReleaseSRWLockExclusive(&lock_);
+        if (ok) {
+            std::memset(reinterpret_cast<void *>(out->cpu), 0, n * kDescriptorSize);
+            std::memset(reinterpret_cast<void *>(out->cpu + kArrayTwin * kDescriptorSize), 0, n * kDescriptorSize);
+        }
+        return ok;
+    }
+    void free(uint64_t cpu, size_t n)
+    {
+        AcquireSRWLockExclusive(&lock_);
+        for (uint32_t i = 0; i < count_.load(std::memory_order_relaxed); i++) {
+            Chunk &c = chunks_[i];
+            if (!in(c, cpu))
+                continue;
+            size_t at = (size_t)(cpu - c.cpu) / kDescriptorSize, k = 0;
+            while (k < c.free.size() && c.free[k].at < at)
+                k++;
+            c.free.insert(c.free.begin() + k, { at, n });
+            if (k + 1 < c.free.size() && at + n == c.free[k + 1].at) {
+                c.free[k].n += c.free[k + 1].n;
+                c.free.erase(c.free.begin() + k + 1);
+            }
+            if (k && c.free[k - 1].at + c.free[k - 1].n == at) {
+                c.free[k - 1].n += c.free[k].n;
+                c.free.erase(c.free.begin() + k);
+            }
+            break;
+        }
+        ReleaseSRWLockExclusive(&lock_);
+    }
+    /* Brings the second half up to date with the `n` descriptors just written at `dst`. */
+    void written(uintptr_t dst, size_t n) const
+    {
+        for (uint32_t i = 0, c = count_.load(std::memory_order_acquire); i < c; i++) {
+            if (!in(chunks_[i], dst))
+                continue;
+            const auto *e = reinterpret_cast<const GpuDescriptor *>(dst);
+            auto *t = const_cast<GpuDescriptor *>(e) + kArrayTwin;
+            for (size_t k = 0; k < n; k++) {
+                GpuDescriptor d = e[k];
+                if (d.gpu_va & kTwinTag)
+                    d = { 0, d.gpu_va & ~kTwinTag, d.metadata };
+                t[k] = d;
+            }
+            return;
+        }
+    }
+    void release()
+    {
+        for (uint32_t i = 0; i < count_.load(std::memory_order_relaxed); i++)
+            release_handle(chunks_[i].buffer);
+    }
+
+private:
+    struct Span { size_t at, n; };
+    struct Chunk {
+        uint64_t buffer = 0, cpu = 0, gpu = 0;
+        std::vector<Span> free; /* by position, never touching */
+    };
+    static bool in(const Chunk &c, uint64_t p) { return p - c.cpu < kArrayTwin * kDescriptorSize; }
+    bool take(size_t n, Place *out)
+    {
+        for (uint32_t i = 0; i < count_.load(std::memory_order_relaxed); i++)
+            for (size_t k = 0; k < chunks_[i].free.size(); k++) {
+                Span &s = chunks_[i].free[k];
+                if (s.n < n)
+                    continue;
+                *out = { chunks_[i].cpu + s.at * kDescriptorSize, chunks_[i].gpu + s.at * kDescriptorSize };
+                s.at += n;
+                s.n -= n;
+                if (!s.n)
+                    chunks_[i].free.erase(chunks_[i].free.begin() + k);
+                return true;
+            }
+        return false;
+    }
+    static constexpr uint32_t kMax = 64;
+    Chunk chunks_[kMax];
+    std::atomic<uint32_t> count_{ 0 }; /* chunks are only added: written() reads them without the lock */
+    SRWLOCK lock_ = SRWLOCK_INIT;
+};
+
 /* What ClearUnorderedAccessView* needs beyond the 24-byte descriptor. The resource keeps it, keyed by the
  * descriptor's contents: the clear gets both the resource and a CPU handle, which may be a copy
  * (CopyDescriptors) of the one CreateUnorderedAccessView wrote. Raw and structured buffer UAVs store nothing (their
@@ -418,12 +532,15 @@ public:
                 }
             ReleaseSRWLockExclusive(&g_sampler_heap_lock);
         }
+        if (view_heaps_)
+            view_heaps_->free(cpu_, desc_.NumDescriptors ? desc_.NumDescriptors : 1);
         release_handle(buffer_);
     }
 
     /* Shader-visible heaps live in a shared MTLBuffer; the others in plain memory. */
     /* border_shadows: the device has custom border colours on (M4DX_DEVICE_CUSTOM_BORDER). */
-    bool init(uint64_t device, bool border_shadows)
+    /* view_heaps: where CBV/SRV/UAV heaps get their place with M4DX_DEVICE_ARRAY_TWINS, else null. */
+    bool init(uint64_t device, bool border_shadows, ViewHeaps *view_heaps)
     {
         size_t n = desc_.NumDescriptors ? desc_.NumDescriptors : 1;
         bool gpu = (desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
@@ -431,6 +548,15 @@ public:
         if (!gpu) {
             entries_.resize(n);
             cpu_ = (uint64_t)entries_.data();
+            return true;
+        }
+        if (view_heaps && desc_.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+            ViewHeaps::Place p;
+            if (!view_heaps->alloc(device, n, &p))
+                return false;
+            view_heaps_ = view_heaps;
+            cpu_ = p.cpu;
+            gpu_ = p.gpu;
             return true;
         }
         /* Sampler heaps (at most 2048 shader-visible descriptors): the custom-border shadow entries. */
@@ -484,6 +610,7 @@ private:
     D3D12_DESCRIPTOR_HEAP_DESC desc_;
     std::vector<Descriptor> entries_;
     uint64_t buffer_ = 0, cpu_ = 0, gpu_ = 0;
+    ViewHeaps *view_heaps_ = nullptr; /* the device's: device_ outlives this heap's use of it */
     bool registered_ = false;
 };
 
@@ -540,6 +667,31 @@ static TexelInfo texel_info(DXGI_FORMAT f)
     default:
         return { 4, 1 };
     }
+}
+
+/* Standard 64 KiB tile shape in texels (D3D12 tiled resources; block formats count texels, not blocks). */
+static D3D12_TILE_SHAPE tile_shape(const D3D12_RESOURCE_DESC &d)
+{
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        return { D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES, 1, 1 };
+    TexelInfo ti = texel_info(d.Format);
+    UINT block = ti.block ? ti.block : 1, log2 = 0;
+    while ((1u << (log2 + 1)) <= (ti.bytes ? ti.bytes : 4u))
+        log2++; /* bytes per texel or block: 1..16 */
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+        static const D3D12_TILE_SHAPE t3[5] = { { 64, 32, 32 }, { 32, 32, 32 }, { 32, 32, 16 }, { 32, 16, 16 }, { 16, 16, 16 } };
+        return { t3[log2].WidthInTexels * block, t3[log2].HeightInTexels * block, t3[log2].DepthInTexels };
+    }
+    static const D3D12_TILE_SHAPE t2[5] = { { 256, 256, 1 }, { 256, 128, 1 }, { 128, 128, 1 }, { 128, 64, 1 }, { 64, 64, 1 } };
+    D3D12_TILE_SHAPE t = { t2[log2].WidthInTexels * block, t2[log2].HeightInTexels * block, 1 };
+    switch (d.SampleDesc.Count) { /* MSAA: the samples share the 64 KiB */
+    case 2: t.WidthInTexels /= 2; break;
+    case 4: t.WidthInTexels /= 2; t.HeightInTexels /= 2; break;
+    case 8: t.WidthInTexels /= 4; t.HeightInTexels /= 2; break;
+    case 16: t.WidthInTexels /= 4; t.HeightInTexels /= 4; break;
+    default: break;
+    }
+    return t;
 }
 
 /* Two-plane 4:2:0 video formats (NV12, P010, P016). Metal has no multi-planar textures for general
@@ -712,8 +864,12 @@ public:
     /* In a D3D12 READBACK heap (committed or placed): only copies write it and only the CPU reads it.
      * Not CUSTOM write-back heaps, host heaps (OpenExistingHeap*, write-watch buffers) or upload heaps. */
     bool readback_heap() const { return heap_ ? heap_->type() == D3D12_HEAP_TYPE_READBACK : heap_props_.Type == D3D12_HEAP_TYPE_READBACK; }
+    void set_reserved() { reserved_ = true; }
+    bool reserved() const { return reserved_; }
     HRESULT STDMETHODCALLTYPE GetHeapProperties(D3D12_HEAP_PROPERTIES *p, D3D12_HEAP_FLAGS *f) override
     {
+        if (reserved_)
+            return E_INVALIDARG; /* a reserved resource has no heap */
         if (!p && !f)
             return E_INVALIDARG;
         if (heap_ && !committed_props_) { /* placed: its heap's (only reserved resources have none) */
@@ -952,6 +1108,7 @@ private:
     D3D12_HEAP_PROPERTIES heap_props_ = { D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
     D3D12_HEAP_FLAGS heap_flags_ = D3D12_HEAP_FLAG_NONE;
     bool committed_props_ = false; /* the two above come from CreateCommittedResource */
+    bool reserved_ = false; /* CreateReservedResource */
     struct View { uint32_t format, first_mip, mips, first_slice, slices, view_type, swizzle, plane, uav; uint64_t handle, id; };
     /* Typed buffer views by (offset, elements, format, writable): a hash map, as apps create up to
      * millions of views of one buffer (vkd3d-proton test_typed_buffers_many_objects). */
@@ -2704,6 +2861,27 @@ public:
         if (call(M4DX_CALL_QUEUE_SUBMIT, &p))
             M4DX_LOG("ExecuteCommandLists failed");
     }
+    /* Reserved resources are fully backed (see CreateReservedResource): mappings change nothing. Logged at powers of two. */
+    void STDMETHODCALLTYPE UpdateTileMappings(ID3D12Resource *resource, UINT regions, const D3D12_TILED_RESOURCE_COORDINATE *, const D3D12_TILE_REGION_SIZE *,
+                                              ID3D12Heap *heap, UINT ranges, const D3D12_TILE_RANGE_FLAGS *range_flags, const UINT *heap_offsets,
+                                              const UINT *tile_counts, D3D12_TILE_MAPPING_FLAGS) override
+    {
+        static std::atomic<uint32_t> n{0};
+        uint32_t i = n.fetch_add(1) + 1;
+        if (i > 32 && (i & (i - 1)))
+            return;
+        D3D12_RESOURCE_DESC d = {};
+        if (resource)
+            resource->GetDesc(&d);
+        M4DX_LOG("UpdateTileMappings %u: resource %p (dim %d %llux%u) regions %u heap %p ranges %u, first: flags %u offset %u tiles %u", i, (void *)resource,
+                 (int)d.Dimension, (unsigned long long)d.Width, d.Height, regions, (void *)heap, ranges, range_flags && ranges ? (unsigned)range_flags[0] : 0u,
+                 heap_offsets && ranges ? heap_offsets[0] : 0u, tile_counts && ranges ? tile_counts[0] : 0u);
+    }
+    void STDMETHODCALLTYPE CopyTileMappings(ID3D12Resource *, const D3D12_TILED_RESOURCE_COORDINATE *, ID3D12Resource *, const D3D12_TILED_RESOURCE_COORDINATE *,
+                                            const D3D12_TILE_REGION_SIZE *, D3D12_TILE_MAPPING_FLAGS) override
+    {
+        M4DX_STUB("ID3D12CommandQueue::CopyTileMappings (reserved resources are fully backed)");
+    }
     HRESULT STDMETHODCALLTYPE Signal(ID3D12Fence *fence, UINT64 value) override
     {
         m4dx_queue_fence_params p = { queue_, unix_handle_of(fence), value };
@@ -2818,7 +2996,8 @@ public:
         : device_(p.device), timestamp_frequency_(p.timestamp_frequency ? p.timestamp_frequency : 1000000000ull),
           typed_bounds_((p.flags & M4DX_DEVICE_TYPED_BOUNDS) != 0),
           typed_pad_((p.flags & M4DX_DEVICE_TYPED_PAD) != 0),
-          custom_border_(p.flags & M4DX_DEVICE_CUSTOM_BORDER)
+          custom_border_(p.flags & M4DX_DEVICE_CUSTOM_BORDER),
+          array_twins_(p.flags & M4DX_DEVICE_ARRAY_TWINS)
     {
     }
     uint64_t timestamp_frequency() const { return timestamp_frequency_; }
@@ -2831,6 +3010,7 @@ public:
         for (uint64_t b : border_buffers_)
             release_handle(b);
         release_handle(swizzle_buffer_);
+        view_heaps_.release();
         Heap::forget_device(device_);
         release_handle(device_);
         Heap::free_owned(); /* the release waited for the GPU */
@@ -3055,7 +3235,7 @@ public:
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS: M4DX_SUB(D3D12_SHADER_BYTECODE, 8, g.DS); break;
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS: M4DX_SUB(D3D12_SHADER_BYTECODE, 8, g.HS); break;
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS: M4DX_SUB(D3D12_SHADER_BYTECODE, 8, g.GS); break;
-            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS: M4DX_SUB(D3D12_SHADER_BYTECODE, 8, c.CS); compute = true; break;
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS: M4DX_SUB(D3D12_SHADER_BYTECODE, 8, c.CS); compute = c.CS.pShaderBytecode; break; /* CD3DX12 streams carry an empty CS */
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT: M4DX_SUB(D3D12_STREAM_OUTPUT_DESC, 8, g.StreamOutput); break;
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND: M4DX_SUB(D3D12_BLEND_DESC, 4, g.BlendState); break;
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK: M4DX_SUB(UINT, 4, g.SampleMask); break;
@@ -3106,6 +3286,18 @@ public:
                     return E_INVALIDARG; /* ViewInstancingTier is reported as not supported */
                 break;
             }
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS:
+            case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS: {
+                /* No mesh shaders (MeshShaderTier is NOT_SUPPORTED), but CD3DX12_PIPELINE_STATE_STREAM2 has both slots in every pipeline: empty ones are fine. */
+                D3D12_SHADER_BYTECODE m;
+                M4DX_SUB(D3D12_SHADER_BYTECODE, 8, m);
+                if (m.pShaderBytecode && m.BytecodeLength) {
+                    M4DX_LOG("CreatePipelineState: %s shader (%llu bytes): mesh pipelines are not supported",
+                             type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS ? "amplification" : "mesh", (unsigned long long)m.BytecodeLength);
+                    return E_INVALIDARG;
+                }
+                break;
+            }
             default:
                 M4DX_LOG("CreatePipelineState: subobject type %u not supported", type);
                 return E_INVALIDARG;
@@ -3135,7 +3327,7 @@ public:
             (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV))
             return E_INVALIDARG;
         auto *h = new DescriptorHeap(this, *desc);
-        if (!h->init(device_, custom_border_)) {
+        if (!h->init(device_, custom_border_, array_twins_ ? &view_heaps_ : nullptr)) {
             M4DX_LOG("CreateDescriptorHeap: type %u, %u descriptors, flags %#x: out of memory", (unsigned)desc->Type, desc->NumDescriptors,
                      (unsigned)desc->Flags);
             h->Release();
@@ -3144,10 +3336,18 @@ public:
         return return_interface(h, riid, out);
     }
     UINT STDMETHODCALLTYPE GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE) override { return kDescriptorSize; }
+    /* Updates the second half of a shader-visible heap once a Create*View is done with its descriptor. */
+    struct TwinUpdate {
+        TwinUpdate(const Device *d, D3D12_CPU_DESCRIPTOR_HANDLE h) : d_(d), h_(h) {}
+        ~TwinUpdate() { if (d_->array_twins_) d_->view_heaps_.written(h_.ptr, 1); }
+        const Device *d_;
+        D3D12_CPU_DESCRIPTOR_HANDLE h_;
+    };
     void STDMETHODCALLTYPE CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE handle) override
     {
         if (null_view_handle("CreateConstantBufferView", handle.ptr, nullptr))
             return;
+        TwinUpdate twin(this, handle);
         auto *e = reinterpret_cast<GpuDescriptor *>(handle.ptr);
         *e = {};
         if (desc)
@@ -3157,6 +3357,7 @@ public:
     {
         if (null_view_handle("CreateShaderResourceView", handle.ptr, resource))
             return;
+        TwinUpdate twin(this, handle);
         auto *e = reinterpret_cast<GpuDescriptor *>(handle.ptr);
         *e = {};
         if (!resource) {
@@ -3205,7 +3406,10 @@ public:
         uint32_t mapping = swizzle;
         if (swizzle == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
             swizzle = 0;
-        texture_descriptor(e, r, fmt, first_mip, mips, first_slice, slices, vt, min_lod, swizzle, plane);
+        const bool twin_view = one_slice_array(r, vt, first_slice, slices);
+        texture_descriptor(e, r, fmt, first_mip, mips, first_slice, slices, twin_view ? M4DX_VIEW_2D : vt, min_lod, swizzle, plane);
+        if (twin_view)
+            array_twin(e, r, fmt, first_mip, mips, first_slice, slices, min_lod, swizzle, plane, 0);
         /* MSC doesn't read gpuVA for textures: the custom-border rewrite reads it as a CBV holding the
          * view's component mapping, to swizzle the border colour like the texels. */
         if (custom_border_)
@@ -3243,6 +3447,7 @@ public:
     {
         if (null_view_handle("CreateUnorderedAccessView", handle.ptr, resource))
             return;
+        TwinUpdate twin(this, handle);
         auto *e = reinterpret_cast<GpuDescriptor *>(handle.ptr);
         *e = {};
         if (!resource)
@@ -3286,7 +3491,13 @@ public:
                 return;
             }
         }
-        texture_descriptor(e, r, fmt, mip, 1, first_slice, slices, vt, 0.0f, 0, plane, 1);
+        if (one_slice_array(r, vt, first_slice, slices)) {
+            vt = M4DX_VIEW_2D; /* also what ClearUnorderedAccessView binds */
+            texture_descriptor(e, r, fmt, mip, 1, first_slice, slices, vt, 0.0f, 0, plane, 1);
+            array_twin(e, r, fmt, mip, 1, first_slice, slices, 0.0f, 0, plane, 1);
+        } else {
+            texture_descriptor(e, r, fmt, mip, 1, first_slice, slices, vt, 0.0f, 0, plane, 1);
+        }
         if (!vt) {
             const auto &d = r->desc();
             vt = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? M4DX_VIEW_3D
@@ -3391,6 +3602,8 @@ public:
         std::memmove(reinterpret_cast<void *>(dst.ptr), reinterpret_cast<const void *>(src.ptr), (size_t)count * kDescriptorSize);
         if (custom_border_ && type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
             sampler_shadows(dst.ptr, count);
+        if (array_twins_ && type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            view_heaps_.written(dst.ptr, count);
     }
     void STDMETHODCALLTYPE CopyDescriptors(UINT dst_count, const D3D12_CPU_DESCRIPTOR_HANDLE *dst, const UINT *dst_sizes, UINT src_count,
                                            const D3D12_CPU_DESCRIPTOR_HANDLE *src, const UINT *src_sizes, D3D12_DESCRIPTOR_HEAP_TYPE type) override
@@ -3403,6 +3616,8 @@ public:
                          reinterpret_cast<const uint8_t *>(src[si].ptr) + (size_t)sk * kDescriptorSize, (size_t)n * kDescriptorSize);
             if (custom_border_ && type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
                 sampler_shadows(dst[di].ptr + (size_t)dk * kDescriptorSize, n);
+            if (array_twins_ && type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                view_heaps_.written(dst[di].ptr + (size_t)dk * kDescriptorSize, n);
             dk += n;
             sk += n;
             if (dk == dn) { di++; dk = 0; }
@@ -3855,6 +4070,108 @@ public:
             return S_FALSE;
         }
         return return_interface(r, riid, out);
+    }
+    /* Reserved (tiled) resources, first step: the resource owns memory for all of its tiles from the start and tile mappings
+     * change nothing. Right as long as every tile is mapped to memory of its own; two mappings of one heap tile (aliasing)
+     * and reads of unmapped tiles as zero are not covered. TiledResourcesTier stays NOT_SUPPORTED: this is for games that
+     * create such resources without asking (Resident Evil 4, 2023). */
+    HRESULT STDMETHODCALLTYPE CreateReservedResource(const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE *clear,
+                                                     REFIID riid, void **out) override
+    {
+        if (out)
+            *out = nullptr;
+        if (!desc)
+            return E_INVALIDARG;
+        bool buffer = desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+        if (desc->Layout != (buffer ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR : D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE) ||
+            desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+            return E_INVALIDARG;
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        HRESULT hr = validate_resource(hp, D3D12_HEAP_FLAG_NONE, *desc, state, clear);
+        if (FAILED(hr))
+            return hr;
+        Resource *r;
+        hr = create_resource(M4DX_HEAP_DEFAULT, nullptr, 0, *desc, &r);
+        static std::atomic<uint32_t> n{0};
+        if (uint32_t i = n.fetch_add(1) + 1; i <= 64 || !(i & (i - 1)) || FAILED(hr))
+            M4DX_LOG("reserved resource %u: dim %d %llux%ux%u fmt %d mips %u flags 0x%x: fully backed, hr 0x%08x", i, (int)desc->Dimension,
+                     (unsigned long long)desc->Width, desc->Height, desc->DepthOrArraySize, (int)desc->Format, desc->MipLevels, (unsigned)desc->Flags, (unsigned)hr);
+        if (FAILED(hr))
+            return hr;
+        r->set_reserved();
+        if (!out) {
+            r->Release();
+            return S_FALSE;
+        }
+        return return_interface(r, riid, out);
+    }
+    void STDMETHODCALLTYPE GetResourceTiling(ID3D12Resource *resource, UINT *total, D3D12_PACKED_MIP_INFO *packed, D3D12_TILE_SHAPE *shape, UINT *count,
+                                             UINT first, D3D12_SUBRESOURCE_TILING *tilings) override
+    {
+        D3D12_RESOURCE_DESC d;
+        resource->GetDesc(&d);
+        const D3D12_TILE_SHAPE t = tile_shape(d);
+        const bool tex3d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        const UINT mips = d.MipLevels ? d.MipLevels : 1, layers = tex3d || d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? 1 : d.DepthOrArraySize;
+        auto size = [&](UINT m) {
+            return D3D12_TILE_SHAPE{ (UINT)std::max<UINT64>(1, d.Width >> m), std::max<UINT>(1, d.Height >> m), tex3d ? std::max<UINT>(1, d.DepthOrArraySize >> m) : 1u };
+        };
+        auto tiles = [](UINT64 v, UINT n) { return (UINT)((v + n - 1) / n); };
+        /* Mips smaller than one tile in a direction are packed, the first one too; the packed mips of a layer share whole tiles. */
+        UINT standard = 0;
+        while (standard < mips) {
+            D3D12_TILE_SHAPE s = size(standard);
+            if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && (s.WidthInTexels < t.WidthInTexels || s.HeightInTexels < t.HeightInTexels || s.DepthInTexels < t.DepthInTexels))
+                break;
+            standard++;
+        }
+        UINT per_layer = 0, packed_tiles = 0;
+        for (UINT m = 0; m < standard; m++) {
+            D3D12_TILE_SHAPE s = size(m);
+            UINT w = d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? tiles(d.Width, t.WidthInTexels) : tiles(s.WidthInTexels, t.WidthInTexels);
+            per_layer += w * tiles(s.HeightInTexels, t.HeightInTexels) * tiles(s.DepthInTexels, t.DepthInTexels);
+        }
+        if (standard < mips) {
+            TexelInfo ti = texel_info(d.Format);
+            UINT b = ti.block ? ti.block : 1;
+            UINT64 bytes = 0;
+            for (UINT m = standard; m < mips; m++) {
+                D3D12_TILE_SHAPE s = size(m);
+                bytes += (UINT64)tiles(s.WidthInTexels, b) * tiles(s.HeightInTexels, b) * s.DepthInTexels * (ti.bytes ? ti.bytes : 4) * d.SampleDesc.Count;
+            }
+            packed_tiles = tiles(bytes, D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES);
+        }
+        const UINT layer_tiles = per_layer + packed_tiles;
+        if (total)
+            *total = layer_tiles * layers;
+        if (packed)
+            *packed = { (UINT8)standard, (UINT8)(mips - standard), packed_tiles, packed_tiles ? per_layer : 0 };
+        if (shape)
+            *shape = standard ? t : D3D12_TILE_SHAPE{};
+        if (count && tilings) {
+            const UINT subs = mips * layers;
+            *count = first < subs ? std::min(*count, subs - first) : 0;
+            for (UINT i = 0; i < *count; i++) {
+                const UINT sub = first + i, mip = sub % mips, layer = sub / mips;
+                if (mip >= standard) {
+                    tilings[i] = { 0, 0, 0, D3D12_PACKED_TILE };
+                    continue;
+                }
+                UINT start = layer * layer_tiles;
+                D3D12_SUBRESOURCE_TILING st = {};
+                for (UINT m = 0; m <= mip; m++) {
+                    D3D12_TILE_SHAPE s = size(m);
+                    st.WidthInTiles = d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? tiles(d.Width, t.WidthInTexels) : tiles(s.WidthInTexels, t.WidthInTexels);
+                    st.HeightInTiles = (UINT16)tiles(s.HeightInTexels, t.HeightInTexels);
+                    st.DepthInTiles = (UINT16)tiles(s.DepthInTexels, t.DepthInTexels);
+                    if (m < mip)
+                        start += st.WidthInTiles * st.HeightInTiles * st.DepthInTiles;
+                }
+                st.StartTileIndexInOverallResource = start;
+                tilings[i] = st;
+            }
+        }
     }
     D3D12_HEAP_PROPERTIES *STDMETHODCALLTYPE GetCustomHeapProperties(D3D12_HEAP_PROPERTIES *ret, UINT, D3D12_HEAP_TYPE type) override
     {
@@ -4786,6 +5103,23 @@ private:
         *e = { r->GetGPUVirtualAddress() + first * elem, id, size | ((uint64_t)1 << 63) };
         return true;
     }
+    /* A TEXTURE2DARRAY view of one slice that gets both forms (ViewHeaps). */
+    bool one_slice_array(const Resource *r, uint32_t view_type, uint32_t first_slice, uint32_t slices) const
+    {
+        if (!array_twins_ || view_type != M4DX_VIEW_2D_ARRAY)
+            return false;
+        uint32_t layers = const_cast<Resource *>(r)->desc().DepthOrArraySize;
+        return slices == 1 || (layers && first_slice == layers - 1);
+    }
+    /* Puts the array form of the view in `e` into its gpu_va. */
+    static void array_twin(GpuDescriptor *e, Resource *r, uint32_t fmt, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, float min_lod, uint32_t swizzle,
+                           uint32_t plane, uint32_t uav)
+    {
+        GpuDescriptor a;
+        texture_descriptor(&a, r, fmt, first_mip, mips, first_slice, slices, M4DX_VIEW_2D_ARRAY, min_lod, swizzle, plane, uav);
+        if (e->texture_view_id && a.texture_view_id)
+            e->gpu_va = a.texture_view_id | kTwinTag;
+    }
     static void texture_descriptor(GpuDescriptor *e, Resource *r, uint32_t fmt, uint32_t first_mip, uint32_t mips, uint32_t first_slice, uint32_t slices, uint32_t view_type, float min_lod,
                                    uint32_t swizzle = 0, uint32_t plane = 0, uint32_t uav = 0)
     {
@@ -4825,6 +5159,9 @@ private:
     /* Custom sampler border colours (opt-in, M4DX_CUSTOM_BORDER=1, decided by the unix side): twin
      * samplers, sampler-heap shadow entries and SRV swizzle records. Off: as without the feature. */
     bool custom_border_;
+    /* One-slice array views also have a 2D form (ViewHeaps). */
+    bool array_twins_;
+    ViewHeaps view_heaps_;
     struct Sampler { D3D12_SAMPLER_DESC desc; uint64_t handle, id; };
     std::vector<Sampler> samplers_;
     SRWLOCK sampler_lock_ = SRWLOCK_INIT;

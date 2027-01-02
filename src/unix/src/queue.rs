@@ -1762,6 +1762,83 @@ pub(crate) fn joined_auto() -> bool {
     false
 }
 
+/// `M4DX_EI_HOIST=0` turns it off: the records of ExecuteIndirect draws that need the indirect_multi kernel (count buffer, root
+/// arguments per command) are prepared together, before the render pass of the first one, instead of ending the pass at each
+/// (Resident Evil 4: about 620 passes a frame).
+fn ei_hoist() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M4DX_EI_HOIST").map_or(true, |v| v != "0"))
+}
+
+/// Commands that write no buffer ExecuteIndirect could read: records after them may be prepared before them. A write by a
+/// draw needs a buffer or global barrier before its result is an indirect argument, and those end the look-ahead.
+/// Its own list, not clear_neutral: that one is about texture contents, a command that writes a buffer may join it.
+fn ei_hoist_past(bytes: &[u8]) -> bool {
+    let op = read_partial::<wire::m4dx_cmd_header>(bytes).op as u32;
+    match op {
+        wire::M4DX_OP_BARRIER => {
+            let n = read_partial::<wire::m4dx_cmd_header>(bytes).size as usize;
+            read_partial::<wire::m4dx_cmd_barrier>(&bytes[..n.min(bytes.len())]).texture != 0
+        }
+        _ => matches!(
+            op,
+            wire::M4DX_OP_NOP
+                | wire::M4DX_OP_CLEAR_RTV
+                | wire::M4DX_OP_CLEAR_DSV
+                | wire::M4DX_OP_DISCARD
+                | wire::M4DX_OP_DRAW
+                | wire::M4DX_OP_DRAW_INDEXED
+                | wire::M4DX_OP_SET_BLEND_FACTOR
+                | wire::M4DX_OP_SET_DEPTH_BIAS
+                | wire::M4DX_OP_SET_DESCRIPTOR_HEAPS
+                | wire::M4DX_OP_SET_INDEX_BUFFER
+                | wire::M4DX_OP_SET_PIPELINE
+                | wire::M4DX_OP_SET_RENDER_TARGETS
+                | wire::M4DX_OP_SET_ROOT_CONSTANTS
+                | wire::M4DX_OP_SET_ROOT_DESCRIPTOR
+                | wire::M4DX_OP_SET_ROOT_SIGNATURE
+                | wire::M4DX_OP_SET_ROOT_TABLE
+                | wire::M4DX_OP_SET_SCISSORS
+                | wire::M4DX_OP_SET_STENCIL_REF
+                | wire::M4DX_OP_SET_STENCIL_REFS
+                | wire::M4DX_OP_SET_TOPOLOGY
+                | wire::M4DX_OP_SET_VERTEX_BUFFERS
+                | wire::M4DX_OP_SET_VIEWPORTS
+        ),
+    }
+}
+
+/// An ExecuteIndirect whose records are in the indirect_multi dispatches encoded before the current pass. The kernel's
+/// arguments (`block`, upload memory) work as they are; the root arguments are filled in when the command is reached.
+struct EiSlot {
+    /// Bytes left in the list at its record.
+    key: usize,
+    /// Upload window it belongs to: worthless after a split.
+    retire: u64,
+    block: *mut u8,
+    dst: u64,
+    dst_buf: (Retained<ProtocolObject<dyn MTLBuffer>>, u64),
+}
+
+/// The indirect_multi kernel's MultiArgs (clear.rs).
+#[allow(clippy::too_many_arguments)]
+fn ei_block(va: [u64; 5], stride: u32, rec_w: u32, max: u32, zero: u32, draw: u32, counted: bool, rw: u32, patches: &[(u32, u32, u32)]) -> Vec<u8> {
+    let mut a = Vec::with_capacity(200);
+    for v in va {
+        a.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [stride, rec_w, max, zero, draw, counted as u32, rw, patches.len() as u32] {
+        a.extend_from_slice(&v.to_le_bytes());
+    }
+    for i in 0..8 {
+        let (s, d, w) = patches.get(i).copied().unwrap_or((0, 0, 0));
+        for v in [s, d, w, 0] {
+            a.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    a
+}
+
 /// The ExecuteIndirect record at the start of `bytes` draws (it doesn't dispatch).
 fn indirect_draw(bytes: &[u8]) -> bool {
     let n = read_partial::<wire::m4dx_cmd_header>(bytes).size as usize;
@@ -1941,6 +2018,19 @@ fn new_cenc(cb: &ProtocolObject<dyn MTL4CommandBuffer>, src: &'static str) -> Op
 fn ecl_wide() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     joined_with("M4DX_ECL_WIDE").unwrap_or_else(|| *V.get_or_init(|| std::env::var("M4DX_ECL_WIDE").map_or(true, |v| v.trim() != "0")))
+}
+
+/// `M4DX_ONE_PRODUCER=1` (default off): a render pass ends with one producer barrier at most (Sync::end_handing).
+fn one_producer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M4DX_ONE_PRODUCER").is_ok_and(|v| v == "1"))
+}
+
+/// `M4DX_COMPUTE_PRODUCER=1` (default off): every compute encoder of a list ends with a producer barrier for later vertex-side
+/// work, and a draw takes no queue barrier for a deferred wait on dispatches only (Sync::draw, bench/vffence.m).
+fn compute_producer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("M4DX_COMPUTE_PRODUCER").is_ok_and(|v| v == "1")) && barrier_mode() == 0 && !Sync::full()
 }
 
 pub(crate) fn ecl_stages() -> MTLStages {
@@ -2575,6 +2665,8 @@ impl Encoder {
         // M4DX_STATS=2 (or M4DX_STATS_OPS=1): CPU time per opcode, from one record's start to the next.
         let timing = crate::stats::ops_enabled();
         let mut op_start: Option<(u32, std::time::Instant)> = None;
+        // ExecuteIndirect draws prepared ahead (M4DX_EI_HOIST), in stream order.
+        let mut ei_slots: std::collections::VecDeque<EiSlot> = Default::default();
         while bytes.len() >= size_of::<wire::m4dx_cmd_header>() {
             if timing {
                 let now = std::time::Instant::now();
@@ -3228,13 +3320,20 @@ impl Encoder {
                         } else {
                             0
                         };
-                        it.end_encoder();
-                        let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
-                        let Ok(k) = k else { return Err("indirect kernels") };
-                        let p = k.pipeline(&self.device, "indirect_multi").ok_or("indirect kernel")?;
+                        let here = bytes.len();
+                        while ei_slots.front().is_some_and(|p| p.key > here || p.retire != retire) {
+                            ei_slots.pop_front();
+                        }
+                        let slot = if ei_slots.front().is_some_and(|p| p.key == here) { ei_slots.pop_front() } else { None };
                         let max = c.max_count as u64;
-                        let (abuf, aoff) = up.scratch(&self.device, max * rec_w as u64 * 4, done, retire).ok_or("scratch")?;
-                        let dst = abuf.gpuAddress() + aoff;
+                        if slot.is_none() {
+                            it.end_encoder();
+                        }
+                        let (abuf, aoff) = match &slot {
+                            Some(p) => p.dst_buf.clone(),
+                            None => up.scratch(&self.device, max * rec_w as u64 * 4, done, retire).ok_or("scratch")?,
+                        };
+                        let dst = slot.as_ref().map_or(abuf.gpuAddress() + aoff, |p| p.dst);
                         let (mut root_va, mut tlab_va) = (0u64, 0u64);
                         // Words per root-argument copy, 16-byte aligned (the upload allocation is
                         // 256-byte rounded, so the kernel may read the padding words).
@@ -3249,28 +3348,84 @@ impl Encoder {
                             tlabs = Some((tlab_va, rw as u64 * 4));
                             tlab_src = Some((tbuf, toff));
                         }
-                        let mut a = Vec::with_capacity(192);
-                        for v in [args.gpu_va + c.args_offset, dst, count_va, root_va, tlab_va] {
-                            a.extend_from_slice(&v.to_le_bytes());
-                        }
-                        for v in [c.stride / 4, rec_w, c.max_count, zero, c.draw_offset / 4, counted as u32, rw, patches.len() as u32] {
-                            a.extend_from_slice(&v.to_le_bytes());
-                        }
-                        for i in 0..8 {
-                            let (s, d, w) = patches.get(i).copied().unwrap_or((0, 0, 0));
-                            for v in [s, d, w, 0] {
-                                a.extend_from_slice(&v.to_le_bytes());
+                        let a = ei_block(
+                            [args.gpu_va + c.args_offset, dst, count_va, root_va, tlab_va],
+                            c.stride / 4, rec_w, c.max_count, zero, c.draw_offset / 4, counted, rw, &patches,
+                        );
+                        if let Some(p) = slot {
+                            // Its dispatch is encoded already and reads this when the command buffer runs.
+                            unsafe { std::ptr::copy_nonoverlapping(a.as_ptr(), p.block, a.len()) };
+                        } else {
+                            let k = self.device.clear.get_or_init(|| crate::clear::Kernels::new(&self.device));
+                            let Ok(k) = k else { return Err("indirect kernels") };
+                            let p = k.pipeline(&self.device, "indirect_multi").ok_or("indirect kernel")?;
+                            let (cpu, gpu) = up.alloc(&self.device, a.len() as u64, done, retire).ok_or("upload ring")?;
+                            unsafe { std::ptr::copy_nonoverlapping(a.as_ptr(), cpu, a.len()) };
+                            let enc = new_cenc(cb, "ei_args").ok_or("no compute encoder")?;
+                            it.sync.internal(ProtocolObject::from_ref(&*enc));
+                            enc.setComputePipelineState(&p);
+                            let run = |block: u64, n: u32| {
+                                self.tset(block, 0);
+                                enc.setArgumentTable(Some(&self.table));
+                                enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: n as _, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
+                            };
+                            run(gpu, c.max_count);
+                            // The draws that follow, up to a command their records could depend on.
+                            if ei_hoist() && c.kind != wire::M4DX_INDIRECT_DISPATCH && it.pipeline.as_ref().is_none_or(|p| p.emu.is_none()) {
+                                ei_slots.clear();
+                                let mut rest = &bytes[size..];
+                                #[cfg(test)]
+                                let mut pos = it.pos;
+                                while rest.len() >= size_of::<wire::m4dx_cmd_header>() && ei_slots.len() < 8192 {
+                                    let h = read_partial::<wire::m4dx_cmd_header>(rest);
+                                    let n = h.size as usize;
+                                    if n < size_of::<wire::m4dx_cmd_header>() || n > rest.len() {
+                                        break;
+                                    }
+                                    #[cfg(test)]
+                                    {
+                                        pos += 1;
+                                        sync_fuzz::at(pos); // the dispatch below belongs to that command
+                                    }
+                                    if h.op as u32 != wire::M4DX_OP_EXECUTE_INDIRECT {
+                                        if !ei_hoist_past(rest) {
+                                            break;
+                                        }
+                                        rest = &rest[n..];
+                                        continue;
+                                    }
+                                    let c = read::<wire::m4dx_cmd_execute_indirect>(&rest[..n])?;
+                                    let (rec_w, zero) = match c.kind {
+                                        wire::M4DX_INDIRECT_DRAW => (4u32, 1u32),
+                                        wire::M4DX_INDIRECT_DRAW_INDEXED => (5, 1),
+                                        _ => break,
+                                    };
+                                    if c.max_count > 0 && (c.count_buffer != 0 || c.npatch != 0) {
+                                        let Some(args) = (unsafe { handles::buffer(c.args) }) else { break };
+                                        let count_va = if c.count_buffer != 0 {
+                                            let Some(b) = (unsafe { handles::buffer(c.count_buffer) }) else { break };
+                                            b.gpu_va + c.count_offset
+                                        } else {
+                                            0
+                                        };
+                                        let (abuf, aoff) = up.scratch(&self.device, c.max_count as u64 * rec_w as u64 * 4, done, retire).ok_or("scratch")?;
+                                        let dst = abuf.gpuAddress() + aoff;
+                                        let a = ei_block(
+                                            [args.gpu_va + c.args_offset, dst, count_va, 0, 0],
+                                            c.stride / 4, rec_w, c.max_count, zero, c.draw_offset / 4, c.count_buffer != 0, 0, &[],
+                                        );
+                                        let (cpu, gpu) = up.alloc(&self.device, a.len() as u64, done, retire).ok_or("upload ring")?;
+                                        unsafe { std::ptr::copy_nonoverlapping(a.as_ptr(), cpu, a.len()) };
+                                        run(gpu, c.max_count);
+                                        ei_slots.push_back(EiSlot { key: rest.len(), retire, block: cpu, dst, dst_buf: (abuf, aoff) });
+                                    }
+                                    rest = &rest[n..];
+                                }
+                                #[cfg(test)]
+                                sync_fuzz::at(it.pos);
                             }
+                            enc.endEncoding();
                         }
-                        let (cpu, gpu) = up.alloc(&self.device, a.len() as u64, done, retire).ok_or("upload ring")?;
-                        unsafe { std::ptr::copy_nonoverlapping(a.as_ptr(), cpu, a.len()) };
-                        let enc = new_cenc(cb, "ei_args").ok_or("no compute encoder")?;
-                        it.sync.internal(ProtocolObject::from_ref(&*enc));
-                        enc.setComputePipelineState(&p);
-                        self.tset(gpu, 0);
-                        enc.setArgumentTable(Some(&self.table));
-                        enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: c.max_count as _, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
-                        enc.endEncoding();
                         (base, stride) = (dst, rec_w as u64 * 4);
                         src = (abuf.clone(), aoff);
                     }
@@ -7037,7 +7192,7 @@ impl Interp {
                 resolve_stores(&e, std::mem::take(&mut self.dstore), &self.scan, self.pos, &mut self.undef);
             }
             self.sync.rt_fence(self.pl_draws);
-            self.sync.end(ProtocolObject::from_ref(&*e), Sync::RENDER);
+            self.sync.end_handing(ProtocolObject::from_ref(&*e), Sync::RENDER);
             e.endEncoding();
             self.pass_vis = false;
             // Occlusion work recorded inside the pass: one kernel, right after it (nothing after a lone EndQuery).
@@ -7259,6 +7414,8 @@ struct Sync {
     /// M4DX_RR_NARROW: a draw was encoded in the open render encoder after its last queue barrier
     /// that made vertex-side stages wait (so those stages did wait: `end`).
     geo_drawn: bool,
+    /// M4DX_ONE_PRODUCER: the encoder that ends now may leave its second producer barrier to the next ones (`end_handing`).
+    hand_over: bool,
     /// Deferred geometry waits recorded since the open render pass began (in_pass folds them back).
     geo_recent: MTLStages,
     /// Some of geo_recent came from a barrier other than a UAV barrier.
@@ -7488,7 +7645,7 @@ impl Default for Sync {
         let geo_wait = if narrow_stages() { MTLStages::All } else { MTLStages::empty() };
         let uav_access = if uav_track() { Sync::SHADERS } else { MTLStages::empty() };
         let start = Sync::slots(start.0, start.1);
-        Sync { inpass_rr: false, inpass_last: (MTLStages::empty(), MTLStages::empty()), pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_res: Vec::new(), rr: false, geo_drawn: false, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, uav_geo_deferred: true, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None, held: None, unmet: Vec::new(), partial: false, dov: DispatchDeps::default(), rr_keys: Vec::new(), qcov: None, crun: None, rtf: None }
+        Sync { inpass_rr: false, hand_over: false, inpass_last: (MTLStages::empty(), MTLStages::empty()), pending: start, producer: MTLStages::empty(), attachments: Vec::new(), geo_wait, geo_res: Vec::new(), rr: false, geo_drawn: false, geo_recent: MTLStages::empty(), recent_other: false, geo_pass: false, uav_access, uav_geo_deferred: true, tailed: false, app: start, int_before: MTLStages::empty(), states: Vec::new(), recorded: None, held: None, unmet: Vec::new(), partial: false, dov: DispatchDeps::default(), rr_keys: Vec::new(), qcov: None, crun: None, rtf: None }
     }
 }
 
@@ -8081,6 +8238,21 @@ impl Sync {
         if !geo_reads || (self.geo_wait.is_empty() && self.geo_res.is_empty()) {
             return;
         }
+        if compute_producer() {
+            // M4DX_COMPUTE_PRODUCER: the dispatches before this pass ended with a producer barrier for all later vertex-side
+            // work (`end`), so a wait for dispatches only is kept already. As a queue barrier of this encoder Metal 4 would
+            // merge it with the pass's fragment wait (`emit`): the vertex work would then wait for earlier fragment work too.
+            // M4DX's own dispatches (`internal`, `transfer`) are in waits of more stages, which stay.
+            let had = self.geo_res.len() + !self.geo_wait.is_empty() as usize;
+            if MTLStages::Dispatch.contains(self.geo_wait) {
+                self.geo_wait = MTLStages::empty();
+            }
+            self.geo_res.retain(|e| !MTLStages::Dispatch.contains(e.1));
+            crate::passlog::ev(|| format!("vp {}", had - self.geo_res.len() - !self.geo_wait.is_empty() as usize));
+            if !self.geo_pending() {
+                return;
+            }
+        }
         let mut after = std::mem::replace(&mut self.geo_wait, MTLStages::empty());
         if !self.geo_res.is_empty() {
             // The resources the draw's vertex-side stages may read, into a buffer kept across draws.
@@ -8300,8 +8472,21 @@ impl Sync {
         crate::passlog::ev(|| format!("fa {}", n - self.attachments.len()));
     }
 
+    /// `end` for an encoder whose Sync goes on with the list. M4DX_ONE_PRODUCER: Metal 4 treats two producer barriers of
+    /// one encoder as a single one with the union of their stages (bench/vfover.m, M2 Pro and M5 Max, macOS 27.2.1). Vertex ->
+    /// Vertex and Fragment -> Fragment together also make the next pass's vertex work wait for this pass's fragment work.
+    /// So only the first is issued here; the rest goes back to the pending barrier, and the next encoder of each kind takes
+    /// it as a queue barrier at its start (a producer and a consumer barrier aren't merged) and passes it on, as with a
+    /// D3D12 barrier recorded after the pass. Only with a tail: what is still pending then reaches the next list.
+    fn end_handing(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, stages: MTLStages) {
+        self.hand_over = one_producer() && self.tailed && self.split() && barrier_mode() == 0 && !Sync::full();
+        self.end(enc, stages);
+        self.hand_over = false;
+    }
+
     /// The open app encoder (running `stages`) ends: the producer barrier, if it waited for one.
     fn end(&mut self, enc: &ProtocolObject<dyn MTL4CommandEncoder>, stages: MTLStages) {
+        let mut geo_issued = false;
         self.qcov = None;
         self.crun = None;
         self.rtf = None;
@@ -8310,6 +8495,14 @@ impl Sync {
         }
         let mut before = std::mem::replace(&mut self.producer, MTLStages::empty());
         let geometry = MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh;
+        if stages == Sync::COMPUTE && compute_producer() {
+            before |= geometry;
+            // The order fuzz has to notice when this barrier is missing.
+            #[cfg(test)]
+            if std::env::var("M4DX_TEST_DROP_COMPUTE").is_ok() {
+                before &= !geometry;
+            }
+        }
         if self.rr && stages == Sync::RENDER && before.intersects(geometry) && std::mem::take(&mut self.geo_drawn) && !Sync::full() && barrier_mode() == 0 {
             // M4DX_RR_NARROW: this render encoder's vertex-side stages waited for the barrier it took
             // (its queue barrier was before them), so later vertex-side work waits for those stages only,
@@ -8321,6 +8514,7 @@ impl Sync {
             crate::passlog::ev(|| format!("p {:x} r", geo.0));
             enc.barrierAfterStages_beforeQueueStages_visibilityOptions(geometry, geo, MTL4VisibilityOptions::Device);
             before &= !geometry;
+            geo_issued = true;
         }
         if std::mem::take(&mut self.geo_pass) && !before.contains(geometry) && !Sync::full() && barrier_mode() != 2 {
             // Narrow: this encoder's vertex-side stages took the deferred geometry wait (`draw`); later
@@ -8330,8 +8524,15 @@ impl Sync {
             crate::stats::barrier_kind("end_geo", geometry.bits() as u64, geometry.bits() as u64);
             crate::passlog::ev(|| format!("p {:x}", geometry.0));
             enc.barrierAfterStages_beforeQueueStages_visibilityOptions(geometry, geometry, vis);
+            geo_issued = true;
         }
         if before.is_empty() || Sync::full() || barrier_mode() == 2 {
+            return;
+        }
+        if geo_issued && self.hand_over && !before.intersects(geometry) {
+            crate::stats::barrier_kind("end_handed", stages.bits() as u64, before.bits() as u64);
+            crate::passlog::ev(|| format!("Ph {:x}", before.0));
+            self.need_recorded(stages, before);
             return;
         }
         let vis = if barrier_mode() == 1 { MTL4VisibilityOptions::None } else { MTL4VisibilityOptions::Device };

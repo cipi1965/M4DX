@@ -68,6 +68,23 @@ fn main_async(ctx: *mut c_void, work: extern "C" fn(*mut c_void)) {
     unsafe { dispatch_async_f(&raw const _dispatch_main_q as *mut c_void, ctx, work) };
 }
 
+/// `main_async` for winemac's Metal view. The view is kept alive until `work` has run: winemac's release goes through its own
+/// main-thread queue, which has no order with libdispatch's, so a swapchain released right after its creation can be faster.
+fn view_async(view: *mut c_void, work: extern "C" fn(*mut c_void)) {
+    struct Ctx {
+        view: *mut AnyObject,
+        work: extern "C" fn(*mut c_void),
+    }
+    extern "C" fn run(ctx: *mut c_void) {
+        let c = unsafe { Box::from_raw(ctx as *mut Ctx) };
+        (c.work)(c.view as *mut c_void);
+        let _: () = unsafe { msg_send![c.view, release] };
+    }
+    let view = view as *mut AnyObject;
+    let _: *mut AnyObject = unsafe { msg_send![view, retain] };
+    main_async(Box::into_raw(Box::new(Ctx { view, work })) as *mut c_void, run);
+}
+
 fn macdrv() -> Option<&'static MacdrvFunctions> {
     let p = unsafe { dlsym(RTLD_DEFAULT, c"macdrv_functions".as_ptr()) };
     unsafe { (p as *const MacdrvFunctions).as_ref() }
@@ -139,7 +156,7 @@ impl MetalView {
     /// for `screen_rect`.
     pub fn track_screen_rect(&self) {
         match *self {
-            MetalView::Macdrv(v) => main_async(v as *mut c_void, store_rect_view),
+            MetalView::Macdrv(v) => view_async(v as *mut c_void, store_rect_view),
             MetalView::AppKit(ctx) => main_async(ctx as *mut c_void, store_rect_own),
         }
     }
@@ -147,7 +164,7 @@ impl MetalView {
     /// Re-fits the view to its superview on the main thread (window style/size changes after creation).
     pub fn refit(&self) {
         match *self {
-            MetalView::Macdrv(v) => main_async(v as *mut c_void, fill_superview),
+            MetalView::Macdrv(v) => view_async(v as *mut c_void, fill_superview),
             MetalView::AppKit(ctx) => main_async(ctx as *mut c_void, refit_own),
         }
     }
@@ -182,7 +199,7 @@ fn create_macdrv(f: &MacdrvFunctions, hwnd: u64, device: *mut c_void) -> Result<
         // AppKit only on the main thread: keep the Metal view covering the client view. Games that turn
         // a captioned window borderless after creating the swapchain (HZD) otherwise show the old
         // client area with a white margin around it.
-        main_async(view, fill_superview);
+        view_async(view, fill_superview);
         (view, get_layer(view))
     };
     let layer: Retained<CAMetalLayer> = unsafe { Retained::retain(layer_ptr as *mut CAMetalLayer) }.ok_or("no CAMetalLayer")?;
