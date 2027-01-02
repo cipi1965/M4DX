@@ -171,4 +171,4 @@ B's start), B's vertex work has to wait for C only. GPU ms per set, median of 15
 
 `bench/vfcheck.m` counts stale reads of the vertex shader, 300 rounds each: 298 rounds with stale values without a wait, 0 with the queue
 barrier, the fence and the producer barrier, also when the wait comes after the pass's first draw.
-`M4DX_COMPUTE_PRODUCER=1` uses the producer barrier. In HZD 16.7 of 324 render passes per frame merge the two barriers, in RE4 2.1, in Hellblade 0.3.
+`M4DX_COMPUTE_PRODUCER=1` uses the producer barrier. In HZD 5.1 % of the encoded render passes merged the two barriers (at most about 10 per frame at 188 encoders per frame), with the switch none.
