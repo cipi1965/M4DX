@@ -177,6 +177,9 @@ check layertest     env M4DX_GS_PASSTHRU=0 "$RUN" "$T/layertest.exe" "Z:$ROOT/te
 check layertest-passthru env M4DX_GS_PASSTHRU=1 "$RUN" "$T/layertest.exe" "Z:$ROOT/tests/layer"
 # Null and size-0 vertex/index buffer views, direct and through ExecuteIndirect, also with an emulated geometry shader.
 check nullviewtest  "$RUN" "$T/nullviewtest.exe"
+# ExecuteIndirect draws with root constants in one pass: prepared together before it, and one by one.
+check eihoisttest   "$RUN" "$T/eihoisttest.exe"
+check eihoisttest-0 env M4DX_EI_HOIST=0 "$RUN" "$T/eihoisttest.exe"
 # A Texture2D shader and a one-slice array view: defined unless M4DX_TEXTURE_ARRAYS=0 (an M5 Max is right with 0 too, an M2 Pro isn't).
 check texarraytest  "$RUN" "$T/texarraytest.exe"
 check texarraytest-off env M4DX_TEXTURE_ARRAYS=0 "$RUN" "$T/texarraytest.exe" same
