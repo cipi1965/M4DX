@@ -852,19 +852,21 @@ public:
         if (!n || n > DXGI_MAX_SWAP_CHAIN_BUFFERS)
             return DXGI_ERROR_INVALID_CALL;
         if (n != max_latency_)
-            M4DX_LOG("swapchain: SetMaximumFrameLatency(%u)%s", n, waitable_ ? " (waitable)" : "");
-        AcquireSRWLockExclusive(&latency_lock_);
-        if (waitable_) {
-            /* A smaller value: the next slots to come back are kept (retire_thread). A larger one gives those back
-             * first, then new ones. */
-            owed_ += (LONG)max_latency_ - (LONG)n;
-            if (owed_ < 0) {
-                ReleaseSemaphore(waitable_, -owed_, nullptr);
-                owed_ = 0;
-            }
+            M4DX_LOG("swapchain: SetMaximumFrameLatency(%u)%s", n, retire_ ? " (waitable)" : "");
+        if (!retire_) {
+            max_latency_ = n;
+            return S_OK;
+        }
+        AcquireSRWLockExclusive(&retire_->lock);
+        /* A smaller value: the next slots to come back are kept (Retire::thread). A larger one gives those back
+         * first, then new ones. */
+        retire_->owed += (LONG)max_latency_ - (LONG)n;
+        if (retire_->owed < 0) {
+            ReleaseSemaphore(retire_->waitable, -retire_->owed, nullptr);
+            retire_->owed = 0;
         }
         max_latency_ = n;
-        ReleaseSRWLockExclusive(&latency_lock_);
+        ReleaseSRWLockExclusive(&retire_->lock);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT *l) override
@@ -877,8 +879,8 @@ public:
     HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override
     {
         HANDLE h = nullptr;
-        if (waitable_) /* the app closes what it gets */
-            DuplicateHandle(GetCurrentProcess(), waitable_, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        if (retire_) /* the app closes what it gets */
+            DuplicateHandle(GetCurrentProcess(), retire_->waitable, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS);
         return h;
     }
 
@@ -940,8 +942,9 @@ private:
             return;
         UINT64 n = ++presented_;
         queue_->Signal(frame_fence_, n);
-        if (waitable_) {
-            SetEvent(kick_);
+        if (retire_) {
+            retire_->presented = n;
+            SetEvent(retire_->kick);
             return;
         }
         if (n > max_latency_ && frame_fence_->GetCompletedValue() < n - max_latency_)
@@ -950,49 +953,98 @@ private:
     /* Gives a waitable slot back per presented frame whose fence value has completed. The fence
      * value decides, never the wake-up: the completion event is armed once per value, and a wait
      * that times out (frames longer than 100 ms) just re-checks, so a stale SetEvent can't
-     * release a slot early. */
-    static DWORD WINAPI retire_thread(void *arg)
-    {
-        auto *sc = static_cast<SwapChain *>(arg);
-        HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        UINT64 retired = 0, armed = 0;
-        while (!sc->stop_) {
-            UINT64 presented = sc->presented_;
-            if (retired >= presented) {
-                WaitForSingleObject(sc->kick_, 100);
-                continue;
+     * release a slot early.
+     * Shared by the swapchain and the thread; the last one out frees it. The swapchain must not wait for the
+     * thread to end: threads start and end under the loader lock, so a swapchain released while another thread
+     * holds that lock and waits for the releasing one would hang. */
+    struct Retire {
+        SRWLOCK lock = SRWLOCK_INIT;
+        ID3D12Fence *fence = nullptr; /* the swapchain's reference; null once it is gone. Under `lock` */
+        LONG owed = 0; /* slots to keep since the latency was lowered. Under `lock` */
+        std::atomic<UINT64> presented{ 0 };
+        std::atomic<LONG> refs{ 2 };
+        HANDLE waitable = nullptr, kick = nullptr;
+
+        /* No thread: null. */
+        static Retire *start(ID3D12Fence *fence)
+        {
+            auto *r = new Retire;
+            r->fence = fence;
+            r->waitable = CreateSemaphoreW(nullptr, 1, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
+            r->kick = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            HANDLE t = CreateThread(nullptr, 0, thread, r, 0, nullptr);
+            if (t) {
+                CloseHandle(t);
+                return r;
             }
-            UINT64 completed = sc->frame_fence_->GetCompletedValue();
-            if (completed > presented)
-                completed = presented;
-            if (completed <= retired) {
-                if (armed != retired + 1) {
-                    sc->frame_fence_->SetEventOnCompletion(retired + 1, done);
-                    armed = retired + 1;
-                }
-                WaitForSingleObject(done, 100);
-                continue;
-            }
-            LONG back = (LONG)(completed - retired);
-            AcquireSRWLockExclusive(&sc->latency_lock_);
-            LONG kept = back < sc->owed_ ? back : sc->owed_;
-            sc->owed_ -= kept;
-            if (back > kept)
-                ReleaseSemaphore(sc->waitable_, back - kept, nullptr);
-            ReleaseSRWLockExclusive(&sc->latency_lock_);
-            retired = completed;
+            M4DX_LOG("swapchain: no thread for the waitable object (%lu)", GetLastError());
+            r->unref();
+            r->unref();
+            return nullptr;
         }
-        CloseHandle(done);
-        return 0;
-    }
+        /* After this the thread doesn't touch the fence any more. */
+        void stop()
+        {
+            AcquireSRWLockExclusive(&lock);
+            fence = nullptr;
+            ReleaseSRWLockExclusive(&lock);
+            SetEvent(kick);
+            unref();
+        }
+        void unref()
+        {
+            if (--refs)
+                return;
+            CloseHandle(kick);
+            CloseHandle(waitable);
+            delete this;
+        }
+        static DWORD WINAPI thread(void *arg)
+        {
+            auto *r = static_cast<Retire *>(arg);
+            HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            UINT64 retired = 0, armed = 0;
+            for (;;) {
+                HANDLE wait = nullptr;
+                AcquireSRWLockExclusive(&r->lock);
+                if (!r->fence) {
+                    ReleaseSRWLockExclusive(&r->lock);
+                    break;
+                }
+                UINT64 presented = r->presented;
+                UINT64 completed = retired < presented ? r->fence->GetCompletedValue() : retired;
+                if (completed > presented)
+                    completed = presented;
+                if (retired >= presented) {
+                    wait = r->kick;
+                } else if (completed <= retired) {
+                    if (armed != retired + 1) {
+                        r->fence->SetEventOnCompletion(retired + 1, done);
+                        armed = retired + 1;
+                    }
+                    wait = done;
+                } else {
+                    LONG back = (LONG)(completed - retired);
+                    LONG kept = back < r->owed ? back : r->owed;
+                    r->owed -= kept;
+                    if (back > kept)
+                        ReleaseSemaphore(r->waitable, back - kept, nullptr);
+                    retired = completed;
+                }
+                ReleaseSRWLockExclusive(&r->lock);
+                if (wait)
+                    WaitForSingleObject(wait, 100);
+            }
+            CloseHandle(done);
+            r->unref();
+            return 0;
+        }
+    };
 
     ID3D12Fence *frame_fence_ = nullptr;
     std::atomic<UINT64> presented_{ 0 };
     UINT max_latency_ = 3;
-    LONG owed_ = 0; /* waitable slots to keep since the latency was lowered; under latency_lock_ */
-    SRWLOCK latency_lock_ = SRWLOCK_INIT;
-    HANDLE waitable_ = nullptr, kick_ = nullptr, retire_ = nullptr;
-    std::atomic<bool> stop_{ false };
+    Retire *retire_ = nullptr; /* waitable swapchains only */
 
 protected:
     void *query(REFIID riid) override
@@ -1249,25 +1301,15 @@ SwapChain::SwapChain(Factory *f, ID3D12CommandQueue *queue, HWND hwnd, const DXG
     log_window("created");
     if (frame_fence_ && (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
         max_latency_ = 1;
-        waitable_ = CreateSemaphoreW(nullptr, 1, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
-        kick_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        retire_ = CreateThread(nullptr, 0, retire_thread, this, 0, nullptr);
+        retire_ = Retire::start(frame_fence_);
     }
 }
 SwapChain::~SwapChain()
 {
     if (fullscreen_)
         leave_fullscreen();
-    if (retire_) {
-        stop_ = true;
-        SetEvent(kick_);
-        WaitForSingleObject(retire_, INFINITE);
-        CloseHandle(retire_);
-    }
-    if (kick_)
-        CloseHandle(kick_);
-    if (waitable_)
-        CloseHandle(waitable_);
+    if (retire_)
+        retire_->stop();
     if (frame_fence_)
         frame_fence_->Release();
     for (auto *b : buffers_)
@@ -1289,6 +1331,12 @@ extern "C" HRESULT WINAPI CreateDXGIFactory2(UINT flags, REFIID riid, void **out
             *out = nullptr;
         return E_FAIL;
     }
+    /* A waitable swapchain's thread may still be on its way out after the app released everything: this DLL stays. */
+    static const bool pinned = [] {
+        HMODULE m;
+        return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)&CreateDXGIFactory2, &m) != FALSE;
+    }();
+    (void)pinned;
     return return_interface(new Factory(flags), riid, out);
 }
 extern "C" HRESULT WINAPI CreateDXGIFactory1(REFIID riid, void **out) { return CreateDXGIFactory2(0, riid, out); }
