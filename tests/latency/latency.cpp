@@ -6,6 +6,8 @@
  *   waitable (FRAME_LATENCY_WAITABLE_OBJECT), latency 1 and 2: after waiting on the object at the
  *   start of frame f (1-based), frames up to f - latency must have completed on the GPU
  *   plain swapchain (default 3): after Present(f), frames up to f - 3 must have completed
+ *   released while another thread holds the loader lock and waits for it (RE4 with REFramework hangs at its start,
+ *   probably this way): the release must not wait for a thread to start or end, both need that lock
  * Usage: latencytest.exe <dir with sync_write_cs.dxil>
  */
 #include <windows.h>
@@ -130,6 +132,50 @@ static int run(Gpu &g, IDXGIFactory2 *factory, HWND hwnd, bool waitable, UINT la
     return bad;
 }
 
+struct Holder {
+    HANDLE locked, released;
+    bool got_lock, in_time;
+};
+static DWORD WINAPI hold_loader_lock(void *arg)
+{
+    auto *h = static_cast<Holder *>(arg);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    auto lock = (LONG (NTAPI *)(ULONG, ULONG *, ULONG_PTR *))(void *)GetProcAddress(ntdll, "LdrLockLoaderLock");
+    auto unlock = (LONG (NTAPI *)(ULONG, ULONG_PTR))(void *)GetProcAddress(ntdll, "LdrUnlockLoaderLock");
+    ULONG state = 0;
+    ULONG_PTR cookie = 0;
+    h->got_lock = lock && unlock && lock(0, &state, &cookie) >= 0;
+    SetEvent(h->locked);
+    h->in_time = WaitForSingleObject(h->released, 3000) == WAIT_OBJECT_0;
+    if (h->got_lock) unlock(0, cookie);
+    return 0;
+}
+/* settle: the swapchain's own thread runs already; without, it may not have started yet. */
+static int release_under_loader_lock(Gpu &g, IDXGIFactory2 *factory, HWND hwnd, bool settle)
+{
+    DXGI_SWAP_CHAIN_DESC1 sd = {};
+    sd.Width = 320; sd.Height = 200; sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sd.SampleDesc.Count = 1;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = 3; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    Holder h = { CreateEventW(nullptr, FALSE, FALSE, nullptr), CreateEventW(nullptr, FALSE, FALSE, nullptr), false, false };
+    IDXGISwapChain1 *sc = nullptr;
+    HANDLE t = nullptr;
+    if (settle) {
+        if (FAILED(factory->CreateSwapChainForHwnd(g.queue, hwnd, &sd, nullptr, nullptr, &sc))) return -1;
+        Sleep(100);
+    }
+    t = CreateThread(nullptr, 0, hold_loader_lock, &h, 0, nullptr);
+    if (!t) return -1;
+    WaitForSingleObject(h.locked, 5000);
+    if (!settle && FAILED(factory->CreateSwapChainForHwnd(g.queue, hwnd, &sd, nullptr, nullptr, &sc))) return -1;
+    sc->Release();
+    SetEvent(h.released);
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t); CloseHandle(h.locked); CloseHandle(h.released);
+    if (!h.got_lock) { std::printf("  no loader lock: nothing tested\n"); return -1; }
+    return h.in_time ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     std::string dir = argc > 1 ? argv[1] : ".";
@@ -187,6 +233,11 @@ int main(int argc, char **argv)
         bad += b;
     }
     if (bad) { std::printf("FAIL: frame latency not honoured\n"); return 1; }
-    std::printf("PASS: frame latency honoured (waitable 1, 2 and lowered from 3 to 1, plain 3)\n");
+    for (bool settle : { true, false }) {
+        int b = release_under_loader_lock(g, factory, hwnd, settle);
+        if (b) { std::printf("FAIL: waitable swapchain %s while another thread holds the loader lock: %s\n", settle ? "released" : "created and released", b < 0 ? "setup" : "blocked until the lock was free"); bad++; }
+    }
+    if (bad) return 1;
+    std::printf("PASS: frame latency honoured (waitable 1, 2 and lowered from 3 to 1, plain 3); release does not need the loader lock\n");
     return 0;
 }
