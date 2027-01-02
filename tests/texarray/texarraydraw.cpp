@@ -4,7 +4,7 @@
  * copied into a second one by a full-screen pixel shader that Loads it and writes SV_Depth. The game's shader declares Texture2D
  * and its view is a one-slice TEXTURE2DARRAY.
  *  same   Shader and view agree about being an array.
- *  mixed  A Texture2D reads a one-slice array view: defined in Metal only with M4DX_TEXTURE_ARRAYS=1.
+ *  mixed  A Texture2D reads a one-slice array view: undefined in Metal with M4DX_TEXTURE_ARRAYS=0.
  *  reverse  A Texture2DArray reads a 2D view: M4DX doesn't handle it.
  * Shaders are compiled at run time (SM 5.0 DXBC). Usage: texarraydrawtest.exe [same|mixed] (default both)
  */

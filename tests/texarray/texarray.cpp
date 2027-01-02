@@ -3,7 +3,7 @@
  * Views whose array-ness differs from what the shader declares (D3D12 allows both ways: a Texture2D reads the first slice of
  * a TEXTURE2DARRAY view, a Texture2DArray reads a TEXTURE2D view as its slice 0).
  *  same   Shader and view agree, and a cleared TEXTURE2D UAV: the control, right in every mode.
- *  mixed  A Texture2D reads a one-slice array view: in Metal undefined without M4DX_TEXTURE_ARRAYS=1. An M5 Max is right all
+ *  mixed  A Texture2D reads a one-slice array view: in Metal undefined with M4DX_TEXTURE_ARRAYS=0. An M5 Max is right all
  *         the same; an M2 Pro loses the UAV writes.
  *  reverse  A Texture2DArray reads a 2D view: M4DX doesn't handle it (right on an M5 Max).
  * Each case reads a colour texture and a depth texture (256x256, slices filled by clears: Resident Evil 4's shadow maps).

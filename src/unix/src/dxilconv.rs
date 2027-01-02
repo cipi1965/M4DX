@@ -275,6 +275,7 @@ pub mod rw {
     /// view as R32 texels, as native drivers and vkd3d-proton do, instead of 0 (no texture view).
     pub const TYPED_UNTYPED: u32 = 1 << 21;
     /// Texture2DArray handles read the array half of the descriptor heap (`pipeline::array_ranges`; d3d12_main.cpp, ViewHeaps).
+    /// `M4DX_TEXTURE_ARRAYS=0` turns it off.
     pub const ARRAY_TWINS: u32 = 1 << 20;
     /// Pixel shaders: ddx/ddy that an early return can skip move to the entry block (lanes that
     /// return leave the quad on Metal; D3D keeps them as helpers).
@@ -336,14 +337,13 @@ pub mod rw {
     /// Rewrites that cost GPU time in every shader using the feature they fix, for behaviour few
     /// games rely on: off unless their switch (`OPT_IN_ENV`) is `1`, or an explicit
     /// `M4DX_DXIL_REWRITE` mask names them.
-    pub const OPT_IN: u32 = MIN_LOD | CUSTOM_BORDER | TYPED_BOUNDS | TYPED_UNTYPED | ARRAY_TWINS;
+    pub const OPT_IN: u32 = MIN_LOD | CUSTOM_BORDER | TYPED_BOUNDS | TYPED_UNTYPED;
     /// The environment switch of each OPT_IN rewrite.
     pub const OPT_IN_ENV: &[(u32, &str)] = &[
         (MIN_LOD, "M4DX_MIN_LOD"),
         (CUSTOM_BORDER, "M4DX_CUSTOM_BORDER"),
         (TYPED_BOUNDS, "M4DX_TYPED_BOUNDS"),
         (TYPED_UNTYPED, "M4DX_TYPED_UNTYPED"),
-        (ARRAY_TWINS, "M4DX_TEXTURE_ARRAYS"),
     ];
     /// Register-space offset of CUSTOM_BORDER's hidden resources (M4DX_BORDER_SPACE).
     pub const BORDER_SPACE: u32 = 0x2000_0000;
@@ -401,7 +401,7 @@ fn is_dxbc_compute(code: &[u8]) -> bool {
 /// The rewrites that run: all of them except the opt-in ones (`rw::OPT_IN`, each turned on by its
 /// switch in `rw::OPT_IN_ENV` set to `1`), or exactly the mask in `M4DX_DXIL_REWRITE` (decimal or
 /// 0x hex; it wins over the switches, so a mask that names an opt-in bit turns that rewrite on).
-/// `M4DX_TYPED_PAD=0` still turns the typed pad off. RAW_LITE is on with RAW_BOUNDS unless an explicit mask leaves
+/// `M4DX_TYPED_PAD=0` still turns the typed pad off, `M4DX_TEXTURE_ARRAYS=0` ARRAY_TWINS. RAW_LITE is on with RAW_BOUNDS unless an explicit mask leaves
 /// it out; `M4DX_RAW_BOUNDS=full` keeps the per-component structured checks (the encoding before 2026-12-12),
 /// `M4DX_RAW_BOUNDS=0` turns RAW_BOUNDS off (A/B only: drops D3D12's robust raw/structured buffer access).
 /// An older dxilconv without
@@ -428,6 +428,9 @@ pub fn rewrite_flags() -> u32 {
         };
         if std::env::var("M4DX_TYPED_PAD").map(|v| v == "0").unwrap_or(false) {
             f &= !rw::TYPED_PAD;
+        }
+        if std::env::var("M4DX_TEXTURE_ARRAYS").is_ok_and(|v| v.trim() == "0") {
+            f &= !rw::ARRAY_TWINS;
         }
         let explicit_mask = std::env::var("M4DX_DXIL_REWRITE").is_ok();
         match std::env::var("M4DX_RAW_BOUNDS").as_deref().map(str::trim) {
